@@ -30,13 +30,13 @@ Start with the living overview files first, then dive into the chronological wav
   - [`src/runtime/`](src/runtime/): [`speculative.h`](src/runtime/speculative.h) / [`speculative.c`](src/runtime/speculative.c) (2-way & 3-way heterogeneous speculative decoding + async `SSD` overlap).
   - [`src/eval/`](src/eval/): [`eval.h`](src/eval/eval.h) / [`eval.c`](src/eval/eval.c) (`--eval`: held-out `PPL`, `Top-1`/`Top-5`, `BLiMP`, `StoryCloze`).
   - [`src/train/`](src/train/): [`train.h`](src/train/train.h) / [`train.c`](src/train/train.c) (GT 740M trainer: `BitNet` STE QAT, prompt-masked `--sft`, `WSD` LR schedule, `AdamW` / hybrid `Muon NS5`, `.silckpt` checkpointing, `--eval-corpus`).
-  - [`src/cli/`](src/cli/): [`main.c`](src/cli/main.c) (CLI driver for `--backends`, `--self-test`, `--verify`, `--bench`, `--bench-power`, `--generate`, `--chat`, `--train`, `--eval`; presets `--size 2m|13m|25m`, `--kv`, `--ctx`, `--chat-fmt`).
+  - [`src/cli/`](src/cli/): [`main.c`](src/cli/main.c) (CLI driver for `--backends`, `--self-test`, `--verify`, `--bench`, `--bench-power`, `--generate`, persistent multi-turn `--chat`, `--train`, `--eval`; presets `--size 2m|13m|25m`, `--kv`, `--ctx`, `--chat-fmt`).
 - **`kernels/`** — OpenCL kernels + inline Kepler PTX:
-  - [`kernels/gk208_infer.cl`](kernels/gk208_infer.cl): GT 740M specialized persistent megakernels (`t158`, `q4`, `fp32`), `T2+T3` LUT, `Vec-LUT`, `argmax_batch_sm35`.
+  - [`kernels/gk208_infer.cl`](kernels/gk208_infer.cl): GT 740M specialized persistent megakernels (`t158`, `q4`, `fp32`, optional `-DSIL_GPU_KV_FP16`, negative-`n_steps` prefill), `T2+T3` LUT, `Vec-LUT`, `argmax_batch_sm35`.
   - [`kernels/gk208_train.cl`](kernels/gk208_train.cl): Double-buffered `SGEMM128`, tiled SLM `16`-query `attn_fwd` / `attn_bwd_dq` & coalesced `attn_bwd_dkv`, masked `cross_entropy_fwd_bwd` (`--sft`), `float4` `AdamW` / `Muon`, `QAT` STE.
-  - [`kernels/hd4000_infer.cl`](kernels/hd4000_infer.cl): Intel HD 4000 `1-WG` persistent SLM megakernels (`t158`, `q4`, `fp32`) + `9.22 KB` `T2+T3` SLM zero-copy kernels.
-- **`scripts/`** — [`scripts/build.ps1`](scripts/build.ps1) (native `w64devkit` zero-warning build) and [`scripts/github-actions-ci.yml`](scripts/github-actions-ci.yml) (4-job cross-platform CI matrix; copy to `.github/workflows/ci.yml` when pushing with `workflow` scope).
-- **Local-only directories (NEVER commit)**: `build/`, `models/*.sil*`, `models/*.csv`, and `data/` stay untracked locally to keep the Git history clean and lightweight.
+  - [`kernels/hd4000_infer.cl`](kernels/hd4000_infer.cl): Intel HD 4000 `1-WG` persistent SLM megakernels (`t158`, `q4`, `fp32`, `vload_half` `KV-FP16`, negative-`n_steps` prefill) + `9.22 KB` `T2+T3` SLM zero-copy kernels.
+- **`scripts/` & CI** — [`scripts/build.ps1`](scripts/build.ps1) (native `w64devkit` zero-warning build), [`scripts/prune_models.ps1`](scripts/prune_models.ps1) (archive `T158` snapshots to `models/archive/` and clean superseded `.silckpt`/FP32/Q4 artifacts), [`scripts/build_sft_dataset.ps1`](scripts/build_sft_dataset.ps1) (`5,072`-pair single+multi-turn SFT builder), and [`scripts/github-actions-ci.yml`](scripts/github-actions-ci.yml) synced with live **green** [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+- **Local-only directories (NEVER commit)**: `build/`, `models/*.sil*`, `models/*.csv`, `models/archive/`, and `data/` stay untracked locally to keep the Git history clean and lightweight.
 
 ---
 

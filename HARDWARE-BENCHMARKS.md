@@ -155,7 +155,36 @@ Measured under `Host Power State: AC Online` via `sil_process_cpu_sec()`:
 
 ---
 
-## 6. Hardware Benchmarking & Profiling Citations
+## 6. Wave 16: Prompt Prefill, GPU `KV-FP16` (`ctx = 512`), & `Shale-25M` Scaling
+
+### A. `128`-Token Prompt Prefill & `ctx = 512` GPU `KV-FP16` (`13M T158`)
+
+Unified `sil_engine_prefill()` skips intermediate `lm_head` passes across prompt tokens (`K=8` `Vec-LUT` or negative-`n_steps` megakernel with WDDM TDR-safe `16`-/`64`-tok chunks); `--kv fp16` uses `sm_35` PTX `cvt.rn.f16.f32`/`cvt.f32.f16` on GT 740M and OpenCL `vload_half`/`vstore_half` on Intel HD 4000 (`0%` burst regression: `GT 740M Mega Burst = 1,081.02 tok/s`, `CPU SSSE3 INT8 2T = 1,191.72 tok/s`):
+
+| Benchmark (`Shale-13M T158`) | Measured Throughput | Latency / Memory | `--verify` Parity |
+| :--- | :---: | :---: | :--- |
+| **GT 740M (`2-SMX Mega Prefill`, `128` tok)** | **`934.05 tok/s`** | **`137.04 ms`** | `0.000003` (`100% EXACT`) |
+| **GT 740M (`Vec-LUT Prefill K=8`, `128` tok)** | **`890.39–902.41 tok/s`** | `141.84–143.76 ms` | `0.000003` (`100% EXACT`) |
+| **CPU `SSSE3 INT8` (`2T`, `128`-tok prefill)** | **`743.09–813.48 tok/s`** | `157.35–172.25 ms` | `0.000002` (`AVX1` exact ref) |
+| **Intel HD 4000 (`1-WG Mega Prefill`, `128` tok)** | **`286.93–293.64 tok/s`** | `435.90–446.10 ms` | `0.000004` (`100% EXACT`) |
+| **GT 740M `ctx=512` Burst (`FP32` -> `KV-FP16`)** | `311.60` -> **`316.65 tok/s`** | **`2.50 -> 1.25 MB`** (`2.0x` VRAM cut) | `0.000755` (`12/12 EXACT`) |
+| **HD 4000 `ctx=512` Burst (`FP32` -> `KV-FP16`)** | **`86.64`** -> `26.33 tok/s` | `2.50 -> 1.25 MB` *(Gen7 scalar lowering)* | `0.000681` (`12/12 EXACT`) |
+
+### B. `Shale-25M` (`d=448, L=12`, `13.39 MB` T158, `5.77 MB/tok` Active)
+
+`100`-step calibration (`B=8, S=128` QAT) trained cleanly inside GT 740M `2 GB` VRAM at **`597–616 tok/s`** (`171.4s` = `~1.71 s/step`). Inference `--verify` passed **`17/17` (`100% EXACT`)** across all backends:
+
+| Backend (`Shale-25M T158`, `13.39 MB`) | Throughput | Latency | Bandwidth / Sparsity | `--verify` |
+| :--- | :---: | :---: | :---: | :--- |
+| **GT 740M (`2-SMX Mega Burst`)** | **`609.62 tok/s`** | **`1.64 ms/tok`** | `3.69 GB/s` (`28.7%` HW BW) | `100% EXACT` |
+| **CPU `SSSE3 INT8` (`4T HT` / `2T` / `1T`)** | **`602.98`** / **`575.44`** / `449.13` | `1.66` / `1.74` / `2.23 ms/tok` | `2.72–3.65 GB/s` (`54.4%` sparse) | `12/12 EXACT` (`0.028462`) |
+| **GT 740M (`2-SMX Megakernel` / `Fused`)** | **`478.16`** / `273.83 tok/s` | `2.09` / `3.65 ms/tok` | `2.89` / `1.66 GB/s` | `0.000001` (`EXACT`) |
+| **CPU `AVX1 Exact` (`4T` / `2T` / `1T`)** | `297.09` / `246.22` / `164.90` | `3.37–6.06 ms/tok` | `1.00–1.80 GB/s` (`54.5%` sparse) | Reference |
+| **Intel HD 4000 (`1-WG Mega Burst` / `Mega`)** | **`209.24`** / `143.83 tok/s` | `4.78` / `6.95 ms/tok` | `1.27` / `0.87 GB/s` (`10.1%` BW) | `0.000002` (`EXACT`) |
+
+---
+
+## 7. Hardware Benchmarking & Profiling Citations
 
 | Metric / Methodology | Reference & Source | How Shale Applies It (`src/cli/main.c`, `src/train/train.c`) |
 | :--- | :--- | :--- |

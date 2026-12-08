@@ -1105,7 +1105,10 @@ static int load_sft_dataset(const SilBpe* bpe, const char* path, int32_t S,
         if (end) { *end = '\0'; }
         else { end = cur + strlen(cur); }
 
-        const char* asst = strstr(cur, "Assistant:");
+        const char* asst = NULL;
+        for (const char* p = strstr(cur, "Assistant:"); p; p = strstr(p + 10, "Assistant:")) {
+            asst = p;
+        }
         if (asst) {
             const char* split = asst + 10; /* include "Assistant:" */
             if (*split == ' ') split++;    /* and trailing space */

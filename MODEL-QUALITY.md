@@ -25,6 +25,10 @@
 | **`Shale-13M-14K-Muon`** | Wave 14 | `+2000` steps `--opt muon` WSD (`3,731.4s`, warm-start) | `2.2881` *(INT8 `2.2876`)* | `9.86` *(INT8 `9.85`)* | `48.3%` *(INT8 `48.4%`)* | `74.9%` *(INT8 `75.1%`)* | **`22/24 (91.7%)`** | `22/24 (91.7%)` |
 | **`Shale-13M-15K`** | **Wave 15** | `+3000` steps resumed `AdamW` WSD (`7,635.2s` cum., `1,167 tok/s`) | **`2.2347`** *(INT8 **`2.2357`**)* | **`9.34`** *(INT8 **`9.35`**)* | **`49.6%`** *(INT8 **`49.7%`**)* | **`75.7%`** *(INT8 **`75.9%`**)* | `19/24 (79.2%)` *(step 7K **`22/24`**)* | **`23/24 (95.8%)`** |
 | **`Shale-13M-SFT` *(PoC)*** | **Wave 15** | `300` steps prompt-masked `--sft --qat` (`93` local `User:`/`Assistant:` pairs) | `2.7418` *(TinyStories shift)* | `15.52` | `43.3%` | `70.0%` | `20/24 (83.3%)` | **`23/24 (95.8%)`** |
+| **`Shale-13M-SFT5K`** | **Wave 16** | `600` steps Cosine `--sft --qat` (`516.0s` @ `1,191 tok/s`, `5,072` single/2-turn pairs) | `2.5103` *(INT8 `2.5103`)* | `12.31` *(INT8 `12.31`)* | `47.2%` *(INT8 `47.0%`)* | `73.0%` *(INT8 `72.9%`)* | **`21/24 (87.5%)`** | **`23/24 (95.8%)`** |
+| **`Shale-25M` *(100-Step Cal.)*** | **Wave 16** | `100`-step GT 740M calibration (`171.4s` @ `597–616 tok/s`, `B=8 S=128`, pending full run) | `5.0391` | `154.33` | `21.5%` | `39.6%` | `10/24 (41.7%)` | `13/24 (54.2%)` |
+
+> **Multi-Turn SFT Note (`Shale-13M-SFT5K` vs PoC)**: Expanding `--sft` to `5,072` single- + 2-turn pairs with last-`Assistant:` masking preserved entity continuity across live `--chat` turns (*"dog named Max"* / *"cat named Tom"* -> *"What happened next?"* continuation @ `807.89 / 586.39 tok/s` CPU INT8) while recovering held-out `BLiMP` (`20 -> 21/24`) and cutting TinyStories PPL drift (`15.52 -> 12.31`). However, combining `4,700` TinyStories pairs with only `372` (`4×`) identity Q&A pairs pulled general identity prompts toward story tone.
 
 ---
 

@@ -24,6 +24,7 @@
 | **Wave 13A `QKNorm` / `VRes` / `Softcap` Flags** | `Shale-2M` `1K` QAT | `--softcap 3.3929`, `--vres 3.3956`, `--qknorm 3.4078` vs `base 3.3892` | `--vres`/`--softcap` warm up faster at step `500` (`3.7788`/`3.7965`), slightly trail after `1K` WSD decay at `2M` scale | **Kept Opt-In** (`--qknorm`, `--vres`, `--softcap` flags in `arch_flags`) |
 | **Wave 14 3-Way Whole-Silicon Speculative** | `CPU+HD4000+740M` Decode | `175.39` (`2M-6K`) / `154.48 tok/s` (`2M-8K-Muon`) vs 2-way `280.59` / `259.91 tok/s` | Beats HD4000-only (`133.56`), catches `alt=1`, but HD 4000 sync latency & shared DDR3 stall 2-way CPU+740M speed | **Kept Opt-In** (`--backend spec_3way`; 2-way `spec_cpu` & `INT8` remain faster) |
 | **Wave 14 Cold-Restart `13M-14K-Muon` Polish** | `13M-12K -> 14K` QAT | `ValLoss 2.2881 / PPL 9.86` (`3,731.4s`) vs `13M-12K 2.2729 / PPL 9.71` | Boosted `BLiMP` (`20/24 -> 22/24`) & `2M-8K-Muon` set record (`2.7156`), but fresh optimizer states @ `3e-4` for `2K` lagged `13M-12K` `ValLoss` | **`13M-12K` Kept Flagship** (`2M-8K-Muon` promoted for `2M`) |
+| **Wave 16 HD 4000 `KV-FP16` (`vload_half` & SW FP16)** | HD 4000 Long-Ctx | `ctx=512` burst slowed **`86.64 -> 26.33 tok/s`** (`26.36` SW) despite `2.50 -> 1.25 MB` RAM cut (`0.000681` err) | 2013 Intel Gen7 OpenCL lowers `vload_half` / `vstore_half` to scalar ALU bit-unpacking (unlike GT 740M Kepler PTX `cvt.rn.f16.f32`: `311.60 -> 316.65 tok/s`) | **Kept Opt-In (`--kv fp16`)** (`fp32` stays default for speed on HD 4000) |
 
 ---
 
@@ -93,6 +94,14 @@
   - **Measured Result**: Passed `9/9` `--verify` with **`100% EXACT`** greedy parity (`alt=1` secondary lookahead hit verified live) and reached **`175.39 tok/s`** (`51.5%` accept, `ssd=4/25 alt=1`) with `2M-6K` (`+31.3%` over HD 4000-only `133.56 tok/s`) and **`154.48 tok/s`** (`44.3%`) with `2M-8K-Muon`. However, synchronizing `HD 4000`'s secondary lookahead across shared DDR3 and WDDM locks slows 2-way `CPU INT8 + GT 740M` (`280.59 tok/s` / `259.91 tok/s`). Kept opt-in via `--backend spec_3way`.
 - **Cold-Restart `Muon NS5` Polish on `13M-12K` (`Shale-13M-14K-Muon`)**:
   - **Measured Result**: While `2,000` steps of `--opt muon` polished `Shale-2M-6K -> 2M-8K-Muon` to a new `2M` record (**`ValLoss 2.7156 / PPL 15.11`**, `BLiMP 21/24`), cold-restarting `Shale-13M-12K` into `Muon NS5` (`--lr 3e-4 --min-lr 2e-5`, fresh optimizer buffers, `3,731.4s` @ `549 tok/s`) raised `BLiMP` (`20/24 -> 22/24`) yet finished at **`ValLoss 2.2881 / PPL 9.86`** (`2.2876 / 9.85` INT8) vs. `Shale-13M-12K`'s **`2.2729 / PPL 9.71`**. `Shale-13M-12K` therefore stays the flagship `13M` checkpoint.
+
+### 13. Wave 16 Intel HD 4000 `KV-FP16` (`vload_half` / `vstore_half` vs Software FP16) ([`21-wave16-gpu-kv-fp16-prefill-chat-and-25m.md`](21-wave16-gpu-kv-fp16-prefill-chat-and-25m.md))
+- **Hypothesis**: Packing the GPU KV cache into IEEE FP16 (`-DSIL_GPU_KV_FP16`) would cut bandwidth and speed up long-context (`ctx = 512`) decode on both GT 740M and Intel HD Graphics 4000.
+- **Measured Result (`13M T158`, `--ctx 512`, `pos = 384` Burst)**:
+  - **GT 740M (`sm_35` inline PTX `cvt.rn.f16.f32` / `cvt.f32.f16`)**: Halved VRAM (`2.50 -> 1.25 MB`) **and** gained throughput (`311.60 -> 316.65 tok/s`, `max_logit_err = 0.000755`, `12/12 100% EXACT`).
+  - **Intel HD 4000 (`OpenCL 1.2` `vload_half` / `vstore_half` vs SW bit-pack)**: Halved UMA memory (`2.50 -> 1.25 MB`, `max_logit_err = 0.000681` vs SW `0.000693`, `12/12 100% EXACT`), **but** throughput dropped **`86.64 tok/s` (`KV-FP32`) -> `26.33 tok/s` (`vload_half`)** — virtually identical to software bit-unpacking (`26.36 tok/s`).
+- **Hardware Root Cause**: Unlike Ivy Bridge CPU (`F16C` `vcvtph2ps` / `vcvtps2ph`) and Kepler (`cvt` PTX), the 2013 Gen7 HD 4000 OpenCL compiler lowers `vload_half` / `vstore_half` inside scalar-like megakernel inner loops to scalar ALU integer bit shifts/masks.
+- **Disposition**: Kept opt-in via `--kv fp16` for UMA capacity-constrained runs; `--kv fp32` remains the default when decoding speed on HD 4000 matters.
 
 ---
 
