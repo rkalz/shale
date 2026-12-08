@@ -51,9 +51,9 @@ flowchart TD
 | `0x30` | `4` | `int32_t` | `quant_type` | `0` = `FP32`, `1` = `Q4_0`, `2` = `T158` |
 | `0x34` | `4` | `int32_t` | `tied_embeddings` | `1` if `lm_head` shares trained `token_emb`, else `0` |
 | `0x38` | `4` | `int32_t` | `use_subln` | `0` = Pre-Norm (v1 backwards-compatible); `1` = BitNet `SubLN` (`--subln`) |
-| `0x3C` | `4` | `int32_t[1]` | `reserved[1]` | Reserved `0` (keeps struct strictly `64` bytes) |
+| `0x3C` | `4` | `uint32_t` | `arch_flags` | Bitmask (`0` in pre-Wave-13 models): `SIL_FLAG_QKNORM` (`1<<0`), `SIL_FLAG_VRES` (`1<<1`), `SIL_FLAG_SOFTCAP` (`1<<2`, cap `30.0f`) |
 
-> **Backwards Compatibility**: `use_subln` occupies the former `reserved[0]` slot (which is always `0` in pre-Wave-5 `.sil` files), so all earlier models load bit-identically under `SIL_VERSION = 1`.
+> **Backwards Compatibility**: `use_subln` (`0x38`) and `arch_flags` (`0x3C`) occupy the former `reserved[0..1]` slots (always `0` in earlier `.sil` files), so all pre-Wave-13 checkpoints load and verify bit-identically under `SIL_VERSION = 1`.
 
 ---
 

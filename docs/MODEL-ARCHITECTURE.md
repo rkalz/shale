@@ -67,12 +67,15 @@ All Shale presets use a **`4096`-vocab byte-level BPE** tokenizer (except the sy
 - **Tiled Causal Attention**: Scores $\frac{1}{\sqrt{\text{hd}}} q_h \cdot k_{h/\text{mul}}^T$ over cached positions $t \in [0, \text{pos}]$, softmax-normalized and weighted against $v_{h/\text{mul}}$ (using IO-aware 16-query / 16-key shared-memory tiles with online softmax during GPU training).
 - **Sources**: Ainslie et al. (2023), *GQA* ([`arXiv:2305.13245`](https://arxiv.org/abs/2305.13245)); Su et al. (2021), *RoFormer* ([`arXiv:2104.09864`](https://arxiv.org/abs/2104.09864)) & EleutherAI Blog ([*"Rotary Embeddings: A Relative Revolution"*](https://blog.eleuther.ai/rotary-embeddings/)); Dao et al. (2022), *FlashAttention* ([`arXiv:2205.14135`](https://arxiv.org/abs/2205.14135)) ([`REFERENCES.md §3`](REFERENCES.md#3-transformer-architecture--io-aware-tiled-attention)).
 
-### D. Optional BitNet `SubLN` (`--subln`)
-- When enabled (`cfg.use_subln = 1`), inserts an extra `RMSNorm` right before the down/output linear projections:
-  - `rms_sub_att [q_dim]` before `Wo`
-  - `rms_sub_ffn [d_ff]` before `W2`
-- Stabilizes activation variance ahead of ternary matrix multiplies.
-- **Sources**: Ma et al. (2024), *"The Era of 1-bit LLMs: All Large Language Models are in 1.58 Bits"* ([`arXiv:2402.17764`](https://arxiv.org/abs/2402.17764)); *BitNet b1.58 2B4T Technical Report (2025)* ([`REFERENCES.md §1`](REFERENCES.md#1-low-bit-quantization--zero-multiply-table-lookup)).
+### D. Optional BitNet `SubLN` (`--subln`) & Wave 13 Opt-In Architecture Flags (`arch_flags`)
+- **BitNet `SubLN` (`--subln`, `cfg.use_subln = 1`)**: Inserts an extra `RMSNorm` right before the down/output linear projections (`rms_sub_att [q_dim]` before `Wo`, `rms_sub_ffn [d_ff]` before `W2`) to stabilize activation variance ahead of ternary matrix multiplies.
+- **Wave 13 `arch_flags` Bitmask (`0x3C` in `SilConfig`, backwards-compatible)**:
+  - `--qknorm` (`SIL_FLAG_QKNORM = 1<<0`): Parameter-free per-head RMSNorm applied to rotated `Q` (`[n_heads, head_dim]`) and `K` (`[n_kv_heads, head_dim]`) immediately before scaled dot-product attention scores.
+  - `--vres` (`SIL_FLAG_VRES = 1<<1`): Value Residual mixing layer `l > 0` values half-and-half with layer `0` values (`v_cache[l] = 0.5 * (v[l] + v_cache[0])`).
+  - `--softcap` (`SIL_FLAG_SOFTCAP = 1<<2`): Logit soft-capping at `30.0 * tanh(logits / 30.0)` inside both GPU cross-entropy (`cross_entropy_fwd_bwd`) and all inference backends.
+  - `--seed <U>`: Reproducible PRNG seed override for `--train` runs.
+- **Controlled Bake-Off Outcome**: In Wave 13's `1,000`-step `Shale-2M` QAT bake-off (`seed=1337`), all three flags preserved `100%` cross-backend GPU parity (`max_logit_err <= 0.000003`) and `--vres`/`--softcap` improved step-500 warmup (`3.7788`/`3.7965` vs `3.8005`), **but** baseline Pre-Norm (`3.3892`) outperformed every individual flag at step 1000 (`--softcap 3.3929`, `--vres 3.3956`, `--qknorm 3.4078`), so all three remain opt-in CLI flags rather than defaults.
+- **Sources**: Ma et al. (2024), *"The Era of 1-bit LLMs"* ([`arXiv:2402.17764`](https://arxiv.org/abs/2402.17764)); Dehghani et al. (2023), *ViT-22B QKNorm* ([`arXiv:2302.05442`](https://arxiv.org/abs/2302.05442)); Zhou et al. (2024), *Value Residual Learning* ([`arXiv:2410.17897`](https://arxiv.org/abs/2410.17897)); Gemma Team (2024), *Gemma 2 Softcap* ([`arXiv:2408.00118`](https://arxiv.org/abs/2408.00118)) ([`REFERENCES.md §1 & §3`](REFERENCES.md#1-low-bit-quantization--zero-multiply-table-lookup)).
 
 ### E. Sparse-Gated `ReLU^2`-GLU Feed-Forward Network (`W1`, `W3`, `W2`)
 - Gated linear unit with **squared-ReLU gating**:
@@ -124,3 +127,4 @@ For chronological design decisions, ablation numbers, and how each layer or runt
 | [`15-wave10-muon-and-porting-playbook.md`](15-wave10-muon-and-porting-playbook.md) | Hybrid GPU `Muon` (`NS5` + `AdamW`) optimizer for hidden 2D weight matrices (`--opt muon`). |
 | [`16-wave11-aligned-speculative-decoding.md`](16-wave11-aligned-speculative-decoding.md) | GPU batch `argmax_batch_sm35` (`Vec-LUT` + `SSD`) and QAT-aligned `Shale-2M-3K` draft model. |
 | [`17-wave12-shale-13m-6k-scaling.md`](17-wave12-shale-13m-6k-scaling.md) | `--eval-corpus`, `--lr`/`--min-lr` CLI controls, and `60 MB` slice `Shale-13M-6K` QAT scaling (`PPL = 12.22`). |
+| [`18-wave13-ablations-cpu-int8-and-13m-12k.md`](18-wave13-ablations-cpu-int8-and-13m-12k.md) | Hybrid `bias = 63` `SSSE3 INT8` microkernel, opt-in `arch_flags` (`--qknorm`/`--vres`/`--softcap`), `2,000`-step `Muon` crossover (`PPL = 21.03`), `Shale-2M-6K` (`PPL = 15.29`), and `Shale-13M-12K` (**`PPL = 9.71`**, `9.70` INT8). |
