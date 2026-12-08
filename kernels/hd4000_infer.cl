@@ -1,6 +1,7 @@
 /*
  * hd4000_infer.cl — Intel HD Graphics 4000 (Ivy Bridge GT2, 16 EUs, 64KB SLM) Inference Kernels
- * Standard OpenCL 1.2 (no PTX), 15.2 KB SLM T158-TMAC LUT, vectorized Q4_0, zero-copy friendly.
+ * Standard OpenCL 1.2 (no PTX), Zero-Multiply T2+T3 Split-Byte SLM T-MAC LUT (23.5 KB SLM),
+ * vectorized Q4_0, zero-copy friendly.
  */
 
 inline float fp16_to_f32(ushort h) {
@@ -25,17 +26,42 @@ inline float fp16_to_f32(ushort h) {
     return as_float(res);
 }
 
-__constant uint T158_TRITS[243] = {
-    0x000u,0x001u,0x002u,0x004u,0x005u,0x006u,0x008u,0x009u,0x00Au,0x010u,0x011u,0x012u,0x014u,0x015u,0x016u,0x018u,0x019u,0x01Au,0x020u,0x021u,0x022u,0x024u,0x025u,0x026u,0x028u,0x029u,0x02Au,
-    0x040u,0x041u,0x042u,0x044u,0x045u,0x046u,0x048u,0x049u,0x04Au,0x050u,0x051u,0x052u,0x054u,0x055u,0x056u,0x058u,0x059u,0x05Au,0x060u,0x061u,0x062u,0x064u,0x065u,0x066u,0x068u,0x069u,0x06Au,
-    0x080u,0x081u,0x082u,0x084u,0x085u,0x086u,0x088u,0x089u,0x08Au,0x090u,0x091u,0x092u,0x094u,0x095u,0x096u,0x098u,0x099u,0x09Au,0x0A0u,0x0A1u,0x0A2u,0x0A4u,0x0A5u,0x0A6u,0x0A8u,0x0A9u,0x0AAu,
-    0x100u,0x101u,0x102u,0x104u,0x105u,0x106u,0x108u,0x109u,0x10Au,0x110u,0x111u,0x112u,0x114u,0x115u,0x116u,0x118u,0x119u,0x11Au,0x120u,0x121u,0x122u,0x124u,0x125u,0x126u,0x128u,0x129u,0x12Au,
-    0x140u,0x141u,0x142u,0x144u,0x145u,0x146u,0x148u,0x149u,0x14Au,0x150u,0x151u,0x152u,0x154u,0x155u,0x156u,0x158u,0x159u,0x15Au,0x160u,0x161u,0x162u,0x164u,0x165u,0x166u,0x168u,0x169u,0x16Au,
-    0x180u,0x181u,0x182u,0x184u,0x185u,0x186u,0x188u,0x189u,0x18Au,0x190u,0x191u,0x192u,0x194u,0x195u,0x196u,0x198u,0x199u,0x19Au,0x1A0u,0x1A1u,0x1A2u,0x1A4u,0x1A5u,0x1A6u,0x1A8u,0x1A9u,0x1AAu,
-    0x200u,0x201u,0x202u,0x204u,0x205u,0x206u,0x208u,0x209u,0x20Au,0x210u,0x211u,0x212u,0x214u,0x215u,0x216u,0x218u,0x219u,0x21Au,0x220u,0x221u,0x222u,0x224u,0x225u,0x226u,0x228u,0x229u,0x22Au,
-    0x240u,0x241u,0x242u,0x244u,0x245u,0x246u,0x248u,0x249u,0x24Au,0x250u,0x251u,0x252u,0x254u,0x255u,0x256u,0x258u,0x259u,0x25Au,0x260u,0x261u,0x262u,0x264u,0x265u,0x266u,0x268u,0x269u,0x26Au,
-    0x280u,0x281u,0x282u,0x284u,0x285u,0x286u,0x288u,0x289u,0x28Au,0x290u,0x291u,0x292u,0x294u,0x295u,0x296u,0x298u,0x299u,0x29Au,0x2A0u,0x2A1u,0x2A2u,0x2A4u,0x2A5u,0x2A6u,0x2A8u,0x2A9u,0x2AAu
-};
+/* Split-Byte Zero-Multiply T2+T3 GPU T-MAC LUT:
+ * Splits 5 trits/byte (0..242) into base-9 low pair (t0,t1 -> 9 entries) & high triple (t2,t3,t4 -> 27 entries). */
+inline void build_t23_lut(__local float* lut2, __local float* lut3,
+                          const __global float* x, int g_base, int ng, int cols,
+                          int lid, int lsz) {
+    int total_jobs = ng << 2;
+    for (int job = lid; job < total_jobs; job += lsz) {
+        int lg = job >> 2;
+        int part = job & 3;
+        int cb = (g_base + lg) * 5;
+        if (part == 0) {
+            float x0 = (cb + 0 < cols) ? x[cb + 0] : 0.0f;
+            float x1 = (cb + 1 < cols) ? x[cb + 1] : 0.0f;
+            __local float* o = lut2 + lg * 9;
+            o[0] = -x0 - x1; o[1] = -x1;  o[2] = x0 - x1;
+            o[3] = -x0;      o[4] = 0.0f; o[5] = x0;
+            o[6] = -x0 + x1; o[7] =  x1;  o[8] = x0 + x1;
+        } else {
+            float x2 = (cb + 2 < cols) ? x[cb + 2] : 0.0f;
+            float x3 = (cb + 3 < cols) ? x[cb + 3] : 0.0f;
+            float x4 = (cb + 4 < cols) ? x[cb + 4] : 0.0f;
+            float off = (part == 1) ? -x4 : ((part == 2) ? 0.0f : x4);
+            __local float* o = lut3 + lg * 27 + (part - 1) * 9;
+            o[0] = (-x2 - x3) + off; o[1] = (-x3) + off; o[2] = (x2 - x3) + off;
+            o[3] = (-x2)      + off; o[4] = off;         o[5] = (x2)      + off;
+            o[6] = (-x2 + x3) + off; o[7] = (x3)  + off; o[8] = (x2 + x3) + off;
+        }
+    }
+}
+
+#define T23_ACCUM_BYTE(b_val, lg_idx, l2, l3, acc_var) do { \
+    uint _b = (uint)(b_val); \
+    uint _hi = (_b * 228u) >> 11; \
+    uint _lo = _b - _hi * 9u; \
+    (acc_var) += (l2)[(lg_idx) * 9 + _lo] + (l3)[(lg_idx) * 27 + _hi]; \
+} while (0)
 
 __kernel void embed_lookup(__global const float* emb, __global float* out, int tok, int d_model) {
     int i = get_global_id(0);
@@ -157,64 +183,54 @@ __kernel void gemv_q4_0_hd4000(__global const uint4* qs, __global const ushort* 
     }
 }
 
-/* Zero-Barrier T158 GEMV on HD 4000: SLM sx[2048] + T158_TRITS[243] + bias-folded x_sum, 4 threads/row = 32 rows/WG */
+/* Zero-Multiply T2+T3 Split-Byte SLM T-MAC GEMV on HD 4000: 4 threads/row = 32 rows/WG (23.54 KB SLM) */
 __kernel void gemv_t158_hd4000(__global const uchar* qs, __global const ushort* scales,
                                __global const float* x, __global float* y,
                                int rows, int cols, int pcols, int add_res) {
-    __local float sx[2048];
+    __local float lut2[160 * 9];
+    __local float lut3[160 * 27];
     __local float sdata[128];
     int lid = get_local_id(0);
     int lsz = get_local_size(0);
     int wg  = get_group_id(0);
-
-    float psum = 0.0f;
-    for (int c = lid; c < pcols; c += lsz) {
-        float v = (c < cols) ? x[c] : 0.0f;
-        sx[c] = v;
-        psum += v;
-    }
-    sdata[lid] = psum;
-    barrier(CLK_LOCAL_MEM_FENCE);
-    for (int s = lsz >> 1; s > 0; s >>= 1) {
-        if (lid < s) sdata[lid] += sdata[lid + s];
-        barrier(CLK_LOCAL_MEM_FENCE);
-    }
-    float x_sum = sdata[0];
 
     int sub_id = lid >> 2;
     int sub_lane = lid & 3;
     int row = wg * (lsz >> 2) + sub_id;
     int ntiles = pcols / 80;
     int row_qbytes = pcols / 5;
+    const __global uint4* qrow = (const __global uint4*)(qs + (size_t)((row < rows) ? row : 0) * row_qbytes);
 
     float acc = 0.0f;
-    if (row < rows) {
-        const __global uint4* qrow = (const __global uint4*)(qs + (size_t)row * row_qbytes);
-        for (int t = sub_lane; t < ntiles; t += 4) {
-            uint4 v = qrow[t];
-            int base = t * 80;
-            uint words[4] = { v.x, v.y, v.z, v.w };
-            for (int wi = 0; wi < 4; wi++) {
-                uint w = words[wi];
-                int gbase = base + wi * 20;
-                for (int bi = 0; bi < 4; bi++) {
-                    uint c = T158_TRITS[(w >> (bi * 8)) & 0xFFu];
-                    int xb = gbase + bi * 5;
-                    acc = mad((float)((c >> 0) & 3u), sx[xb + 0], acc);
-                    acc = mad((float)((c >> 2) & 3u), sx[xb + 1], acc);
-                    acc = mad((float)((c >> 4) & 3u), sx[xb + 2], acc);
-                    acc = mad((float)((c >> 6) & 3u), sx[xb + 3], acc);
-                    acc = mad((float)((c >> 8) & 3u), sx[xb + 4], acc);
+    for (int t0 = 0; t0 < ntiles; t0 += 10) {
+        int nt = ntiles - t0;
+        if (nt > 10) nt = 10;
+        build_t23_lut(lut2, lut3, x, t0 * 16, nt * 16, cols, lid, lsz);
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        if (row < rows) {
+            for (int dt = sub_lane; dt < nt; dt += 4) {
+                uint4 v = qrow[t0 + dt];
+                int gbase = dt * 16;
+                uint words[4] = { v.x, v.y, v.z, v.w };
+                for (int wi = 0; wi < 4; wi++) {
+                    uint w = words[wi];
+                    int lg = gbase + (wi << 2);
+                    T23_ACCUM_BYTE((w >>  0) & 0xFFu, lg + 0, lut2, lut3, acc);
+                    T23_ACCUM_BYTE((w >>  8) & 0xFFu, lg + 1, lut2, lut3, acc);
+                    T23_ACCUM_BYTE((w >> 16) & 0xFFu, lg + 2, lut2, lut3, acc);
+                    T23_ACCUM_BYTE((w >> 24) & 0xFFu, lg + 3, lut2, lut3, acc);
                 }
             }
         }
+        if (t0 + 10 < ntiles) barrier(CLK_LOCAL_MEM_FENCE);
     }
     sdata[lid] = acc;
     barrier(CLK_LOCAL_MEM_FENCE);
     if (sub_lane < 2) sdata[lid] += sdata[lid + 2];
     barrier(CLK_LOCAL_MEM_FENCE);
     if (row < rows && sub_lane == 0) {
-        float sum = ((sdata[lid] + sdata[lid + 1]) - x_sum) * fp16_to_f32(scales[row]);
+        float sum = (sdata[lid] + sdata[lid + 1]) * fp16_to_f32(scales[row]);
         y[row] = add_res ? (y[row] + sum) : sum;
     }
 }
@@ -370,25 +386,12 @@ __kernel void ffn_gate_up_t158_hd4000(__global const uchar* qs1, __global const 
                                       __global const uchar* qs3, __global const ushort* scales3,
                                       __global const float* x, __global float* y,
                                       int rows, int cols, int pcols) {
-    __local float sx[2048];
+    __local float lut2[160 * 9];
+    __local float lut3[160 * 27];
     __local float sdata[128];
     int lid = get_local_id(0);
     int lsz = get_local_size(0);
     int wg  = get_group_id(0);
-
-    float psum = 0.0f;
-    for (int c = lid; c < pcols; c += lsz) {
-        float v = (c < cols) ? x[c] : 0.0f;
-        sx[c] = v;
-        psum += v;
-    }
-    sdata[lid] = psum;
-    barrier(CLK_LOCAL_MEM_FENCE);
-    for (int s = lsz >> 1; s > 0; s >>= 1) {
-        if (lid < s) sdata[lid] += sdata[lid + s];
-        barrier(CLK_LOCAL_MEM_FENCE);
-    }
-    float x_sum = sdata[0];
 
     int sub_id = lid >> 2;
     int sub_lane = lid & 3;
@@ -396,66 +399,130 @@ __kernel void ffn_gate_up_t158_hd4000(__global const uchar* qs1, __global const 
     int ntiles = pcols / 80;
     int row_qbytes = pcols / 5;
 
-    float acc1 = 0.0f;
-    if (row < rows) {
-        const __global uint4* qrow1 = (const __global uint4*)(qs1 + (size_t)row * row_qbytes);
-        for (int t = sub_lane; t < ntiles; t += 4) {
-            uint4 v = qrow1[t];
-            int base = t * 80;
-            uint words[4] = { v.x, v.y, v.z, v.w };
-            for (int wi = 0; wi < 4; wi++) {
-                uint w = words[wi];
-                int gbase = base + wi * 20;
-                for (int bi = 0; bi < 4; bi++) {
-                    uint c = T158_TRITS[(w >> (bi * 8)) & 0xFFu];
-                    int xb = gbase + bi * 5;
-                    acc1 = mad((float)((c >> 0) & 3u), sx[xb + 0], acc1);
-                    acc1 = mad((float)((c >> 2) & 3u), sx[xb + 1], acc1);
-                    acc1 = mad((float)((c >> 4) & 3u), sx[xb + 2], acc1);
-                    acc1 = mad((float)((c >> 6) & 3u), sx[xb + 3], acc1);
-                    acc1 = mad((float)((c >> 8) & 3u), sx[xb + 4], acc1);
+    if (ntiles <= 10) {
+        build_t23_lut(lut2, lut3, x, 0, ntiles * 16, cols, lid, lsz);
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        float acc1 = 0.0f;
+        if (row < rows) {
+            const __global uint4* qrow1 = (const __global uint4*)(qs1 + (size_t)row * row_qbytes);
+            for (int t = sub_lane; t < ntiles; t += 4) {
+                uint4 v = qrow1[t];
+                int gbase = t * 16;
+                uint words[4] = { v.x, v.y, v.z, v.w };
+                for (int wi = 0; wi < 4; wi++) {
+                    uint w = words[wi];
+                    int lg = gbase + (wi << 2);
+                    T23_ACCUM_BYTE((w >>  0) & 0xFFu, lg + 0, lut2, lut3, acc1);
+                    T23_ACCUM_BYTE((w >>  8) & 0xFFu, lg + 1, lut2, lut3, acc1);
+                    T23_ACCUM_BYTE((w >> 16) & 0xFFu, lg + 2, lut2, lut3, acc1);
+                    T23_ACCUM_BYTE((w >> 24) & 0xFFu, lg + 3, lut2, lut3, acc1);
                 }
             }
         }
+        sdata[lid] = acc1;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (sub_lane < 2) sdata[lid] += sdata[lid + 2];
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float g0 = (row < rows && sub_lane == 0) ? ((sdata[lid] + sdata[lid + 1]) * fp16_to_f32(scales1[row])) : 0.0f;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (row < rows && sub_lane == 0) sdata[lid] = g0;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float g = (row < rows) ? sdata[lid & ~3] : 0.0f;
+
+        float acc3 = 0.0f;
+        if (row < rows && g > 0.0f) {
+            const __global uint4* qrow3 = (const __global uint4*)(qs3 + (size_t)row * row_qbytes);
+            for (int t = sub_lane; t < ntiles; t += 4) {
+                uint4 v = qrow3[t];
+                int gbase = t * 16;
+                uint words[4] = { v.x, v.y, v.z, v.w };
+                for (int wi = 0; wi < 4; wi++) {
+                    uint w = words[wi];
+                    int lg = gbase + (wi << 2);
+                    T23_ACCUM_BYTE((w >>  0) & 0xFFu, lg + 0, lut2, lut3, acc3);
+                    T23_ACCUM_BYTE((w >>  8) & 0xFFu, lg + 1, lut2, lut3, acc3);
+                    T23_ACCUM_BYTE((w >> 16) & 0xFFu, lg + 2, lut2, lut3, acc3);
+                    T23_ACCUM_BYTE((w >> 24) & 0xFFu, lg + 3, lut2, lut3, acc3);
+                }
+            }
+        }
+        sdata[lid] = acc3;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (sub_lane < 2) sdata[lid] += sdata[lid + 2];
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (row < rows && sub_lane == 0) {
+            float u = (sdata[lid] + sdata[lid + 1]) * fp16_to_f32(scales3[row]);
+            y[row] = (g > 0.0f) ? ((g * g) * u) : 0.0f;
+        }
+        return;
+    }
+
+    /* Multi-tile fallback (ntiles > 10, unconditional barriers) */
+    const __global uint4* qrow1 = (const __global uint4*)(qs1 + (size_t)((row < rows) ? row : 0) * row_qbytes);
+    float acc1 = 0.0f;
+    for (int t0 = 0; t0 < ntiles; t0 += 10) {
+        int nt = ntiles - t0;
+        if (nt > 10) nt = 10;
+        build_t23_lut(lut2, lut3, x, t0 * 16, nt * 16, cols, lid, lsz);
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (row < rows) {
+            for (int dt = sub_lane; dt < nt; dt += 4) {
+                uint4 v = qrow1[t0 + dt];
+                int gbase = dt * 16;
+                uint words[4] = { v.x, v.y, v.z, v.w };
+                for (int wi = 0; wi < 4; wi++) {
+                    uint w = words[wi];
+                    int lg = gbase + (wi << 2);
+                    T23_ACCUM_BYTE((w >>  0) & 0xFFu, lg + 0, lut2, lut3, acc1);
+                    T23_ACCUM_BYTE((w >>  8) & 0xFFu, lg + 1, lut2, lut3, acc1);
+                    T23_ACCUM_BYTE((w >> 16) & 0xFFu, lg + 2, lut2, lut3, acc1);
+                    T23_ACCUM_BYTE((w >> 24) & 0xFFu, lg + 3, lut2, lut3, acc1);
+                }
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
     }
     sdata[lid] = acc1;
     barrier(CLK_LOCAL_MEM_FENCE);
     if (sub_lane < 2) sdata[lid] += sdata[lid + 2];
     barrier(CLK_LOCAL_MEM_FENCE);
-    float g0 = (row < rows && sub_lane == 0) ? (((sdata[lid] + sdata[lid + 1]) - x_sum) * fp16_to_f32(scales1[row])) : 0.0f;
+    float g0 = (row < rows && sub_lane == 0) ? ((sdata[lid] + sdata[lid + 1]) * fp16_to_f32(scales1[row])) : 0.0f;
     barrier(CLK_LOCAL_MEM_FENCE);
     if (row < rows && sub_lane == 0) sdata[lid] = g0;
     barrier(CLK_LOCAL_MEM_FENCE);
     float g = (row < rows) ? sdata[lid & ~3] : 0.0f;
 
+    const __global uint4* qrow3 = (const __global uint4*)(qs3 + (size_t)((row < rows) ? row : 0) * row_qbytes);
     float acc3 = 0.0f;
-    if (row < rows && g > 0.0f) {
-        const __global uint4* qrow3 = (const __global uint4*)(qs3 + (size_t)row * row_qbytes);
-        for (int t = sub_lane; t < ntiles; t += 4) {
-            uint4 v = qrow3[t];
-            int base = t * 80;
-            uint words[4] = { v.x, v.y, v.z, v.w };
-            for (int wi = 0; wi < 4; wi++) {
-                uint w = words[wi];
-                int gbase = base + wi * 20;
-                for (int bi = 0; bi < 4; bi++) {
-                    uint c = T158_TRITS[(w >> (bi * 8)) & 0xFFu];
-                    int xb = gbase + bi * 5;
-                    acc3 = mad((float)((c >> 0) & 3u), sx[xb + 0], acc3);
-                    acc3 = mad((float)((c >> 2) & 3u), sx[xb + 1], acc3);
-                    acc3 = mad((float)((c >> 4) & 3u), sx[xb + 2], acc3);
-                    acc3 = mad((float)((c >> 6) & 3u), sx[xb + 3], acc3);
-                    acc3 = mad((float)((c >> 8) & 3u), sx[xb + 4], acc3);
+    for (int t0 = 0; t0 < ntiles; t0 += 10) {
+        int nt = ntiles - t0;
+        if (nt > 10) nt = 10;
+        build_t23_lut(lut2, lut3, x, t0 * 16, nt * 16, cols, lid, lsz);
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (row < rows && g > 0.0f) {
+            for (int dt = sub_lane; dt < nt; dt += 4) {
+                uint4 v = qrow3[t0 + dt];
+                int gbase = dt * 16;
+                uint words[4] = { v.x, v.y, v.z, v.w };
+                for (int wi = 0; wi < 4; wi++) {
+                    uint w = words[wi];
+                    int lg = gbase + (wi << 2);
+                    T23_ACCUM_BYTE((w >>  0) & 0xFFu, lg + 0, lut2, lut3, acc3);
+                    T23_ACCUM_BYTE((w >>  8) & 0xFFu, lg + 1, lut2, lut3, acc3);
+                    T23_ACCUM_BYTE((w >> 16) & 0xFFu, lg + 2, lut2, lut3, acc3);
+                    T23_ACCUM_BYTE((w >> 24) & 0xFFu, lg + 3, lut2, lut3, acc3);
                 }
             }
         }
+        if (t0 + 10 < ntiles) barrier(CLK_LOCAL_MEM_FENCE);
     }
     sdata[lid] = acc3;
     barrier(CLK_LOCAL_MEM_FENCE);
     if (sub_lane < 2) sdata[lid] += sdata[lid + 2];
     barrier(CLK_LOCAL_MEM_FENCE);
     if (row < rows && sub_lane == 0) {
-        float u = ((sdata[lid] + sdata[lid + 1]) - x_sum) * fp16_to_f32(scales3[row]);
+        float u = (sdata[lid] + sdata[lid + 1]) * fp16_to_f32(scales3[row]);
         y[row] = (g > 0.0f) ? ((g * g) * u) : 0.0f;
     }
 }

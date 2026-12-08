@@ -477,42 +477,54 @@ static void gemv_t158_worker(void* vctx, int tid, int nthreads) {
     int32_t r0 = (rows * tid) / nthreads;
     int32_t r1 = (rows * (tid + 1)) / nthreads;
 
-    int32_t r = r0;
-    /* 4-row blocked branchless T158-TMAC lookup */
-    for (; r + 3 < r1; r += 4) {
-        const uint8_t* q0 = w->qs + (size_t)r * ng;
-        const uint8_t* q1 = q0 + ng;
-        const uint8_t* q2 = q1 + ng;
-        const uint8_t* q3 = q2 + ng;
-        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-        float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
-        for (int32_t g = 0; g < ng; g += 4) {
-            const float* l0 = lut + ((size_t)(g + 0) << 8);
-            const float* l1 = lut + ((size_t)(g + 1) << 8);
-            const float* l2 = lut + ((size_t)(g + 2) << 8);
-            const float* l3 = lut + ((size_t)(g + 3) << 8);
-            a0 += l0[q0[g + 0]] + l1[q0[g + 1]]; b0 += l2[q0[g + 2]] + l3[q0[g + 3]];
-            a1 += l0[q1[g + 0]] + l1[q1[g + 1]]; b1 += l2[q1[g + 2]] + l3[q1[g + 3]];
-            a2 += l0[q2[g + 0]] + l1[q2[g + 1]]; b2 += l2[q2[g + 2]] + l3[q2[g + 3]];
-            a3 += l0[q3[g + 0]] + l1[q3[g + 1]]; b3 += l2[q3[g + 2]] + l3[q3[g + 3]];
+    /* 32-row x 16-group (16 KB LUT slice) L1d cache-blocked T158-TMAC lookup */
+    float acc[32];
+    for (int32_t rb = r0; rb < r1; rb += 32) {
+        int32_t rn = (rb + 32 <= r1) ? 32 : (r1 - rb);
+        for (int32_t i = 0; i < rn; i++) acc[i] = 0.0f;
+
+        for (int32_t g0 = 0; g0 < ng; g0 += 16) {
+            int32_t g_end = (g0 + 16 <= ng) ? (g0 + 16) : ng;
+            int32_t i = 0;
+            for (; i + 3 < rn; i += 4) {
+                const uint8_t* q0 = w->qs + (size_t)(rb + i + 0) * ng;
+                const uint8_t* q1 = q0 + ng;
+                const uint8_t* q2 = q1 + ng;
+                const uint8_t* q3 = q2 + ng;
+                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+                for (int32_t g = g0; g < g_end; g += 4) {
+                    const float* l0 = lut + ((size_t)(g + 0) << 8);
+                    const float* l1 = lut + ((size_t)(g + 1) << 8);
+                    const float* l2 = lut + ((size_t)(g + 2) << 8);
+                    const float* l3 = lut + ((size_t)(g + 3) << 8);
+                    a0 += l0[q0[g + 0]] + l1[q0[g + 1]]; b0 += l2[q0[g + 2]] + l3[q0[g + 3]];
+                    a1 += l0[q1[g + 0]] + l1[q1[g + 1]]; b1 += l2[q1[g + 2]] + l3[q1[g + 3]];
+                    a2 += l0[q2[g + 0]] + l1[q2[g + 1]]; b2 += l2[q2[g + 2]] + l3[q2[g + 3]];
+                    a3 += l0[q3[g + 0]] + l1[q3[g + 1]]; b3 += l2[q3[g + 2]] + l3[q3[g + 3]];
+                }
+                acc[i + 0] += a0 + b0;
+                acc[i + 1] += a1 + b1;
+                acc[i + 2] += a2 + b2;
+                acc[i + 3] += a3 + b3;
+            }
+            for (; i < rn; i++) {
+                const uint8_t* qrow = w->qs + (size_t)(rb + i) * ng;
+                float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+                for (int32_t g = g0; g + 3 < g_end; g += 4) {
+                    const float* lb = lut + ((size_t)g << 8);
+                    const uint8_t* q = qrow + g;
+                    s0 += lb[(0 << 8) + q[0]];
+                    s1 += lb[(1 << 8) + q[1]];
+                    s2 += lb[(2 << 8) + q[2]];
+                    s3 += lb[(3 << 8) + q[3]];
+                }
+                acc[i] += (s0 + s1) + (s2 + s3);
+            }
         }
-        y[r + 0] = (a0 + b0) * _cvtsh_ss(w->scales[r + 0]);
-        y[r + 1] = (a1 + b1) * _cvtsh_ss(w->scales[r + 1]);
-        y[r + 2] = (a2 + b2) * _cvtsh_ss(w->scales[r + 2]);
-        y[r + 3] = (a3 + b3) * _cvtsh_ss(w->scales[r + 3]);
-    }
-    for (; r < r1; r++) {
-        const uint8_t* qrow = w->qs + (size_t)r * ng;
-        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-        for (int32_t g = 0; g < ng; g += 16) {
-            const float* lb = lut + ((size_t)g << 8);
-            const uint8_t* q = qrow + g;
-            s0 += lb[(0 << 8) + q[0]]  + lb[(4 << 8) + q[4]]  + lb[(8 << 8) + q[8]]   + lb[(12 << 8) + q[12]];
-            s1 += lb[(1 << 8) + q[1]]  + lb[(5 << 8) + q[5]]  + lb[(9 << 8) + q[9]]   + lb[(13 << 8) + q[13]];
-            s2 += lb[(2 << 8) + q[2]]  + lb[(6 << 8) + q[6]]  + lb[(10 << 8) + q[10]] + lb[(14 << 8) + q[14]];
-            s3 += lb[(3 << 8) + q[3]]  + lb[(7 << 8) + q[7]]  + lb[(11 << 8) + q[11]] + lb[(15 << 8) + q[15]];
+        for (int32_t i = 0; i < rn; i++) {
+            y[rb + i] = acc[i] * _cvtsh_ss(w->scales[rb + i]);
         }
-        y[r] = ((s0 + s1) + (s2 + s3)) * _cvtsh_ss(w->scales[r]);
     }
 }
 
@@ -675,53 +687,61 @@ static void gemv_t158_sparse_glu_worker(void* vctx, int tid, int nthreads) {
     int32_t r0 = (rows * tid) / nthreads;
     int32_t r1 = (rows * (tid + 1)) / nthreads;
 
-    int32_t act[256];
+    int32_t act[32];
+    float acc[32];
     int32_t na = 0;
     for (int32_t rr = r0; rr <= r1; rr++) {
         if (rr < r1) {
             if (gate[rr] <= 0.0f) { y[rr] = 0.0f; continue; }
             act[na++] = rr;
-            if (na < 256) continue;
+            if (na < 32) continue;
         }
-        int32_t i = 0;
-        for (; i + 3 < na; i += 4) {
-            int32_t ra = act[i], rb = act[i + 1], rc = act[i + 2], rd = act[i + 3];
-            const uint8_t* q0 = w->qs + (size_t)ra * ng;
-            const uint8_t* q1 = w->qs + (size_t)rb * ng;
-            const uint8_t* q2 = w->qs + (size_t)rc * ng;
-            const uint8_t* q3 = w->qs + (size_t)rd * ng;
-            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-            float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
-            for (int32_t g = 0; g < ng; g += 4) {
-                const float* l0 = lut + ((size_t)(g + 0) << 8);
-                const float* l1 = lut + ((size_t)(g + 1) << 8);
-                const float* l2 = lut + ((size_t)(g + 2) << 8);
-                const float* l3 = lut + ((size_t)(g + 3) << 8);
-                a0 += l0[q0[g + 0]] + l1[q0[g + 1]]; b0 += l2[q0[g + 2]] + l3[q0[g + 3]];
-                a1 += l0[q1[g + 0]] + l1[q1[g + 1]]; b1 += l2[q1[g + 2]] + l3[q1[g + 3]];
-                a2 += l0[q2[g + 0]] + l1[q2[g + 1]]; b2 += l2[q2[g + 2]] + l3[q2[g + 3]];
-                a3 += l0[q3[g + 0]] + l1[q3[g + 1]]; b3 += l2[q3[g + 2]] + l3[q3[g + 3]];
+        if (na == 0) continue;
+        for (int32_t i = 0; i < na; i++) acc[i] = 0.0f;
+
+        for (int32_t g0 = 0; g0 < ng; g0 += 16) {
+            int32_t g_end = (g0 + 16 <= ng) ? (g0 + 16) : ng;
+            int32_t i = 0;
+            for (; i + 3 < na; i += 4) {
+                const uint8_t* q0 = w->qs + (size_t)act[i + 0] * ng;
+                const uint8_t* q1 = w->qs + (size_t)act[i + 1] * ng;
+                const uint8_t* q2 = w->qs + (size_t)act[i + 2] * ng;
+                const uint8_t* q3 = w->qs + (size_t)act[i + 3] * ng;
+                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+                for (int32_t g = g0; g < g_end; g += 4) {
+                    const float* l0 = lut + ((size_t)(g + 0) << 8);
+                    const float* l1 = lut + ((size_t)(g + 1) << 8);
+                    const float* l2 = lut + ((size_t)(g + 2) << 8);
+                    const float* l3 = lut + ((size_t)(g + 3) << 8);
+                    a0 += l0[q0[g + 0]] + l1[q0[g + 1]]; b0 += l2[q0[g + 2]] + l3[q0[g + 3]];
+                    a1 += l0[q1[g + 0]] + l1[q1[g + 1]]; b1 += l2[q1[g + 2]] + l3[q1[g + 3]];
+                    a2 += l0[q2[g + 0]] + l1[q2[g + 1]]; b2 += l2[q2[g + 2]] + l3[q2[g + 3]];
+                    a3 += l0[q3[g + 0]] + l1[q3[g + 1]]; b3 += l2[q3[g + 2]] + l3[q3[g + 3]];
+                }
+                acc[i + 0] += a0 + b0;
+                acc[i + 1] += a1 + b1;
+                acc[i + 2] += a2 + b2;
+                acc[i + 3] += a3 + b3;
             }
-            float ga = gate[ra], gb = gate[rb], gc = gate[rc], gd = gate[rd];
-            y[ra] = (ga * ga) * ((a0 + b0) * _cvtsh_ss(w->scales[ra]));
-            y[rb] = (gb * gb) * ((a1 + b1) * _cvtsh_ss(w->scales[rb]));
-            y[rc] = (gc * gc) * ((a2 + b2) * _cvtsh_ss(w->scales[rc]));
-            y[rd] = (gd * gd) * ((a3 + b3) * _cvtsh_ss(w->scales[rd]));
+            for (; i < na; i++) {
+                const uint8_t* qrow = w->qs + (size_t)act[i] * ng;
+                float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+                for (int32_t g = g0; g + 3 < g_end; g += 4) {
+                    const float* lb = lut + ((size_t)g << 8);
+                    const uint8_t* q = qrow + g;
+                    s0 += lb[(0 << 8) + q[0]];
+                    s1 += lb[(1 << 8) + q[1]];
+                    s2 += lb[(2 << 8) + q[2]];
+                    s3 += lb[(3 << 8) + q[3]];
+                }
+                acc[i] += (s0 + s1) + (s2 + s3);
+            }
         }
-        for (; i < na; i++) {
+        for (int32_t i = 0; i < na; i++) {
             int32_t ra = act[i];
-            const uint8_t* qrow = w->qs + (size_t)ra * ng;
-            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-            for (int32_t g = 0; g < ng; g += 16) {
-                const float* lb = lut + ((size_t)g << 8);
-                const uint8_t* q = qrow + g;
-                s0 += lb[(0 << 8) + q[0]]  + lb[(4 << 8) + q[4]]  + lb[(8 << 8) + q[8]]   + lb[(12 << 8) + q[12]];
-                s1 += lb[(1 << 8) + q[1]]  + lb[(5 << 8) + q[5]]  + lb[(9 << 8) + q[9]]   + lb[(13 << 8) + q[13]];
-                s2 += lb[(2 << 8) + q[2]]  + lb[(6 << 8) + q[6]]  + lb[(10 << 8) + q[10]] + lb[(14 << 8) + q[14]];
-                s3 += lb[(3 << 8) + q[3]]  + lb[(7 << 8) + q[7]]  + lb[(11 << 8) + q[11]] + lb[(15 << 8) + q[15]];
-            }
             float ga = gate[ra];
-            y[ra] = (ga * ga) * (((s0 + s1) + (s2 + s3)) * _cvtsh_ss(w->scales[ra]));
+            y[ra] = (ga * ga) * (acc[i] * _cvtsh_ss(w->scales[ra]));
         }
         na = 0;
     }

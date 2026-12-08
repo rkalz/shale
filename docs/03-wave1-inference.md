@@ -8,7 +8,7 @@ Inspired by retro 1990s-hardware LLM inference (table lookups replacing floating
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
 | **`2M` (`shale_2m`)** | ~`1.82M` | `160` | `4` | `5` / `1` (`5:1 GQA`) / `32` | `480` | `256` | `4096` | Fast draft & quick ablation model |
 | **`13M` (`shale_13m`)** | ~`13.0M` | `320` | `10` | `10` / `2` (`5:1 GQA`) / `32` | `960` | `256` | `4096` | Main quality & training target |
-| **`Stress-110M`** | ~`110M` | `768` | `12` | `12` / `4` (`3:1 GQA`) / `64` | `2048` | `256` | `4096` | Bandwidth & megakernel stress test |
+| **`Stress-110M`** | ~`109.9M` | `720` | `12` | `15` / `3` (`5:1 GQA`) / `48` | `2000` | `128` | `4096` | Bandwidth & megakernel stress test |
 
 ### Pre-Norm Transformer Block Layout
 
