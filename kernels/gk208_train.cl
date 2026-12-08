@@ -15,21 +15,21 @@ inline float ptx_fma(float a, float b, float c) {
 
 inline float warp_reduce_sum(float v) {
     float t;
-    asm("shfl.down.b32 %0, %1, 16, 31;" : "=f"(t) : "f"(v)); v += t;
-    asm("shfl.down.b32 %0, %1, 8, 31;"  : "=f"(t) : "f"(v)); v += t;
-    asm("shfl.down.b32 %0, %1, 4, 31;"  : "=f"(t) : "f"(v)); v += t;
-    asm("shfl.down.b32 %0, %1, 2, 31;"  : "=f"(t) : "f"(v)); v += t;
-    asm("shfl.down.b32 %0, %1, 1, 31;"  : "=f"(t) : "f"(v)); v += t;
+    asm volatile("shfl.down.b32 %0, %1, 16, 31;" : "=f"(t) : "f"(v)); v += t;
+    asm volatile("shfl.down.b32 %0, %1, 8, 31;"  : "=f"(t) : "f"(v)); v += t;
+    asm volatile("shfl.down.b32 %0, %1, 4, 31;"  : "=f"(t) : "f"(v)); v += t;
+    asm volatile("shfl.down.b32 %0, %1, 2, 31;"  : "=f"(t) : "f"(v)); v += t;
+    asm volatile("shfl.down.b32 %0, %1, 1, 31;"  : "=f"(t) : "f"(v)); v += t;
     return v;
 }
 
 inline float warp_reduce_max(float v) {
     float t;
-    asm("shfl.down.b32 %0, %1, 16, 31;" : "=f"(t) : "f"(v)); v = fmax(v, t);
-    asm("shfl.down.b32 %0, %1, 8, 31;"  : "=f"(t) : "f"(v)); v = fmax(v, t);
-    asm("shfl.down.b32 %0, %1, 4, 31;"  : "=f"(t) : "f"(v)); v = fmax(v, t);
-    asm("shfl.down.b32 %0, %1, 2, 31;"  : "=f"(t) : "f"(v)); v = fmax(v, t);
-    asm("shfl.down.b32 %0, %1, 1, 31;"  : "=f"(t) : "f"(v)); v = fmax(v, t);
+    asm volatile("shfl.down.b32 %0, %1, 16, 31;" : "=f"(t) : "f"(v)); v = fmax(v, t);
+    asm volatile("shfl.down.b32 %0, %1, 8, 31;"  : "=f"(t) : "f"(v)); v = fmax(v, t);
+    asm volatile("shfl.down.b32 %0, %1, 4, 31;"  : "=f"(t) : "f"(v)); v = fmax(v, t);
+    asm volatile("shfl.down.b32 %0, %1, 2, 31;"  : "=f"(t) : "f"(v)); v = fmax(v, t);
+    asm volatile("shfl.down.b32 %0, %1, 1, 31;"  : "=f"(t) : "f"(v)); v = fmax(v, t);
     return v;
 }
 
@@ -409,10 +409,13 @@ __kernel void attn_fwd(__global const float* Q, __global const float* K, __globa
         if (lane < head_dim)      dot = ptx_fma(q0, kh[lane], dot);
         if (lane + 32 < head_dim) dot = ptx_fma(q1, kh[lane + 32], dot);
         dot = warp_reduce_sum(dot) * inv_sqrt;
-        asm("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(dot) : "f"(dot));
+        float bcast;
+        asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bcast) : "f"(dot));
+        dot = bcast;
         if (lane == 0) ph[t] = dot;
         if (dot > max_s) max_s = dot;
     }
+    mem_fence(CLK_GLOBAL_MEM_FENCE);
 
     float sum_e = 0.0f;
     for (int t = lane; t <= q_pos; t += 32) {
@@ -421,9 +424,11 @@ __kernel void attn_fwd(__global const float* Q, __global const float* K, __globa
         sum_e += e;
     }
     sum_e = warp_reduce_sum(sum_e);
-    asm("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(sum_e) : "f"(sum_e));
-    float inv_se = 1.0f / sum_e;
+    float bcast_se;
+    asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bcast_se) : "f"(sum_e));
+    float inv_se = 1.0f / bcast_se;
     for (int t = lane; t <= q_pos; t += 32) ph[t] *= inv_se;
+    mem_fence(CLK_GLOBAL_MEM_FENCE);
 
     float o0 = 0.0f, o1 = 0.0f;
     for (int t = 0; t <= q_pos; t++) {
@@ -473,14 +478,17 @@ __kernel void attn_bwd_dq(__global const float* dO, __global const float* K, __g
         if (lane < head_dim)      dp = ptx_fma(do0, vh[lane], dp);
         if (lane + 32 < head_dim) dp = ptx_fma(do1, vh[lane + 32], dp);
         dp = warp_reduce_sum(dp);
-        asm("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(dp) : "f"(dp));
+        float bcast_dp;
+        asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bcast_dp) : "f"(dp));
         float p = ph[t];
         if (lane == 0) {
-            s_dp[t] = dp;
-            D = ptx_fma(p, dp, D);
+            s_dp[t] = bcast_dp;
+            D = ptx_fma(p, bcast_dp, D);
         }
     }
-    asm("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(D) : "f"(D));
+    float bcast_D;
+    asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bcast_D) : "f"(D));
+    D = bcast_D;
     barrier(CLK_LOCAL_MEM_FENCE);
 
     float dq0 = 0.0f, dq1 = 0.0f;
@@ -542,8 +550,8 @@ __kernel void swiglu_fwd(__global const float* h1, __global const float* h3, __g
     int i = get_global_id(0);
     if (i < total) {
         float g = h1[i];
-        float sig = 1.0f / (1.0f + exp(-g));
-        out[i] = (g * sig) * h3[i];
+        float r = fmax(g, 0.0f);
+        out[i] = (r * r) * h3[i];
     }
 }
 
@@ -552,12 +560,10 @@ __kernel void swiglu_bwd(__global const float* h1, __global const float* h3, __g
     int i = get_global_id(0);
     if (i < total) {
         float g = h1[i];
-        float sig = 1.0f / (1.0f + exp(-g));
-        float silu = g * sig;
-        float dsilu = sig * (1.0f + g * (1.0f - sig));
+        float r = fmax(g, 0.0f);
         float dout = d_out[i];
-        d_h1[i] = dout * h3[i] * dsilu;
-        d_h3[i] = dout * silu;
+        d_h1[i] = dout * h3[i] * (2.0f * r);
+        d_h3[i] = dout * (r * r);
     }
 }
 
@@ -607,7 +613,7 @@ __kernel void cross_entropy_fwd_bwd(__global float* logits, __global const int* 
         v = warp_reduce_sum(v);
         if (lane == 0) smem[0] = v;
     }
-    barrier(CLK_LOCAL_MEM_FENCE);
+    barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
     se = smem[0];
     float inv_se = 1.0f / se;
 

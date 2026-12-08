@@ -61,10 +61,11 @@ struct SilGpuState {
     cl_kernel k_mega;
 };
 
-static cl_mem make_ro_buf(cl_context ctx, const void* host, size_t bytes) {
+static cl_mem make_ro_buf(cl_context ctx, const void* host, size_t bytes, int use_host_ptr) {
     cl_int err = 0;
     if (bytes == 0) bytes = 64;
-    cl_mem b = g_ocl.clCreateBuffer(ctx, CL_MEM_READ_ONLY | CL_MEM_COPY_HOST_PTR, bytes, (void*)host, &err);
+    cl_mem_flags flags = CL_MEM_READ_ONLY | (use_host_ptr ? CL_MEM_USE_HOST_PTR : CL_MEM_COPY_HOST_PTR);
+    cl_mem b = g_ocl.clCreateBuffer(ctx, flags, bytes, (void*)host, &err);
     if (err != CL_SUCCESS) fprintf(stderr, "[GPU] clCreateBuffer(RO, %zu) failed: %d\n", bytes, err);
     return b;
 }
@@ -78,16 +79,31 @@ static cl_mem make_rw_buf(cl_context ctx, size_t bytes, int zero_copy) {
     return b;
 }
 
-static void upload_mat(cl_context ctx, const SilMatrix* src, GpuMat* dst) {
+static cl_mem make_rw_zero_buf(cl_context ctx, size_t bytes, int zero_copy) {
+    cl_int err = 0;
+    if (bytes == 0) bytes = 64;
+    void* z = calloc(1, bytes);
+    cl_mem_flags flags = CL_MEM_READ_WRITE | (zero_copy ? CL_MEM_ALLOC_HOST_PTR : 0) | CL_MEM_COPY_HOST_PTR;
+    cl_mem b = g_ocl.clCreateBuffer(ctx, flags, bytes, z, &err);
+    free(z);
+    if (err != CL_SUCCESS) fprintf(stderr, "[GPU] clCreateBuffer(RWZ, %zu) failed: %d\n", bytes, err);
+    return b;
+}
+
+static size_t pad160_f32(int32_t dim) {
+    return (size_t)(((dim + 159) / 160) * 160) * sizeof(float);
+}
+
+static void upload_mat(cl_context ctx, const SilMatrix* src, GpuMat* dst, int use_host_ptr) {
     dst->rows  = src->rows;
     dst->cols  = src->cols;
     dst->pcols = src->padded_cols;
     if (src->quant_type == SIL_QUANT_FP32) {
-        dst->qs = make_ro_buf(ctx, src->f32, src->q_bytes);
+        dst->qs = make_ro_buf(ctx, src->f32, src->q_bytes, use_host_ptr);
         dst->scales = NULL;
     } else {
-        dst->qs = make_ro_buf(ctx, src->qs, src->q_bytes);
-        dst->scales = make_ro_buf(ctx, src->scales, src->s_count * sizeof(uint16_t));
+        dst->qs = make_ro_buf(ctx, src->qs, src->q_bytes, use_host_ptr);
+        dst->scales = make_ro_buf(ctx, src->scales, src->s_count * sizeof(uint16_t), use_host_ptr);
     }
 }
 
@@ -146,19 +162,19 @@ SilGpuState* gpu_state_create(const SilModel* m, SilGpuBackend backend, const ch
             rsin[p * half_hd + i] = sinf(ang);
         }
     }
-    st->d_rope_cos = make_ro_buf(st->ctx, rcos, (size_t)c->max_seq_len * half_hd * sizeof(float));
-    st->d_rope_sin = make_ro_buf(st->ctx, rsin, (size_t)c->max_seq_len * half_hd * sizeof(float));
+    st->d_rope_cos = make_ro_buf(st->ctx, rcos, (size_t)c->max_seq_len * half_hd * sizeof(float), 0);
+    st->d_rope_sin = make_ro_buf(st->ctx, rsin, (size_t)c->max_seq_len * half_hd * sizeof(float), 0);
     free(rcos);
     free(rsin);
 
-    st->d_token_emb = make_ro_buf(st->ctx, m->token_emb, (size_t)c->vocab_size * c->d_model * sizeof(float));
+    st->d_token_emb = make_ro_buf(st->ctx, m->token_emb, (size_t)c->vocab_size * c->d_model * sizeof(float), zc);
 
     int batch_cap = (backend == SIL_BACKEND_GT740M) ? GPU_MAX_BATCH : 1;
-    st->d_x       = make_rw_buf(st->ctx, (size_t)batch_cap * c->d_model * sizeof(float), zc);
-    st->d_xb      = make_rw_buf(st->ctx, (size_t)batch_cap * c->d_model * sizeof(float), zc);
-    st->d_xb2     = make_rw_buf(st->ctx, (size_t)batch_cap * q_dim * sizeof(float), zc);
-    st->d_hb      = make_rw_buf(st->ctx, (size_t)batch_cap * c->d_ff * sizeof(float), zc);
-    st->d_hb2     = make_rw_buf(st->ctx, (size_t)batch_cap * c->d_ff * sizeof(float), zc);
+    st->d_x       = make_rw_zero_buf(st->ctx, (size_t)batch_cap * pad160_f32(c->d_model), zc);
+    st->d_xb      = make_rw_zero_buf(st->ctx, (size_t)batch_cap * pad160_f32(c->d_model), zc);
+    st->d_xb2     = make_rw_zero_buf(st->ctx, (size_t)batch_cap * pad160_f32(q_dim), zc);
+    st->d_hb      = make_rw_zero_buf(st->ctx, (size_t)batch_cap * pad160_f32(c->d_ff), zc);
+    st->d_hb2     = make_rw_zero_buf(st->ctx, (size_t)batch_cap * pad160_f32(c->d_ff), zc);
     st->d_q       = make_rw_buf(st->ctx, (size_t)batch_cap * q_dim * sizeof(float), zc);
     st->d_k       = make_rw_buf(st->ctx, (size_t)batch_cap * kv_dim * sizeof(float), zc);
     st->d_v       = make_rw_buf(st->ctx, (size_t)batch_cap * kv_dim * sizeof(float), zc);
@@ -222,10 +238,10 @@ SilGpuState* gpu_state_create(const SilModel* m, SilGpuBackend backend, const ch
             memcpy(h_sc + soff, m->lm_head.scales, m->lm_head.s_count * sizeof(uint16_t));
         }
 
-        st->d_all_norms  = make_ro_buf(st->ctx, h_norms, total_norms * sizeof(float));
-        st->d_all_qs     = make_ro_buf(st->ctx, h_qs, total_qs);
-        st->d_all_scales = make_ro_buf(st->ctx, h_sc, total_scales * sizeof(uint16_t));
-        st->d_layer_meta = make_ro_buf(st->ctx, h_meta, (size_t)c->n_layers * 16 * sizeof(int32_t));
+        st->d_all_norms  = make_ro_buf(st->ctx, h_norms, total_norms * sizeof(float), 0);
+        st->d_all_qs     = make_ro_buf(st->ctx, h_qs, total_qs, 0);
+        st->d_all_scales = make_ro_buf(st->ctx, h_sc, total_scales * sizeof(uint16_t), 0);
+        st->d_layer_meta = make_ro_buf(st->ctx, h_meta, (size_t)c->n_layers * 16 * sizeof(int32_t), 0);
         int zero = 0;
         st->d_bar_cnt = g_ocl.clCreateBuffer(st->ctx, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, sizeof(int), &zero, &err);
         st->d_bar_gen = g_ocl.clCreateBuffer(st->ctx, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, sizeof(int), &zero, &err);
@@ -239,21 +255,21 @@ SilGpuState* gpu_state_create(const SilModel* m, SilGpuBackend backend, const ch
             return NULL;
         }
     } else {
-        st->d_rms_final = make_ro_buf(st->ctx, m->rms_final, (size_t)c->d_model * sizeof(float));
-        upload_mat(st->ctx, &m->lm_head, &st->d_lm_head);
+        st->d_rms_final = make_ro_buf(st->ctx, m->rms_final, (size_t)c->d_model * sizeof(float), zc);
+        upload_mat(st->ctx, &m->lm_head, &st->d_lm_head, zc);
         st->d_layers = (GpuLayer*)calloc((size_t)c->n_layers, sizeof(GpuLayer));
         for (int l = 0; l < c->n_layers; l++) {
             const SilLayer* L = &m->layers[l];
             GpuLayer* G = &st->d_layers[l];
-            G->rms_att = make_ro_buf(st->ctx, L->rms_att, (size_t)c->d_model * sizeof(float));
-            G->rms_ffn = make_ro_buf(st->ctx, L->rms_ffn, (size_t)c->d_model * sizeof(float));
-            upload_mat(st->ctx, &L->wq, &G->wq);
-            upload_mat(st->ctx, &L->wk, &G->wk);
-            upload_mat(st->ctx, &L->wv, &G->wv);
-            upload_mat(st->ctx, &L->wo, &G->wo);
-            upload_mat(st->ctx, &L->w1, &G->w1);
-            upload_mat(st->ctx, &L->w3, &G->w3);
-            upload_mat(st->ctx, &L->w2, &G->w2);
+            G->rms_att = make_ro_buf(st->ctx, L->rms_att, (size_t)c->d_model * sizeof(float), zc);
+            G->rms_ffn = make_ro_buf(st->ctx, L->rms_ffn, (size_t)c->d_model * sizeof(float), zc);
+            upload_mat(st->ctx, &L->wq, &G->wq, zc);
+            upload_mat(st->ctx, &L->wk, &G->wk, zc);
+            upload_mat(st->ctx, &L->wv, &G->wv, zc);
+            upload_mat(st->ctx, &L->wo, &G->wo, zc);
+            upload_mat(st->ctx, &L->w1, &G->w1, zc);
+            upload_mat(st->ctx, &L->w3, &G->w3, zc);
+            upload_mat(st->ctx, &L->w2, &G->w2, zc);
         }
 
         const char* suf = (backend == SIL_BACKEND_HD4000) ? "hd4000" : "sm35";
@@ -379,7 +395,7 @@ static void enqueue_gemv(SilGpuState* st, const GpuMat* gm, cl_mem x, cl_mem y, 
     if (st->backend == SIL_BACKEND_HD4000) {
         rows_per_wg = (quant == SIL_QUANT_Q4_0) ? 16 : 8;
     } else {
-        rows_per_wg = (quant == SIL_QUANT_T158) ? 16 : (quant == SIL_QUANT_Q4_0 ? 32 : 8);
+        rows_per_wg = (quant == SIL_QUANT_T158) ? 64 : (quant == SIL_QUANT_Q4_0 ? 32 : 8);
     }
     size_t gws = ((size_t)(gm->rows + rows_per_wg - 1) / rows_per_wg) * lws;
     g_ocl.clEnqueueNDRangeKernel(st->queue, k, 1, NULL, &gws, &lws, 0, NULL, NULL);

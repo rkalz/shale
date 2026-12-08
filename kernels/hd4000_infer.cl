@@ -25,10 +25,11 @@ inline float fp16_to_f32(ushort h) {
     return as_float(res);
 }
 
-inline void build_t158_tile_lut(__local float* lut, const __global float* x, int tile_base, int cols, int lid, int lsz) {
-    for (int idx = lid; idx < 3888; idx += lsz) {
-        int g = idx / 243;
-        int b = idx - g * 243;
+inline void build_t158_half_lut(__local float* lut, const __global float* x, int tile_base, int cols, int lid, int lsz) {
+    /* Mirror-symmetry Half-LUT: 16 groups * 122 entries = 1952 entries (7.69 KB SLM, stride 123) */
+    for (int idx = lid; idx < 16 * 122; idx += lsz) {
+        int g = idx / 122;
+        int b = idx - g * 122;
         int cbase = tile_base + g * 5;
         int r0 = b / 3;  int t0 = (b  - r0 * 3) - 1;
         int r1 = r0 / 3; int t1 = (r0 - r1 * 3) - 1;
@@ -41,7 +42,7 @@ inline void build_t158_tile_lut(__local float* lut, const __global float* x, int
         if (cbase + 2 < cols) v += (float)t2 * x[cbase + 2];
         if (cbase + 3 < cols) v += (float)t3 * x[cbase + 3];
         if (cbase + 4 < cols) v += (float)t4 * x[cbase + 4];
-        lut[idx] = v;
+        lut[g * 123 + b] = v;
     }
 }
 
@@ -65,7 +66,7 @@ __kernel void rmsnorm_hd4000(__global const float* x, __global const float* w, _
         if (lid < s) sdata[lid] += sdata[lid + s];
         barrier(CLK_LOCAL_MEM_FENCE);
     }
-    float inv = rsqrt(sdata[0] / (float)n + eps);
+    float inv = native_rsqrt(sdata[0] / (float)n + eps);
     for (int i = lid; i < n; i += lsz) {
         o[i] = x[i] * inv * w[i];
     }
@@ -153,11 +154,11 @@ __kernel void gemv_q4_0_hd4000(__global const uint4* qs, __global const ushort* 
     }
 }
 
-/* Zero-Multiply T158-TMAC GEMV using 15.2 KB Ivy Bridge GT2 SLM! 16 threads/row, 128 threads/WG = 8 rows/WG */
+/* Zero-Multiply T158-TMAC Half-LUT GEMV using 7.69 KB SLM! 16 threads/row, 128 threads/WG = 8 rows/WG */
 __kernel void gemv_t158_hd4000(__global const uchar* qs, __global const ushort* scales,
                                __global const float* x, __global float* y,
                                int rows, int cols, int pcols, int add_res) {
-    __local float lut[3888];
+    __local float lut[16 * 123]; /* 7,872 bytes */
     __local float sdata[128];
     int lid = get_local_id(0);
     int lsz = get_local_size(0);
@@ -171,11 +172,11 @@ __kernel void gemv_t158_hd4000(__global const uchar* qs, __global const ushort* 
     float acc = 0.0f;
 
     for (int t = 0; t < ntiles; t++) {
-        build_t158_tile_lut(lut, x, t * 80, cols, lid, lsz);
+        build_t158_half_lut(lut, x, t * 80, cols, lid, lsz);
         barrier(CLK_LOCAL_MEM_FENCE);
         if (row < rows) {
             uchar b = qs[(size_t)row * row_qbytes + t * 16 + sub_lane];
-            acc += lut[sub_lane * 243 + b];
+            acc += (b <= 121) ? lut[sub_lane * 123 + b] : -lut[sub_lane * 123 + (242 - b)];
         }
         barrier(CLK_LOCAL_MEM_FENCE);
     }
@@ -242,7 +243,7 @@ __kernel void gqa_attn_hd4000(__global const float* q, __global const float* k_c
     int kv_mul = n_heads / n_kv_heads;
     int kvh = h / kv_mul;
     int kv_dim = n_kv_heads * head_dim;
-    float inv_sqrt = rsqrt((float)head_dim);
+    float inv_sqrt = native_rsqrt((float)head_dim);
     const __global float* qh = q + h * head_dim;
     __global float* ah = att_scratch + h * max_seq;
     float ql = (lid < head_dim) ? qh[lid] : 0.0f;
@@ -270,7 +271,7 @@ __kernel void gqa_attn_hd4000(__global const float* q, __global const float* k_c
 
     float sum_e = 0.0f;
     for (int t = lid; t <= pos; t += 64) {
-        float e = exp(ah[t] - max_s);
+        float e = native_exp(ah[t] - max_s);
         ah[t] = e;
         sum_e += e;
     }
@@ -286,7 +287,7 @@ __kernel void gqa_attn_hd4000(__global const float* q, __global const float* k_c
     barrier(CLK_LOCAL_MEM_FENCE);
     if (lid < 2)  sdata[lid] += sdata[lid + 2];
     barrier(CLK_LOCAL_MEM_FENCE);
-    float inv_se = 1.0f / (sdata[0] + sdata[1]);
+    float inv_se = native_recip(sdata[0] + sdata[1]);
     barrier(CLK_GLOBAL_MEM_FENCE);
 
     float acc = 0.0f;
@@ -302,7 +303,8 @@ __kernel void swiglu_hd4000(__global float* gate, __global const float* up, int 
     int i = get_global_id(0);
     if (i < n) {
         float g = gate[i];
-        gate[i] = (g / (1.0f + exp(-g))) * up[i];
+        float r = fmax(g, 0.0f);
+        gate[i] = (r * r) * up[i];
     }
 }
 

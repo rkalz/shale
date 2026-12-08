@@ -128,7 +128,7 @@ SilCpuState* cpu_state_create(const SilModel* m, int num_threads) {
     if (q_dim > max_in) max_in = q_dim;
     if (c->d_ff > max_in) max_in = c->d_ff;
     int32_t max_pcols = ((max_in + 79) / 80) * 80;
-    st->t158_lut = (float*)sil_alloc_aligned((size_t)(max_pcols / 5) * 243u * sizeof(float));
+    st->t158_lut = (float*)sil_alloc_aligned((size_t)(max_pcols / 5) * 123u * sizeof(float));
 
     size_t kv_sz = (size_t)c->n_layers * c->max_seq_len * kv_dim * sizeof(float);
     st->k_cache = (float*)sil_alloc_aligned(kv_sz);
@@ -227,9 +227,10 @@ static void rmsnorm_avx1(float* o, const float* x, const float* w, int32_t n, fl
         _mm256_storeu_ps(o + i, _mm256_mul_ps(_mm256_mul_ps(vx, vinv), vw));
     }
     for (; i < n; i++) o[i] = x[i] * inv * w[i];
+    _mm256_zeroupper();
 }
 
-/* Zero-Multiply T158-TMAC LUT builder: 243 additions per 5-weight group */
+/* Zero-Multiply Mirror-Symmetry T158-TMAC Half-LUT builder: 122 entries per 5-weight group (fits in 32KB L1d!) */
 void cpu_build_t158_lut(const float* x, int32_t cols, float* lut_out) {
     int32_t pcols = ((cols + 79) / 80) * 80;
     int32_t ng = pcols / 5;
@@ -257,21 +258,39 @@ void cpu_build_t158_lut(const float* x, int32_t cols, float* lut_out) {
                 t3[idx + 2] = s12 + a0[2];
             }
         }
-        float* dst = lut_out + (size_t)g * 243;
-        for (int i4 = 0; i4 < 3; i4++) {
-            for (int i3 = 0; i3 < 3; i3++) {
-                float bias = a3[i3] + a4[i4];
-                float* d = dst + i4 * 81 + i3 * 27;
-                __m256 vb = _mm256_set1_ps(bias);
-                _mm256_storeu_ps(d + 0,  _mm256_add_ps(_mm256_loadu_ps(t3 + 0),  vb));
-                _mm256_storeu_ps(d + 8,  _mm256_add_ps(_mm256_loadu_ps(t3 + 8),  vb));
-                _mm256_storeu_ps(d + 16, _mm256_add_ps(_mm256_loadu_ps(t3 + 16), vb));
-                d[24] = t3[24] + bias;
-                d[25] = t3[25] + bias;
-                d[26] = t3[26] + bias;
-            }
+        float* dst = lut_out + (size_t)g * 123;
+        /* i4=0 (0..80): all 81 entries */
+        for (int i3 = 0; i3 < 3; i3++) {
+            float bias = a3[i3] + a4[0];
+            float* d = dst + i3 * 27;
+            __m256 vb = _mm256_set1_ps(bias);
+            _mm256_storeu_ps(d + 0,  _mm256_add_ps(_mm256_loadu_ps(t3 + 0),  vb));
+            _mm256_storeu_ps(d + 8,  _mm256_add_ps(_mm256_loadu_ps(t3 + 8),  vb));
+            _mm256_storeu_ps(d + 16, _mm256_add_ps(_mm256_loadu_ps(t3 + 16), vb));
+            d[24] = t3[24] + bias;
+            d[25] = t3[25] + bias;
+            d[26] = t3[26] + bias;
+        }
+        /* i4=1, i3=0 (81..107): 27 entries */
+        {
+            float bias = a3[0] + a4[1];
+            float* d = dst + 81;
+            __m256 vb = _mm256_set1_ps(bias);
+            _mm256_storeu_ps(d + 0,  _mm256_add_ps(_mm256_loadu_ps(t3 + 0),  vb));
+            _mm256_storeu_ps(d + 8,  _mm256_add_ps(_mm256_loadu_ps(t3 + 8),  vb));
+            _mm256_storeu_ps(d + 16, _mm256_add_ps(_mm256_loadu_ps(t3 + 16), vb));
+            d[24] = t3[24] + bias;
+            d[25] = t3[25] + bias;
+            d[26] = t3[26] + bias;
+        }
+        /* i4=1, i3=1 (108..121): 14 entries */
+        {
+            float bias = a3[1] + a4[1];
+            float* d = dst + 108;
+            for (int k = 0; k <= 13; k++) d[k] = t3[k] + bias;
         }
     }
+    _mm256_zeroupper();
 }
 
 typedef struct {
@@ -309,6 +328,7 @@ static void gemv_fp32_worker(void* vctx, int tid, int nthreads) {
         for (; c < cols; c++) sum += row[c] * x[c];
         y[r] = sum;
     }
+    _mm256_zeroupper();
 }
 
 static void gemv_q4_0_worker(void* vctx, int tid, int nthreads) {
@@ -371,6 +391,11 @@ static void gemv_q4_0_worker(void* vctx, int tid, int nthreads) {
         (void)cols;
         y[r] = total;
     }
+    _mm256_zeroupper();
+}
+
+static inline float tmac_half_lookup(const float* lb, uint8_t b) {
+    return (b <= 121u) ? lb[b] : -lb[242u - b];
 }
 
 static void gemv_t158_worker(void* vctx, int tid, int nthreads) {
@@ -388,12 +413,16 @@ static void gemv_t158_worker(void* vctx, int tid, int nthreads) {
         float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
         for (int32_t g = 0; g < ng; g += 16) {
             _mm_prefetch((const char*)(qrow + g + 64), _MM_HINT_T0);
-            const float* lb = lut + (size_t)g * 243;
+            const float* lb = lut + (size_t)g * 123;
             const uint8_t* q = qrow + g;
-            s0 += lb[0 * 243 + q[0]] + lb[4 * 243 + q[4]] + lb[8 * 243 + q[8]]  + lb[12 * 243 + q[12]];
-            s1 += lb[1 * 243 + q[1]] + lb[5 * 243 + q[5]] + lb[9 * 243 + q[9]]  + lb[13 * 243 + q[13]];
-            s2 += lb[2 * 243 + q[2]] + lb[6 * 243 + q[6]] + lb[10 * 243 + q[10]] + lb[14 * 243 + q[14]];
-            s3 += lb[3 * 243 + q[3]] + lb[7 * 243 + q[7]] + lb[11 * 243 + q[11]] + lb[15 * 243 + q[15]];
+            s0 += tmac_half_lookup(lb + 0  * 123, q[0])  + tmac_half_lookup(lb + 4  * 123, q[4])
+                + tmac_half_lookup(lb + 8  * 123, q[8])  + tmac_half_lookup(lb + 12 * 123, q[12]);
+            s1 += tmac_half_lookup(lb + 1  * 123, q[1])  + tmac_half_lookup(lb + 5  * 123, q[5])
+                + tmac_half_lookup(lb + 9  * 123, q[9])  + tmac_half_lookup(lb + 13 * 123, q[13]);
+            s2 += tmac_half_lookup(lb + 2  * 123, q[2])  + tmac_half_lookup(lb + 6  * 123, q[6])
+                + tmac_half_lookup(lb + 10 * 123, q[10]) + tmac_half_lookup(lb + 14 * 123, q[14]);
+            s3 += tmac_half_lookup(lb + 3  * 123, q[3])  + tmac_half_lookup(lb + 7  * 123, q[7])
+                + tmac_half_lookup(lb + 11 * 123, q[11]) + tmac_half_lookup(lb + 15 * 123, q[15]);
         }
         y[r] = ((s0 + s1) + (s2 + s3)) * _cvtsh_ss(w->scales[r]);
     }
@@ -521,8 +550,8 @@ int32_t cpu_forward_token(SilCpuState* st, int32_t token, int32_t pos, float* ou
         }
         for (int32_t i = 0; i < c->d_ff; i++) {
             float g = st->hb[i];
-            float sig = 1.0f / (1.0f + expf(-g));
-            st->hb[i] = (g * sig) * st->hb2[i];
+            float r = (g > 0.0f) ? g : 0.0f;
+            st->hb[i] = (r * r) * st->hb2[i];
         }
         cpu_gemv(st, &L->w2, st->hb, st->xb);
         for (int32_t i = 0; i < d; i++) st->x[i] += st->xb[i];

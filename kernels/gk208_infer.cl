@@ -14,6 +14,12 @@ inline float fp16_to_f32(ushort h) {
     return f;
 }
 
+inline uint ldg_u32(const __global uint* p) {
+    uint r;
+    asm("ld.global.nc.u32 %0, [%1];" : "=r"(r) : "l"(p));
+    return r;
+}
+
 inline uint4 ldg_u4(const __global uint4* p) {
     uint4 r;
     asm("ld.global.nc.v4.u32 {%0, %1, %2, %3}, [%4];"
@@ -36,38 +42,43 @@ inline float ptx_fma(float a, float b, float c) {
 
 inline float warp_reduce_sum(float v) {
     float t;
-    asm("shfl.down.b32 %0, %1, 16, 31;" : "=f"(t) : "f"(v)); v += t;
-    asm("shfl.down.b32 %0, %1, 8, 31;"  : "=f"(t) : "f"(v)); v += t;
-    asm("shfl.down.b32 %0, %1, 4, 31;"  : "=f"(t) : "f"(v)); v += t;
-    asm("shfl.down.b32 %0, %1, 2, 31;"  : "=f"(t) : "f"(v)); v += t;
-    asm("shfl.down.b32 %0, %1, 1, 31;"  : "=f"(t) : "f"(v)); v += t;
+    asm volatile("shfl.down.b32 %0, %1, 16, 31;" : "=f"(t) : "f"(v)); v += t;
+    asm volatile("shfl.down.b32 %0, %1, 8, 31;"  : "=f"(t) : "f"(v)); v += t;
+    asm volatile("shfl.down.b32 %0, %1, 4, 31;"  : "=f"(t) : "f"(v)); v += t;
+    asm volatile("shfl.down.b32 %0, %1, 2, 31;"  : "=f"(t) : "f"(v)); v += t;
+    asm volatile("shfl.down.b32 %0, %1, 1, 31;"  : "=f"(t) : "f"(v)); v += t;
     return v;
 }
 
 inline float warp16_reduce_sum(float v) {
     float t;
-    asm("shfl.down.b32 %0, %1, 8, 31;" : "=f"(t) : "f"(v)); v += t;
-    asm("shfl.down.b32 %0, %1, 4, 31;" : "=f"(t) : "f"(v)); v += t;
-    asm("shfl.down.b32 %0, %1, 2, 31;" : "=f"(t) : "f"(v)); v += t;
-    asm("shfl.down.b32 %0, %1, 1, 31;" : "=f"(t) : "f"(v)); v += t;
+    asm volatile("shfl.down.b32 %0, %1, 8, 31;" : "=f"(t) : "f"(v)); v += t;
+    asm volatile("shfl.down.b32 %0, %1, 4, 31;" : "=f"(t) : "f"(v)); v += t;
+    asm volatile("shfl.down.b32 %0, %1, 2, 31;" : "=f"(t) : "f"(v)); v += t;
+    asm volatile("shfl.down.b32 %0, %1, 1, 31;" : "=f"(t) : "f"(v)); v += t;
     return v;
 }
 
 inline float warp8_reduce_sum(float v) {
     float t;
-    asm("shfl.down.b32 %0, %1, 4, 31;" : "=f"(t) : "f"(v)); v += t;
-    asm("shfl.down.b32 %0, %1, 2, 31;" : "=f"(t) : "f"(v)); v += t;
-    asm("shfl.down.b32 %0, %1, 1, 31;" : "=f"(t) : "f"(v)); v += t;
+    asm volatile("shfl.down.b32 %0, %1, 4, 31;" : "=f"(t) : "f"(v)); v += t;
+    asm volatile("shfl.down.b32 %0, %1, 2, 31;" : "=f"(t) : "f"(v)); v += t;
+    asm volatile("shfl.down.b32 %0, %1, 1, 31;" : "=f"(t) : "f"(v)); v += t;
     return v;
 }
 
-/* Wait — verify T158_CODE! For b=0: t0=0,t1=0,t2=0,t3=0,t4=0 -> each (tk+1) in {1,2,3}? No, (0,0,0,0,0) should be 0 + 0<<2 + 0<<4 + 0<<6 + 0<<8 = 0! Let's fix T158_CODE or compute directly without constant table! */
-/* Actually, computing (t0, t1, t2, t3, t4) directly from 5 nested loops or simple integer math with 0x000..0x2AA is trivial and bug-free: */
-inline void build_t158_tile_lut(__local float* lut, const __global float* x, int tile_base, int cols, int lid, int lsz) {
-    /* 16 groups * 243 entries = 3888 entries */
-    for (int idx = lid; idx < 3888; idx += lsz) {
-        int g = idx / 243;
-        int b = idx - g * 243;
+inline float warp4_reduce_sum(float v) {
+    float t;
+    asm volatile("shfl.down.b32 %0, %1, 2, 31;" : "=f"(t) : "f"(v)); v += t;
+    asm volatile("shfl.down.b32 %0, %1, 1, 31;" : "=f"(t) : "f"(v)); v += t;
+    return v;
+}
+
+/* Mirror-Symmetry Half-LUT: 16 groups * 122 entries (7.69 KB SLM, stride 123 = zero bank conflicts) */
+inline void build_t158_half_lut(__local float* lut, const __global float* x, int tile_base, int cols, int lid, int lsz) {
+    for (int idx = lid; idx < 16 * 122; idx += lsz) {
+        int g = idx / 122;
+        int b = idx - g * 122;
         int cbase = tile_base + g * 5;
         int r0 = b / 3;  int t0 = (b  - r0 * 3) - 1;
         int r1 = r0 / 3; int t1 = (r0 - r1 * 3) - 1;
@@ -80,7 +91,7 @@ inline void build_t158_tile_lut(__local float* lut, const __global float* x, int
         if (cbase + 2 < cols) v += (float)t2 * x[cbase + 2];
         if (cbase + 3 < cols) v += (float)t3 * x[cbase + 3];
         if (cbase + 4 < cols) v += (float)t4 * x[cbase + 4];
-        lut[idx] = v;
+        lut[g * 123 + b] = v;
     }
 }
 
@@ -187,18 +198,18 @@ __kernel void gemv_q4_0_sm35(__global const uint4* qs, __global const ushort* sc
     }
 }
 
-/* Zero-Multiply T158-TMAC GEMV: 15.2 KB __local LUT, 16 threads per row */
+/* Zero-Multiply T158-TMAC Half-LUT GEMV: 7.69 KB __local LUT, 4 threads/row via ldg_u32 (64 rows/WG) */
 __kernel void gemv_t158_sm35(__global const uchar* qs, __global const ushort* scales,
                              __global const float* x, __global float* y,
                              int rows, int cols, int pcols, int add_res) {
-    __local float lut[3888]; /* 15,552 bytes */
+    __local float lut[16 * 123]; /* 7,872 bytes */
     int lid = get_local_id(0);
     int lsz = get_local_size(0);
     int wg  = get_group_id(0);
 
-    int sub_id = lid >> 4;
-    int sub_lane = lid & 15;
-    int rows_per_wg = lsz >> 4;
+    int sub_id = lid >> 2;
+    int sub_lane = lid & 3;
+    int rows_per_wg = lsz >> 2;
     int row = wg * rows_per_wg + sub_id;
 
     int ntiles = pcols / 80;
@@ -206,16 +217,24 @@ __kernel void gemv_t158_sm35(__global const uchar* qs, __global const ushort* sc
     float acc = 0.0f;
 
     for (int t = 0; t < ntiles; t++) {
-        build_t158_tile_lut(lut, x, t * 80, cols, lid, lsz);
+        build_t158_half_lut(lut, x, t * 80, cols, lid, lsz);
         barrier(CLK_LOCAL_MEM_FENCE);
         if (row < rows) {
-            uchar b = qs[(size_t)row * row_qbytes + t * 16 + sub_lane];
-            acc += lut[sub_lane * 243 + b];
+            uint w = ldg_u32((const __global uint*)(qs + (size_t)row * row_qbytes + t * 16 + sub_lane * 4));
+            uint b0 = w & 0xFFu;
+            uint b1 = (w >> 8) & 0xFFu;
+            uint b2 = (w >> 16) & 0xFFu;
+            uint b3 = (w >> 24) & 0xFFu;
+            int g0 = (sub_lane << 2) * 123;
+            acc += (b0 <= 121u) ? lut[g0 + b0]       : -lut[g0 + (242u - b0)];
+            acc += (b1 <= 121u) ? lut[g0 + 123 + b1] : -lut[g0 + 123 + (242u - b1)];
+            acc += (b2 <= 121u) ? lut[g0 + 246 + b2] : -lut[g0 + 246 + (242u - b2)];
+            acc += (b3 <= 121u) ? lut[g0 + 369 + b3] : -lut[g0 + 369 + (242u - b3)];
         }
         barrier(CLK_LOCAL_MEM_FENCE);
     }
     if (row < rows) {
-        acc = warp16_reduce_sum(acc);
+        acc = warp4_reduce_sum(acc);
         if (sub_lane == 0) {
             float sc = fp16_to_f32(scales[row]);
             float res = acc * sc;
@@ -426,11 +445,13 @@ __kernel void gqa_attn_sm35(__global const float* q, __global const float* k_cac
         if (lane < head_dim)      dot = ptx_fma(q0, kh[lane], dot);
         if (lane + 32 < head_dim) dot = ptx_fma(q1, kh[lane + 32], dot);
         dot = warp_reduce_sum(dot) * inv_sqrt;
-        /* Broadcast lane 0 via shfl.idx */
-        asm("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(dot) : "f"(dot));
+        float bcast;
+        asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bcast) : "f"(dot));
+        dot = bcast;
         if (lane == 0) ah[t] = dot;
         if (dot > max_s) max_s = dot;
     }
+    mem_fence(CLK_GLOBAL_MEM_FENCE);
 
     float sum_e = 0.0f;
     for (int t = lane; t <= pos; t += 32) {
@@ -439,9 +460,10 @@ __kernel void gqa_attn_sm35(__global const float* q, __global const float* k_cac
         sum_e += e;
     }
     sum_e = warp_reduce_sum(sum_e);
-    asm("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(sum_e) : "f"(sum_e));
-    float inv_se = 1.0f / sum_e;
-    barrier(CLK_GLOBAL_MEM_FENCE);
+    float bcast_se;
+    asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bcast_se) : "f"(sum_e));
+    float inv_se = 1.0f / bcast_se;
+    mem_fence(CLK_GLOBAL_MEM_FENCE);
 
     float o0 = 0.0f, o1 = 0.0f;
     for (int t = 0; t <= pos; t++) {
@@ -459,7 +481,8 @@ __kernel void swiglu_sm35(__global float* gate, __global const float* up, int n)
     int i = get_global_id(0);
     if (i < n) {
         float g = gate[i];
-        gate[i] = (g / (1.0f + exp(-g))) * up[i];
+        float r = fmax(g, 0.0f);
+        gate[i] = (r * r) * up[i];
     }
 }
 
@@ -498,7 +521,8 @@ __kernel void swiglu_batch_sm35(__global float* gate, __global const float* up, 
         for (int j = 0; j < K; j++) {
             int idx = j * stride + i;
             float g = gate[idx];
-            gate[idx] = (g / (1.0f + exp(-g))) * up[idx];
+            float r = fmax(g, 0.0f);
+            gate[idx] = (r * r) * up[idx];
         }
     }
 }
@@ -590,10 +614,13 @@ __kernel void gqa_attn_batch_sm35(__global const float* q_batch, __global const 
         if (lane < head_dim)      dot = ptx_fma(q0, kh[lane], dot);
         if (lane + 32 < head_dim) dot = ptx_fma(q1, kh[lane + 32], dot);
         dot = warp_reduce_sum(dot) * inv_sqrt;
-        asm("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(dot) : "f"(dot));
+        float bcast;
+        asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bcast) : "f"(dot));
+        dot = bcast;
         if (lane == 0) ah[t] = dot;
         if (dot > max_s) max_s = dot;
     }
+    mem_fence(CLK_GLOBAL_MEM_FENCE);
 
     float sum_e = 0.0f;
     for (int t = lane; t <= pos; t += 32) {
@@ -602,8 +629,10 @@ __kernel void gqa_attn_batch_sm35(__global const float* q_batch, __global const 
         sum_e += e;
     }
     sum_e = warp_reduce_sum(sum_e);
-    asm("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(sum_e) : "f"(sum_e));
-    float inv_se = 1.0f / sum_e;
+    float bcast_se;
+    asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bcast_se) : "f"(sum_e));
+    float inv_se = 1.0f / bcast_se;
+    mem_fence(CLK_GLOBAL_MEM_FENCE);
 
     float o0 = 0.0f, o1 = 0.0f;
     for (int t = 0; t <= pos; t++) {
@@ -634,8 +663,8 @@ __kernel void argmax_sm35(__global const float* logits, __global int* out_tok, i
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         float ov; int oi;
-        asm("shfl.down.b32 %0, %1, %2, 31;" : "=f"(ov) : "f"(bv), "r"(off));
-        asm("shfl.down.b32 %0, %1, %2, 31;" : "=r"(oi) : "r"(bi), "r"(off));
+        asm volatile("shfl.down.b32 %0, %1, %2, 31;" : "=f"(ov) : "f"(bv), "r"(off));
+        asm volatile("shfl.down.b32 %0, %1, %2, 31;" : "=r"(oi) : "r"(bi), "r"(off));
         if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
     }
     if (lane == 0) { sval[wid] = bv; sidx[wid] = bi; }
@@ -646,8 +675,8 @@ __kernel void argmax_sm35(__global const float* logits, __global int* out_tok, i
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
             float ov; int oi;
-            asm("shfl.down.b32 %0, %1, %2, 31;" : "=f"(ov) : "f"(v), "r"(off));
-            asm("shfl.down.b32 %0, %1, %2, 31;" : "=r"(oi) : "r"(i), "r"(off));
+            asm volatile("shfl.down.b32 %0, %1, %2, 31;" : "=f"(ov) : "f"(v), "r"(off));
+            asm volatile("shfl.down.b32 %0, %1, %2, 31;" : "=r"(oi) : "r"(i), "r"(off));
             if (ov > v || (ov == v && oi < i)) { v = ov; i = oi; }
         }
         if (lane == 0) out_tok[0] = i;
@@ -706,26 +735,34 @@ inline void mega_rmsnorm(__local float* smem, __global const float* x, __global 
 inline void mega_gemv_t158(__local float* lut, __global const uchar* qs, __global const ushort* scales,
                            __global const float* x, __global float* y,
                            int rows, int cols, int pcols, int add_res, int wg, int lid) {
-    int sub_id = lid >> 4;
-    int sub_lane = lid & 15;
+    int sub_id = lid >> 2;
+    int sub_lane = lid & 3;
     int ntiles = pcols / 80;
     int row_qbytes = pcols / 5;
-    int rows_per_step = 64; /* 2 WGs * 32 rows/WG (512/16 = 32) */
+    int rows_per_step = 256; /* 2 WGs * 128 rows/WG (512/4 = 128) */
 
     for (int rbase = 0; rbase < rows; rbase += rows_per_step) {
-        int row = rbase + wg * 32 + sub_id;
+        int row = rbase + wg * 128 + sub_id;
         float acc = 0.0f;
         for (int t = 0; t < ntiles; t++) {
-            build_t158_tile_lut(lut, x, t * 80, cols, lid, 512);
+            build_t158_half_lut(lut, x, t * 80, cols, lid, 512);
             barrier(CLK_LOCAL_MEM_FENCE);
             if (row < rows) {
-                uchar b = qs[(size_t)row * row_qbytes + t * 16 + sub_lane];
-                acc += lut[sub_lane * 243 + b];
+                uint w = ldg_u32((const __global uint*)(qs + (size_t)row * row_qbytes + t * 16 + sub_lane * 4));
+                uint b0 = w & 0xFFu;
+                uint b1 = (w >> 8) & 0xFFu;
+                uint b2 = (w >> 16) & 0xFFu;
+                uint b3 = (w >> 24) & 0xFFu;
+                int g0 = (sub_lane << 2) * 123;
+                acc += (b0 <= 121u) ? lut[g0 + b0]       : -lut[g0 + (242u - b0)];
+                acc += (b1 <= 121u) ? lut[g0 + 123 + b1] : -lut[g0 + 123 + (242u - b1)];
+                acc += (b2 <= 121u) ? lut[g0 + 246 + b2] : -lut[g0 + 246 + (242u - b2)];
+                acc += (b3 <= 121u) ? lut[g0 + 369 + b3] : -lut[g0 + 369 + (242u - b3)];
             }
             barrier(CLK_LOCAL_MEM_FENCE);
         }
         if (row < rows) {
-            acc = warp16_reduce_sum(acc);
+            acc = warp4_reduce_sum(acc);
             if (sub_lane == 0) {
                 float res = acc * fp16_to_f32(scales[row]);
                 y[row] = add_res ? (y[row] + res) : res;
@@ -756,8 +793,8 @@ inline void mega_gemv_q4(__global const uint4* qs, __global const ushort* scales
             #pragma unroll
             for (int k = 0; k < 4; k++) {
                 uint w = words[k];
-                float4 xv0 = ldg_f4(x4 + xbase + k * 2 + 0);
-                float4 xv1 = ldg_f4(x4 + xbase + k * 2 + 1);
+                float4 xv0 = x4[xbase + k * 2 + 0];
+                float4 xv1 = x4[xbase + k * 2 + 1];
                 bsum = ptx_fma((float)((int)((w >> 0)  & 0xF) - 8), xv0.x, bsum);
                 bsum = ptx_fma((float)((int)((w >> 4)  & 0xF) - 8), xv0.y, bsum);
                 bsum = ptx_fma((float)((int)((w >> 8)  & 0xF) - 8), xv0.z, bsum);
@@ -814,7 +851,7 @@ __kernel void gk208_megakernel(
     int vocab_size, int d_model, int n_layers, int n_heads, int n_kv_heads, int head_dim, int d_ff, int max_seq,
     float rms_eps, int lm_qoff_bytes, int lm_soff, int rms_final_off)
 {
-    __local float smem[3888]; /* 15.2 KB shared memory (also holds rmsnorm 16 floats) */
+    __local float smem[16 * 123]; /* 7.69 KB shared memory (also holds rmsnorm 16 floats) */
     int lid = get_local_id(0);
     int wg  = get_group_id(0);
     int gid = get_global_id(0);
@@ -906,10 +943,13 @@ __kernel void gk208_megakernel(
                 if (lane < head_dim)      dot = ptx_fma(q0, kh[lane], dot);
                 if (lane + 32 < head_dim) dot = ptx_fma(q1, kh[lane + 32], dot);
                 dot = warp_reduce_sum(dot) * inv_sqrt_hd;
-                asm("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(dot) : "f"(dot));
+                float bcast;
+                asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bcast) : "f"(dot));
+                dot = bcast;
                 if (lane == 0) ah[t] = dot;
                 if (dot > max_s) max_s = dot;
             }
+            mem_fence(CLK_GLOBAL_MEM_FENCE);
             float sum_e = 0.0f;
             for (int t = lane; t <= pos; t += 32) {
                 float e = exp(ah[t] - max_s);
@@ -917,8 +957,10 @@ __kernel void gk208_megakernel(
                 sum_e += e;
             }
             sum_e = warp_reduce_sum(sum_e);
-            asm("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(sum_e) : "f"(sum_e));
-            float inv_se = 1.0f / sum_e;
+            float bcast_se;
+            asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bcast_se) : "f"(sum_e));
+            float inv_se = 1.0f / bcast_se;
+            mem_fence(CLK_GLOBAL_MEM_FENCE);
             float o0 = 0.0f, o1 = 0.0f;
             for (int t = 0; t <= pos; t++) {
                 float a = ah[t] * inv_se;
@@ -959,10 +1001,11 @@ __kernel void gk208_megakernel(
         }
         global_sync(bar_cnt, bar_gen, lid, &local_gen);
 
-        /* SwiGLU */
+        /* ReLU^2-GLU */
         for (int i = gid; i < d_ff; i += 1024) {
             float g = act_hb[i];
-            act_hb[i] = (g / (1.0f + exp(-g))) * act_hb2[i];
+            float r = fmax(g, 0.0f);
+            act_hb[i] = (r * r) * act_hb2[i];
         }
         global_sync(bar_cnt, bar_gen, lid, &local_gen);
 
@@ -1005,8 +1048,8 @@ __kernel void gk208_megakernel(
         #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
             float ov; int oi;
-            asm("shfl.down.b32 %0, %1, %2, 31;" : "=f"(ov) : "f"(bv), "r"(off));
-            asm("shfl.down.b32 %0, %1, %2, 31;" : "=r"(oi) : "r"(bi), "r"(off));
+            asm volatile("shfl.down.b32 %0, %1, %2, 31;" : "=f"(ov) : "f"(bv), "r"(off));
+            asm volatile("shfl.down.b32 %0, %1, %2, 31;" : "=r"(oi) : "r"(bi), "r"(off));
             if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
         }
         if (lane == 0) { sval[wid] = bv; sidx[wid] = bi; }
@@ -1017,8 +1060,8 @@ __kernel void gk208_megakernel(
             #pragma unroll
             for (int off = 16; off > 0; off >>= 1) {
                 float ov; int oi;
-                asm("shfl.down.b32 %0, %1, %2, 31;" : "=f"(ov) : "f"(v), "r"(off));
-                asm("shfl.down.b32 %0, %1, %2, 31;" : "=r"(oi) : "r"(i), "r"(off));
+                asm volatile("shfl.down.b32 %0, %1, %2, 31;" : "=f"(ov) : "f"(v), "r"(off));
+                asm volatile("shfl.down.b32 %0, %1, %2, 31;" : "=r"(oi) : "r"(i), "r"(off));
                 if (ov > v || (ov == v && oi < i)) { v = ov; i = oi; }
             }
             if (lane == 0) out_tok[0] = i;

@@ -11,8 +11,9 @@ static size_t align_up(size_t v, size_t a) {
 
 void* sil_alloc_aligned(size_t bytes) {
     if (bytes == 0) bytes = 64;
-    void* p = _aligned_malloc(align_up(bytes, 64), 64);
-    if (p) memset(p, 0, align_up(bytes, 64));
+    size_t sz = align_up(bytes, 64);
+    void* p = _aligned_malloc(sz, 4096);
+    if (p) memset(p, 0, sz);
     return p;
 }
 
