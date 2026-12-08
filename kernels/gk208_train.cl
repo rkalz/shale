@@ -1311,6 +1311,11 @@ __kernel void cross_entropy_fwd_bwd(__global float* logits, __global const int* 
 
     __global float* row = logits + (size_t)t * V;
     int tgt = targets[t];
+    if (tgt < 0 || tgt >= V) {
+        if (lid == 0) losses[t] = 0.0f;
+        for (int i = lid; i < V; i += lsz) row[i] = 0.0f;
+        return;
+    }
 
     if (softcap > 0.0f) {
         float inv_cap = 1.0f / softcap;

@@ -1325,8 +1325,8 @@ SilModel* train_model_gt740m(const SilConfig* cfg, const int32_t* tokens, size_t
     double overhead_sec = 0.0;
     float last_loss = 0.0f;
 
-    printf("[TRAIN] Config: B=%d S=%d d=%d L=%d qat=%d subln=%d flags=0x%x opt=%s sched=%s steps=%d\n",
-           B, S, d, L, qat, subln, arch_flags, opts->use_muon ? "muon" : "adamw",
+    printf("[TRAIN] Config: B=%d S=%d d=%d L=%d qat=%d subln=%d flags=0x%x sft=%d opt=%s sched=%s steps=%d\n",
+           B, S, d, L, qat, subln, arch_flags, opts->sft_mode ? 1 : 0, opts->use_muon ? "muon" : "adamw",
            opts->lr_sched ? "wsd" : "cosine", opts->steps);
     fflush(stdout);
 
@@ -1336,13 +1336,31 @@ SilModel* train_model_gt740m(const SilConfig* cfg, const int32_t* tokens, size_t
         SilProfCtx* pp = prof.active ? &prof : NULL;
 
         /* Sample batch */
-        for (int b = 0; b < B; b++) {
-            rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
-            size_t st_idx = (max_start > 1) ? (rng % max_start) : 0;
-            for (int s = 0; s < S; s++) {
-                size_t p = (st_idx + (size_t)s) % (n_tokens - 1);
-                h_in[b * S + s]  = tokens[p];
-                h_tgt[b * S + s] = tokens[p + 1];
+        int active_tgts = N_tok;
+        if (opts->sft_mode && opts->sft_in && opts->sft_tgt && opts->sft_n_seqs > 0) {
+            active_tgts = 0;
+            for (int b = 0; b < B; b++) {
+                rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+                size_t ex = rng % opts->sft_n_seqs;
+                const int32_t* si = opts->sft_in  + ex * (size_t)S;
+                const int32_t* st = opts->sft_tgt + ex * (size_t)S;
+                for (int s = 0; s < S; s++) {
+                    int32_t t = st[s];
+                    h_in[b * S + s]  = si[s];
+                    h_tgt[b * S + s] = t;
+                    if (t >= 0) active_tgts++;
+                }
+            }
+            if (active_tgts < 1) active_tgts = 1;
+        } else {
+            for (int b = 0; b < B; b++) {
+                rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+                size_t st_idx = (max_start > 1) ? (rng % max_start) : 0;
+                for (int s = 0; s < S; s++) {
+                    size_t p = (st_idx + (size_t)s) % (n_tokens - 1);
+                    h_in[b * S + s]  = tokens[p];
+                    h_tgt[b * S + s] = tokens[p + 1];
+                }
             }
         }
         g_ocl.clEnqueueWriteBuffer(ocl.queue, d_in_toks,  CL_FALSE, 0, (size_t)N_tok * sizeof(int32_t), h_in,  0, NULL, NULL);
@@ -1520,7 +1538,7 @@ SilModel* train_model_gt740m(const SilConfig* cfg, const int32_t* tokens, size_t
         cl_mem w_lm = qat ? p_emb.q : p_emb.w;
         run_sgemm(&ocl, SGEMM_NT, d_xb_final, w_lm, d_logits, N_tok, V, d, 0.0f, pp, PROF_SGEMM_NT);
 
-        float inv_N = 1.0f / (float)N_tok;
+        float inv_N = 1.0f / (float)active_tgts;
         g_ocl.clSetKernelArg(ocl.k_ce_fwd_bwd, 0, sizeof(cl_mem), &d_logits);
         g_ocl.clSetKernelArg(ocl.k_ce_fwd_bwd, 1, sizeof(cl_mem), &d_tgt_toks);
         g_ocl.clSetKernelArg(ocl.k_ce_fwd_bwd, 2, sizeof(cl_mem), &d_losses);
@@ -1894,7 +1912,7 @@ SilModel* train_model_gt740m(const SilConfig* cfg, const int32_t* tokens, size_t
             g_ocl.clEnqueueReadBuffer(ocl.queue, d_losses, CL_TRUE, 0, (size_t)N_tok * sizeof(float), h_losses, 0, NULL, NULL);
             double sum_l = 0.0;
             for (int i = 0; i < N_tok; i++) sum_l += h_losses[i];
-            last_loss = (float)(sum_l / (double)N_tok);
+            last_loss = (float)(sum_l / (double)active_tgts);
 
             if (log_due) {
                 double train_elapsed = (t_now() - t_start) - overhead_sec;

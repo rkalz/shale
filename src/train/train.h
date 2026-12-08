@@ -28,6 +28,10 @@ typedef struct {
     const char*   init_path;
     const char*   corpus_path;
     const SilBpe* bpe;
+    int           sft_mode;
+    const int32_t* sft_in;
+    const int32_t* sft_tgt;
+    size_t        sft_n_seqs;
 } SilTrainOpts;
 
 /* Benchmarks Kepler 64x64 SGEMM and runs a 1-batch overfit gradient check. Returns 0 on pass. */

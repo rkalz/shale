@@ -681,17 +681,102 @@ static int cmd_bench_power(const char* model_path, double dur_sec) {
     return 0;
 }
 
+static int load_sft_dataset(const SilBpe* bpe, const char* path, int32_t S,
+                            int32_t** out_in, int32_t** out_tgt, size_t* out_n) {
+    FILE* f = fopen(path, "rb");
+    if (!f) { fprintf(stderr, "[SFT] Cannot open %s\n", path); return -1; }
+    fseek(f, 0, SEEK_END);
+    long fsz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (fsz <= 0) { fclose(f); return -1; }
+    char* raw = (char*)malloc((size_t)fsz + 2u);
+    size_t nr_read = fread(raw, 1, (size_t)fsz, f);
+    fclose(f);
+
+    /* Strip \r into clean \n text */
+    char* clean = (char*)malloc(nr_read + 2u);
+    size_t clen = 0;
+    for (size_t i = 0; i < nr_read; i++) {
+        if (raw[i] != '\r') clean[clen++] = raw[i];
+    }
+    clean[clen] = '\0';
+    free(raw);
+
+    size_t cap = 64, count = 0;
+    int32_t* in_arr  = (int32_t*)malloc(cap * (size_t)S * sizeof(int32_t));
+    int32_t* tgt_arr = (int32_t*)malloc(cap * (size_t)S * sizeof(int32_t));
+    int32_t* ptoks = (int32_t*)malloc((size_t)(S + 64) * sizeof(int32_t));
+    int32_t* rtoks = (int32_t*)malloc((size_t)(S + 64) * sizeof(int32_t));
+
+    char* cur = clean;
+    while (*cur) {
+        while (*cur == '\n' || *cur == ' ' || *cur == '\t') cur++;
+        if (!*cur) break;
+        char* end = strstr(cur, "\n\n");
+        if (end) { *end = '\0'; }
+        else { end = cur + strlen(cur); }
+
+        const char* asst = strstr(cur, "Assistant:");
+        if (asst) {
+            const char* split = asst + 10; /* include "Assistant:" */
+            if (*split == ' ') split++;    /* and trailing space */
+            size_t plen_b = (size_t)(split - cur);
+            size_t rlen_b = strlen(split);
+            int32_t np = bpe_encode(bpe, cur, plen_b, ptoks, S - 2);
+            int32_t nr = bpe_encode(bpe, split, rlen_b, rtoks, S);
+            if (np >= 1 && nr >= 1) {
+                if (np + nr > S) nr = S - np;
+                if (nr >= 1) {
+                    rtoks[nr++] = BPE_EOS_ID;
+                    if (count >= cap) {
+                        cap *= 2u;
+                        in_arr  = (int32_t*)realloc(in_arr,  cap * (size_t)S * sizeof(int32_t));
+                        tgt_arr = (int32_t*)realloc(tgt_arr, cap * (size_t)S * sizeof(int32_t));
+                    }
+                    int32_t* dst_i = in_arr  + count * (size_t)S;
+                    int32_t* dst_t = tgt_arr + count * (size_t)S;
+                    for (int32_t k = 0; k < S; k++) { dst_i[k] = BPE_EOS_ID; dst_t[k] = -1; }
+                    for (int32_t k = 0; k < np - 1; k++) { dst_i[k] = ptoks[k]; dst_t[k] = -1; }
+                    dst_i[np - 1] = ptoks[np - 1];
+                    dst_t[np - 1] = rtoks[0];
+                    for (int32_t j = 0; j < nr - 1 && (np + j) < S; j++) {
+                        dst_i[np + j] = rtoks[j];
+                        dst_t[np + j] = rtoks[j + 1];
+                    }
+                    count++;
+                }
+            }
+        }
+        cur = (*end == '\0' && (size_t)(end - clean) < clen) ? (end + 2) : end;
+    }
+
+    free(ptoks); free(rtoks); free(clean);
+    *out_in  = in_arr;
+    *out_tgt = tgt_arr;
+    *out_n   = count;
+    return (count > 0) ? 0 : -1;
+}
+
 static void run_generate(const SilModel* m, const SilBpe* bpe, const char* backend_str,
                          const char* draft_path, const char* prompt, int max_new,
                          float temp, float top_p, float rep_pen, int fast_int8,
-                         SilKvType kv_type, uint32_t seed) {
+                         SilKvType kv_type, uint32_t seed, int chat_fmt) {
     int32_t cap = m->cfg.max_seq_len > 512 ? m->cfg.max_seq_len : 512;
     int32_t* ptoks = (int32_t*)malloc((size_t)cap * sizeof(int32_t));
-    int32_t plen = bpe_encode(bpe, prompt, strlen(prompt), ptoks, cap);
+    char* fmt_buf = NULL;
+    const char* use_prompt = prompt;
+    if (chat_fmt) {
+        size_t fl = strlen(prompt) + 32u;
+        fmt_buf = (char*)malloc(fl);
+        snprintf(fmt_buf, fl, "User: %s\nAssistant: ", prompt);
+        use_prompt = fmt_buf;
+    }
+    int32_t plen = bpe_encode(bpe, use_prompt, strlen(use_prompt), ptoks, cap);
     if (plen <= 0) { ptoks[0] = 0; plen = 1; }
 
-    printf("%s", prompt);
+    printf("%s", chat_fmt ? use_prompt : prompt);
     fflush(stdout);
+    free(fmt_buf);
 
     if (strcmp(backend_str, "spec_cpu") == 0 || strcmp(backend_str, "spec_hd4000") == 0 || strcmp(backend_str, "spec_3way") == 0) {
         if (!draft_path) { fprintf(stderr, "\n[GEN] --draft required for speculative backend!\n"); free(ptoks); return; }
@@ -743,6 +828,7 @@ static void run_generate(const SilModel* m, const SilBpe* bpe, const char* backe
         pos++;
     }
     tok = ptoks[plen - 1];
+    char tail[16] = {0};
     for (int i = 0; i < max_new && pos < m->cfg.max_seq_len - 1; i++) {
         int32_t next = sil_engine_forward_token(eng, tok, pos, logits);
         if (logits) next = sample_logits(logits, m->cfg.vocab_size, temp, top_p, rep_pen, history, hist_len, &rng);
@@ -752,6 +838,17 @@ static void run_generate(const SilModel* m, const SilBpe* bpe, const char* backe
         if (next == BPE_EOS_ID) break;
         int32_t len = 0;
         const char* s = bpe_decode_token(bpe, next, &len);
+        if (chat_fmt && len > 0 && len < 15) {
+            size_t tl = strlen(tail);
+            if (tl + (size_t)len >= sizeof(tail)) {
+                size_t drop = tl + (size_t)len + 1 - sizeof(tail);
+                memmove(tail, tail + drop, tl - drop + 1);
+                tl = strlen(tail);
+            }
+            memcpy(tail + tl, s, (size_t)len);
+            tail[tl + (size_t)len] = '\0';
+            if (strstr(tail, "\nUser:") != NULL) break;
+        }
         fwrite(s, 1, (size_t)len, stdout);
         fflush(stdout);
         tok = next;
@@ -771,8 +868,8 @@ int main(int argc, char** argv) {
                "  --backends\n"
                "  --train-bpe <corpus> <out_bpe> [vocab=4096] [max_mb=4]\n"
                "  --train-check\n"
-               "  --train <corpus> <bpe> <out_prefix> [--size 2m|13m] [--steps N] [--max-seq N] [--qat] [--subln]\n"
-               "          [--opt adamw|muon] [--qknorm] [--vres] [--softcap] [--seed U]\n"
+               "  --train <corpus> <bpe> <out_prefix> [--size 2m|13m|25m] [--steps N] [--max-seq N] [--qat] [--sft]\n"
+               "          [--subln] [--opt adamw|muon] [--qknorm] [--vres] [--softcap] [--seed U]\n"
                "          [--lr-sched wsd|cosine] [--lr F] [--min-lr F] [--ckpt-every N] [--eval-every N]\n"
                "          [--eval-corpus path] [--resume file.silckpt] [--init-from file_fp32.sil]\n"
                "          [--max-train-mb N] [--profile]\n"
@@ -782,9 +879,9 @@ int main(int argc, char** argv) {
                "  --bench <target.sil> [draft.sil]\n"
                "  --bench-power <model.sil> [seconds=2]\n"
                "  --generate <model.sil> <bpe> [--backend scalar|cpu|cpu_int8|gt740m|mega|hd4000|hd4000_mega|spec_cpu|spec_hd4000|spec_3way]\n"
-               "             [--fast-int8] [--kv fp32|fp16|int8] [--ctx N] [--draft d.sil] [--prompt \"...\"]\n"
+               "             [--fast-int8] [--kv fp32|fp16|int8] [--ctx N] [--chat-fmt] [--draft d.sil] [--prompt \"...\"]\n"
                "             [--tokens N] [--temp T] [--top-p P] [--rep-pen R] [--seed U]\n"
-               "  --chat <model.sil> <bpe> [--backend ...] [--fast-int8] [--kv ...] [--ctx N] [--draft d.sil] [--temp T] [--top-p P] [--rep-pen R] [--seed U]\n");
+               "  --chat <model.sil> <bpe> [--backend ...] [--fast-int8] [--kv ...] [--ctx N] [--chat-fmt] [--draft d.sil] [--temp T] [--top-p P] [--rep-pen R] [--seed U]\n");
         return 0;
     }
 
@@ -811,9 +908,10 @@ int main(int argc, char** argv) {
         const char* corpus = argv[2];
         const char* bpe_path = argv[3];
         const char* prefix = argv[4];
-        int is_13m = 1;
+        int model_size = 13;
         int steps = 350;
         int qat = 0;
+        int sft_mode = 0;
         int use_muon = 0;
         int use_subln = 0;
         uint32_t arch_flags = 0;
@@ -830,9 +928,15 @@ int main(int argc, char** argv) {
         float custom_lr = -1.0f;
         float custom_min_lr = -1.0f;
         for (int i = 5; i < argc; i++) {
-            if (strcmp(argv[i], "--size") == 0 && i + 1 < argc) { is_13m = (strcmp(argv[++i], "13m") == 0); }
+            if (strcmp(argv[i], "--size") == 0 && i + 1 < argc) {
+                const char* sz = argv[++i];
+                if (strcmp(sz, "25m") == 0) model_size = 25;
+                else if (strcmp(sz, "2m") == 0) model_size = 2;
+                else model_size = 13;
+            }
             else if (strcmp(argv[i], "--steps") == 0 && i + 1 < argc) { steps = atoi(argv[++i]); }
             else if (strcmp(argv[i], "--qat") == 0) { qat = 1; }
+            else if (strcmp(argv[i], "--sft") == 0) { sft_mode = 1; }
             else if (strcmp(argv[i], "--subln") == 0) { use_subln = 1; }
             else if (strcmp(argv[i], "--qknorm") == 0) { arch_flags |= SIL_FLAG_QKNORM; }
             else if (strcmp(argv[i], "--vres") == 0) { arch_flags |= SIL_FLAG_VRES; }
@@ -865,18 +969,30 @@ int main(int argc, char** argv) {
         }
         SilBpe* bpe = bpe_load(bpe_path);
         if (!bpe) { fprintf(stderr, "Cannot load BPE %s\n", bpe_path); return 1; }
-        size_t n_toks = 0;
-        int32_t* toks = bpe_encode_file(bpe, corpus, (size_t)max_train_mb * 1024u * 1024u, &n_toks);
-        printf("[DATA] Encoded %zu tokens from %s (%d MB cap)\n", n_toks, corpus, max_train_mb);
+        size_t n_toks = 0, sft_n = 0;
+        int32_t* toks = NULL;
+        int32_t* sft_in = NULL;
+        int32_t* sft_tgt = NULL;
+        if (sft_mode) {
+            if (load_sft_dataset(bpe, corpus, 128, &sft_in, &sft_tgt, &sft_n) != 0) {
+                fprintf(stderr, "[SFT] No valid User/Assistant blocks in %s\n", corpus);
+                bpe_free(bpe);
+                return 1;
+            }
+            printf("[SFT] Loaded %zu masked instruction pairs from %s (S=128)\n", sft_n, corpus);
+        } else {
+            toks = bpe_encode_file(bpe, corpus, (size_t)max_train_mb * 1024u * 1024u, &n_toks);
+            printf("[DATA] Encoded %zu tokens from %s (%d MB cap)\n", n_toks, corpus, max_train_mb);
+        }
 
         SilConfig cfg = {0};
         cfg.vocab_size = bpe->vocab_size;
-        cfg.d_model    = is_13m ? 320 : 160;
-        cfg.n_layers   = is_13m ? 10 : 4;
-        cfg.n_heads    = is_13m ? 10 : 5;
-        cfg.n_kv_heads = is_13m ? 2 : 1;
+        cfg.d_model    = (model_size == 25) ? 448  : ((model_size == 13) ? 320 : 160);
+        cfg.n_layers   = (model_size == 25) ? 12   : ((model_size == 13) ? 10  : 4);
+        cfg.n_heads    = (model_size == 25) ? 14   : ((model_size == 13) ? 10  : 5);
+        cfg.n_kv_heads = (model_size == 2)  ? 1    : 2;
         cfg.head_dim   = 32;
-        cfg.d_ff       = is_13m ? 960 : 480;
+        cfg.d_ff       = (model_size == 25) ? 1280 : ((model_size == 13) ? 960 : 480);
         cfg.max_seq_len = max_seq;
         cfg.rope_theta = 10000.0f;
         cfg.rms_eps    = 1e-5f;
@@ -885,11 +1001,13 @@ int main(int argc, char** argv) {
         cfg.use_subln = use_subln;
         cfg.arch_flags = arch_flags;
 
+        float def_lr = (model_size == 25) ? 5e-4f : ((model_size == 13) ? 8e-4f : 1.5e-3f);
+        uint32_t def_seed = (model_size == 25) ? 3026u : ((model_size == 13) ? 2026u : 1337u);
         SilTrainOpts opts = {0};
         opts.batch_size   = 8;
         opts.seq_len      = 128;
         opts.steps        = steps;
-        opts.lr           = (custom_lr > 0.0f) ? custom_lr : (is_13m ? 8e-4f : 1.5e-3f);
+        opts.lr           = (custom_lr > 0.0f) ? custom_lr : def_lr;
         opts.min_lr       = (custom_min_lr > 0.0f) ? custom_min_lr : 1e-4f;
         opts.weight_decay = 0.01f;
         opts.grad_clip    = 1.0f;
@@ -899,15 +1017,21 @@ int main(int argc, char** argv) {
         opts.ckpt_every   = ckpt_every;
         opts.eval_every   = eval_every;
         opts.profile_gpu  = profile_gpu;
-        opts.seed         = custom_seed ? custom_seed : (is_13m ? 2026u : 1337u);
+        opts.seed         = custom_seed ? custom_seed : def_seed;
         opts.out_prefix   = prefix;
         opts.resume_path  = resume_path;
         opts.init_path    = init_path;
         opts.corpus_path  = eval_corpus;
         opts.bpe          = bpe;
+        opts.sft_mode     = sft_mode;
+        opts.sft_in       = sft_in;
+        opts.sft_tgt      = sft_tgt;
+        opts.sft_n_seqs   = sft_n;
 
         SilModel* fp32 = train_model_gt740m(&cfg, toks, n_toks, &opts, "kernels");
         free(toks);
+        free(sft_in);
+        free(sft_tgt);
         bpe_free(bpe);
         if (!fp32) return 1;
 
@@ -974,6 +1098,7 @@ int main(int argc, char** argv) {
         SilKvType kv_type = SIL_KV_FP32;
         int ctx_override = 0;
         uint32_t custom_seed = 0;
+        int chat_fmt = is_chat;
         for (int i = 4; i < argc; i++) {
             if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) backend = argv[++i];
             else if (strcmp(argv[i], "--draft") == 0 && i + 1 < argc) draft = argv[++i];
@@ -986,11 +1111,12 @@ int main(int argc, char** argv) {
             else if (strcmp(argv[i], "--kv") == 0 && i + 1 < argc) kv_type = parse_kv_type(argv[++i]);
             else if (strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) ctx_override = atoi(argv[++i]);
             else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) custom_seed = (uint32_t)strtoul(argv[++i], NULL, 10);
+            else if (strcmp(argv[i], "--chat-fmt") == 0) chat_fmt = 1;
         }
         if (ctx_override >= 32 && ctx_override <= 4096) m->cfg.max_seq_len = ctx_override;
         if (rep_pen < 0.0f) rep_pen = (temp > 1e-5f) ? 1.15f : 1.0f;
         if (!is_chat) {
-            run_generate(m, bpe, backend, draft, prompt, tokens, temp, top_p, rep_pen, fast_int8, kv_type, custom_seed);
+            run_generate(m, bpe, backend, draft, prompt, tokens, temp, top_p, rep_pen, fast_int8, kv_type, custom_seed, chat_fmt);
         } else {
             char line[512];
             printf("Shale Interactive REPL (temp=%.2f, top-p=%.2f, rep-pen=%.2f, kv=%s, ctx=%d | empty line to quit):\n",
@@ -1002,7 +1128,7 @@ int main(int argc, char** argv) {
                 size_t l = strlen(line);
                 while (l > 0 && (line[l-1] == '\n' || line[l-1] == '\r')) line[--l] = '\0';
                 if (l == 0) break;
-                run_generate(m, bpe, backend, draft, line, tokens, temp, top_p, rep_pen, fast_int8, kv_type, custom_seed);
+                run_generate(m, bpe, backend, draft, line, tokens, temp, top_p, rep_pen, fast_int8, kv_type, custom_seed, chat_fmt);
             }
         }
         bpe_free(bpe);
