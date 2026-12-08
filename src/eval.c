@@ -1,0 +1,194 @@
+#include "eval.h"
+#include "gpu_engine.h"
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static float compute_logprob_and_ranks(const float* logits, int32_t V, int32_t tgt, int* out_top1, int* out_top5) {
+    float mx = logits[0];
+    for (int32_t i = 1; i < V; i++) if (logits[i] > mx) mx = logits[i];
+    double sum_e = 0.0;
+    for (int32_t i = 0; i < V; i++) sum_e += exp((double)(logits[i] - mx));
+    float lse = mx + (float)log(sum_e);
+    float tv = logits[tgt];
+    int greater = 0;
+    for (int32_t i = 0; i < V; i++) {
+        if (logits[i] > tv) greater++;
+    }
+    if (out_top1) *out_top1 = (greater == 0) ? 1 : 0;
+    if (out_top5) *out_top5 = (greater < 5)  ? 1 : 0;
+    return tv - lse;
+}
+
+static double score_sequence_logprob(SilGpuState* gpu, const SilBpe* bpe, const char* text, float* logits, int32_t V) {
+    int32_t toks[256];
+    toks[0] = BPE_EOS_ID;
+    int32_t n = bpe_encode(bpe, text, strlen(text), toks + 1, 250);
+    int32_t total = 1 + n;
+    if (total < 2) return 0.0;
+
+    gpu_state_reset_kv(gpu);
+    double lp = 0.0;
+    for (int32_t t = 0; t < total - 1; t++) {
+        gpu_forward_token(gpu, toks[t], t, logits);
+        lp += compute_logprob_and_ranks(logits, V, toks[t + 1], NULL, NULL);
+    }
+    return lp;
+}
+
+typedef struct { const char* good; const char* bad; } GrammarPair;
+typedef struct { const char* ctx; const char* good; const char* bad; } ClozeItem;
+
+static const GrammarPair BLIMP_PAIRS[24] = {
+    { "The little dog runs fast.", "The little dog run fast." },
+    { "The two cats are sleeping.", "The two cats is sleeping." },
+    { "She has a red ball.", "She have a red ball." },
+    { "They were very happy today.", "They was very happy today." },
+    { "He ate an apple for lunch.", "He ate a apple for lunch." },
+    { "Tom saw a big dog outside.", "Tom saw an big dog outside." },
+    { "The boy likes to play games.", "The boy like to play games." },
+    { "My friends want to go home.", "My friends wants to go home." },
+    { "Lily did not find her toy.", "Lily did not found her toy." },
+    { "The bird can fly high.", "The bird can flies high." },
+    { "We are going to the park.", "We is going to the park." },
+    { "There were three little ducks.", "There was three little ducks." },
+    { "He gave the book to her.", "He gave the book to she." },
+    { "She looked at herself in the mirror.", "She looked at himself in the mirror." },
+    { "The children were laughing loudly.", "The childs were laughing loudly." },
+    { "Two mice ran across the floor.", "Two mouses ran across the floor." },
+    { "Mom made some warm soup.", "Mom maked some warm soup." },
+    { "The sun was shining brightly.", "The sun were shining brightly." },
+    { "Does he want some water?", "Do he want some water?" },
+    { "Jack and Ben play together.", "Jack and Ben plays together." },
+    { "The girl was wearing a hat.", "The girl were wearing a hat." },
+    { "Nobody knows where it went.", "Nobody know where it went." },
+    { "I have two small rabbits.", "I has two small rabbits." },
+    { "She went to bed early.", "She goed to bed early." }
+};
+
+static const ClozeItem CLOZE_ITEMS[24] = {
+    { "Lily was hungry, so she ate an ", "apple.", "chair." },
+    { "It started to rain, so Tom opened his ", "umbrella.", "banana." },
+    { "The baby was tired, so she went to ", "sleep.", "swim." },
+    { "The dog was thirsty and drank some ", "water.", "rocks." },
+    { "Sam looked up at the night sky and saw the ", "moon.", "table." },
+    { "In winter, the ground was covered with white ", "snow.", "fire." },
+    { "Mom baked a sweet birthday ", "cake.", "shoe." },
+    { "The fish swam happily in the blue ", "water.", "tree." },
+    { "Tom put on his warm coat because it was ", "cold.", "loud." },
+    { "The bird built a small nest in the ", "tree.", "soup." },
+    { "Mia was very sad, so she started to ", "cry.", "fly." },
+    { "Ben opened the door and walked ", "inside.", "yellow." },
+    { "The cat chased the little gray ", "mouse.", "cloud." },
+    { "She used a crayon to draw a ", "picture.", "window." },
+    { "Dad drove the red car down the ", "road.", "ocean." },
+    { "The boy kicked the round soccer ", "ball.", "book." },
+    { "Emma smiled because she was very ", "happy.", "empty." },
+    { "He brushed his teeth before going to ", "bed.", "rain." },
+    { "The cow gave fresh white ", "milk.", "sand." },
+    { "Max put his feet into his new ", "shoes.", "clouds." },
+    { "The bright yellow sun was high in the ", "sky.", "cup." },
+    { "Lucy turned on the lamp because the room was ", "dark.", "soft." },
+    { "Tim threw the stick and his dog ran to ", "fetch it.", "read it." },
+    { "She washed her dirty hands with ", "soap.", "grass." }
+};
+
+int eval_run_suite(const char* model_path, const char* bpe_path, const char* corpus_path) {
+    SilModel* m = sil_model_load(model_path);
+    SilBpe* bpe = bpe_load(bpe_path);
+    if (!m || !bpe) {
+        fprintf(stderr, "[EVAL] Failed to load model or BPE!\n");
+        return 1;
+    }
+
+    SilGpuState* gpu = gpu_state_create(m, SIL_BACKEND_GT740M, "kernels");
+    if (!gpu) {
+        sil_model_free(m);
+        bpe_free(bpe);
+        return 1;
+    }
+    gpu_warmup(gpu);
+
+    int32_t V = m->cfg.vocab_size;
+    float* logits = (float*)malloc((size_t)8 * V * sizeof(float));
+
+    /* 1. Held-out validation perplexity from unseen tail of corpus (offset 15 MB) */
+    FILE* f = fopen(corpus_path, "rb");
+    double val_loss = 0.0, ppl = 0.0;
+    int val_toks = 0, top1_hits = 0, top5_hits = 0;
+    if (f) {
+        fseek(f, 0, SEEK_END);
+        long fsz = ftell(f);
+        long seek_off = (fsz > 16L * 1024L * 1024L) ? (15L * 1024L * 1024L) : (fsz / 2L);
+        fseek(f, seek_off, SEEK_SET);
+        size_t chunk_bytes = 64u * 1024u;
+        char* buf = (char*)malloc(chunk_bytes + 1);
+        size_t nr = fread(buf, 1, chunk_bytes, f);
+        buf[nr] = '\0';
+        fclose(f);
+
+        int32_t* enc = (int32_t*)malloc((nr + 16) * sizeof(int32_t));
+        int32_t n_enc = bpe_encode(bpe, buf, nr, enc, (int32_t)(nr + 16));
+        free(buf);
+
+        int win_len = 128;
+        int max_eval = 2048;
+        if (n_enc < max_eval) max_eval = n_enc;
+
+        double sum_nll = 0.0;
+        for (int start = 0; start + win_len <= max_eval; start += win_len) {
+            gpu_state_reset_kv(gpu);
+            for (int off = 0; off < win_len - 1; off += 8) {
+                int K = (win_len - 1) - off;
+                if (K > 8) K = 8;
+                gpu_forward_batch(gpu, enc + start + off, K, off, logits);
+                for (int j = 0; j < K; j++) {
+                    int t1 = 0, t5 = 0;
+                    float lp = compute_logprob_and_ranks(logits + (size_t)j * V, V, enc[start + off + j + 1], &t1, &t5);
+                    sum_nll -= (double)lp;
+                    top1_hits += t1;
+                    top5_hits += t5;
+                    val_toks++;
+                }
+            }
+        }
+        free(enc);
+        if (val_toks > 0) {
+            val_loss = sum_nll / (double)val_toks;
+            ppl = exp(val_loss);
+        }
+    }
+
+    /* 2. BLiMP Grammar Minimal Pairs */
+    int blimp_ok = 0;
+    for (int i = 0; i < 24; i++) {
+        double lg = score_sequence_logprob(gpu, bpe, BLIMP_PAIRS[i].good, logits, V);
+        double lb = score_sequence_logprob(gpu, bpe, BLIMP_PAIRS[i].bad,  logits, V);
+        if (lg > lb) blimp_ok++;
+    }
+
+    /* 3. StoryCloze Commonsense Completion */
+    int cloze_ok = 0;
+    char buf_g[256], buf_b[256];
+    for (int i = 0; i < 24; i++) {
+        snprintf(buf_g, sizeof(buf_g), "%s%s", CLOZE_ITEMS[i].ctx, CLOZE_ITEMS[i].good);
+        snprintf(buf_b, sizeof(buf_b), "%s%s", CLOZE_ITEMS[i].ctx, CLOZE_ITEMS[i].bad);
+        double lg = score_sequence_logprob(gpu, bpe, buf_g, logits, V);
+        double lb = score_sequence_logprob(gpu, bpe, buf_b, logits, V);
+        if (lg > lb) cloze_ok++;
+    }
+
+    printf("[EVAL] %-32s | ValLoss=%.4f | PPL=%7.2f | Top1=%5.1f%% | Top5=%5.1f%% | BLiMP=%2d/24 (%4.1f%%) | Cloze=%2d/24 (%4.1f%%)\n",
+           model_path, val_loss, ppl,
+           val_toks ? (100.0 * top1_hits / val_toks) : 0.0,
+           val_toks ? (100.0 * top5_hits / val_toks) : 0.0,
+           blimp_ok, 100.0 * blimp_ok / 24.0,
+           cloze_ok, 100.0 * cloze_ok / 24.0);
+
+    free(logits);
+    gpu_state_free(gpu);
+    bpe_free(bpe);
+    sil_model_free(m);
+    return 0;
+}

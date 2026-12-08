@@ -4,6 +4,7 @@
 #include "gpu_engine.h"
 #include "speculative.h"
 #include "train.h"
+#include "eval.h"
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -350,6 +351,7 @@ int main(int argc, char** argv) {
                "  --train <corpus> <bpe> <out_prefix> [--size 2m|13m] [--steps N] [--qat]\n"
                "  --quantize <in_fp32.sil> <out.sil> <q4|t158>\n"
                "  --verify <model.sil> [draft.sil]\n"
+               "  --eval <model.sil> <bpe> <corpus>\n"
                "  --bench <target.sil> [draft.sil]\n"
                "  --generate <model.sil> <bpe> [--backend cpu|gt740m|mega|hd4000|spec_cpu|spec_hd4000] [--draft d.sil] [--prompt \"...\"] [--tokens N] [--temp T]\n"
                "  --chat <model.sil> <bpe> [--backend ...] [--draft d.sil]\n");
@@ -445,6 +447,10 @@ int main(int argc, char** argv) {
 
     if (strcmp(argv[1], "--verify") == 0 && argc >= 3) {
         return cmd_verify(argv[2], argc >= 4 ? argv[3] : NULL);
+    }
+
+    if (strcmp(argv[1], "--eval") == 0 && argc >= 5) {
+        return eval_run_suite(argv[2], argv[3], argv[4]);
     }
 
     if (strcmp(argv[1], "--bench") == 0 && argc >= 3) {
