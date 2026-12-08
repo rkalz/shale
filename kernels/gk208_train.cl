@@ -1459,3 +1459,54 @@ __kernel void zero_buf(__global float* buf, int n) {
     int i = get_global_id(0);
     if (i < n) buf[i] = 0.0f;
 }
+
+/* =========================================================================
+ * Wave 10: Hybrid Muon (NS5 Orthogonalized Momentum) Optimizer Kernels
+ * ========================================================================= */
+
+__kernel void muon_nesterov_prep(__global float* dW, __global float* M, __global float* X,
+                                 int n, float mu, __global const float* d_scale_norm) {
+    int i = get_global_id(0);
+    if (i >= n) return;
+    float g = dW[i] * d_scale_norm[0];
+    float m_new = mu * M[i] + g;
+    M[i] = m_new;
+    X[i] = g + mu * m_new;
+    dW[i] = 0.0f;
+}
+
+__kernel void muon_frob_inv(__global const float* partial, int count, __global float* out_inv) {
+    int lid = get_local_id(0);
+    int lsz = get_local_size(0);
+    int wid = lid >> 5;
+    int lane = lid & 31;
+    __local float smem[16];
+
+    float acc = 0.0f;
+    for (int i = lid; i < count; i += lsz) acc += partial[i];
+    acc = warp_reduce_sum(acc);
+    if (lane == 0) smem[wid] = acc;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (wid == 0) {
+        float v = (lane < (lsz >> 5)) ? smem[lane] : 0.0f;
+        v = warp_reduce_sum(v);
+        if (lane == 0) out_inv[0] = 1.0f / (sqrt(v) + 1e-7f);
+    }
+}
+
+__kernel void muon_scale_buf(__global float* X, int n, __global const float* d_inv) {
+    int i = get_global_id(0);
+    if (i < n) X[i] *= d_inv[0];
+}
+
+__kernel void muon_axpby(__global float* dst, __global const float* a, __global const float* b,
+                         float alpha, float beta, int n) {
+    int i = get_global_id(0);
+    if (i < n) dst[i] = alpha * a[i] + beta * b[i];
+}
+
+__kernel void muon_apply_update(__global float* W, __global const float* X,
+                                int n, float lr, float wd, float rms_scale) {
+    int i = get_global_id(0);
+    if (i < n) W[i] = W[i] * (1.0f - lr * wd) - (lr * rms_scale) * X[i];
+}

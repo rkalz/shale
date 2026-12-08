@@ -17,6 +17,7 @@ typedef struct {
     float   weight_decay;   /* e.g. 0.01f */
     float   grad_clip;      /* e.g. 1.0f */
     int     qat_t158;       /* 1 = BitNet b1.58 STE QAT */
+    int     use_muon;       /* 0 = AdamW, 1 = Hybrid Muon (NS5) + AdamW */
     int     lr_sched;       /* 0 = cosine, 1 = WSD (warmup-stable-decay) */
     int     ckpt_every;     /* save .silckpt every N steps (0 = final only if out_prefix != NULL) */
     int     eval_every;     /* run intermediate CPU eval every N steps (0 = off) */

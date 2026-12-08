@@ -38,10 +38,11 @@
 
 ---
 
-## 4. Training Schedules & Data-Constrained Scaling
+## 4. Training Schedules, Optimizers & Data-Constrained Scaling
 
 | Technique / Concept | Source / Paper | How Shale Applies It | Where in Shale |
 | :--- | :--- | :--- | :--- |
+| **Hybrid `Muon` (`NS5` + `AdamW` RMS-Matched Optimizer)** | **Jordan (2024)**, *"Muon: An optimizer for hidden layers in neural networks"*; **Liu et al. / Moonshot AI (2025)**, *"Muon is Scalable for LLM Training"*, [`arXiv:2502.16982`](https://arxiv.org/abs/2502.16982) | Optional `--opt muon` mode optimizing 1D norms & embeddings with `AdamW` and 2D hidden matrices via Nesterov (`0.95`), zero-sync Frobenius normalization, 5-step quintic Newton-Schulz (`a=3.4445, b=-4.7750, c=2.0315`, zero-transpose wide left-Gram / tall right-Gram), and `0.2 * sqrt(max(M,N))` RMS scaling. | [`src/train.c`](../src/train.c), [`kernels/gk208_train.cl`](../kernels/gk208_train.cl), [`docs/15-wave10-muon-and-porting-playbook.md`](15-wave10-muon-and-porting-playbook.md) |
 | **Warmup–Stable–Decay (`WSD`) LR Schedule** | **Hu et al. (2024)**, *"MiniCPM: Unveiling the Potential of Small Language Models with Scalable Training Strategies"*, [`arXiv:2404.06395`](https://arxiv.org/abs/2404.06395); **Wen et al. (2024)**, *"Understanding Warmup-Stable-Decay Learning Rates: A River Valley Loss Landscape Perspective"*, [`arXiv:2410.05192`](https://arxiv.org/abs/2410.05192) | Default `--lr-sched wsd` (`10%` linear warmup, constant high-LR valley, `20%` linear annealing decay), supporting clean multi-run `.silckpt` resume + final cooldown (`2.7256` ValLoss on `Shale-13M-3K`). | [`src/train.c`](../src/train.c), [`docs/07-wave3-sparsity-checkpoints-and-profile.md`](07-wave3-sparsity-checkpoints-and-profile.md), [`docs/10-13m-3k-epoch-training.md`](10-13m-3k-epoch-training.md) |
 | **Data-Constrained Multi-Epoch Scaling** | **Muennighoff et al. (NeurIPS 2023)**, *"Scaling Data-Constrained Language Models"*, [`arXiv:2305.16264`](https://arxiv.org/abs/2305.16264) | Guides token-budget and `<= 4` epoch repetition headroom calculations (`13M-3K` trained `0.96` epochs over `3.21M` tokens -> `PPL = 15.27`, leaving headroom before repetition diminishing returns). | [`docs/05-eval-suite-and-wave1-results.md`](05-eval-suite-and-wave1-results.md), [`docs/10-13m-3k-epoch-training.md`](10-13m-3k-epoch-training.md) |
 

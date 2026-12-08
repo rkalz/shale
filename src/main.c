@@ -495,7 +495,7 @@ int main(int argc, char** argv) {
                "  --train-bpe <corpus> <out_bpe> [vocab=4096] [max_mb=4]\n"
                "  --train-check\n"
                "  --train <corpus> <bpe> <out_prefix> [--size 2m|13m] [--steps N] [--qat] [--subln]\n"
-               "          [--lr-sched wsd|cosine] [--ckpt-every N] [--eval-every N]\n"
+               "          [--opt adamw|muon] [--lr-sched wsd|cosine] [--ckpt-every N] [--eval-every N]\n"
                "          [--resume file.silckpt] [--init-from file_fp32.sil] [--max-train-mb N] [--profile]\n"
                "  --quantize <in_fp32.sil> <out.sil> <q4|t158>\n"
                "  --verify <model.sil> [draft.sil]\n"
@@ -528,6 +528,7 @@ int main(int argc, char** argv) {
         int is_13m = 1;
         int steps = 350;
         int qat = 0;
+        int use_muon = 0;
         int use_subln = 0;
         int lr_sched = 1; /* default WSD */
         int ckpt_every = 100;
@@ -541,6 +542,9 @@ int main(int argc, char** argv) {
             else if (strcmp(argv[i], "--steps") == 0 && i + 1 < argc) { steps = atoi(argv[++i]); }
             else if (strcmp(argv[i], "--qat") == 0) { qat = 1; }
             else if (strcmp(argv[i], "--subln") == 0) { use_subln = 1; }
+            else if (strcmp(argv[i], "--opt") == 0 && i + 1 < argc) {
+                use_muon = (strcmp(argv[++i], "muon") == 0) ? 1 : 0;
+            }
             else if (strcmp(argv[i], "--ckpt-every") == 0 && i + 1 < argc) { ckpt_every = atoi(argv[++i]); }
             else if (strcmp(argv[i], "--eval-every") == 0 && i + 1 < argc) { eval_every = atoi(argv[++i]); }
             else if (strcmp(argv[i], "--max-train-mb") == 0 && i + 1 < argc) { max_train_mb = atoi(argv[++i]); }
@@ -585,6 +589,7 @@ int main(int argc, char** argv) {
         opts.weight_decay = 0.01f;
         opts.grad_clip    = 1.0f;
         opts.qat_t158     = qat;
+        opts.use_muon     = use_muon;
         opts.lr_sched     = lr_sched;
         opts.ckpt_every   = ckpt_every;
         opts.eval_every   = eval_every;

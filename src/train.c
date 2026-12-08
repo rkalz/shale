@@ -48,6 +48,7 @@ typedef struct {
     cl_kernel k_swiglu_fwd, k_swiglu_fwd_f4, k_swiglu_bwd, k_swiglu_bwd_f4;
     cl_kernel k_ce_fwd_bwd;
     cl_kernel k_grad_norm, k_grad_scale, k_adamw, k_adamw_f4, k_zero;
+    cl_kernel k_muon_prep, k_muon_frob_inv, k_muon_scale, k_muon_axpby, k_muon_apply;
 } TrainOcl;
 
 static cl_mem buf_create_f32(cl_context ctx, size_t elems, const float* init_data) {
@@ -254,6 +255,11 @@ static int init_train_ocl(TrainOcl* ocl, const char* kernel_dir, int enable_prof
     ocl->k_adamw        = g_ocl.clCreateKernel(ocl->prog, "adamw_step", &err);
     ocl->k_adamw_f4     = g_ocl.clCreateKernel(ocl->prog, "adamw_step_f4", &err);
     ocl->k_zero         = g_ocl.clCreateKernel(ocl->prog, "zero_buf", &err);
+    ocl->k_muon_prep     = g_ocl.clCreateKernel(ocl->prog, "muon_nesterov_prep", &err);
+    ocl->k_muon_frob_inv = g_ocl.clCreateKernel(ocl->prog, "muon_frob_inv", &err);
+    ocl->k_muon_scale    = g_ocl.clCreateKernel(ocl->prog, "muon_scale_buf", &err);
+    ocl->k_muon_axpby    = g_ocl.clCreateKernel(ocl->prog, "muon_axpby", &err);
+    ocl->k_muon_apply    = g_ocl.clCreateKernel(ocl->prog, "muon_apply_update", &err);
     return 0;
 }
 
@@ -284,6 +290,11 @@ static void free_train_ocl(TrainOcl* ocl) {
     if (ocl->k_adamw) g_ocl.clReleaseKernel(ocl->k_adamw);
     if (ocl->k_adamw_f4) g_ocl.clReleaseKernel(ocl->k_adamw_f4);
     if (ocl->k_zero) g_ocl.clReleaseKernel(ocl->k_zero);
+    if (ocl->k_muon_prep) g_ocl.clReleaseKernel(ocl->k_muon_prep);
+    if (ocl->k_muon_frob_inv) g_ocl.clReleaseKernel(ocl->k_muon_frob_inv);
+    if (ocl->k_muon_scale) g_ocl.clReleaseKernel(ocl->k_muon_scale);
+    if (ocl->k_muon_axpby) g_ocl.clReleaseKernel(ocl->k_muon_axpby);
+    if (ocl->k_muon_apply) g_ocl.clReleaseKernel(ocl->k_muon_apply);
     if (ocl->prog) g_ocl.clReleaseProgram(ocl->prog);
     if (ocl->queue) g_ocl.clReleaseCommandQueue(ocl->queue);
     if (ocl->ctx) g_ocl.clReleaseContext(ocl->ctx);
@@ -490,6 +501,165 @@ static int verify_attn_kernels(TrainOcl* ocl) {
     return (eO <= 1e-4f && edQ <= 1e-4f && edK <= 1e-4f && edV <= 1e-4f) ? 0 : -1;
 }
 
+static void enqueue_muon_axpby(TrainOcl* ocl, cl_mem dst, cl_mem a, cl_mem b,
+                               float alpha, float beta, int n, SilProfCtx* prof) {
+    g_ocl.clSetKernelArg(ocl->k_muon_axpby, 0, sizeof(cl_mem), &dst);
+    g_ocl.clSetKernelArg(ocl->k_muon_axpby, 1, sizeof(cl_mem), &a);
+    g_ocl.clSetKernelArg(ocl->k_muon_axpby, 2, sizeof(cl_mem), &b);
+    g_ocl.clSetKernelArg(ocl->k_muon_axpby, 3, sizeof(float), &alpha);
+    g_ocl.clSetKernelArg(ocl->k_muon_axpby, 4, sizeof(float), &beta);
+    g_ocl.clSetKernelArg(ocl->k_muon_axpby, 5, sizeof(int), &n);
+    size_t lws = 256, gws = ((size_t)(n + 255) / 256) * 256;
+    enqueue_k(ocl, ocl->k_muon_axpby, 1, &gws, &lws, prof, PROF_OPT);
+}
+
+static void run_muon_ns5(TrainOcl* ocl, cl_mem d_X, int M, int N,
+                         cl_mem d_partial, cl_mem d_inv, cl_mem d_X2,
+                         cl_mem d_A, cl_mem d_A2, cl_mem d_B, SilProfCtx* prof) {
+    int n = M * N;
+    int ng = (n >= 65536) ? 8 : ((n >= 16384) ? 4 : 1);
+    int out_idx = 0;
+    g_ocl.clSetKernelArg(ocl->k_grad_norm, 0, sizeof(cl_mem), &d_X);
+    g_ocl.clSetKernelArg(ocl->k_grad_norm, 1, sizeof(cl_mem), &d_partial);
+    g_ocl.clSetKernelArg(ocl->k_grad_norm, 2, sizeof(int), &out_idx);
+    g_ocl.clSetKernelArg(ocl->k_grad_norm, 3, sizeof(int), &n);
+    size_t l_gn = 256, g_gn = (size_t)ng * 256u;
+    enqueue_k(ocl, ocl->k_grad_norm, 1, &g_gn, &l_gn, prof, PROF_OPT);
+
+    g_ocl.clSetKernelArg(ocl->k_muon_frob_inv, 0, sizeof(cl_mem), &d_partial);
+    g_ocl.clSetKernelArg(ocl->k_muon_frob_inv, 1, sizeof(int), &ng);
+    g_ocl.clSetKernelArg(ocl->k_muon_frob_inv, 2, sizeof(cl_mem), &d_inv);
+    size_t l_fi = 128;
+    enqueue_k(ocl, ocl->k_muon_frob_inv, 1, &l_fi, &l_fi, prof, PROF_OPT);
+
+    g_ocl.clSetKernelArg(ocl->k_muon_scale, 0, sizeof(cl_mem), &d_X);
+    g_ocl.clSetKernelArg(ocl->k_muon_scale, 1, sizeof(int), &n);
+    g_ocl.clSetKernelArg(ocl->k_muon_scale, 2, sizeof(cl_mem), &d_inv);
+    size_t l_256 = 256, g_n = ((size_t)(n + 255) / 256) * 256;
+    enqueue_k(ocl, ocl->k_muon_scale, 1, &g_n, &l_256, prof, PROF_OPT);
+
+    const float ns_a = 3.4445f, ns_b = -4.7750f, ns_c = 2.0315f;
+    for (int it = 0; it < 5; it++) {
+        if (M <= N) {
+            int g2 = M * M;
+            run_sgemm(ocl, SGEMM_NT, d_X, d_X, d_A,  M, M, N, 0.0f, prof, PROF_OPT);
+            run_sgemm(ocl, SGEMM_NN, d_A, d_A, d_A2, M, M, M, 0.0f, prof, PROF_OPT);
+            enqueue_muon_axpby(ocl, d_B, d_A, d_A2, ns_b, ns_c, g2, prof);
+            run_sgemm(ocl, SGEMM_NN, d_B, d_X, d_X2, M, N, M, 0.0f, prof, PROF_OPT);
+            enqueue_muon_axpby(ocl, d_X, d_X, d_X2, ns_a, 1.0f, n, prof);
+        } else {
+            int g2 = N * N;
+            run_sgemm(ocl, SGEMM_TN, d_X, d_X, d_A,  N, N, M, 0.0f, prof, PROF_OPT);
+            run_sgemm(ocl, SGEMM_NN, d_A, d_A, d_A2, N, N, N, 0.0f, prof, PROF_OPT);
+            enqueue_muon_axpby(ocl, d_B, d_A, d_A2, ns_b, ns_c, g2, prof);
+            run_sgemm(ocl, SGEMM_NN, d_X, d_B, d_X2, M, N, N, 0.0f, prof, PROF_OPT);
+            enqueue_muon_axpby(ocl, d_X, d_X, d_X2, ns_a, 1.0f, n, prof);
+        }
+    }
+}
+
+static float verify_one_muon_shape(TrainOcl* ocl, int M, int N) {
+    int n = M * N;
+    int gdim = (M <= N) ? M : N;
+    float* hX = (float*)malloc((size_t)n * sizeof(float));
+    float* hOut = (float*)malloc((size_t)n * sizeof(float));
+    double* rX = (double*)malloc((size_t)n * sizeof(double));
+    double* rX2 = (double*)malloc((size_t)n * sizeof(double));
+    double* rA = (double*)malloc((size_t)gdim * gdim * sizeof(double));
+    double* rB = (double*)malloc((size_t)gdim * gdim * sizeof(double));
+
+    double ss = 0.0;
+    for (int i = 0; i < n; i++) {
+        float v = ((i * 13 + 7) % 29 - 14) * 0.05f;
+        hX[i] = v;
+        rX[i] = (double)v;
+        ss += (double)v * (double)v;
+    }
+    double inv_n = 1.0 / (sqrt(ss) + 1e-7);
+    for (int i = 0; i < n; i++) rX[i] *= inv_n;
+
+    cl_mem d_X   = buf_create_f32(ocl->ctx, (size_t)n, hX);
+    cl_mem d_X2  = buf_create_f32(ocl->ctx, (size_t)n, NULL);
+    cl_mem d_A   = buf_create_f32(ocl->ctx, (size_t)gdim * gdim, NULL);
+    cl_mem d_A2  = buf_create_f32(ocl->ctx, (size_t)gdim * gdim, NULL);
+    cl_mem d_B   = buf_create_f32(ocl->ctx, (size_t)gdim * gdim, NULL);
+    cl_mem d_par = buf_create_f32(ocl->ctx, 16, NULL);
+    cl_mem d_inv = buf_create_f32(ocl->ctx, 1, NULL);
+
+    run_muon_ns5(ocl, d_X, M, N, d_par, d_inv, d_X2, d_A, d_A2, d_B, NULL);
+    g_ocl.clFinish(ocl->queue);
+    g_ocl.clEnqueueReadBuffer(ocl->queue, d_X, CL_TRUE, 0, (size_t)n * sizeof(float), hOut, 0, NULL, NULL);
+
+    const double a = 3.4445, b = -4.7750, c = 2.0315;
+    for (int it = 0; it < 5; it++) {
+        if (M <= N) {
+            for (int r = 0; r < M; r++) {
+                for (int co = 0; co < M; co++) {
+                    double s = 0.0;
+                    for (int k = 0; k < N; k++) s += rX[r * N + k] * rX[co * N + k];
+                    rA[r * M + co] = s;
+                }
+            }
+            for (int r = 0; r < M; r++) {
+                for (int co = 0; co < M; co++) {
+                    double s = 0.0;
+                    for (int k = 0; k < M; k++) s += rA[r * M + k] * rA[k * M + co];
+                    rB[r * M + co] = b * rA[r * M + co] + c * s;
+                }
+            }
+            for (int r = 0; r < M; r++) {
+                for (int co = 0; co < N; co++) {
+                    double s = 0.0;
+                    for (int k = 0; k < M; k++) s += rB[r * M + k] * rX[k * N + co];
+                    rX2[r * N + co] = a * rX[r * N + co] + s;
+                }
+            }
+        } else {
+            for (int r = 0; r < N; r++) {
+                for (int co = 0; co < N; co++) {
+                    double s = 0.0;
+                    for (int k = 0; k < M; k++) s += rX[k * N + r] * rX[k * N + co];
+                    rA[r * N + co] = s;
+                }
+            }
+            for (int r = 0; r < N; r++) {
+                for (int co = 0; co < N; co++) {
+                    double s = 0.0;
+                    for (int k = 0; k < N; k++) s += rA[r * N + k] * rA[k * N + co];
+                    rB[r * N + co] = b * rA[r * N + co] + c * s;
+                }
+            }
+            for (int r = 0; r < M; r++) {
+                for (int co = 0; co < N; co++) {
+                    double s = 0.0;
+                    for (int k = 0; k < N; k++) s += rX[r * N + k] * rB[k * N + co];
+                    rX2[r * N + co] = a * rX[r * N + co] + s;
+                }
+            }
+        }
+        memcpy(rX, rX2, (size_t)n * sizeof(double));
+    }
+
+    float max_err = 0.0f;
+    for (int i = 0; i < n; i++) {
+        float e = fabsf(hOut[i] - (float)rX[i]);
+        if (e > max_err) max_err = e;
+    }
+
+    g_ocl.clReleaseMemObject(d_X); g_ocl.clReleaseMemObject(d_X2);
+    g_ocl.clReleaseMemObject(d_A); g_ocl.clReleaseMemObject(d_A2); g_ocl.clReleaseMemObject(d_B);
+    g_ocl.clReleaseMemObject(d_par); g_ocl.clReleaseMemObject(d_inv);
+    free(hX); free(hOut); free(rX); free(rX2); free(rA); free(rB);
+    return max_err;
+}
+
+static int verify_muon_ns5(TrainOcl* ocl) {
+    float ew = verify_one_muon_shape(ocl, 64, 160);
+    float et = verify_one_muon_shape(ocl, 160, 64);
+    printf("[TRAIN-CHECK] Muon NS5 (64x160 wide, 160x64 tall): max_err_wide=%.6f max_err_tall=%.6f\n", ew, et);
+    return (ew <= 1e-4f && et <= 1e-4f) ? 0 : -1;
+}
+
 int train_sanity_check(const char* kernel_dir) {
     TrainOcl ocl;
     if (init_train_ocl(&ocl, kernel_dir, 0, 1) != 0) return -1;
@@ -499,6 +669,7 @@ int train_sanity_check(const char* kernel_dir) {
     fail |= bench_sgemm_shape(&ocl, SGEMM_NT, "sgemm128_nt (13M FFN)",  1024, 960, 320, 20);
     fail |= bench_sgemm_shape(&ocl, SGEMM_TN, "sgemm128_tn (13M dW)",    960, 320,1024, 20);
     fail |= verify_attn_kernels(&ocl);
+    fail |= verify_muon_ns5(&ocl);
     free_train_ocl(&ocl);
 
     if (fail) {
@@ -584,6 +755,34 @@ static void apply_adamw(TrainOcl* ocl, TrainParam* p, float lr, float wd, float 
     g_ocl.clSetKernelArg(k, 12, sizeof(cl_mem), &d_scale_norm);
     size_t lws = 256, gws = ((size_t)(cnt + 255) / 256) * 256;
     enqueue_k(ocl, k, 1, &gws, &lws, prof, PROF_OPT);
+}
+
+static void apply_muon(TrainOcl* ocl, TrainParam* p, float lr, float wd,
+                       cl_mem d_scale_norm, cl_mem d_partial, cl_mem d_inv,
+                       cl_mem d_X, cl_mem d_X2, cl_mem d_A, cl_mem d_A2, cl_mem d_B,
+                       SilProfCtx* prof) {
+    int n = (int)p->elems;
+    float mu = 0.95f;
+    g_ocl.clSetKernelArg(ocl->k_muon_prep, 0, sizeof(cl_mem), &p->dw);
+    g_ocl.clSetKernelArg(ocl->k_muon_prep, 1, sizeof(cl_mem), &p->m);
+    g_ocl.clSetKernelArg(ocl->k_muon_prep, 2, sizeof(cl_mem), &d_X);
+    g_ocl.clSetKernelArg(ocl->k_muon_prep, 3, sizeof(int), &n);
+    g_ocl.clSetKernelArg(ocl->k_muon_prep, 4, sizeof(float), &mu);
+    g_ocl.clSetKernelArg(ocl->k_muon_prep, 5, sizeof(cl_mem), &d_scale_norm);
+    size_t lws = 256, gws = ((size_t)(n + 255) / 256) * 256;
+    enqueue_k(ocl, ocl->k_muon_prep, 1, &gws, &lws, prof, PROF_OPT);
+
+    run_muon_ns5(ocl, d_X, p->rows, p->cols, d_partial, d_inv, d_X2, d_A, d_A2, d_B, prof);
+
+    int max_dim = (p->rows > p->cols) ? p->rows : p->cols;
+    float rms_scale = 0.2f * sqrtf((float)max_dim);
+    g_ocl.clSetKernelArg(ocl->k_muon_apply, 0, sizeof(cl_mem), &p->w);
+    g_ocl.clSetKernelArg(ocl->k_muon_apply, 1, sizeof(cl_mem), &d_X);
+    g_ocl.clSetKernelArg(ocl->k_muon_apply, 2, sizeof(int), &n);
+    g_ocl.clSetKernelArg(ocl->k_muon_apply, 3, sizeof(float), &lr);
+    g_ocl.clSetKernelArg(ocl->k_muon_apply, 4, sizeof(float), &wd);
+    g_ocl.clSetKernelArg(ocl->k_muon_apply, 5, sizeof(float), &rms_scale);
+    enqueue_k(ocl, ocl->k_muon_apply, 1, &gws, &lws, prof, PROF_OPT);
 }
 
 /* Binary Checkpoint I/O (atomic replace via .tmp + MoveFileExA) */
@@ -904,6 +1103,21 @@ SilModel* train_model_gt740m(const SilConfig* cfg, const int32_t* tokens, size_t
     cl_mem d_partial  = buf_create_f32(ocl.ctx, (size_t)(2 + 11 * L + 8) * 8u, NULL);
     cl_mem d_scale_norm = buf_create_f32(ocl.ctx, 2, NULL);
 
+    cl_mem d_mu_X = NULL, d_mu_X2 = NULL, d_mu_A = NULL, d_mu_A2 = NULL, d_mu_B = NULL, d_mu_inv = NULL;
+    if (opts->use_muon) {
+        size_t mu_elem = (size_t)d * (size_t)d;
+        if ((size_t)d * (size_t)d_ff  > mu_elem) mu_elem = (size_t)d * (size_t)d_ff;
+        if ((size_t)d * (size_t)q_dim > mu_elem) mu_elem = (size_t)d * (size_t)q_dim;
+        int gmax = (d > q_dim) ? d : q_dim;
+        size_t mu_gram = (size_t)gmax * (size_t)gmax;
+        d_mu_X   = buf_create_f32(ocl.ctx, mu_elem, NULL);
+        d_mu_X2  = buf_create_f32(ocl.ctx, mu_elem, NULL);
+        d_mu_A   = buf_create_f32(ocl.ctx, mu_gram, NULL);
+        d_mu_A2  = buf_create_f32(ocl.ctx, mu_gram, NULL);
+        d_mu_B   = buf_create_f32(ocl.ctx, mu_gram, NULL);
+        d_mu_inv = buf_create_f32(ocl.ctx, 1, NULL);
+    }
+
     int32_t half_hd = fcfg.head_dim / 2;
     float* rcos = (float*)malloc((size_t)S * half_hd * sizeof(float));
     float* rsin = (float*)malloc((size_t)S * half_hd * sizeof(float));
@@ -955,6 +1169,11 @@ SilModel* train_model_gt740m(const SilConfig* cfg, const int32_t* tokens, size_t
     double t_start = t_now();
     double overhead_sec = 0.0;
     float last_loss = 0.0f;
+
+    printf("[TRAIN] Config: B=%d S=%d d=%d L=%d qat=%d subln=%d opt=%s sched=%s steps=%d\n",
+           B, S, d, L, qat, subln, opts->use_muon ? "muon" : "adamw",
+           opts->lr_sched ? "wsd" : "cosine", opts->steps);
+    fflush(stdout);
 
     for (int step = start_step + 1; step <= opts->steps; step++) {
         prof.active = (opts->profile_gpu && step == prof_target_step) ? 1 : 0;
@@ -1417,13 +1636,23 @@ SilModel* train_model_gt740m(const SilConfig* cfg, const int32_t* tokens, size_t
                 apply_adamw(&ocl, &tlayers[l].rms_sub_att, lr, 0.0f, bc1_inv, bc2_inv, d_scale_norm, pp);
                 apply_adamw(&ocl, &tlayers[l].rms_sub_ffn, lr, 0.0f, bc1_inv, bc2_inv, d_scale_norm, pp);
             }
-            apply_adamw(&ocl, &tlayers[l].wq, lr, opts->weight_decay, bc1_inv, bc2_inv, d_scale_norm, pp);
-            apply_adamw(&ocl, &tlayers[l].wk, lr, opts->weight_decay, bc1_inv, bc2_inv, d_scale_norm, pp);
-            apply_adamw(&ocl, &tlayers[l].wv, lr, opts->weight_decay, bc1_inv, bc2_inv, d_scale_norm, pp);
-            apply_adamw(&ocl, &tlayers[l].wo, lr, opts->weight_decay, bc1_inv, bc2_inv, d_scale_norm, pp);
-            apply_adamw(&ocl, &tlayers[l].w1, lr, opts->weight_decay, bc1_inv, bc2_inv, d_scale_norm, pp);
-            apply_adamw(&ocl, &tlayers[l].w3, lr, opts->weight_decay, bc1_inv, bc2_inv, d_scale_norm, pp);
-            apply_adamw(&ocl, &tlayers[l].w2, lr, opts->weight_decay, bc1_inv, bc2_inv, d_scale_norm, pp);
+            if (opts->use_muon) {
+                apply_muon(&ocl, &tlayers[l].wq, lr, opts->weight_decay, d_scale_norm, d_partial, d_mu_inv, d_mu_X, d_mu_X2, d_mu_A, d_mu_A2, d_mu_B, pp);
+                apply_muon(&ocl, &tlayers[l].wk, lr, opts->weight_decay, d_scale_norm, d_partial, d_mu_inv, d_mu_X, d_mu_X2, d_mu_A, d_mu_A2, d_mu_B, pp);
+                apply_muon(&ocl, &tlayers[l].wv, lr, opts->weight_decay, d_scale_norm, d_partial, d_mu_inv, d_mu_X, d_mu_X2, d_mu_A, d_mu_A2, d_mu_B, pp);
+                apply_muon(&ocl, &tlayers[l].wo, lr, opts->weight_decay, d_scale_norm, d_partial, d_mu_inv, d_mu_X, d_mu_X2, d_mu_A, d_mu_A2, d_mu_B, pp);
+                apply_muon(&ocl, &tlayers[l].w1, lr, opts->weight_decay, d_scale_norm, d_partial, d_mu_inv, d_mu_X, d_mu_X2, d_mu_A, d_mu_A2, d_mu_B, pp);
+                apply_muon(&ocl, &tlayers[l].w3, lr, opts->weight_decay, d_scale_norm, d_partial, d_mu_inv, d_mu_X, d_mu_X2, d_mu_A, d_mu_A2, d_mu_B, pp);
+                apply_muon(&ocl, &tlayers[l].w2, lr, opts->weight_decay, d_scale_norm, d_partial, d_mu_inv, d_mu_X, d_mu_X2, d_mu_A, d_mu_A2, d_mu_B, pp);
+            } else {
+                apply_adamw(&ocl, &tlayers[l].wq, lr, opts->weight_decay, bc1_inv, bc2_inv, d_scale_norm, pp);
+                apply_adamw(&ocl, &tlayers[l].wk, lr, opts->weight_decay, bc1_inv, bc2_inv, d_scale_norm, pp);
+                apply_adamw(&ocl, &tlayers[l].wv, lr, opts->weight_decay, bc1_inv, bc2_inv, d_scale_norm, pp);
+                apply_adamw(&ocl, &tlayers[l].wo, lr, opts->weight_decay, bc1_inv, bc2_inv, d_scale_norm, pp);
+                apply_adamw(&ocl, &tlayers[l].w1, lr, opts->weight_decay, bc1_inv, bc2_inv, d_scale_norm, pp);
+                apply_adamw(&ocl, &tlayers[l].w3, lr, opts->weight_decay, bc1_inv, bc2_inv, d_scale_norm, pp);
+                apply_adamw(&ocl, &tlayers[l].w2, lr, opts->weight_decay, bc1_inv, bc2_inv, d_scale_norm, pp);
+            }
         }
 
         if (prof.active) {
@@ -1518,6 +1747,11 @@ SilModel* train_model_gt740m(const SilConfig* cfg, const int32_t* tokens, size_t
     g_ocl.clReleaseMemObject(d_in_toks); g_ocl.clReleaseMemObject(d_tgt_toks);
     g_ocl.clReleaseMemObject(d_partial);
     g_ocl.clReleaseMemObject(d_scale_norm);
+    if (d_mu_X) {
+        g_ocl.clReleaseMemObject(d_mu_X);  g_ocl.clReleaseMemObject(d_mu_X2);
+        g_ocl.clReleaseMemObject(d_mu_A);  g_ocl.clReleaseMemObject(d_mu_A2);
+        g_ocl.clReleaseMemObject(d_mu_B);  g_ocl.clReleaseMemObject(d_mu_inv);
+    }
     g_ocl.clReleaseMemObject(d_xb_final); g_ocl.clReleaseMemObject(d_inv_final);
     g_ocl.clReleaseMemObject(d_logits); g_ocl.clReleaseMemObject(d_losses);
     g_ocl.clReleaseMemObject(d_x_cur); g_ocl.clReleaseMemObject(d_xb);

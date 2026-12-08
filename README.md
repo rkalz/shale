@@ -10,8 +10,8 @@
 
 Despite running on decade-old mobile DDR3 hardware (`12.83 GB/s` GPU bandwidth), Shale hits **`1,160.60 tok/s`** (`0.86 ms/tok`) on `13M T158` `CPU SSSE3 INT8` (`--fast-int8`, `749.32` `1T`), **`1,060.42 tok/s`** (`0.94 ms/tok`) on `13M T158` GT 740M `Mega Burst`, **`409.85 tok/s`** on `110M T158` `CPU SSSE3 INT8` (`352.25` GT 740M `Mega Burst`), and **`1,625 tok/s`** on-silicon `13M` BitNet QAT training (`211.8 GFLOP/s` Kepler SGEMM, `68.94 ms` tiled Attention).
 
-> For wave-by-wave progression, charts, and historical baselines across Waves 1–9, see [`BENCHMARKS.md`](BENCHMARKS.md).
-> For the byte-level `.sil`, `.silckpt`, and `.silbpe` binary specification, see [`docs/SIL-FORMAT.md`](docs/SIL-FORMAT.md), and for research papers & technical sources applied across Shale, see [`docs/REFERENCES.md`](docs/REFERENCES.md).
+> For wave-by-wave progression, charts, and historical baselines across Waves 1–10, see [`BENCHMARKS.md`](BENCHMARKS.md).
+> For the byte-level `.sil`, `.silckpt`, and `.silbpe` binary specification, see [`docs/SIL-FORMAT.md`](docs/SIL-FORMAT.md), for cross-architecture porting notes see [`docs/PORTING-PLAYBOOK.md`](docs/PORTING-PLAYBOOK.md), and for research papers & technical sources applied across Shale, see [`docs/REFERENCES.md`](docs/REFERENCES.md).
 
 ## Latest Model Layout & Current Snapshot
 
@@ -68,8 +68,8 @@ Common commands:
 # 3. Benchmark all backends + live ReLU^2 FFN sparsity
 .\build\shale.exe --bench models\silicon_13m_v2_fp32.sil models\silicon_2m_t158.sil
 
-# 4. Train / resume with checkpoints, WSD LR, intermediate CPU eval, optional SubLN, & GPU profiling
-.\build\shale.exe --train data\corpus.txt models\tokenizer.silbpe models\shale_2m --size 2m --steps 400 --qat --subln --lr-sched wsd --ckpt-every 100 --eval-every 100 --profile
+# 4. Train / resume with checkpoints, WSD LR, optional Muon NS5 (--opt muon), SubLN, intermediate eval, & GPU profiling
+.\build\shale.exe --train data\corpus.txt models\tokenizer.silbpe models\shale_2m --size 2m --steps 400 --qat --subln --opt adamw --lr-sched wsd --ckpt-every 100 --eval-every 100 --profile
 
 # 5. Evaluate quality (held-out PPL + 24 BLiMP + 24 StoryCloze) or generate text (with top-p + repetition penalty + optional --fast-int8)
 .\build\shale.exe --eval models\shale_13m_3k_best_t158.sil models\tokenizer.silbpe data\corpus.txt --fast-int8
@@ -87,8 +87,9 @@ Common commands:
   - [Highlights & Applied Techniques](#highlights--applied-techniques)
   - [Build & Quick Start](#build--quick-start)
 - **Standalone Specifications, Benchmarks & Citations**
-  - [`BENCHMARKS.md`](BENCHMARKS.md) — Historical training, kernel-profile, inference, and quality benchmarks across Waves 1–9
+  - [`BENCHMARKS.md`](BENCHMARKS.md) — Historical training, kernel-profile, inference, and quality benchmarks across Waves 1–10
   - [`docs/SIL-FORMAT.md`](docs/SIL-FORMAT.md) — Binary `.sil`, `.silckpt`, and `.silbpe` file format specification
+  - [`docs/PORTING-PLAYBOOK.md`](docs/PORTING-PLAYBOOK.md) — Hardware-first rules & porting matrix (`AVX2/VNNI`, `ARM64 NEON`, `Metal`, `RDNA`, `Intel Xe`, `RVV`)
   - [`docs/REFERENCES.md`](docs/REFERENCES.md) — Citations, papers, and technical sources mapped to Shale implementations
 - **Design & Optimization Docs**
   - [01 — Hardware Profile](docs/01-hardware-profile.md) — Platform characterization & OpenCL + inline PTX rationale
@@ -105,3 +106,4 @@ Common commands:
   - [12 — Wave-7 Specialized Megakernels, `Vec-LUT`, & `SSD`](docs/12-wave7-2026-research.md) — 2026 research optimizations (`754.44 tok/s` `13M`, `453.94 tok/s` `Q4_0`, `220.58 tok/s` `SSD` Speculative, & `BITCOS` measurement)
   - [13 — Wave-8 Adaptive Sparse `W2^T` & `Mega Burst`](docs/13-wave8-sparse-w2-and-burst-megakernel.md) — **`1,056.94 tok/s`** multi-step persistent megakernel burst (`509.20` `Q4_0`, `340.22` `110M`) & sparsity-gated CPU `W2^T` (`605.25` `2T` / `458.25` `1T`)
   - [14 — Wave-9 `SSSE3` `pshufb` 16-Way INT8 LUT](docs/14-wave9-ssse3-pshufb-int8-lut.md) — **`1,160.60 tok/s`** `13M` / **`409.85 tok/s`** `110M` (`2.68x–3.28x` CPU speedup, lossless `PPL = 15.26`) via `--fast-int8`
+  - [15 — Wave-10 Hybrid GPU `Muon` (`NS5`) & Porting Playbook](docs/15-wave10-muon-and-porting-playbook.md) — `--opt muon` (`max_err=0.000000`, `PPL 80.57` vs `81.26` A/B) & [`PORTING-PLAYBOOK.md`](docs/PORTING-PLAYBOOK.md)
