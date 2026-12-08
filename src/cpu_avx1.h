@@ -1,0 +1,28 @@
+#ifndef CPU_AVX1_H
+#define CPU_AVX1_H
+
+#include "silicon_format.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct SilCpuState SilCpuState;
+
+/* Creates CPU inference state and initializes pinned worker thread pool (default 2 physical cores). */
+SilCpuState* cpu_state_create(const SilModel* m, int num_threads);
+void         cpu_state_free(SilCpuState* st);
+void         cpu_state_reset_kv(SilCpuState* st);
+
+/* Single-token forward pass. Writes logits [vocab_size] if out_logits != NULL, returns argmax token if out_logits == NULL or always updates state->logits. */
+int32_t cpu_forward_token(SilCpuState* st, int32_t token, int32_t pos, float* out_logits);
+
+/* Exposed LUT builder & GEMV for benchmarking / diagnostics */
+void cpu_build_t158_lut(const float* x, int32_t cols, float* lut_out);
+void cpu_gemv(SilCpuState* st, const SilMatrix* w, const float* x, float* y);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

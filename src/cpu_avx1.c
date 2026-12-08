@@ -1,0 +1,541 @@
+#include "cpu_avx1.h"
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <mmsystem.h>
+#include <immintrin.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+
+#define MAX_CPU_WORKERS 4
+
+typedef void (*CpuTaskFn)(void* ctx, int tid, int nthreads);
+
+typedef struct {
+    HANDLE       thread;
+    int          tid;
+    SilCpuState* owner;
+} CpuWorker;
+
+struct SilCpuState {
+    const SilModel* m;
+    int num_threads;
+
+    /* Spin-barrier worker pool */
+    CpuWorker      workers[MAX_CPU_WORKERS];
+    volatile LONG  job_seq;
+    volatile LONG  done_count;
+    volatile LONG  shutdown;
+    CpuTaskFn      cur_fn;
+    void*          cur_ctx;
+
+    /* Precomputed RoPE cos/sin tables [max_seq_len * (head_dim/2)] */
+    float* rope_cos;
+    float* rope_sin;
+
+    /* Activation scratch buffers (64-byte aligned) */
+    float* x;
+    float* xb;
+    float* xb2;
+    float* hb;
+    float* hb2;
+    float* q;
+    float* k;
+    float* v;
+    float* att;
+    float* logits;
+    float* t158_lut; /* [max_groups * 243] */
+
+    /* KV cache: [n_layers * max_seq_len * kv_dim] */
+    float* k_cache;
+    float* v_cache;
+};
+
+static DWORD WINAPI cpu_worker_proc(LPVOID param) {
+    CpuWorker* w = (CpuWorker*)param;
+    SilCpuState* st = w->owner;
+    LONG last_seq = 0;
+    for (;;) {
+        while (InterlockedCompareExchange(&st->job_seq, 0, 0) == last_seq) {
+            if (st->shutdown) return 0;
+            _mm_pause();
+        }
+        if (st->shutdown) return 0;
+        last_seq = st->job_seq;
+        st->cur_fn(st->cur_ctx, w->tid, st->num_threads);
+        InterlockedIncrement(&st->done_count);
+    }
+}
+
+static void cpu_parallel_for(SilCpuState* st, CpuTaskFn fn, void* ctx) {
+    if (st->num_threads <= 1) {
+        fn(ctx, 0, 1);
+        return;
+    }
+    st->cur_fn = fn;
+    st->cur_ctx = ctx;
+    InterlockedExchange(&st->done_count, 0);
+    MemoryBarrier();
+    InterlockedIncrement(&st->job_seq);
+
+    /* Main thread executes tid=0 */
+    fn(ctx, 0, st->num_threads);
+
+    LONG target = (LONG)(st->num_threads - 1);
+    while (InterlockedCompareExchange(&st->done_count, 0, 0) < target) {
+        _mm_pause();
+    }
+}
+
+static void cpu_init_os_tuning(int num_threads) {
+    SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+    timeBeginPeriod(1);
+    if (num_threads == 2) {
+        /* Pin main thread to physical Core 0 (LP 0) */
+        SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)1ULL << 0);
+    } else if (num_threads == 1) {
+        SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)1ULL << 0);
+    }
+}
+
+SilCpuState* cpu_state_create(const SilModel* m, int num_threads) {
+    if (num_threads < 1) num_threads = 2;
+    if (num_threads > MAX_CPU_WORKERS) num_threads = MAX_CPU_WORKERS;
+
+    SilCpuState* st = (SilCpuState*)sil_alloc_aligned(sizeof(SilCpuState));
+    st->m = m;
+    st->num_threads = num_threads;
+    cpu_init_os_tuning(num_threads);
+
+    const SilConfig* c = &m->cfg;
+    int32_t q_dim  = c->n_heads * c->head_dim;
+    int32_t kv_dim = c->n_kv_heads * c->head_dim;
+
+    st->x      = (float*)sil_alloc_aligned((size_t)c->d_model * sizeof(float));
+    st->xb     = (float*)sil_alloc_aligned((size_t)c->d_model * sizeof(float));
+    st->xb2    = (float*)sil_alloc_aligned((size_t)q_dim * sizeof(float));
+    st->hb     = (float*)sil_alloc_aligned((size_t)c->d_ff * sizeof(float));
+    st->hb2    = (float*)sil_alloc_aligned((size_t)c->d_ff * sizeof(float));
+    st->q      = (float*)sil_alloc_aligned((size_t)q_dim * sizeof(float));
+    st->k      = (float*)sil_alloc_aligned((size_t)kv_dim * sizeof(float));
+    st->v      = (float*)sil_alloc_aligned((size_t)kv_dim * sizeof(float));
+    st->att    = (float*)sil_alloc_aligned((size_t)c->n_heads * c->max_seq_len * sizeof(float));
+    st->logits = (float*)sil_alloc_aligned((size_t)c->vocab_size * sizeof(float));
+
+    int32_t max_in = c->d_model;
+    if (q_dim > max_in) max_in = q_dim;
+    if (c->d_ff > max_in) max_in = c->d_ff;
+    int32_t max_pcols = ((max_in + 79) / 80) * 80;
+    st->t158_lut = (float*)sil_alloc_aligned((size_t)(max_pcols / 5) * 243u * sizeof(float));
+
+    size_t kv_sz = (size_t)c->n_layers * c->max_seq_len * kv_dim * sizeof(float);
+    st->k_cache = (float*)sil_alloc_aligned(kv_sz);
+    st->v_cache = (float*)sil_alloc_aligned(kv_sz);
+
+    int32_t half_hd = c->head_dim / 2;
+    st->rope_cos = (float*)sil_alloc_aligned((size_t)c->max_seq_len * half_hd * sizeof(float));
+    st->rope_sin = (float*)sil_alloc_aligned((size_t)c->max_seq_len * half_hd * sizeof(float));
+    for (int32_t p = 0; p < c->max_seq_len; p++) {
+        for (int32_t i = 0; i < half_hd; i++) {
+            float freq = 1.0f / powf(c->rope_theta, (float)(2 * i) / (float)c->head_dim);
+            float ang = (float)p * freq;
+            st->rope_cos[p * half_hd + i] = cosf(ang);
+            st->rope_sin[p * half_hd + i] = sinf(ang);
+        }
+    }
+
+    for (int t = 1; t < num_threads; t++) {
+        st->workers[t].tid = t;
+        st->workers[t].owner = st;
+        st->workers[t].thread = CreateThread(NULL, 0, cpu_worker_proc, &st->workers[t], 0, NULL);
+        if (st->workers[t].thread) {
+            /* For 2-thread physical-core mode: LP 0 (main) and LP 2 (worker 1) */
+            DWORD_PTR mask = (num_threads == 2) ? ((DWORD_PTR)1ULL << 2) : ((DWORD_PTR)1ULL << t);
+            SetThreadAffinityMask(st->workers[t].thread, mask);
+            SetThreadPriority(st->workers[t].thread, THREAD_PRIORITY_HIGHEST);
+        }
+    }
+    return st;
+}
+
+void cpu_state_free(SilCpuState* st) {
+    if (!st) return;
+    st->shutdown = 1;
+    MemoryBarrier();
+    InterlockedIncrement(&st->job_seq);
+    for (int t = 1; t < st->num_threads; t++) {
+        if (st->workers[t].thread) {
+            WaitForSingleObject(st->workers[t].thread, 2000);
+            CloseHandle(st->workers[t].thread);
+        }
+    }
+    sil_free_aligned(st->rope_cos);
+    sil_free_aligned(st->rope_sin);
+    sil_free_aligned(st->x);
+    sil_free_aligned(st->xb);
+    sil_free_aligned(st->xb2);
+    sil_free_aligned(st->hb);
+    sil_free_aligned(st->hb2);
+    sil_free_aligned(st->q);
+    sil_free_aligned(st->k);
+    sil_free_aligned(st->v);
+    sil_free_aligned(st->att);
+    sil_free_aligned(st->logits);
+    sil_free_aligned(st->t158_lut);
+    sil_free_aligned(st->k_cache);
+    sil_free_aligned(st->v_cache);
+    sil_free_aligned(st);
+}
+
+void cpu_state_reset_kv(SilCpuState* st) {
+    if (!st) return;
+    const SilConfig* c = &st->m->cfg;
+    size_t kv_sz = (size_t)c->n_layers * c->max_seq_len * (c->n_kv_heads * c->head_dim) * sizeof(float);
+    memset(st->k_cache, 0, kv_sz);
+    memset(st->v_cache, 0, kv_sz);
+}
+
+static inline float hsum_avx(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 s = _mm_add_ps(lo, hi);
+    s = _mm_hadd_ps(s, s);
+    s = _mm_hadd_ps(s, s);
+    return _mm_cvtss_f32(s);
+}
+
+static void rmsnorm_avx1(float* o, const float* x, const float* w, int32_t n, float eps) {
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    int32_t i = 0;
+    for (; i + 15 < n; i += 16) {
+        __m256 v0 = _mm256_loadu_ps(x + i);
+        __m256 v1 = _mm256_loadu_ps(x + i + 8);
+        acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(v0, v0));
+        acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(v1, v1));
+    }
+    float ss = hsum_avx(_mm256_add_ps(acc0, acc1));
+    for (; i < n; i++) ss += x[i] * x[i];
+    float inv = 1.0f / sqrtf(ss / (float)n + eps);
+    __m256 vinv = _mm256_set1_ps(inv);
+    i = 0;
+    for (; i + 7 < n; i += 8) {
+        __m256 vx = _mm256_loadu_ps(x + i);
+        __m256 vw = _mm256_loadu_ps(w + i);
+        _mm256_storeu_ps(o + i, _mm256_mul_ps(_mm256_mul_ps(vx, vinv), vw));
+    }
+    for (; i < n; i++) o[i] = x[i] * inv * w[i];
+}
+
+/* Zero-Multiply T158-TMAC LUT builder: 243 additions per 5-weight group */
+void cpu_build_t158_lut(const float* x, int32_t cols, float* lut_out) {
+    int32_t pcols = ((cols + 79) / 80) * 80;
+    int32_t ng = pcols / 5;
+    for (int32_t g = 0; g < ng; g++) {
+        int32_t base = g * 5;
+        float x0 = (base + 0 < cols) ? x[base + 0] : 0.0f;
+        float x1 = (base + 1 < cols) ? x[base + 1] : 0.0f;
+        float x2 = (base + 2 < cols) ? x[base + 2] : 0.0f;
+        float x3 = (base + 3 < cols) ? x[base + 3] : 0.0f;
+        float x4 = (base + 4 < cols) ? x[base + 4] : 0.0f;
+
+        float a0[3] = { -x0, 0.0f, x0 };
+        float a1[3] = { -x1, 0.0f, x1 };
+        float a2[3] = { -x2, 0.0f, x2 };
+        float a3[3] = { -x3, 0.0f, x3 };
+        float a4[3] = { -x4, 0.0f, x4 };
+
+        float t3[27];
+        for (int i2 = 0; i2 < 3; i2++) {
+            for (int i1 = 0; i1 < 3; i1++) {
+                float s12 = a1[i1] + a2[i2];
+                int idx = i2 * 9 + i1 * 3;
+                t3[idx + 0] = s12 + a0[0];
+                t3[idx + 1] = s12;
+                t3[idx + 2] = s12 + a0[2];
+            }
+        }
+        float* dst = lut_out + (size_t)g * 243;
+        for (int i4 = 0; i4 < 3; i4++) {
+            for (int i3 = 0; i3 < 3; i3++) {
+                float bias = a3[i3] + a4[i4];
+                float* d = dst + i4 * 81 + i3 * 27;
+                __m256 vb = _mm256_set1_ps(bias);
+                _mm256_storeu_ps(d + 0,  _mm256_add_ps(_mm256_loadu_ps(t3 + 0),  vb));
+                _mm256_storeu_ps(d + 8,  _mm256_add_ps(_mm256_loadu_ps(t3 + 8),  vb));
+                _mm256_storeu_ps(d + 16, _mm256_add_ps(_mm256_loadu_ps(t3 + 16), vb));
+                d[24] = t3[24] + bias;
+                d[25] = t3[25] + bias;
+                d[26] = t3[26] + bias;
+            }
+        }
+    }
+}
+
+typedef struct {
+    const SilMatrix* w;
+    const float*     x;
+    const float*     lut;
+    float*           y;
+} CpuGemvCtx;
+
+static void gemv_fp32_worker(void* vctx, int tid, int nthreads) {
+    CpuGemvCtx* ctx = (CpuGemvCtx*)vctx;
+    const SilMatrix* w = ctx->w;
+    const float* x = ctx->x;
+    float* y = ctx->y;
+    int32_t rows = w->rows;
+    int32_t cols = w->cols;
+    int32_t r0 = (rows * tid) / nthreads;
+    int32_t r1 = (rows * (tid + 1)) / nthreads;
+
+    for (int32_t r = r0; r < r1; r++) {
+        const float* row = w->f32 + (size_t)r * cols;
+        __m256 acc0 = _mm256_setzero_ps();
+        __m256 acc1 = _mm256_setzero_ps();
+        int32_t c = 0;
+        for (; c + 15 < cols; c += 16) {
+            _mm_prefetch((const char*)(row + c + 64), _MM_HINT_T0);
+            __m256 w0 = _mm256_loadu_ps(row + c);
+            __m256 x0 = _mm256_loadu_ps(x + c);
+            __m256 w1 = _mm256_loadu_ps(row + c + 8);
+            __m256 x1 = _mm256_loadu_ps(x + c + 8);
+            acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(w0, x0));
+            acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(w1, x1));
+        }
+        float sum = hsum_avx(_mm256_add_ps(acc0, acc1));
+        for (; c < cols; c++) sum += row[c] * x[c];
+        y[r] = sum;
+    }
+}
+
+static void gemv_q4_0_worker(void* vctx, int tid, int nthreads) {
+    CpuGemvCtx* ctx = (CpuGemvCtx*)vctx;
+    const SilMatrix* w = ctx->w;
+    const float* x = ctx->x;
+    float* y = ctx->y;
+    int32_t rows = w->rows;
+    int32_t cols = w->cols;
+    int32_t pcols = w->padded_cols;
+    int32_t nb = pcols / 32;
+    int32_t row_qbytes = pcols / 2;
+    int32_t r0 = (rows * tid) / nthreads;
+    int32_t r1 = (rows * (tid + 1)) / nthreads;
+
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+    const __m128i bias8  = _mm_set1_epi8(8);
+
+    for (int32_t r = r0; r < r1; r++) {
+        const uint8_t* qrow = w->qs + (size_t)r * row_qbytes;
+        const uint16_t* srow = w->scales + (size_t)r * nb;
+        float total = 0.0f;
+
+        for (int32_t b = 0; b < nb; b++) {
+            float scale = _cvtsh_ss(srow[b]);
+            const uint8_t* qb = qrow + b * 16;
+            const float* xb = x + b * 32;
+
+            __m128i raw = _mm_loadu_si128((const __m128i*)qb);
+            __m128i lo_b = _mm_sub_epi8(_mm_and_si128(raw, mask0f), bias8);
+            __m128i hi_b = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(raw, 4), mask0f), bias8);
+
+            /* Even weights 0,2,4... in lo_b; odd weights 1,3,5... in hi_b -> unpacklo/hi interleaves them! */
+            __m128i w0_15 = _mm_unpacklo_epi8(lo_b, hi_b);
+            __m128i w16_31 = _mm_unpackhi_epi8(lo_b, hi_b);
+
+            __m128 f0 = _mm_cvtepi32_ps(_mm_cvtepi8_epi32(w0_15));
+            __m128 f1 = _mm_cvtepi32_ps(_mm_cvtepi8_epi32(_mm_srli_si128(w0_15, 4)));
+            __m256 fw0 = _mm256_insertf128_ps(_mm256_castps128_ps256(f0), f1, 1);
+
+            __m128 f2 = _mm_cvtepi32_ps(_mm_cvtepi8_epi32(_mm_srli_si128(w0_15, 8)));
+            __m128 f3 = _mm_cvtepi32_ps(_mm_cvtepi8_epi32(_mm_srli_si128(w0_15, 12)));
+            __m256 fw1 = _mm256_insertf128_ps(_mm256_castps128_ps256(f2), f3, 1);
+
+            __m128 f4 = _mm_cvtepi32_ps(_mm_cvtepi8_epi32(w16_31));
+            __m128 f5 = _mm_cvtepi32_ps(_mm_cvtepi8_epi32(_mm_srli_si128(w16_31, 4)));
+            __m256 fw2 = _mm256_insertf128_ps(_mm256_castps128_ps256(f4), f5, 1);
+
+            __m128 f6 = _mm_cvtepi32_ps(_mm_cvtepi8_epi32(_mm_srli_si128(w16_31, 8)));
+            __m128 f7 = _mm_cvtepi32_ps(_mm_cvtepi8_epi32(_mm_srli_si128(w16_31, 12)));
+            __m256 fw3 = _mm256_insertf128_ps(_mm256_castps128_ps256(f6), f7, 1);
+
+            __m256 bsum = _mm256_mul_ps(fw0, _mm256_loadu_ps(xb + 0));
+            bsum = _mm256_add_ps(bsum, _mm256_mul_ps(fw1, _mm256_loadu_ps(xb + 8)));
+            bsum = _mm256_add_ps(bsum, _mm256_mul_ps(fw2, _mm256_loadu_ps(xb + 16)));
+            bsum = _mm256_add_ps(bsum, _mm256_mul_ps(fw3, _mm256_loadu_ps(xb + 24)));
+
+            total += hsum_avx(bsum) * scale;
+        }
+        (void)cols;
+        y[r] = total;
+    }
+}
+
+static void gemv_t158_worker(void* vctx, int tid, int nthreads) {
+    CpuGemvCtx* ctx = (CpuGemvCtx*)vctx;
+    const SilMatrix* w = ctx->w;
+    const float* lut = ctx->lut;
+    float* y = ctx->y;
+    int32_t rows = w->rows;
+    int32_t ng = w->padded_cols / 5;
+    int32_t r0 = (rows * tid) / nthreads;
+    int32_t r1 = (rows * (tid + 1)) / nthreads;
+
+    for (int32_t r = r0; r < r1; r++) {
+        const uint8_t* qrow = w->qs + (size_t)r * ng;
+        float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+        for (int32_t g = 0; g < ng; g += 16) {
+            _mm_prefetch((const char*)(qrow + g + 64), _MM_HINT_T0);
+            const float* lb = lut + (size_t)g * 243;
+            const uint8_t* q = qrow + g;
+            s0 += lb[0 * 243 + q[0]] + lb[4 * 243 + q[4]] + lb[8 * 243 + q[8]]  + lb[12 * 243 + q[12]];
+            s1 += lb[1 * 243 + q[1]] + lb[5 * 243 + q[5]] + lb[9 * 243 + q[9]]  + lb[13 * 243 + q[13]];
+            s2 += lb[2 * 243 + q[2]] + lb[6 * 243 + q[6]] + lb[10 * 243 + q[10]] + lb[14 * 243 + q[14]];
+            s3 += lb[3 * 243 + q[3]] + lb[7 * 243 + q[7]] + lb[11 * 243 + q[11]] + lb[15 * 243 + q[15]];
+        }
+        y[r] = ((s0 + s1) + (s2 + s3)) * _cvtsh_ss(w->scales[r]);
+    }
+}
+
+void cpu_gemv(SilCpuState* st, const SilMatrix* w, const float* x, float* y) {
+    CpuGemvCtx ctx;
+    ctx.w = w;
+    ctx.x = x;
+    ctx.lut = st->t158_lut;
+    ctx.y = y;
+    if (w->quant_type == SIL_QUANT_FP32) {
+        cpu_parallel_for(st, gemv_fp32_worker, &ctx);
+    } else if (w->quant_type == SIL_QUANT_Q4_0) {
+        cpu_parallel_for(st, gemv_q4_0_worker, &ctx);
+    } else if (w->quant_type == SIL_QUANT_T158) {
+        cpu_build_t158_lut(x, w->cols, st->t158_lut);
+        cpu_parallel_for(st, gemv_t158_worker, &ctx);
+    }
+}
+
+int32_t cpu_forward_token(SilCpuState* st, int32_t token, int32_t pos, float* out_logits) {
+    const SilModel* m = st->m;
+    const SilConfig* c = &m->cfg;
+    int32_t d = c->d_model;
+    int32_t kv_dim = c->n_kv_heads * c->head_dim;
+    int32_t kv_mul = c->n_heads / c->n_kv_heads;
+    int32_t half_hd = c->head_dim / 2;
+
+    if (token < 0 || token >= c->vocab_size) token = 0;
+    memcpy(st->x, m->token_emb + (size_t)token * d, (size_t)d * sizeof(float));
+
+    const float* rcos = st->rope_cos + (size_t)pos * half_hd;
+    const float* rsin = st->rope_sin + (size_t)pos * half_hd;
+    float inv_sqrt_hd = 1.0f / sqrtf((float)c->head_dim);
+
+    for (int32_t l = 0; l < c->n_layers; l++) {
+        const SilLayer* L = &m->layers[l];
+        rmsnorm_avx1(st->xb, st->x, L->rms_att, d, c->rms_eps);
+
+        /* Q, K, V projections (T158 shares LUT since xb is identical!) */
+        if (L->wq.quant_type == SIL_QUANT_T158) {
+            cpu_build_t158_lut(st->xb, d, st->t158_lut);
+            CpuGemvCtx c0 = { &L->wq, st->xb, st->t158_lut, st->q };
+            CpuGemvCtx c1 = { &L->wk, st->xb, st->t158_lut, st->k };
+            CpuGemvCtx c2 = { &L->wv, st->xb, st->t158_lut, st->v };
+            cpu_parallel_for(st, gemv_t158_worker, &c0);
+            cpu_parallel_for(st, gemv_t158_worker, &c1);
+            cpu_parallel_for(st, gemv_t158_worker, &c2);
+        } else {
+            cpu_gemv(st, &L->wq, st->xb, st->q);
+            cpu_gemv(st, &L->wk, st->xb, st->k);
+            cpu_gemv(st, &L->wv, st->xb, st->v);
+        }
+
+        /* RoPE on Q and K (Llama-3 rotate-half pairs (i, i + half_hd)) */
+        for (int32_t h = 0; h < c->n_heads; h++) {
+            float* qh = st->q + h * c->head_dim;
+            for (int32_t i = 0; i < half_hd; i++) {
+                float q0 = qh[i], q1 = qh[i + half_hd];
+                qh[i]           = q0 * rcos[i] - q1 * rsin[i];
+                qh[i + half_hd] = q0 * rsin[i] + q1 * rcos[i];
+            }
+        }
+        for (int32_t h = 0; h < c->n_kv_heads; h++) {
+            float* kh = st->k + h * c->head_dim;
+            for (int32_t i = 0; i < half_hd; i++) {
+                float k0 = kh[i], k1 = kh[i + half_hd];
+                kh[i]           = k0 * rcos[i] - k1 * rsin[i];
+                kh[i + half_hd] = k0 * rsin[i] + k1 * rcos[i];
+            }
+        }
+
+        /* Write K, V to cache */
+        size_t layer_off = (size_t)l * c->max_seq_len * kv_dim;
+        memcpy(st->k_cache + layer_off + (size_t)pos * kv_dim, st->k, (size_t)kv_dim * sizeof(float));
+        memcpy(st->v_cache + layer_off + (size_t)pos * kv_dim, st->v, (size_t)kv_dim * sizeof(float));
+
+        /* GQA Attention */
+        for (int32_t h = 0; h < c->n_heads; h++) {
+            const float* qh = st->q + h * c->head_dim;
+            int32_t kvh = h / kv_mul;
+            float* ah = st->att + h * c->max_seq_len;
+            float max_s = -1e30f;
+            for (int32_t t = 0; t <= pos; t++) {
+                const float* kh = st->k_cache + layer_off + (size_t)t * kv_dim + kvh * c->head_dim;
+                float dot = 0.0f;
+                for (int32_t i = 0; i < c->head_dim; i++) dot += qh[i] * kh[i];
+                dot *= inv_sqrt_hd;
+                ah[t] = dot;
+                if (dot > max_s) max_s = dot;
+            }
+            float sum_e = 0.0f;
+            for (int32_t t = 0; t <= pos; t++) {
+                float e = expf(ah[t] - max_s);
+                ah[t] = e;
+                sum_e += e;
+            }
+            float inv_se = 1.0f / sum_e;
+            for (int32_t t = 0; t <= pos; t++) ah[t] *= inv_se;
+
+            float* oh = st->xb2 + h * c->head_dim;
+            memset(oh, 0, (size_t)c->head_dim * sizeof(float));
+            for (int32_t t = 0; t <= pos; t++) {
+                const float* vh = st->v_cache + layer_off + (size_t)t * kv_dim + kvh * c->head_dim;
+                float a = ah[t];
+                for (int32_t i = 0; i < c->head_dim; i++) oh[i] += a * vh[i];
+            }
+        }
+
+        cpu_gemv(st, &L->wo, st->xb2, st->xb);
+        for (int32_t i = 0; i < d; i++) st->x[i] += st->xb[i];
+
+        /* FFN SwiGLU */
+        rmsnorm_avx1(st->xb, st->x, L->rms_ffn, d, c->rms_eps);
+        if (L->w1.quant_type == SIL_QUANT_T158) {
+            cpu_build_t158_lut(st->xb, d, st->t158_lut);
+            CpuGemvCtx c1 = { &L->w1, st->xb, st->t158_lut, st->hb };
+            CpuGemvCtx c3 = { &L->w3, st->xb, st->t158_lut, st->hb2 };
+            cpu_parallel_for(st, gemv_t158_worker, &c1);
+            cpu_parallel_for(st, gemv_t158_worker, &c3);
+        } else {
+            cpu_gemv(st, &L->w1, st->xb, st->hb);
+            cpu_gemv(st, &L->w3, st->xb, st->hb2);
+        }
+        for (int32_t i = 0; i < c->d_ff; i++) {
+            float g = st->hb[i];
+            float sig = 1.0f / (1.0f + expf(-g));
+            st->hb[i] = (g * sig) * st->hb2[i];
+        }
+        cpu_gemv(st, &L->w2, st->hb, st->xb);
+        for (int32_t i = 0; i < d; i++) st->x[i] += st->xb[i];
+    }
+
+    rmsnorm_avx1(st->xb, st->x, m->rms_final, d, c->rms_eps);
+    cpu_gemv(st, &m->lm_head, st->xb, st->logits);
+    if (out_logits) memcpy(out_logits, st->logits, (size_t)c->vocab_size * sizeof(float));
+
+    int32_t best = 0;
+    float best_v = st->logits[0];
+    for (int32_t i = 1; i < c->vocab_size; i++) {
+        if (st->logits[i] > best_v) { best_v = st->logits[i]; best = i; }
+    }
+    return best;
+}
