@@ -10,7 +10,8 @@ extern "C" {
 typedef enum {
     SIL_BACKEND_GT740M      = 0,
     SIL_BACKEND_GT740M_MEGA = 1,
-    SIL_BACKEND_HD4000      = 2
+    SIL_BACKEND_HD4000      = 2,
+    SIL_BACKEND_HD4000_MEGA = 3
 } SilGpuBackend;
 
 typedef struct SilGpuState SilGpuState;

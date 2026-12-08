@@ -55,9 +55,16 @@ static void* wrap_mega_create(const SilModel* m, int num_threads, int fast_int8,
     if (g) gpu_warmup(g);
     return g;
 }
+static void* wrap_hd4000_mega_create(const SilModel* m, int num_threads, int fast_int8, const char* kernel_dir) {
+    (void)num_threads; (void)fast_int8;
+    SilGpuState* g = gpu_state_create(m, SIL_BACKEND_HD4000_MEGA, kernel_dir);
+    if (g) gpu_warmup(g);
+    return g;
+}
 static void* wrap_hd4000_create(const SilModel* m, int num_threads, int fast_int8, const char* kernel_dir) {
     (void)num_threads; (void)fast_int8;
-    SilGpuState* g = gpu_state_create(m, SIL_BACKEND_HD4000, kernel_dir);
+    SilGpuState* g = gpu_state_create(m, SIL_BACKEND_HD4000_MEGA, kernel_dir);
+    if (!g) g = gpu_state_create(m, SIL_BACKEND_HD4000, kernel_dir);
     if (g) gpu_warmup(g);
     return g;
 }
@@ -83,8 +90,10 @@ static const SilBackendOps g_backends[] = {
       wrap_mega_create, wrap_gpu_free, wrap_gpu_reset, wrap_gpu_fwd, wrap_gpu_sparsity },
     { "gt740m", "NVIDIA GT 740M (Kepler sm_35 fused PTX kernels)", 1,
       wrap_gt740m_create, wrap_gpu_free, wrap_gpu_reset, wrap_gpu_fwd, wrap_gpu_sparsity },
-    { "hd4000", "Intel HD Graphics 4000 (Gen7 SLM 4KB zero-copy OpenCL)", 1,
+    { "hd4000", "Intel HD Graphics 4000 (1-WG SLM megakernel / zero-copy OpenCL)", 1,
       wrap_hd4000_create, wrap_gpu_free, wrap_gpu_reset, wrap_gpu_fwd, wrap_gpu_sparsity },
+    { "hd4000_mega", "Intel HD Graphics 4000 (explicit Gen7 1-WG persistent megakernel)", 1,
+      wrap_hd4000_mega_create, wrap_gpu_free, wrap_gpu_reset, wrap_gpu_fwd, wrap_gpu_sparsity },
 #endif
 };
 

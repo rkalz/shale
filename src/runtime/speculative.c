@@ -53,7 +53,8 @@ SpecEngine* spec_engine_create(const SilModel* target, const SilModel* draft,
         if (!se->draft_cpu) { spec_engine_free(se); return NULL; }
     }
     if (draft_dev == SPEC_DRAFT_HD4000 || draft_dev == SPEC_DRAFT_3WAY) {
-        se->draft_gpu = gpu_state_create(draft, SIL_BACKEND_HD4000, kernel_dir);
+        se->draft_gpu = gpu_state_create(draft, SIL_BACKEND_HD4000_MEGA, kernel_dir);
+        if (!se->draft_gpu) se->draft_gpu = gpu_state_create(draft, SIL_BACKEND_HD4000, kernel_dir);
         if (!se->draft_gpu) { spec_engine_free(se); return NULL; }
     }
     size_t lcnt = (size_t)target->cfg.vocab_size;
