@@ -1,6 +1,11 @@
 #include "backends/cpu/cpu_avx1.h"
 #include "core/platform.h"
 #include "backends/cpu/cpu_scalar.h"
+#include "layers/norm.h"
+#include "layers/rope.h"
+#include "layers/kv_cache.h"
+#include "layers/attention.h"
+#include "layers/activation.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -253,14 +258,7 @@ SilCpuState* cpu_state_create_opts(const SilModel* m, int num_threads, int fast_
     int32_t half_hd = c->head_dim / 2;
     st->rope_cos = (float*)sil_alloc_aligned((size_t)c->max_seq_len * half_hd * sizeof(float));
     st->rope_sin = (float*)sil_alloc_aligned((size_t)c->max_seq_len * half_hd * sizeof(float));
-    for (int32_t p = 0; p < c->max_seq_len; p++) {
-        for (int32_t i = 0; i < half_hd; i++) {
-            float freq = 1.0f / powf(c->rope_theta, (float)(2 * i) / (float)c->head_dim);
-            float ang = (float)p * freq;
-            st->rope_cos[p * half_hd + i] = cosf(ang);
-            st->rope_sin[p * half_hd + i] = sinf(ang);
-        }
-    }
+    sil_layer_rope_build_tables(st->rope_cos, st->rope_sin, c->max_seq_len, c->head_dim, c->rope_theta);
 
     for (int t = 1; t < num_threads; t++) {
         st->workers[t].tid = t;
@@ -1485,6 +1483,44 @@ static void gemm_t158_int8_sparse_glu_batch4_worker(void* vctx, int tid, int nth
     }
 }
 
+/* Backend-native AVX1 residual add & split-half RoPE (faster than portable scalar shared layers) */
+static inline void residual_add_avx1(float* x, const float* delta, int32_t n) {
+    int32_t i = 0;
+    for (; i + 7 < n; i += 8) {
+        __m256 vx = _mm256_loadu_ps(x + i);
+        __m256 vd = _mm256_loadu_ps(delta + i);
+        _mm256_storeu_ps(x + i, _mm256_add_ps(vx, vd));
+    }
+    _mm256_zeroupper();
+    for (; i < n; i++) x[i] += delta[i];
+}
+
+static inline void rope_apply_avx1(float* vec, int32_t n_heads, int32_t head_dim,
+                                   const float* rcos, const float* rsin) {
+    int32_t half_hd = head_dim / 2;
+    for (int32_t h = 0; h < n_heads; h++) {
+        float* vh = vec + (size_t)h * head_dim;
+        int32_t i = 0;
+        for (; i + 7 < half_hd; i += 8) {
+            __m256 v0 = _mm256_loadu_ps(vh + i);
+            __m256 v1 = _mm256_loadu_ps(vh + i + half_hd);
+            __m256 vc = _mm256_loadu_ps(rcos + i);
+            __m256 vs = _mm256_loadu_ps(rsin + i);
+            __m256 r0 = _mm256_sub_ps(_mm256_mul_ps(v0, vc), _mm256_mul_ps(v1, vs));
+            __m256 r1 = _mm256_add_ps(_mm256_mul_ps(v0, vs), _mm256_mul_ps(v1, vc));
+            _mm256_storeu_ps(vh + i, r0);
+            _mm256_storeu_ps(vh + i + half_hd, r1);
+        }
+        for (; i < half_hd; i++) {
+            float v0 = vh[i];
+            float v1 = vh[i + half_hd];
+            vh[i]           = v0 * rcos[i] - v1 * rsin[i];
+            vh[i + half_hd] = v0 * rsin[i] + v1 * rcos[i];
+        }
+    }
+    _mm256_zeroupper();
+}
+
 /* Shared RoPE + QKNorm/VRes + KV cache store + Causal GQA Attention helper */
 static void cpu_attn_kv_step(SilCpuState* st, int32_t l, int32_t pos,
                              float* q, float* k, float* v, float* xb2,
@@ -1492,49 +1528,16 @@ static void cpu_attn_kv_step(SilCpuState* st, int32_t l, int32_t pos,
     const SilConfig* c = &st->m->cfg;
     int32_t kv_dim  = c->n_kv_heads * c->head_dim;
     int32_t kv_mul  = c->n_heads / c->n_kv_heads;
-    int32_t half_hd = c->head_dim / 2;
     int32_t hd      = c->head_dim;
 
-    for (int32_t h = 0; h < c->n_heads; h++) {
-        float* qh = q + h * hd;
-        for (int32_t i = 0; i < half_hd; i++) {
-            float q0 = qh[i], q1 = qh[i + half_hd];
-            qh[i]           = q0 * rcos[i] - q1 * rsin[i];
-            qh[i + half_hd] = q0 * rsin[i] + q1 * rcos[i];
-        }
-    }
-    for (int32_t h = 0; h < c->n_kv_heads; h++) {
-        float* kh = k + h * hd;
-        for (int32_t i = 0; i < half_hd; i++) {
-            float k0 = kh[i], k1 = kh[i + half_hd];
-            kh[i]           = k0 * rcos[i] - k1 * rsin[i];
-            kh[i + half_hd] = k0 * rsin[i] + k1 * rcos[i];
-        }
-    }
+    rope_apply_avx1(q, c->n_heads, hd, rcos, rsin);
+    rope_apply_avx1(k, c->n_kv_heads, hd, rcos, rsin);
     if (c->arch_flags & SIL_FLAG_QKNORM) {
-        for (int32_t h = 0; h < c->n_heads; h++) {
-            float* qh = q + h * hd;
-            float ss = 0.0f;
-            for (int32_t i = 0; i < hd; i++) ss += qh[i] * qh[i];
-            float inv = 1.0f / sqrtf(ss / (float)hd + c->rms_eps);
-            for (int32_t i = 0; i < hd; i++) qh[i] *= inv;
-        }
-        for (int32_t h = 0; h < c->n_kv_heads; h++) {
-            float* kh = k + h * hd;
-            float ss = 0.0f;
-            for (int32_t i = 0; i < hd; i++) ss += kh[i] * kh[i];
-            float inv = 1.0f / sqrtf(ss / (float)hd + c->rms_eps);
-            for (int32_t i = 0; i < hd; i++) kh[i] *= inv;
-        }
+        sil_layer_qknorm_apply(q, c->n_heads, hd, c->rms_eps);
+        sil_layer_qknorm_apply(k, c->n_kv_heads, hd, c->rms_eps);
     }
     if (c->arch_flags & SIL_FLAG_VRES) {
-        if (l == 0) {
-            memcpy(st->v0_cur, v, (size_t)kv_dim * sizeof(float));
-        } else {
-            for (int32_t i = 0; i < kv_dim; i++) {
-                v[i] = 0.5f * (v[i] + st->v0_cur[i]);
-            }
-        }
+        sil_layer_vres_apply(v, st->v0_cur, kv_dim, l);
     }
 
     size_t layer_off = (size_t)l * c->max_seq_len * kv_dim;
@@ -1553,30 +1556,8 @@ static void cpu_attn_kv_step(SilCpuState* st, int32_t l, int32_t pos,
         }
     } else if (st->kv_type == SIL_KV_INT8) {
         size_t s_off = ((size_t)l * c->max_seq_len + pos) * c->n_kv_heads;
-        const float* srcs[2] = { k, v };
-        int8_t* dsts[2]      = { st->k_cache_i8 + slot_off, st->v_cache_i8 + slot_off };
-        float* sds[2]        = { st->k_scales + s_off, st->v_scales + s_off };
-        for (int kvp = 0; kvp < 2; kvp++) {
-            for (int32_t h = 0; h < c->n_kv_heads; h++) {
-                const float* x = srcs[kvp] + (size_t)h * hd;
-                float mx = 0.0f;
-                for (int32_t i = 0; i < hd; i++) {
-                    float a = fabsf(x[i]);
-                    if (a > mx) mx = a;
-                }
-                float s = (mx > 1e-12f) ? (mx / 127.0f) : 1.0f;
-                float inv_s = 1.0f / s;
-                sds[kvp][h] = s;
-                int8_t* qd = dsts[kvp] + (size_t)h * hd;
-                for (int32_t i = 0; i < hd; i++) {
-                    float val = x[i] * inv_s;
-                    int32_t qv = (int32_t)(val >= 0.0f ? (val + 0.5f) : (val - 0.5f));
-                    if (qv > 127) qv = 127;
-                    if (qv < -127) qv = -127;
-                    qd[i] = (int8_t)qv;
-                }
-            }
-        }
+        sil_layer_kv_quant_i8(k, c->n_kv_heads, hd, st->k_cache_i8 + slot_off, st->k_scales + s_off);
+        sil_layer_kv_quant_i8(v, c->n_kv_heads, hd, st->v_cache_i8 + slot_off, st->v_scales + s_off);
     } else {
         memcpy(st->k_cache + slot_off, k, (size_t)kv_dim * sizeof(float));
         memcpy(st->v_cache + slot_off, v, (size_t)kv_dim * sizeof(float));
@@ -1637,14 +1618,7 @@ static void cpu_attn_kv_step(SilCpuState* st, int32_t l, int32_t pos,
                 if (dot > max_s) max_s = dot;
             }
         }
-        float sum_e = 0.0f;
-        for (int32_t t = 0; t <= pos; t++) {
-            float e = expf(ah[t] - max_s);
-            ah[t] = e;
-            sum_e += e;
-        }
-        float inv_se = 1.0f / sum_e;
-        for (int32_t t = 0; t <= pos; t++) ah[t] *= inv_se;
+        sil_layer_softmax_inplace(ah, pos + 1, max_s);
 
         float* oh = xb2 + h * hd;
         memset(oh, 0, (size_t)hd * sizeof(float));
@@ -1693,6 +1667,104 @@ static void cpu_attn_kv_step(SilCpuState* st, int32_t l, int32_t pos,
         }
     }
     _mm256_zeroupper();
+}
+
+/* Shale-bespoke FFN: ReLU^2 gate-driven W3 zero-skipping + dual-side sparse W2^T + SubLN */
+static void cpu_ffn_shale_sparse_relu2(SilCpuState* st, int32_t l, const SilLayer* L) {
+    const SilModel* m = st->m;
+    const SilConfig* c = &m->cfg;
+    int32_t d = c->d_model;
+    rmsnorm_avx1(st->xb, st->x, L->rms_ffn, d, c->rms_eps);
+    if (st->fast_int8 && st->p_layers && L->w1.quant_type == SIL_QUANT_T158) {
+        build_t158_int8_lut(st->xb, d, st->t158_lut_u8, st->t158_act_scales);
+        CpuInt8GemvCtx cw1 = { &st->p_layers[l * 7 + 4], L->w1.scales, st->t158_lut_u8, st->t158_act_scales, NULL, st->hb };
+        cpu_parallel_for(st, gemv_t158_int8_worker, &cw1);
+    } else {
+        cpu_gemv(st, &L->w1, st->xb, st->hb);
+    }
+
+    uint64_t zeros = 0;
+    for (int32_t i = 0; i < c->d_ff; i++) {
+        if (st->hb[i] <= 0.0f) zeros++;
+    }
+    st->ffn_zero_count += zeros;
+    st->ffn_total_count += (uint64_t)c->d_ff;
+
+    CpuGemvCtx cf = { &L->w3, st->xb, st->t158_lut, st->hb, st->hb };
+    if (st->fast_int8 && st->p_layers && L->w3.quant_type == SIL_QUANT_T158) {
+        CpuInt8GemvCtx cw3 = { &st->p_layers[l * 7 + 5], L->w3.scales, st->t158_lut_u8, st->t158_act_scales, st->hb, st->hb };
+        cpu_parallel_for(st, gemv_t158_int8_sparse_glu_worker, &cw3);
+    } else if (L->w3.quant_type == SIL_QUANT_T158) {
+        cpu_parallel_for(st, gemv_t158_sparse_glu_worker, &cf); /* reuses W1's t158_lut! */
+    } else if (L->w3.quant_type == SIL_QUANT_Q4_0) {
+        cpu_parallel_for(st, gemv_q4_0_sparse_glu_worker, &cf);
+    } else {
+        cpu_parallel_for(st, gemv_fp32_sparse_glu_worker, &cf);
+    }
+
+    if (c->use_subln) rmsnorm_avx1(st->hb, st->hb, L->rms_sub_ffn, c->d_ff, c->rms_eps);
+    if (L->w2.quant_type == SIL_QUANT_T158 && st->w2_col_t158 && st->w2_col_t158[l]) {
+        int32_t na = 0;
+        for (int32_t i = 0; i < c->d_ff; i++) {
+            float hv = st->hb[i];
+            if (hv != 0.0f) {
+                st->nz_idx[na] = i;
+                st->nz_val[na] = hv;
+                na++;
+            }
+        }
+        if (na == 0) {
+            return;
+        }
+        if (na * 5 <= c->d_ff * 2) {
+            CpuW2SparseCtx w2c = { st->w2_col_t158[l], L->w2.scales, st->nz_idx, st->nz_val, st->x, d, st->w2_col_stride, na };
+            cpu_parallel_for(st, gemv_w2_sparse_col_t158_worker, &w2c);
+            return;
+        }
+        if (st->fast_int8 && st->p_layers) {
+            build_t158_int8_lut(st->hb, c->d_ff, st->t158_lut_u8, st->t158_act_scales);
+            CpuInt8GemvCtx cw2 = { &st->p_layers[l * 7 + 6], L->w2.scales, st->t158_lut_u8, st->t158_act_scales, NULL, st->xb };
+            cpu_parallel_for(st, gemv_t158_int8_worker, &cw2);
+            residual_add_avx1(st->x, st->xb, d);
+            return;
+        }
+    }
+    cpu_gemv(st, &L->w2, st->hb, st->xb);
+    residual_add_avx1(st->x, st->xb, d);
+}
+
+/* External-model compatibility FFN: standard dense SiLU SwiGLU + W2 residual */
+static void cpu_ffn_compat_silu(SilCpuState* st, int32_t l, const SilLayer* L) {
+    const SilModel* m = st->m;
+    const SilConfig* c = &m->cfg;
+    int32_t d = c->d_model;
+    rmsnorm_avx1(st->xb, st->x, L->rms_ffn, d, c->rms_eps);
+    if (st->fast_int8 && st->p_layers && L->w1.quant_type == SIL_QUANT_T158) {
+        build_t158_int8_lut(st->xb, d, st->t158_lut_u8, st->t158_act_scales);
+        CpuInt8GemvCtx cw1 = { &st->p_layers[l * 7 + 4], L->w1.scales, st->t158_lut_u8, st->t158_act_scales, NULL, st->hb };
+        CpuInt8GemvCtx cw3 = { &st->p_layers[l * 7 + 5], L->w3.scales, st->t158_lut_u8, st->t158_act_scales, NULL, st->hb2 };
+        cpu_parallel_for(st, gemv_t158_int8_worker, &cw1);
+        cpu_parallel_for(st, gemv_t158_int8_worker, &cw3);
+    } else if (L->w1.quant_type == SIL_QUANT_T158) {
+        cpu_build_t158_lut_parallel(st, st->xb, d);
+        CpuGemvCtx cw1 = { &L->w1, st->xb, st->t158_lut, NULL, st->hb };
+        CpuGemvCtx cw3 = { &L->w3, st->xb, st->t158_lut, NULL, st->hb2 };
+        cpu_parallel_for(st, gemv_t158_worker, &cw1);
+        cpu_parallel_for(st, gemv_t158_worker, &cw3);
+    } else {
+        cpu_gemv(st, &L->w1, st->xb, st->hb);
+        cpu_gemv(st, &L->w3, st->xb, st->hb2);
+    }
+    sil_layer_silu_mul_inplace(st->hb, st->hb2, c->d_ff);
+    if (c->use_subln) rmsnorm_avx1(st->hb, st->hb, L->rms_sub_ffn, c->d_ff, c->rms_eps);
+    if (st->fast_int8 && st->p_layers && L->w2.quant_type == SIL_QUANT_T158) {
+        build_t158_int8_lut(st->hb, c->d_ff, st->t158_lut_u8, st->t158_act_scales);
+        CpuInt8GemvCtx cw2 = { &st->p_layers[l * 7 + 6], L->w2.scales, st->t158_lut_u8, st->t158_act_scales, NULL, st->xb };
+        cpu_parallel_for(st, gemv_t158_int8_worker, &cw2);
+    } else {
+        cpu_gemv(st, &L->w2, st->hb, st->xb);
+    }
+    residual_add_avx1(st->x, st->xb, d);
 }
 
 static int32_t cpu_forward_token_internal(SilCpuState* st, int32_t token, int32_t pos, float* out_logits, int skip_lm_head) {
@@ -1746,63 +1818,12 @@ static int32_t cpu_forward_token_internal(SilCpuState* st, int32_t token, int32_
         } else {
             cpu_gemv(st, &L->wo, st->xb2, st->xb);
         }
-        for (int32_t i = 0; i < d; i++) st->x[i] += st->xb[i];
+        residual_add_avx1(st->x, st->xb, d);
 
-        /* FFN ReLU^2-GLU with PowerInfer/TurboSparse Exact Gate-Driven W3 Zero-Skipping */
-        rmsnorm_avx1(st->xb, st->x, L->rms_ffn, d, c->rms_eps);
-        if (st->fast_int8 && st->p_layers && L->w1.quant_type == SIL_QUANT_T158) {
-            build_t158_int8_lut(st->xb, d, st->t158_lut_u8, st->t158_act_scales);
-            CpuInt8GemvCtx cw1 = { &st->p_layers[l * 7 + 4], L->w1.scales, st->t158_lut_u8, st->t158_act_scales, NULL, st->hb };
-            cpu_parallel_for(st, gemv_t158_int8_worker, &cw1);
+        if (c->arch_flags & SIL_FLAG_SILU) {
+            cpu_ffn_compat_silu(st, l, L);
         } else {
-            cpu_gemv(st, &L->w1, st->xb, st->hb);
-        }
-        uint64_t zeros = 0;
-        for (int32_t i = 0; i < c->d_ff; i++) {
-            if (st->hb[i] <= 0.0f) zeros++;
-        }
-        st->ffn_zero_count += zeros;
-        st->ffn_total_count += (uint64_t)c->d_ff;
-
-        CpuGemvCtx cf = { &L->w3, st->xb, st->t158_lut, st->hb, st->hb };
-        if (st->fast_int8 && st->p_layers && L->w3.quant_type == SIL_QUANT_T158) {
-            CpuInt8GemvCtx cw3 = { &st->p_layers[l * 7 + 5], L->w3.scales, st->t158_lut_u8, st->t158_act_scales, st->hb, st->hb };
-            cpu_parallel_for(st, gemv_t158_int8_sparse_glu_worker, &cw3);
-        } else if (L->w3.quant_type == SIL_QUANT_T158) {
-            cpu_parallel_for(st, gemv_t158_sparse_glu_worker, &cf); /* reuses W1's t158_lut! */
-        } else if (L->w3.quant_type == SIL_QUANT_Q4_0) {
-            cpu_parallel_for(st, gemv_q4_0_sparse_glu_worker, &cf);
-        } else {
-            cpu_parallel_for(st, gemv_fp32_sparse_glu_worker, &cf);
-        }
-        if (c->use_subln) rmsnorm_avx1(st->hb, st->hb, L->rms_sub_ffn, c->d_ff, c->rms_eps);
-        if (L->w2.quant_type == SIL_QUANT_T158 && st->w2_col_t158 && st->w2_col_t158[l]) {
-            int32_t na = 0;
-            for (int32_t i = 0; i < c->d_ff; i++) {
-                float hv = st->hb[i];
-                if (hv != 0.0f) {
-                    st->nz_idx[na] = i;
-                    st->nz_val[na] = hv;
-                    na++;
-                }
-            }
-            if (na == 0) {
-                /* All FFN channels inactive; W2 contribution is zero */
-            } else if (na * 5 <= c->d_ff * 2) {
-                CpuW2SparseCtx w2c = { st->w2_col_t158[l], L->w2.scales, st->nz_idx, st->nz_val, st->x, d, st->w2_col_stride, na };
-                cpu_parallel_for(st, gemv_w2_sparse_col_t158_worker, &w2c);
-            } else if (st->fast_int8 && st->p_layers) {
-                build_t158_int8_lut(st->hb, c->d_ff, st->t158_lut_u8, st->t158_act_scales);
-                CpuInt8GemvCtx cw2 = { &st->p_layers[l * 7 + 6], L->w2.scales, st->t158_lut_u8, st->t158_act_scales, NULL, st->xb };
-                cpu_parallel_for(st, gemv_t158_int8_worker, &cw2);
-                for (int32_t i = 0; i < d; i++) st->x[i] += st->xb[i];
-            } else {
-                cpu_gemv(st, &L->w2, st->hb, st->xb);
-                for (int32_t i = 0; i < d; i++) st->x[i] += st->xb[i];
-            }
-        } else {
-            cpu_gemv(st, &L->w2, st->hb, st->xb);
-            for (int32_t i = 0; i < d; i++) st->x[i] += st->xb[i];
+            cpu_ffn_shale_sparse_relu2(st, l, L);
         }
     }
     if (skip_lm_head) return 0;
@@ -1815,19 +1836,7 @@ static int32_t cpu_forward_token_internal(SilCpuState* st, int32_t token, int32_
     } else {
         cpu_gemv(st, &m->lm_head, st->xb, st->logits);
     }
-    if (c->arch_flags & SIL_FLAG_SOFTCAP) {
-        for (int32_t i = 0; i < c->vocab_size; i++) {
-            st->logits[i] = SIL_SOFTCAP_VAL * tanhf(st->logits[i] / SIL_SOFTCAP_VAL);
-        }
-    }
-    if (out_logits) memcpy(out_logits, st->logits, (size_t)c->vocab_size * sizeof(float));
-
-    int32_t best = 0;
-    float best_v = st->logits[0];
-    for (int32_t i = 1; i < c->vocab_size; i++) {
-        if (st->logits[i] > best_v) { best_v = st->logits[i]; best = i; }
-    }
-    return best;
+    return sil_layer_softcap_and_argmax(st->logits, c->vocab_size, c->arch_flags, out_logits);
 }
 
 int32_t cpu_forward_token(SilCpuState* st, int32_t token, int32_t pos, float* out_logits) {
@@ -1931,7 +1940,7 @@ static void cpu_prefill_t158_int8_batch4(SilCpuState* st, const int32_t* tokens,
             cpu_parallel_for(st, gemm_t158_int8_batch4_worker, &cwo);
 
             for (int t = 0; t < 4; t++) {
-                for (int32_t i = 0; i < d; i++) x_b[t][i] += xb_b[t][i];
+                residual_add_avx1(x_b[t], xb_b[t], d);
                 rmsnorm_avx1(xb_b[t], x_b[t], L->rms_ffn, d, c->rms_eps);
                 build_t158_int8_lut(xb_b[t], d, lut_rw[t], sc_rw[t]);
             }
@@ -1972,7 +1981,7 @@ static void cpu_prefill_t158_int8_batch4(SilCpuState* st, const int32_t* tokens,
             cpu_parallel_for(st, gemm_t158_int8_batch4_worker, &cw2);
 
             for (int t = 0; t < 4; t++) {
-                for (int32_t i = 0; i < d; i++) x_b[t][i] += xb_b[t][i];
+                residual_add_avx1(x_b[t], xb_b[t], d);
             }
         }
     }
@@ -1999,7 +2008,7 @@ int cpu_prefill_tokens(SilCpuState* st, const int32_t* tokens, int n_tokens, int
     if (!st || !tokens || n_tokens <= 0) return 0;
     const SilConfig* c = &st->m->cfg;
     if (start_pos < 0 || start_pos + n_tokens > c->max_seq_len) return -1;
-    if (st->fast_int8 && st->p_layers && n_tokens >= 4 && c->n_layers > 0 &&
+    if (st->fast_int8 && st->p_layers && !(c->arch_flags & SIL_FLAG_SILU) && n_tokens >= 4 && c->n_layers > 0 &&
         st->m->layers[0].wq.quant_type == SIL_QUANT_T158) {
         cpu_prefill_t158_int8_batch4(st, tokens, n_tokens, start_pos);
         return 0;

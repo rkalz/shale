@@ -1,4 +1,9 @@
 #include "backends/cpu/cpu_scalar.h"
+#include "layers/norm.h"
+#include "layers/rope.h"
+#include "layers/kv_cache.h"
+#include "layers/attention.h"
+#include "layers/activation.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -62,13 +67,6 @@ void cpu_scalar_build_t158_lut(const float* x, int32_t cols, float* lut_out) {
     }
 }
 
-static void scalar_rmsnorm(float* o, const float* x, const float* w, int32_t n, float eps) {
-    float ss = 0.0f;
-    for (int32_t i = 0; i < n; i++) ss += x[i] * x[i];
-    float inv = 1.0f / sqrtf(ss / (float)n + eps);
-    for (int32_t i = 0; i < n; i++) o[i] = x[i] * inv * w[i];
-}
-
 static void scalar_gemv_row(const SilMatrix* w, const float* x, const float* lut, int32_t r, float* out_val) {
     if (w->quant_type == SIL_QUANT_FP32) {
         const float* row = w->f32 + (size_t)r * w->cols;
@@ -112,28 +110,6 @@ void cpu_scalar_gemv(SilScalarState* st, const SilMatrix* w, const float* x, flo
     }
     for (int32_t r = 0; r < w->rows; r++) {
         scalar_gemv_row(w, x, st->t158_lut, r, &y[r]);
-    }
-}
-
-static void scalar_quant_kv_i8(const float* src, int32_t n_kv, int32_t hd, int8_t* dst, float* scales) {
-    for (int32_t h = 0; h < n_kv; h++) {
-        const float* x = src + (size_t)h * hd;
-        float mx = 0.0f;
-        for (int32_t i = 0; i < hd; i++) {
-            float a = fabsf(x[i]);
-            if (a > mx) mx = a;
-        }
-        float s = (mx > 1e-12f) ? (mx / 127.0f) : 1.0f;
-        float inv_s = 1.0f / s;
-        scales[h] = s;
-        int8_t* qd = dst + (size_t)h * hd;
-        for (int32_t i = 0; i < hd; i++) {
-            float v = x[i] * inv_s;
-            int32_t q = (int32_t)(v >= 0.0f ? (v + 0.5f) : (v - 0.5f));
-            if (q > 127) q = 127;
-            if (q < -127) q = -127;
-            qd[i] = (int8_t)q;
-        }
     }
 }
 
@@ -183,14 +159,7 @@ SilScalarState* cpu_scalar_create_kv(const SilModel* m, int num_threads, int fas
     int32_t half_hd = c->head_dim / 2;
     st->rope_cos = (float*)sil_alloc_aligned((size_t)c->max_seq_len * half_hd * sizeof(float));
     st->rope_sin = (float*)sil_alloc_aligned((size_t)c->max_seq_len * half_hd * sizeof(float));
-    for (int32_t p = 0; p < c->max_seq_len; p++) {
-        for (int32_t i = 0; i < half_hd; i++) {
-            float freq = 1.0f / powf(c->rope_theta, (float)(2 * i) / (float)c->head_dim);
-            float ang = (float)p * freq;
-            st->rope_cos[p * half_hd + i] = cosf(ang);
-            st->rope_sin[p * half_hd + i] = sinf(ang);
-        }
-    }
+    sil_layer_rope_build_tables(st->rope_cos, st->rope_sin, c->max_seq_len, c->head_dim, c->rope_theta);
     return st;
 }
 
@@ -245,6 +214,47 @@ double cpu_scalar_get_ffn_sparsity(const SilScalarState* st) {
     return 100.0 * (double)st->ffn_zero_count / (double)st->ffn_total_count;
 }
 
+/* Shale-bespoke FFN: sparse ReLU^2 gate-driven W3 zero-skipping + SubLN + W2 residual */
+static void scalar_ffn_shale_sparse_relu2(SilScalarState* st, const SilLayer* L) {
+    const SilModel* m = st->m;
+    const SilConfig* c = &m->cfg;
+    int32_t d = c->d_model;
+    sil_layer_rmsnorm_scalar(st->xb, st->x, L->rms_ffn, d, c->rms_eps);
+    cpu_scalar_gemv(st, &L->w1, st->xb, st->hb);
+    uint64_t zeros = 0;
+    if (L->w3.quant_type == SIL_QUANT_T158) cpu_scalar_build_t158_lut(st->xb, d, st->t158_lut);
+    for (int32_t r = 0; r < c->d_ff; r++) {
+        float g = st->hb[r];
+        if (g <= 0.0f) {
+            st->hb[r] = 0.0f;
+            zeros++;
+        } else {
+            float u = 0.0f;
+            scalar_gemv_row(&L->w3, st->xb, st->t158_lut, r, &u);
+            st->hb[r] = (g * g) * u;
+        }
+    }
+    st->ffn_zero_count += zeros;
+    st->ffn_total_count += (uint64_t)c->d_ff;
+    if (c->use_subln) sil_layer_rmsnorm_scalar(st->hb, st->hb, L->rms_sub_ffn, c->d_ff, c->rms_eps);
+    cpu_scalar_gemv(st, &L->w2, st->hb, st->xb);
+    sil_layer_residual_add(st->x, st->xb, d);
+}
+
+/* External-model compatibility FFN: standard dense SiLU SwiGLU + W2 residual */
+static void scalar_ffn_compat_silu(SilScalarState* st, const SilLayer* L) {
+    const SilModel* m = st->m;
+    const SilConfig* c = &m->cfg;
+    int32_t d = c->d_model;
+    sil_layer_rmsnorm_scalar(st->xb, st->x, L->rms_ffn, d, c->rms_eps);
+    cpu_scalar_gemv(st, &L->w1, st->xb, st->hb);
+    cpu_scalar_gemv(st, &L->w3, st->xb, st->hb2);
+    sil_layer_silu_mul_inplace(st->hb, st->hb2, c->d_ff);
+    if (c->use_subln) sil_layer_rmsnorm_scalar(st->hb, st->hb, L->rms_sub_ffn, c->d_ff, c->rms_eps);
+    cpu_scalar_gemv(st, &L->w2, st->hb, st->xb);
+    sil_layer_residual_add(st->x, st->xb, d);
+}
+
 static int32_t cpu_scalar_forward_token_internal(SilScalarState* st, int32_t token, int32_t pos, float* out_logits, int skip_lm_head) {
     const SilModel* m = st->m;
     const SilConfig* c = &m->cfg;
@@ -264,7 +274,7 @@ static int32_t cpu_scalar_forward_token_internal(SilScalarState* st, int32_t tok
 
     for (int32_t l = 0; l < c->n_layers; l++) {
         const SilLayer* L = &m->layers[l];
-        scalar_rmsnorm(st->xb, st->x, L->rms_att, d, c->rms_eps);
+        sil_layer_rmsnorm_scalar(st->xb, st->x, L->rms_att, d, c->rms_eps);
 
         if (L->wq.quant_type == SIL_QUANT_T158) {
             cpu_scalar_build_t158_lut(st->xb, d, st->t158_lut);
@@ -277,44 +287,14 @@ static int32_t cpu_scalar_forward_token_internal(SilScalarState* st, int32_t tok
             cpu_scalar_gemv(st, &L->wv, st->xb, st->v);
         }
 
-        for (int32_t h = 0; h < c->n_heads; h++) {
-            float* qh = st->q + h * c->head_dim;
-            for (int32_t i = 0; i < half_hd; i++) {
-                float q0 = qh[i], q1 = qh[i + half_hd];
-                qh[i]           = q0 * rcos[i] - q1 * rsin[i];
-                qh[i + half_hd] = q0 * rsin[i] + q1 * rcos[i];
-            }
-        }
-        for (int32_t h = 0; h < c->n_kv_heads; h++) {
-            float* kh = st->k + h * c->head_dim;
-            for (int32_t i = 0; i < half_hd; i++) {
-                float k0 = kh[i], k1 = kh[i + half_hd];
-                kh[i]           = k0 * rcos[i] - k1 * rsin[i];
-                kh[i + half_hd] = k0 * rsin[i] + k1 * rcos[i];
-            }
-        }
+        sil_layer_rope_apply(st->q, c->n_heads, c->head_dim, rcos, rsin);
+        sil_layer_rope_apply(st->k, c->n_kv_heads, c->head_dim, rcos, rsin);
         if (c->arch_flags & SIL_FLAG_QKNORM) {
-            for (int32_t h = 0; h < c->n_heads; h++) {
-                float* qh = st->q + h * c->head_dim;
-                float ss = 0.0f;
-                for (int32_t i = 0; i < c->head_dim; i++) ss += qh[i] * qh[i];
-                float inv = 1.0f / sqrtf(ss / (float)c->head_dim + c->rms_eps);
-                for (int32_t i = 0; i < c->head_dim; i++) qh[i] *= inv;
-            }
-            for (int32_t h = 0; h < c->n_kv_heads; h++) {
-                float* kh = st->k + h * c->head_dim;
-                float ss = 0.0f;
-                for (int32_t i = 0; i < c->head_dim; i++) ss += kh[i] * kh[i];
-                float inv = 1.0f / sqrtf(ss / (float)c->head_dim + c->rms_eps);
-                for (int32_t i = 0; i < c->head_dim; i++) kh[i] *= inv;
-            }
+            sil_layer_qknorm_apply(st->q, c->n_heads, c->head_dim, c->rms_eps);
+            sil_layer_qknorm_apply(st->k, c->n_kv_heads, c->head_dim, c->rms_eps);
         }
         if (c->arch_flags & SIL_FLAG_VRES) {
-            if (l == 0) {
-                memcpy(st->v0_cur, st->v, (size_t)kv_dim * sizeof(float));
-            } else {
-                for (int32_t i = 0; i < kv_dim; i++) st->v[i] = 0.5f * (st->v[i] + st->v0_cur[i]);
-            }
+            sil_layer_vres_apply(st->v, st->v0_cur, kv_dim, l);
         }
 
         size_t layer_off = (size_t)l * c->max_seq_len * kv_dim;
@@ -328,8 +308,8 @@ static int32_t cpu_scalar_forward_token_internal(SilScalarState* st, int32_t tok
             }
         } else if (st->kv_type == SIL_KV_INT8) {
             size_t s_off = ((size_t)l * c->max_seq_len + pos) * c->n_kv_heads;
-            scalar_quant_kv_i8(st->k, c->n_kv_heads, c->head_dim, st->k_cache_i8 + slot_off, st->k_scales + s_off);
-            scalar_quant_kv_i8(st->v, c->n_kv_heads, c->head_dim, st->v_cache_i8 + slot_off, st->v_scales + s_off);
+            sil_layer_kv_quant_i8(st->k, c->n_kv_heads, c->head_dim, st->k_cache_i8 + slot_off, st->k_scales + s_off);
+            sil_layer_kv_quant_i8(st->v, c->n_kv_heads, c->head_dim, st->v_cache_i8 + slot_off, st->v_scales + s_off);
         } else {
             memcpy(st->k_cache + slot_off, st->k, (size_t)kv_dim * sizeof(float));
             memcpy(st->v_cache + slot_off, st->v, (size_t)kv_dim * sizeof(float));
@@ -361,14 +341,7 @@ static int32_t cpu_scalar_forward_token_internal(SilScalarState* st, int32_t tok
                 ah[t] = dot;
                 if (dot > max_s) max_s = dot;
             }
-            float sum_e = 0.0f;
-            for (int32_t t = 0; t <= pos; t++) {
-                float e = expf(ah[t] - max_s);
-                ah[t] = e;
-                sum_e += e;
-            }
-            float inv_se = 1.0f / sum_e;
-            for (int32_t t = 0; t <= pos; t++) ah[t] *= inv_se;
+            sil_layer_softmax_inplace(ah, pos + 1, max_s);
 
             float* oh = st->xb2 + h * hd;
             memset(oh, 0, (size_t)hd * sizeof(float));
@@ -389,49 +362,21 @@ static int32_t cpu_scalar_forward_token_internal(SilScalarState* st, int32_t tok
             }
         }
 
-        if (c->use_subln) scalar_rmsnorm(st->xb2, st->xb2, L->rms_sub_att, c->n_heads * hd, c->rms_eps);
+        if (c->use_subln) sil_layer_rmsnorm_scalar(st->xb2, st->xb2, L->rms_sub_att, c->n_heads * hd, c->rms_eps);
         cpu_scalar_gemv(st, &L->wo, st->xb2, st->xb);
-        for (int32_t i = 0; i < d; i++) st->x[i] += st->xb[i];
+        sil_layer_residual_add(st->x, st->xb, d);
 
-        scalar_rmsnorm(st->xb, st->x, L->rms_ffn, d, c->rms_eps);
-        cpu_scalar_gemv(st, &L->w1, st->xb, st->hb);
-        uint64_t zeros = 0;
-        if (L->w3.quant_type == SIL_QUANT_T158) cpu_scalar_build_t158_lut(st->xb, d, st->t158_lut);
-        for (int32_t r = 0; r < c->d_ff; r++) {
-            float g = st->hb[r];
-            if (g <= 0.0f) {
-                st->hb[r] = 0.0f;
-                zeros++;
-            } else {
-                float u = 0.0f;
-                scalar_gemv_row(&L->w3, st->xb, st->t158_lut, r, &u);
-                st->hb[r] = (g * g) * u;
-            }
+        if (c->arch_flags & SIL_FLAG_SILU) {
+            scalar_ffn_compat_silu(st, L);
+        } else {
+            scalar_ffn_shale_sparse_relu2(st, L);
         }
-        st->ffn_zero_count += zeros;
-        st->ffn_total_count += (uint64_t)c->d_ff;
-
-        if (c->use_subln) scalar_rmsnorm(st->hb, st->hb, L->rms_sub_ffn, c->d_ff, c->rms_eps);
-        cpu_scalar_gemv(st, &L->w2, st->hb, st->xb);
-        for (int32_t i = 0; i < d; i++) st->x[i] += st->xb[i];
     }
     if (skip_lm_head) return 0;
 
-    scalar_rmsnorm(st->xb, st->x, m->rms_final, d, c->rms_eps);
+    sil_layer_rmsnorm_scalar(st->xb, st->x, m->rms_final, d, c->rms_eps);
     cpu_scalar_gemv(st, &m->lm_head, st->xb, st->logits);
-    if (c->arch_flags & SIL_FLAG_SOFTCAP) {
-        for (int32_t i = 0; i < c->vocab_size; i++) {
-            st->logits[i] = SIL_SOFTCAP_VAL * tanhf(st->logits[i] / SIL_SOFTCAP_VAL);
-        }
-    }
-    if (out_logits) memcpy(out_logits, st->logits, (size_t)c->vocab_size * sizeof(float));
-
-    int32_t best = 0;
-    float best_v = st->logits[0];
-    for (int32_t i = 1; i < c->vocab_size; i++) {
-        if (st->logits[i] > best_v) { best_v = st->logits[i]; best = i; }
-    }
-    return best;
+    return sil_layer_softcap_and_argmax(st->logits, c->vocab_size, c->arch_flags, out_logits);
 }
 
 int32_t cpu_scalar_forward_token(SilScalarState* st, int32_t token, int32_t pos, float* out_logits) {

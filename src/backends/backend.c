@@ -58,6 +58,7 @@ static void* wrap_gt740m_create(const SilModel* m, int num_threads, int fast_int
 static void* wrap_mega_create(const SilModel* m, int num_threads, int fast_int8, SilKvType kv_type, const char* kernel_dir) {
     (void)num_threads; (void)fast_int8;
     SilGpuState* g = gpu_state_create_kv(m, SIL_BACKEND_GT740M_MEGA, kv_type, kernel_dir);
+    if (!g) g = gpu_state_create_kv(m, SIL_BACKEND_GT740M, kv_type, kernel_dir);
     if (g) gpu_warmup(g);
     return g;
 }

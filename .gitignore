@@ -7,6 +7,8 @@ models/*.silckpt.tmp
 models/*.silbpe
 models/archive/
 models/*.zip
+models/*.gguf
+*.gguf
 *.o
 *.exe
 *.tmp

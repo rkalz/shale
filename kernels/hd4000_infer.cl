@@ -648,12 +648,18 @@ __kernel void gqa_attn_hd4000(__global const float* q, __global const kv_t* k_ca
     if (lid < head_dim) out[h * head_dim + lid] = acc;
 }
 
-__kernel void swiglu_hd4000(__global float* gate, __global const float* up, int n) {
+__kernel void swiglu_hd4000(__global float* gate, __global const float* up, int n, int use_silu) {
     int i = get_global_id(0);
     if (i < n) {
         float g = gate[i];
-        float r = fmax(g, 0.0f);
-        gate[i] = (r * r) * up[i];
+        float act;
+        if (use_silu) {
+            act = g / (1.0f + exp(-g));
+        } else {
+            float r = fmax(g, 0.0f);
+            act = r * r;
+        }
+        gate[i] = act * up[i];
     }
 }
 
@@ -1229,17 +1235,19 @@ __kernel void hd4000_megakernel_t158(
             /* 6. RMSNorm FFN -> s_q[0..d_model-1] */
             hd4k_rmsnorm(s_red, s_x, all_norms + M[1], s_q, d_model, rms_eps, lid, lsz);
 
-            /* 7. Fused Sparse W1 + ReLU^2 + W3 -> s_hb[0..d_ff-1] */
+            /* 7. Fused W1 + ReLU^2/SiLU + W3 -> s_hb[0..d_ff-1] */
+            int use_silu = (arch_flags & 8) ? 1 : 0;
             if (nt_d <= 9) {
                 build_t23_lut_local(lut2, lut3, s_q, 0, nt_d * 16, d_model, lid, lsz);
                 barrier(CLK_LOCAL_MEM_FENCE);
                 for (int r = lid; r < d_ff; r += lsz) {
                     const __global uint4* qr1 = (const __global uint4*)(all_qs + M[6] + (size_t)r * qb_d);
                     float g = hd4k_t158_dot_tile(qr1, 0, nt_d, lut2, lut3) * fp16_to_f32(all_scales[M[13] + r]);
-                    if (g > 0.0f) {
+                    if (use_silu || g > 0.0f) {
                         const __global uint4* qr3 = (const __global uint4*)(all_qs + M[7] + (size_t)r * qb_d);
                         float u = hd4k_t158_dot_tile(qr3, 0, nt_d, lut2, lut3) * fp16_to_f32(all_scales[M[14] + r]);
-                        s_hb[r] = (g * g) * u;
+                        float act = use_silu ? (g / (1.0f + exp(-g))) : (g * g);
+                        s_hb[r] = act * u;
                     } else {
                         s_hb[r] = 0.0f;
                     }
@@ -1266,7 +1274,7 @@ __kernel void hd4000_megakernel_t158(
                     build_t23_lut_local(lut2, lut3, s_q, t0 * 80, nt * 16, d_model, lid, lsz);
                     barrier(CLK_LOCAL_MEM_FENCE);
                     for (int r = lid; r < d_ff; r += lsz) {
-                        if (s_hb[r] > 0.0f) {
+                        if (use_silu || s_hb[r] > 0.0f) {
                             const __global uint4* qr3 = (const __global uint4*)(all_qs + M[7] + (size_t)r * qb_d);
                             act_hb2[r] += hd4k_t158_dot_tile(qr3, t0, nt, lut2, lut3);
                         }
@@ -1275,7 +1283,12 @@ __kernel void hd4000_megakernel_t158(
                 }
                 for (int r = lid; r < d_ff; r += lsz) {
                     float g = s_hb[r];
-                    s_hb[r] = (g > 0.0f) ? ((g * g) * (act_hb2[r] * fp16_to_f32(all_scales[M[14] + r]))) : 0.0f;
+                    if (use_silu || g > 0.0f) {
+                        float act = use_silu ? (g / (1.0f + exp(-g))) : (g * g);
+                        s_hb[r] = act * (act_hb2[r] * fp16_to_f32(all_scales[M[14] + r]));
+                    } else {
+                        s_hb[r] = 0.0f;
+                    }
                 }
                 barrier(CLK_LOCAL_MEM_FENCE);
             }
@@ -1467,13 +1480,15 @@ __kernel void hd4000_megakernel_q4(
             for (int c = d_model + lid; c < (nb_d << 5); c += lsz) s_q[c] = 0.0f;
             barrier(CLK_LOCAL_MEM_FENCE);
             hd4k_q4_build_bias(s_bias, s_q, nb_d, lid, lsz);
+            int use_silu = (arch_flags & 8) ? 1 : 0;
             for (int r = lid; r < d_ff; r += lsz) {
                 float g = hd4k_q4_dot((const __global uint4*)(all_qs + M[6]) + (size_t)r * nb_d,
                                       all_scales + M[13] + (size_t)r * nb_d, s_q, s_bias, nb_d);
-                if (g > 0.0f) {
+                if (use_silu || g > 0.0f) {
                     float u = hd4k_q4_dot((const __global uint4*)(all_qs + M[7]) + (size_t)r * nb_d,
                                           all_scales + M[14] + (size_t)r * nb_d, s_q, s_bias, nb_d);
-                    s_hb[r] = (g * g) * u;
+                    float act = use_silu ? (g / (1.0f + exp(-g))) : (g * g);
+                    s_hb[r] = act * u;
                 } else {
                     s_hb[r] = 0.0f;
                 }
@@ -1628,15 +1643,17 @@ __kernel void hd4000_megakernel_fp32(
             barrier(CLK_LOCAL_MEM_FENCE);
 
             hd4k_rmsnorm(s_red, s_x, all_norms + M[1], s_q, d_model, rms_eps, lid, lsz);
+            int use_silu = (arch_flags & 8) ? 1 : 0;
             for (int r = lid; r < d_ff; r += lsz) {
                 const __global float* wr1 = (const __global float*)(all_qs + M[6]) + (size_t)r * d_model;
                 float g = 0.0f;
                 for (int c = 0; c < d_model; c++) g = mad(wr1[c], s_q[c], g);
-                if (g > 0.0f) {
+                if (use_silu || g > 0.0f) {
                     const __global float* wr3 = (const __global float*)(all_qs + M[7]) + (size_t)r * d_model;
                     float u = 0.0f;
                     for (int c = 0; c < d_model; c++) u = mad(wr3[c], s_q[c], u);
-                    s_hb[r] = (g * g) * u;
+                    float act = use_silu ? (g / (1.0f + exp(-g))) : (g * g);
+                    s_hb[r] = act * u;
                 } else {
                     s_hb[r] = 0.0f;
                 }

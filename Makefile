@@ -4,10 +4,10 @@ SINGLE_THREAD ?= 0
 NO_OPENCL ?= 0
 WERROR ?= 0
 
-SRCS = src/core/silicon_format.c src/core/bpe.c \
+SRCS = src/core/silicon_format.c src/core/bpe.c src/compat/gguf.c \
        src/backends/cpu/cpu_scalar.c src/backends/cpu/cpu_avx1.c \
        src/backends/backend.c src/backends/opencl/gpu_engine.c \
-       src/runtime/speculative.c src/eval/eval.c \
+       src/runtime/speculative.c src/eval/eval.c src/bench/bench.c \
        src/train/train.c src/cli/main.c
 
 CFLAGS_COMMON = -O3 -Wall -Wextra -Isrc

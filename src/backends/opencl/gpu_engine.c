@@ -2,6 +2,7 @@
 #include "core/platform.h"
 #if SIL_HAVE_OPENCL
 #include "backends/opencl/ocl_dyn.h"
+#include "layers/rope.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -120,6 +121,19 @@ static void free_mat(GpuMat* gm) {
 static size_t align128(size_t v) { return (v + 127u) & ~127u; }
 
 SilGpuState* gpu_state_create_kv(const SilModel* m, SilGpuBackend backend, SilKvType kv_type, const char* kernel_dir) {
+    const SilConfig* cfg0 = &m->cfg;
+    int32_t qd0  = cfg0->n_heads * cfg0->head_dim;
+    int32_t kvd0 = cfg0->n_kv_heads * cfg0->head_dim;
+    if (backend == SIL_BACKEND_GT740M_MEGA && cfg0->quant_type == SIL_QUANT_Q4_0) {
+        int32_t p_d  = (cfg0->d_model + 31) & ~31;
+        int32_t p_q  = (qd0 + 31) & ~31;
+        int32_t p_ff = (cfg0->d_ff + 31) & ~31;
+        if (p_d > 2560 || p_q > 2560 || p_ff > 2560) return NULL;
+    }
+    if (backend == SIL_BACKEND_HD4000_MEGA) {
+        if (cfg0->d_model > 1024 || qd0 > 1024 || cfg0->d_ff > 2048 || kvd0 > 256) return NULL;
+    }
+
     int is_intel = (backend == SIL_BACKEND_HD4000 || backend == SIL_BACKEND_HD4000_MEGA);
     int is_mega  = (backend == SIL_BACKEND_GT740M_MEGA || backend == SIL_BACKEND_HD4000_MEGA);
     SilKvType eff_kv = (kv_type == SIL_KV_INT8 && backend != SIL_BACKEND_HD4000_MEGA) ? SIL_KV_FP16 : kv_type;
@@ -171,14 +185,7 @@ SilGpuState* gpu_state_create_kv(const SilModel* m, SilGpuBackend backend, SilKv
     /* Precompute RoPE tables */
     float* rcos = (float*)malloc((size_t)c->max_seq_len * half_hd * sizeof(float));
     float* rsin = (float*)malloc((size_t)c->max_seq_len * half_hd * sizeof(float));
-    for (int32_t p = 0; p < c->max_seq_len; p++) {
-        for (int32_t i = 0; i < half_hd; i++) {
-            float freq = 1.0f / powf(c->rope_theta, (float)(2 * i) / (float)c->head_dim);
-            float ang = (float)p * freq;
-            rcos[p * half_hd + i] = cosf(ang);
-            rsin[p * half_hd + i] = sinf(ang);
-        }
-    }
+    sil_layer_rope_build_tables(rcos, rsin, c->max_seq_len, c->head_dim, c->rope_theta);
     st->d_rope_cos = make_ro_buf(st->ctx, rcos, (size_t)c->max_seq_len * half_hd * sizeof(float), 0);
     st->d_rope_sin = make_ro_buf(st->ctx, rsin, (size_t)c->max_seq_len * half_hd * sizeof(float), 0);
     free(rcos);
@@ -561,6 +568,26 @@ int gpu_forward_tokens_mega(SilGpuState* st, int32_t start_tok, int32_t start_po
     return 0;
 }
 
+/* Shale-bespoke FFN enqueue: fused W1 + gate-driven W3 ReLU^2 zero-skipping */
+static void gpu_enqueue_ffn_shale_relu2(SilGpuState* st, const GpuLayer* G) {
+    enqueue_ffn_gate_up(st, &G->w1, &G->w3, st->d_xb, st->d_hb);
+}
+
+/* External-model compatibility FFN enqueue: dense W1 + W3 + SiLU SwiGLU */
+static void gpu_enqueue_ffn_compat_silu(SilGpuState* st, const GpuLayer* G) {
+    const SilConfig* c = &st->m->cfg;
+    enqueue_gemv(st, &G->w1, st->d_xb, st->d_hb, 0);
+    enqueue_gemv(st, &G->w3, st->d_xb, st->d_hb2, 0);
+    int use_silu = 1;
+    g_ocl.clSetKernelArg(st->k_swiglu, 0, sizeof(cl_mem), &st->d_hb);
+    g_ocl.clSetKernelArg(st->k_swiglu, 1, sizeof(cl_mem), &st->d_hb2);
+    g_ocl.clSetKernelArg(st->k_swiglu, 2, sizeof(int), &c->d_ff);
+    g_ocl.clSetKernelArg(st->k_swiglu, 3, sizeof(int), &use_silu);
+    size_t l_sg = (st->backend == SIL_BACKEND_HD4000) ? 128 : 256;
+    size_t g_sg = ((size_t)(c->d_ff + l_sg - 1) / l_sg) * l_sg;
+    g_ocl.clEnqueueNDRangeKernel(st->queue, st->k_swiglu, 1, NULL, &g_sg, &l_sg, 0, NULL, NULL);
+}
+
 int32_t gpu_forward_token(SilGpuState* st, int32_t token, int32_t pos, float* out_logits) {
     const SilConfig* c = &st->m->cfg;
     if (token < 0 || token >= c->vocab_size) token = 0;
@@ -681,8 +708,12 @@ int32_t gpu_forward_token(SilGpuState* st, int32_t token, int32_t pos, float* ou
         g_ocl.clSetKernelArg(st->k_rmsnorm, 4, sizeof(float), &c->rms_eps);
         g_ocl.clEnqueueNDRangeKernel(st->queue, st->k_rmsnorm, 1, NULL, &lws_norm, &lws_norm, 0, NULL, NULL);
 
-        /* Fused Sparse-Gated ReLU^2-GLU (W1 + gate-driven W3 zero-skipping) + SubLN ffn + W2 + residual */
-        enqueue_ffn_gate_up(st, &G->w1, &G->w3, st->d_xb, st->d_hb);
+        /* Shale bespoke sparse ReLU^2-GLU vs external-model SiLU SwiGLU + SubLN ffn + W2 residual */
+        if (c->arch_flags & SIL_FLAG_SILU) {
+            gpu_enqueue_ffn_compat_silu(st, G);
+        } else {
+            gpu_enqueue_ffn_shale_relu2(st, G);
+        }
         if (c->use_subln) {
             g_ocl.clSetKernelArg(st->k_rmsnorm, 0, sizeof(cl_mem), &st->d_hb);
             g_ocl.clSetKernelArg(st->k_rmsnorm, 1, sizeof(cl_mem), &G->rms_sub_ffn);
@@ -870,11 +901,13 @@ static int gpu_forward_batch_core(SilGpuState* st, const int32_t* tokens, int K,
         enqueue_gemm_batch(st, &G->w1, st->d_xb, st->d_hb,  K, d, c->d_ff, 0);
         enqueue_gemm_batch(st, &G->w3, st->d_xb, st->d_hb2, K, d, c->d_ff, 0);
 
+        int use_silu = (c->arch_flags & SIL_FLAG_SILU) ? 1 : 0;
         g_ocl.clSetKernelArg(st->k_swiglu_batch, 0, sizeof(cl_mem), &st->d_hb);
         g_ocl.clSetKernelArg(st->k_swiglu_batch, 1, sizeof(cl_mem), &st->d_hb2);
         g_ocl.clSetKernelArg(st->k_swiglu_batch, 2, sizeof(int), &c->d_ff);
         g_ocl.clSetKernelArg(st->k_swiglu_batch, 3, sizeof(int), &c->d_ff);
         g_ocl.clSetKernelArg(st->k_swiglu_batch, 4, sizeof(int), &K);
+        g_ocl.clSetKernelArg(st->k_swiglu_batch, 5, sizeof(int), &use_silu);
         size_t l_sb = 256, g_sb = ((size_t)(c->d_ff + 255) / 256) * 256;
         g_ocl.clEnqueueNDRangeKernel(st->queue, st->k_swiglu_batch, 1, NULL, &g_sb, &l_sb, 0, NULL, NULL);
 

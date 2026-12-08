@@ -803,12 +803,18 @@ __kernel void gqa_attn_sm35(__global const float* q, __global const kv_t* k_cach
     if (lane + 32 < head_dim) oh[lane + 32] = o1;
 }
 
-__kernel void swiglu_sm35(__global float* gate, __global const float* up, int n) {
+__kernel void swiglu_sm35(__global float* gate, __global const float* up, int n, int use_silu) {
     int i = get_global_id(0);
     if (i < n) {
         float g = gate[i];
-        float r = fmax(g, 0.0f);
-        gate[i] = (r * r) * up[i];
+        float act;
+        if (use_silu) {
+            act = g / (1.0f + exp(-g));
+        } else {
+            float r = fmax(g, 0.0f);
+            act = r * r;
+        }
+        gate[i] = act * up[i];
     }
 }
 
@@ -841,14 +847,20 @@ __kernel void rmsnorm_batch_sm35(__global const float* x, __global const float* 
     for (int i = lid; i < n; i += lsz) oj[i] = xj[i] * inv * w[i];
 }
 
-__kernel void swiglu_batch_sm35(__global float* gate, __global const float* up, int n, int stride, int K) {
+__kernel void swiglu_batch_sm35(__global float* gate, __global const float* up, int n, int stride, int K, int use_silu) {
     int i = get_global_id(0);
     if (i < n) {
         for (int j = 0; j < K; j++) {
             int idx = j * stride + i;
             float g = gate[idx];
-            float r = fmax(g, 0.0f);
-            gate[idx] = (r * r) * up[idx];
+            float act;
+            if (use_silu) {
+                act = g / (1.0f + exp(-g));
+            } else {
+                float r = fmax(g, 0.0f);
+                act = r * r;
+            }
+            gate[idx] = act * up[idx];
         }
     }
 }
@@ -1332,7 +1344,7 @@ inline void mega_ffn_gate_up_t158(__local float* lut2, __local float* lut3,
                                   __global const uchar* qs1, __global const ushort* scales1,
                                   __global const uchar* qs3, __global const ushort* scales3,
                                   __global const float* x, __global float* y,
-                                  int rows, int cols, int pcols, int reuse_lut, int wg, int lid) {
+                                  int rows, int cols, int pcols, int reuse_lut, int use_silu, int wg, int lid) {
     int lane = lid & 31;
     int sub_id = lid >> 2;
     int sub_lane = lid & 3;
@@ -1369,7 +1381,7 @@ inline void mega_ffn_gate_up_t158(__local float* lut2, __local float* lut3,
             float g = (sub_lane == 0) ? (acc1 * fp16_to_f32(scales1[row])) : 0.0f;
             float g_b;
             asm volatile("shfl.idx.b32 %0, %1, %2, 31;" : "=f"(g_b) : "f"(g), "r"(base_lane));
-            if (g_b <= 0.0f) {
+            if (!use_silu && g_b <= 0.0f) {
                 if (sub_lane == 0) y[row] = 0.0f;
             } else {
                 const __global uint4* qrow3 = (const __global uint4*)(qs3 + (size_t)row * row_qbytes);
@@ -1391,7 +1403,8 @@ inline void mega_ffn_gate_up_t158(__local float* lut2, __local float* lut3,
                 acc3 = warp4_reduce_sum(acc3);
                 if (sub_lane == 0) {
                     float u = acc3 * fp16_to_f32(scales3[row]);
-                    y[row] = (g_b * g_b) * u;
+                    float act = use_silu ? (g_b / (1.0f + exp(-g_b))) : (g_b * g_b);
+                    y[row] = act * u;
                 }
             }
         }
@@ -1441,7 +1454,7 @@ inline void mega_ffn_gate_up_t158(__local float* lut2, __local float* lut3,
             if (nt > 15) nt = 15;
             build_t23_lut(lut2, lut3, x, t0 * 16, nt * 16, cols, lid, 1024);
             barrier(CLK_LOCAL_MEM_FENCE);
-            if (row < r_end && g_b > 0.0f) {
+            if (row < r_end && (use_silu || g_b > 0.0f)) {
                 for (int dt = sub_lane; dt < nt; dt += 4) {
                     uint4 v = ldg_u4(qrow3 + t0 + dt);
                     int gbase = dt * 16;
@@ -1460,7 +1473,12 @@ inline void mega_ffn_gate_up_t158(__local float* lut2, __local float* lut3,
             barrier(CLK_LOCAL_MEM_FENCE);
         }
         if (row < r_end && sub_lane == 0) {
-            y[row] = (g_b > 0.0f) ? ((g_b * g_b) * (acc3 * fp16_to_f32(scales3[row]))) : 0.0f;
+            if (!use_silu && g_b <= 0.0f) {
+                y[row] = 0.0f;
+            } else {
+                float act = use_silu ? (g_b / (1.0f + exp(-g_b))) : (g_b * g_b);
+                y[row] = act * (acc3 * fp16_to_f32(scales3[row]));
+            }
         }
     }
 }
@@ -1469,7 +1487,7 @@ inline void mega_ffn_gate_up_q4(__local float* sx, __local float* sx_bias,
                                 __global const uint4* qs1, __global const ushort* scales1,
                                 __global const uint4* qs3, __global const ushort* scales3,
                                 __global const float* x, __global float* y,
-                                int rows, int cols, int pcols, int reuse_sx, int lid, int gid) {
+                                int rows, int cols, int pcols, int reuse_sx, int use_silu, int lid, int gid) {
     int nb = pcols >> 5;
     if (!reuse_sx) {
         for (int c = lid; c < pcols; c += 1024) sx[c] = (c < cols) ? x[c] : 0.0f;
@@ -1517,7 +1535,7 @@ inline void mega_ffn_gate_up_q4(__local float* sx, __local float* sx_bias,
         acc1 = warp8_reduce_sum(acc1);
         float g_b;
         asm volatile("shfl.idx.b32 %0, %1, %2, 31;" : "=f"(g_b) : "f"(acc1), "r"(base_lane));
-        if (g_b <= 0.0f) {
+        if (!use_silu && g_b <= 0.0f) {
             if (sub_lane == 0) y[row] = 0.0f;
         } else {
             const __global uint4* qrow3 = qs3 + (size_t)row * nb;
@@ -1545,14 +1563,17 @@ inline void mega_ffn_gate_up_q4(__local float* sx, __local float* sx_bias,
                 acc3 = ptx_fma(bsum, d, acc3);
             }
             acc3 = warp8_reduce_sum(acc3);
-            if (sub_lane == 0) y[row] = (g_b * g_b) * acc3;
+            if (sub_lane == 0) {
+                float act = use_silu ? (g_b / (1.0f + exp(-g_b))) : (g_b * g_b);
+                y[row] = act * acc3;
+            }
         }
     }
 }
 
 inline void mega_ffn_gate_up_fp32(__global const float* W1, __global const float* W3,
                                   __global const float* x, __global float* y,
-                                  int rows, int cols, int gid) {
+                                  int rows, int cols, int use_silu, int gid) {
     int wid = gid >> 5;
     int lane = gid & 31;
     for (int row = wid; row < rows; row += 64) {
@@ -1562,14 +1583,17 @@ inline void mega_ffn_gate_up_fp32(__global const float* W1, __global const float
         acc1 = warp_reduce_sum(acc1);
         float g_b;
         asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(g_b) : "f"(acc1));
-        if (g_b <= 0.0f) {
+        if (!use_silu && g_b <= 0.0f) {
             if (lane == 0) y[row] = 0.0f;
         } else {
             const __global float* w3row = W3 + (size_t)row * cols;
             float acc3 = 0.0f;
             for (int c = lane; c < cols; c += 32) acc3 = ptx_fma(w3row[c], x[c], acc3);
             acc3 = warp_reduce_sum(acc3);
-            if (lane == 0) y[row] = (g_b * g_b) * acc3;
+            if (lane == 0) {
+                float act = use_silu ? (g_b / (1.0f + exp(-g_b))) : (g_b * g_b);
+                y[row] = act * acc3;
+            }
         }
     }
 }
@@ -2026,12 +2050,12 @@ __kernel void gk208_megakernel_t158(
             if (p_d <= 1200) {
                 mega_rmsnorm_to_t23_lut(smem, s_xn, lut2, lut3, act_x, all_norms + M[1], d_model, p_d / 5, rms_eps, lid);
                 mega_ffn_gate_up_t158(lut2, lut3, all_qs + M[6], all_scales + M[13], all_qs + M[7], all_scales + M[14],
-                                      act_xb, act_hb, d_ff, d_model, p_d, 1, wg, lid);
+                                      act_xb, act_hb, d_ff, d_model, p_d, 1, (arch_flags & 8) ? 1 : 0, wg, lid);
             } else {
                 if (wg == 0) mega_rmsnorm(smem, act_x, all_norms + M[1], act_xb, d_model, rms_eps, lid);
                 global_sync(bar_cnt, bar_gen, lid, &local_gen);
                 mega_ffn_gate_up_t158(lut2, lut3, all_qs + M[6], all_scales + M[13], all_qs + M[7], all_scales + M[14],
-                                      act_xb, act_hb, d_ff, d_model, p_d, 0, wg, lid);
+                                      act_xb, act_hb, d_ff, d_model, p_d, 0, (arch_flags & 8) ? 1 : 0, wg, lid);
             }
             global_sync(bar_cnt, bar_gen, lid, &local_gen);
 
@@ -2162,13 +2186,13 @@ __kernel void gk208_megakernel_q4(
                 mega_rmsnorm_to_q4_sx(smem, sx, act_x, all_norms + M[1], d_model, p_d, rms_eps, lid);
                 mega_ffn_gate_up_q4(sx, smem, (const __global uint4*)(all_qs + M[6]), all_scales + M[13],
                                     (const __global uint4*)(all_qs + M[7]), all_scales + M[14],
-                                    act_xb, act_hb, d_ff, d_model, p_d, 1, lid, gid);
+                                    act_xb, act_hb, d_ff, d_model, p_d, 1, (arch_flags & 8) ? 1 : 0, lid, gid);
             } else {
                 if (wg == 0) mega_rmsnorm(smem, act_x, all_norms + M[1], act_xb, d_model, rms_eps, lid);
                 global_sync(bar_cnt, bar_gen, lid, &local_gen);
                 mega_ffn_gate_up_q4(sx, smem, (const __global uint4*)(all_qs + M[6]), all_scales + M[13],
                                     (const __global uint4*)(all_qs + M[7]), all_scales + M[14],
-                                    act_xb, act_hb, d_ff, d_model, p_d, 0, lid, gid);
+                                    act_xb, act_hb, d_ff, d_model, p_d, 0, (arch_flags & 8) ? 1 : 0, lid, gid);
             }
             global_sync(bar_cnt, bar_gen, lid, &local_gen);
 
@@ -2290,7 +2314,7 @@ __kernel void gk208_megakernel_fp32(
             global_sync(bar_cnt, bar_gen, lid, &local_gen);
 
             mega_ffn_gate_up_fp32((const __global float*)(all_qs + M[6]), (const __global float*)(all_qs + M[7]),
-                                  act_xb, act_hb, d_ff, d_model, gid);
+                                  act_xb, act_hb, d_ff, d_model, (arch_flags & 8) ? 1 : 0, gid);
             global_sync(bar_cnt, bar_gen, lid, &local_gen);
 
             if (M[17] >= 0) {

@@ -12,8 +12,11 @@ Start with the living overview files first, then dive into the chronological wav
 | :--- | :--- | :--- |
 | [`README.md`](README.md) | Everyone | High-level snapshot of latest peak numbers, highlights, build/CLI quick start, and full Table of Contents. |
 | [`docs/MODEL-ARCHITECTURE.md`](docs/MODEL-ARCHITECTURE.md) | Model / ML readers | **Living specification of the latest model architecture** (forward graph, `2M` / `13M` / `110M` presets, layer math, quantization formats, per-layer citations, and Section 5 historical index). |
-| [`HARDWARE-BENCHMARKS.md`](HARDWARE-BENCHMARKS.md) | Systems / perf readers | Training throughput, GPU `--profile` kernel breakdowns, inference `--bench` speeds across all waves, FFN sparsity, and speculative decoding speedups. |
-| [`MODEL-QUALITY.md`](MODEL-QUALITY.md) | ML / eval readers | Strictly disjoint held-out validation `ValLoss` / `PPL`, `Top-1` / `Top-5`, `BLiMP (24)`, `StoryCloze (24)`, `--fast-int8` fidelity, and optimizer A/B comparisons. |
+| [`HARDWARE-BENCHMARKS.md`](HARDWARE-BENCHMARKS.md) | Systems / perf readers | **Latest active-wave (`Waves 17–19`)** inference speeds, `--verify` parity, and `--bench-shapes` / external GGUF results. |
+| [`EXTERNAL-MODELS.md`](EXTERNAL-MODELS.md) | External LLM users | Fetch, `--import-gguf`, `--verify`, `--generate`, & `--chat` workflow for pretrained GGUF models (`SmolLM2-135M`, `TinyLlama-1.1B`), observed results, code/kernel split, and Wave 20+ optimizations. |
+| [`MODEL-QUALITY.md`](MODEL-QUALITY.md) | ML / eval readers | **Latest active (`Waves 14–16`)** held-out `ValLoss` / `PPL`, `Top-1` / `Top-5`, `BLiMP (24)`, `StoryCloze (24)`, and `--fast-int8` fidelity. |
+| [`docs/BENCHMARKS-ARCHIVE.md`](docs/BENCHMARKS-ARCHIVE.md) | Systems / perf historians | Archived historical training throughput, `--profile`, speculative decoding, `--bench-power`, and Waves 1–16 benchmarks moved out of `HARDWARE-BENCHMARKS.md`. |
+| [`docs/QUALITY-ARCHIVE.md`](docs/QUALITY-ARCHIVE.md) | ML historians | Archived superseded checkpoints (`Waves 1–13`) and controlled `2M` ablations moved out of `MODEL-QUALITY.md`. |
 | [`docs/DEAD-ENDS.md`](docs/DEAD-ENDS.md) | Contributors / researchers | **Negative results log**: rejected, reverted, or opt-in experiments with exact measured regressions/trade-offs and hardware root causes. |
 | [`docs/SIL-FORMAT.md`](docs/SIL-FORMAT.md) | Format / systems readers | Exact byte layout of `.sil` (`SIL1` Split-SoA weights), `.silckpt` training checkpoints, and `.silbpe` tokenizers. |
 | [`docs/PORTING-PLAYBOOK.md`](docs/PORTING-PLAYBOOK.md) | Hardware porters | Six hardware-first design rules and porting matrix (`AVX2/VNNI`, `ARM64 NEON`, Apple `Metal`, AMD `GCN/RDNA`, `Intel Xe`, `RVV 1.0`). |
@@ -25,18 +28,21 @@ Start with the living overview files first, then dive into the chronological wav
 ## 2. Codebase Layout & Local Artifacts
 
 - **`src/`** — Modular pure-C runtime & trainer:
-  - [`src/core/`](src/core/): [`platform.h`](src/core/platform.h) (OS/ISA/endianness/threading portability), [`silicon_format.h`](src/core/silicon_format.h) / [`silicon_format.c`](src/core/silicon_format.c) (`SilConfig`, `SilLayer`, `SilModel`, `T158` & `Q4_0` Split-SoA packing, `.sil` / `.silckpt` I/O), and [`bpe.c`](src/core/bpe.c) (`4096`-vocab byte-level BPE).
-  - [`src/backends/`](src/backends/): [`backend.h`](src/backends/backend.h) / [`backend.c`](src/backends/backend.c) (`SilBackendOps` engine registry & `--backends`), [`cpu/cpu_scalar.c`](src/backends/cpu/cpu_scalar.c) (zero-intrinsic ISO C99 reference engine with `KV-FP16`/`KV-INT8`), [`cpu/cpu_avx1.c`](src/backends/cpu/cpu_avx1.c) (`AVX1`, `F16C` `KV-FP16`, `SSE4.1` `KV-INT8`, `16 KB` L1d blocked T-MAC, sparse `ReLU^2`, `SSSE3 pshufb` `--fast-int8` LUT & `K=4` batched prefill), and [`opencl/gpu_engine.c`](src/backends/opencl/gpu_engine.c) / [`opencl/ocl_dyn.h`](src/backends/opencl/ocl_dyn.h) (dynamic OpenCL host engine for GT 740M `sm_35` & Intel HD 4000 `1-WG` megakernel / native `KV-INT8` / `4 KB` zero-copy).
+  - [`src/core/`](src/core/): [`platform.h`](src/core/platform.h) (OS/ISA/endianness/threading portability), [`silicon_format.h`](src/core/silicon_format.h) / [`silicon_format.c`](src/core/silicon_format.c) (`SilConfig`, `SilLayer`, `SilModel`, `T158` & `Q4_0` Split-SoA packing, `.sil` / `.silckpt` I/O), and [`bpe.h`](src/core/bpe.h) / [`bpe.c`](src/core/bpe.c) (`BPE1` `4096`-vocab & `BPE2` external `GPT-2`/`SentencePiece` tokenizer + `ChatML`/`Zephyr` templates).
+  - [`src/layers/`](src/layers/): Header-only portable ISO C99 shared layers ([`norm.h`](src/layers/norm.h), [`rope.h`](src/layers/rope.h), [`kv_cache.h`](src/layers/kv_cache.h), [`attention.h`](src/layers/attention.h), [`activation.h`](src/layers/activation.h)). **Rule**: backends with superior native intrinsics (`AVX1`/`F16C`/`SSSE3`, Kepler PTX, HD 4000 SLM) always defer to their hardware-native path.
+  - [`src/compat/`](src/compat/): [`gguf.h`](src/compat/gguf.h) / [`gguf.c`](src/compat/gguf.c) (zero-dependency GGUF v2/v3 importer supporting `F32, F16, BF16, Q4_0, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K`, `llama` RoPE unpermutation, and `SIL_FLAG_SILU` external SwiGLU compatibility, isolated from Shale-bespoke `T158` + `ReLU^2` kernels).
+  - [`src/backends/`](src/backends/): [`backend.h`](src/backends/backend.h) / [`backend.c`](src/backends/backend.c) (`SilBackendOps` engine registry & `--backends`, auto megakernel fallback), [`cpu/cpu_scalar.c`](src/backends/cpu/cpu_scalar.c) (zero-intrinsic ISO C99 reference engine with `KV-FP16`/`KV-INT8`), [`cpu/cpu_avx1.c`](src/backends/cpu/cpu_avx1.c) (`AVX1`, `F16C` `KV-FP16`, `SSE4.1` `KV-INT8`, `16 KB` L1d blocked T-MAC, sparse `ReLU^2`, `SSSE3 pshufb` `--fast-int8` LUT & `K=4` batched prefill), and [`opencl/gpu_engine.c`](src/backends/opencl/gpu_engine.c) / [`opencl/ocl_dyn.h`](src/backends/opencl/ocl_dyn.h) (dynamic OpenCL host engine for GT 740M `sm_35` & Intel HD 4000 `1-WG` megakernel / native `KV-INT8` / `4 KB` zero-copy).
+  - [`src/bench/`](src/bench/): [`bench.h`](src/bench/bench.h) / [`bench.c`](src/bench/bench.c) (`--self-test`, `--verify`, `--bench`, `--bench-power`, `--bench-shapes` harness extracted cleanly out of CLI).
   - [`src/runtime/`](src/runtime/): [`speculative.h`](src/runtime/speculative.h) / [`speculative.c`](src/runtime/speculative.c) (2-way & 3-way heterogeneous speculative decoding + async `SSD` overlap).
   - [`src/eval/`](src/eval/): [`eval.h`](src/eval/eval.h) / [`eval.c`](src/eval/eval.c) (`--eval`: held-out `PPL`, `Top-1`/`Top-5`, `BLiMP`, `StoryCloze`).
   - [`src/train/`](src/train/): [`train.h`](src/train/train.h) / [`train.c`](src/train/train.c) (GT 740M trainer: `BitNet` STE QAT, prompt-masked `--sft`, `WSD` LR schedule, `AdamW` / hybrid `Muon NS5`, `.silckpt` checkpointing, `--eval-corpus`).
-  - [`src/cli/`](src/cli/): [`main.c`](src/cli/main.c) (CLI driver for `--backends`, `--self-test`, `--verify`, `--bench`, `--bench-power`, `--bench-shapes`, `--generate`, persistent multi-turn `--chat`, `--train`, `--eval`; presets `--size 2m|13m|25m`, `--kv`, `--ctx`, `--chat-fmt`).
+  - [`src/cli/`](src/cli/): [`main.c`](src/cli/main.c) (CLI driver for `--backends`, `--import-gguf`, `--generate`, persistent multi-turn `--chat`, `--train`, `--eval`; presets `--size 2m|13m|25m`, `--kv`, `--ctx`, `--chat-fmt`).
 - **`kernels/`** — OpenCL kernels + inline Kepler PTX:
   - [`kernels/gk208_infer.cl`](kernels/gk208_infer.cl): GT 740M specialized persistent megakernels (`t158`, `q4`, `fp32`, Dual-SMX Split-K FlashDecoding, `-DSIL_GPU_KV_FP16`, negative-`n_steps` prefill), `T2+T3` LUT, `Vec-LUT`, `argmax_batch_sm35`.
   - [`kernels/gk208_train.cl`](kernels/gk208_train.cl): Double-buffered `SGEMM128`, tiled SLM `16`-query `attn_fwd` / `attn_bwd_dq` & coalesced `attn_bwd_dkv`, masked `cross_entropy_fwd_bwd` (`--sft`), `float4` `AdamW` / `Muon`, `QAT` STE.
   - [`kernels/hd4000_infer.cl`](kernels/hd4000_infer.cl): Intel HD 4000 `1-WG` persistent SLM megakernels (`t158`, `q4`, `fp32`, Tiled SLM FlashAttention, `vload_half` `KV-FP16`, native `KV-INT8`, negative-`n_steps` prefill) + `9.22 KB` `T2+T3` SLM zero-copy kernels.
 - **`scripts/` & CI** — [`scripts/build.ps1`](scripts/build.ps1) (native `w64devkit` zero-warning build), [`scripts/prune_models.ps1`](scripts/prune_models.ps1) (archive `T158` snapshots to `models/archive/` and clean superseded `.silckpt`/FP32/Q4 artifacts), [`scripts/build_sft_dataset.ps1`](scripts/build_sft_dataset.ps1) (`5,072`-pair single+multi-turn SFT builder), and [`scripts/github-actions-ci.yml`](scripts/github-actions-ci.yml) synced with live **green** [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
-- **Local-only directories (NEVER commit)**: `build/`, `models/*.sil*`, `models/*.csv`, `models/archive/`, and `data/` stay untracked locally to keep the Git history clean and lightweight.
+- **Local-only directories (NEVER commit)**: `build/`, `models/*.sil*`, `models/*.gguf`, `models/*.csv`, `models/archive/`, and `data/` stay untracked locally to keep the Git history clean and lightweight.
 
 ---
 
@@ -45,21 +51,24 @@ Start with the living overview files first, then dive into the chronological wav
 1. **Keep Latest Architecture Separate from History**:
    - Edit [`docs/MODEL-ARCHITECTURE.md`](docs/MODEL-ARCHITECTURE.md) so it always reflects **only the latest model architecture**, tensor shapes, quantization packing, and math.
    - Do **not** clutter [`docs/MODEL-ARCHITECTURE.md`](docs/MODEL-ARCHITECTURE.md) with old before/after comparisons; document chronological wave milestones in a new `docs/NN-waveX-<slug>.md` file and add one row to [Section 5 of `MODEL-ARCHITECTURE.md`](docs/MODEL-ARCHITECTURE.md#5-architecture-evolution-historical-docs) and [`README.md`](README.md).
-2. **Keep Hardware Speed Separate from Model Quality**:
-   - Put raw `tok/s`, `% HW BW`, `--profile` millisecond buckets, and speculative throughput into [`HARDWARE-BENCHMARKS.md`](HARDWARE-BENCHMARKS.md).
-   - Put held-out `ValLoss`, `PPL`, `Top-1` / `Top-5`, `BLiMP`, `StoryCloze`, `--fast-int8` fidelity, and training quality curves into [`MODEL-QUALITY.md`](MODEL-QUALITY.md).
-3. **Always Cite Sources (arXiv + Public Non-arXiv Docs)**:
+2. **Keep Hardware Speed Separate from Model Quality & Archive Superseded Waves**:
+   - Put raw **latest active-wave** `tok/s`, `% HW BW`, `--verify` parity, and `--bench-shapes` numbers into [`HARDWARE-BENCHMARKS.md`](HARDWARE-BENCHMARKS.md), and put **latest active** `ValLoss`, `PPL`, `Top-1` / `Top-5`, `BLiMP`, `StoryCloze`, and `--fast-int8` fidelity into [`MODEL-QUALITY.md`](MODEL-QUALITY.md).
+   - **Archive Non-Latest-Wave Benchmarks**: When adding new waves or retiring older benchmark suites that are not re-run on the latest waves, move those rows/tables verbatim into [`docs/BENCHMARKS-ARCHIVE.md`](docs/BENCHMARKS-ARCHIVE.md) (speed/profiling) and [`docs/QUALITY-ARCHIVE.md`](docs/QUALITY-ARCHIVE.md) (quality/ablations) so zero historical data is lost while top-level living benchmark files stay current.
+3. **Preserve Architectural Separation & Backend-Intrinsic Dominance**:
+   - **Shale-Bespoke vs. External Compatibility & Benchmarking**: Keep native Shale attributes (`T158`, exact `ReLU^2` zero-skipping `*_ffn_shale_sparse_relu2`, `SubLN`, `QKNorm`/`VRes`) in [`src/core/`](src/core/) cleanly separated from external GGUF/tokenizer compatibility ([`src/compat/`](src/compat/), `SIL_FLAG_SILU`, `*_ffn_compat_silu`) and verify/benchmark harnesses ([`src/bench/`](src/bench/)). Document reproducible external GGUF fetch/import/benchmark instructions in [`EXTERNAL-MODELS.md`](EXTERNAL-MODELS.md).
+   - **Shared `src/layers/` with Intrinsic Deferral**: Put portable shared layer math in [`src/layers/`](src/layers/*.h) and model-specific compositions in model/backend definitions, **always deferring to superior backend-native intrinsics** (`AVX1`/`F16C`/`SSE4.1`/`SSSE3` in `cpu_avx1.c`, inline Kepler PTX in `gk208_infer.cl`, Intel HD 4000 SLM/Gen7 paths in `hd4000_infer.cl`) rather than replacing fast SIMD/GPU code with generic scalar helpers. Keep `~80%` silicon-bespoke OpenCL kernels separate per target architecture; only factor genuinely identical stateless OpenCL C helpers (`~15–20%`, e.g., LUT setup, `embed_lookup`, `swiglu_*`, `softcap_logits_*`) when clean.
+4. **Always Cite Sources (arXiv + Public Non-arXiv Docs)**:
    - Every architectural component or math formula in [`docs/MODEL-ARCHITECTURE.md`](docs/MODEL-ARCHITECTURE.md) should carry a `**Sources**:` line mapped back to [`docs/REFERENCES.md`](docs/REFERENCES.md).
    - Alongside formal arXiv papers, actively document publicly readable engineering blog posts, vendor tuning manuals (`NVIDIA Kepler`, `PTX ISA`, `Agner Fog`, `0x80.pl`), and open-source implementations (`ggml-org/llama.cpp`, `modded-nanogpt`, `CLBlast`, etc.).
-4. **Log Negative Results & Dead Ends in [`docs/DEAD-ENDS.md`](docs/DEAD-ENDS.md)**:
+5. **Log Negative Results & Dead Ends in [`docs/DEAD-ENDS.md`](docs/DEAD-ENDS.md)**:
    - If an experiment regresses speed, fails verification, proves worse on a trade-off, or stays opt-in (`--subln`, `--opt muon`), record its exact command, numbers, and root cause in [`docs/DEAD-ENDS.md`](docs/DEAD-ENDS.md) — **even if it is never shipped in an official Wave**.
-5. **Universal Mermaid `xychart-beta` Syntax**:
+6. **Universal Mermaid `xychart-beta` Syntax**:
    - Use bare `bar [...]` and `line [...]` series arrays **without** quoted series labels inside the block (GitHub's Mermaid renderer rejects `bar "Label" [...]`), and place an italicized legend caption line (`*Bars (left to right): ...*`) immediately below the chart.
    - Before committing any chart edits, verify zero violations:
      ```powershell
      Select-String -Path *.md,docs\*.md -Pattern '    (bar|line) ["]'
      ```
-6. **Report Only Observed Outputs**:
+7. **Report Only Observed Outputs**:
    - Never estimate, extrapolate, or rewrite benchmark or loss metrics from memory; record exact numbers emitted by `--eval`, `--verify`, `--bench`, `--profile`, `--train`, and `--generate`.
 
 ---
