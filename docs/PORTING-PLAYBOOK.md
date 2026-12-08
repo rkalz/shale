@@ -1,6 +1,6 @@
 # Shale Cross-Architecture Porting Playbook
 
-Lessons distilled from **Waves 1–13** pushing zero-dependency LLM training and inference across a 2013 Ivy Bridge CPU (`AVX1`/`SSSE3`), a `64-bit DDR3` Kepler dGPU (`GT 740M`), a `4 KB` zero-copy `Intel HD 4000` iGPU, and CPU-only / console / PowerPC targets without GPU compute libraries. Use this playbook when porting Shale's `SIL1` format and dual-path engines to another CPU ISA, game console, retro workstation, mobile SoC, iGPU, NPU, or discrete GPU. For full measurements of approaches we tested and rejected, reverted, or kept strictly opt-in, see [`DEAD-ENDS.md`](DEAD-ENDS.md).
+Lessons distilled from **Waves 1–13** pushing zero-dependency LLM training and inference across a 2013 Ivy Bridge CPU (`AVX1`/`SSSE3`), a `64-bit DDR3` Kepler dGPU (`GT 740M`), a `4 KB` zero-copy `Intel HD 4000` iGPU, **CPU-only ISAs** (PowerPC/consoles/Android NDK/WASM), and **3D-API-only GPUs lacking compute libraries** (OpenGL/GLES/WebGL 2.0/D3D9–11 fragment & pixel shaders). Use this playbook when porting Shale's `SIL1` format and dual-path engines to another CPU ISA, game console, retro workstation, mobile SoC, iGPU, NPU, or discrete GPU. For full measurements of approaches we tested and rejected, reverted, or kept strictly opt-in, see [`DEAD-ENDS.md`](DEAD-ENDS.md).
 
 ---
 
@@ -67,6 +67,44 @@ static inline uint16_t sil_bswap16(uint16_t x) { return (uint16_t)((x >> 8) | (x
 ```
 
 > **Note on `bias = 63` Unsigned Overflow Safety**: In [`src/cpu_avx1.c`](../src/cpu_avx1.c), `build_t158_int8_lut` maps every pair sum to `[1, 125]` (`bias = 63`, max `|dx| = 62`, so `63 - 62 = 1` and `63 + 62 = 125`). Summing two LUT outputs (`s0 + s1`) produces an unsigned `uint8_t` in **`[2, 250]`** — strictly `<= 255` with zero wraparound, so **any** CPU ISA with 8-bit unsigned add + pairwise horizontal sum (`AltiVec vec_sum4s`, `Cell spu_sumb`, `NEON vpadalq_u8`, `WASM i16x8.extadd_pairwise_u8x16`) executes exact `T158` GEMV with zero branching.
+
+---
+
+## 2C. 3D-API-Only GPGPU Blueprint (Fragment / Pixel Shaders Without Compute Libraries)
+
+Many devices — retro PowerPC workstations (e.g., G5 + Radeon X800 / GeForce 7800), older consoles (PS3 RSX, Xbox 360 Xenos, Wii U GX2), locked-down Android GPUs without OpenCL/Vulkan Compute, and WebGL-only browsers — expose **programmable fragment/pixel shaders, textures, and FBO/MRT render targets** even when compute queues (`CL_DEVICE_TYPE_GPU`, compute shaders, CUDA) do not exist.
+
+### Core Pattern: Split-SoA Weight Textures + Zero-Integer `NEAREST` LUT Sampling
+
+Because `.sil` separates quantized weights (`qs[]`) from scales (`scales[]`) in contiguous `128`-byte rows, every matrix maps directly to immutable 2D textures paired with floating-point framebuffer ping-pong targets (`RGBA32F` / `RGBA16F`):
+
+1. **Integer-Capable 3D APIs (`GLES 3.0`, `WebGL 2.0`, `D3D10/11`, `GX2`)**: Upload `qs[]` (`[rows, padded_cols / 5]`) as `R8UI` / `RGBA8UI` (`texelFetch` reads `4` or `16` bytes = `20` or `80` trits per fetch) and `scales[]` as `R16F`/`R32F`. Store `T2+T3` partial sums (`9 + 27` floats/group) or `256`-entry `T158` sums in a tiny 2D `R32F` activation LUT texture (`[256, cols/5]`), and render a full-screen quad into `4× MRT` (`RGBA32F`) render targets emitting up to **`16` output channels per pixel** while reusing every fetched activation LUT texel across all `16` rows.
+2. **Zero-Integer `NEAREST` LUT Trick (`OpenGL 2.1 / GLSL 120`, `GLES 2.0`, `D3D9 PS 3.0`, `PS3 RSX`)**: Legacy GPUs lacking integer textures or bitwise ops still execute `T158` LUT-GEMM with **zero integer ALU**! Upload `qs[]` (`0..242`) as an **`RGBA8 UNORM`** texture (`texel` returns `[b0/255, b1/255, b2/255, b3/255]`) and bind a **`NEAREST`-filtered `256 × n_groups` `R32F`/`LUMINANCE32F` LUT texture**:
+   ```glsl
+   // Legacy GLSL 120 / GLES 2.0 T158 5-trit LUT GEMV via TMU hardware (0 integer ops):
+   vec4 q = texture2D(u_qs_unorm, vec2(u_group, v_row)); // 4 bytes = 20 trits in [0, 242/255]
+   vec4 u = q * (255.0 / 256.0) + (0.5 / 256.0);         // Exact bin center in 256-wide LUT
+   acc += texture2D(u_lut256, vec2(u.r, v_g0)).r + texture2D(u_lut256, vec2(u.g, v_g1)).r
+        + texture2D(u_lut256, vec2(u.b, v_g2)).r + texture2D(u_lut256, vec2(u.a, v_g3)).r;
+   ```
+   Here the GPU's **Texture Mapping Unit (TMU)** decodes all `5` trits and sums them in a single `NEAREST` texture fetch.
+
+### 3D-API Target Porting Matrix
+
+| 3D API / Hardware Class | Weight & Scale Textures | Per-Token LUT & MRT Strategy | Caveats & Fallback Rule |
+| :--- | :--- | :--- | :--- |
+| **`OpenGL ES 3.0` / `WebGL 2.0`** *(Android Adreno/Mali, Browsers)* | `RGBA8UI` (`16` trits/fetch) or `R32UI`; `R16F`/`R32F` `scales` | `RGBA32F` `4× MRT` FBOs (`EXT_color_buffer_float`); `T2+T3` or `256`-wide LUT texture | Ideal when OpenCL/Vulkan Compute is absent or broken on vendor mobile drivers |
+| **`OpenGL 2.1` (`GLSL 120`) / `Direct3D 9` (`PS 3.0`) / `PS3 RSX`** | `RGBA8 UNORM` (`20` trits/fetch); `LUMINANCE32F`/`R32F` `scales` | Zero-integer `256 × n_groups` `NEAREST` LUT texture + `4× MRT` `RGBA32F` FBOs | On PS3 (`RSX` G70-class + `256 MB` GDDR3), pair with `Section 2B` Cell `SPU` attention/LUT |
+| **`Direct3D 10/11` (PS `FL 10_0+`) / `Xbox 360 Xenos` / `Wii U GX2`** | `Texture2D<uint4>` (`80` trits/fetch, exact `.sil` alignment); `Buffer<float>` | `4× MRT` `RGBA32F` RTVs (`16` rows/draw); **Xbox 360**: use `memexport` in vertex/pixel shader to scatter-write activations directly to DDR3 bypassing `10 MB` eDRAM | `memexport` avoids eDRAM resolve/copy stalls on every Transformer layer |
+| **`OpenGL ES 2.0` + Extensions** *(Legacy Mobile)* | `RGBA8 UNORM` + `OES_texture_float` | Single `RGBA32F` RT (`EXT_color_buffer_float` required; `WEBGL_draw_buffers` for MRT) | If float render targets are unsupported by device, auto-fallback to `Section 2B` CPU `NEON` |
+| **Fixed-Function / Non-Float-RT** *(Wii `Hollywood TEV`, `3DS PICA200`, `PSP`)* | *Do not force onto 3D pipeline* | Lacks `FP16`/`FP32` FBOs (`8`-bit UNORM truncation corrupts RMSNorm & attention `exp`) | Run `Section 2B` CPU `T158` LUT (e.g., `2.57 MB` fits cleanly in Wii `24 MB` `MEM1` SRAM) |
+
+### Four Practical 3D-Pipeline Primitives for Transformers
+
+1. **Scissored KV-Cache Append**: Allocate `k_cache` and `v_cache` as persistent `RGBA32F` textures (`[max_seq_len, (n_kv_heads * head_dim) / 4]` per layer). On step `pos`, write `K` and `V` directly into column `x = pos` via a `1`-pixel-wide `glScissor` / `Viewport` draw (`2× MRT`) — zero full-buffer copies.
+2. **Two-Pass `4`-Byte Argmax Readback**: Never `glReadPixels` all `4096` logits (`16 KB` GPU->CPU stall). Run a `4096 -> 64` fragment max-index reduction followed by a `64 -> 1` draw into a `1×1` `R32F`/`RGBA32F` pixel (`4 B` readback, analogous to `argmax_batch_sm35`).
+3. **Batched `K+1` Speculative Verify via Quad Width**: For speculative verification, simply expand the draw quad width from `1` pixel to `K+1` pixels (`[ceil(rows/4), K+1]`). Every weight fetch from `qs` stays hot in the TMU L1 cache across all `K+1` draft tokens simultaneously (`Vec-LUT` via rasterizer!).
+4. **Exact `ReLU^2` Sparse `W3` Skipping via `discard` / Early-Z**: Write active FFN indices (`W1 xb > 0`) as `1.0` vs `0.0` depth (`gl_FragDepth` or `discard`) in an active-neuron mask pass, then render `W3` with **Early-Z / `Hi-Z` culling enabled** so inactive neurons skip `W3` weight texture fetches automatically.
 
 ---
 
