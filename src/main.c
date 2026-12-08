@@ -20,7 +20,33 @@ static double wall_sec(void) {
     return (double)c.QuadPart / (double)f.QuadPart;
 }
 
-static int32_t sample_logits(const float* logits, int32_t V, float temp, uint32_t* rng) {
+typedef struct {
+    int32_t id;
+    float   p;
+} SampleCand;
+
+static int cmp_cand_desc(const void* a, const void* b) {
+    float pa = ((const SampleCand*)a)->p;
+    float pb = ((const SampleCand*)b)->p;
+    return (pb > pa) - (pb < pa);
+}
+
+static int32_t sample_logits(float* logits, int32_t V, float temp, float top_p, float rep_pen,
+                             const int32_t* history, int hist_len, uint32_t* rng) {
+    if (rep_pen > 1.0001f && history && hist_len > 0) {
+        int start = (hist_len > 64) ? (hist_len - 64) : 0;
+        for (int i = start; i < hist_len; i++) {
+            int32_t t = history[i];
+            if (t < 0 || t >= V) continue;
+            int dup = 0;
+            for (int j = start; j < i; j++) {
+                if (history[j] == t) { dup = 1; break; }
+            }
+            if (!dup) {
+                logits[t] = (logits[t] > 0.0f) ? (logits[t] / rep_pen) : (logits[t] * rep_pen);
+            }
+        }
+    }
     if (temp <= 1e-5f) {
         int32_t bi = 0; float bv = logits[0];
         for (int32_t i = 1; i < V; i++) if (logits[i] > bv) { bv = logits[i]; bi = i; }
@@ -30,19 +56,45 @@ static int32_t sample_logits(const float* logits, int32_t V, float temp, uint32_
     for (int32_t i = 1; i < V; i++) if (logits[i] > mx) mx = logits[i];
     double sum = 0.0;
     float* probs = (float*)malloc((size_t)V * sizeof(float));
+    float max_p = 0.0f;
     for (int32_t i = 0; i < V; i++) {
         float p = expf((logits[i] - mx) / temp);
         probs[i] = p;
         sum += p;
+        if (p > max_p) max_p = p;
     }
-    *rng ^= *rng << 13; *rng ^= *rng >> 17; *rng ^= *rng << 5;
-    double r = ((double)(*rng & 0xFFFFFFu) / (double)0x1000000u) * sum;
-    double cdf = 0.0;
-    int32_t sel = V - 1;
+    float inv_sum = (sum > 0.0) ? (float)(1.0 / sum) : 1.0f;
+    float p_thresh = (max_p * inv_sum) * 1e-4f;
+    SampleCand* cands = (SampleCand*)malloc((size_t)V * sizeof(SampleCand));
+    int nc = 0;
     for (int32_t i = 0; i < V; i++) {
-        cdf += probs[i];
-        if (cdf >= r) { sel = i; break; }
+        float pn = probs[i] * inv_sum;
+        if (pn >= p_thresh || i == 0) {
+            cands[nc].id = i;
+            cands[nc].p  = pn;
+            nc++;
+        }
     }
+    qsort(cands, (size_t)nc, sizeof(SampleCand), cmp_cand_desc);
+
+    float limit = (top_p > 0.0f && top_p < 1.0f) ? top_p : 1.0f;
+    double kept_sum = 0.0;
+    int kept = 0;
+    for (int i = 0; i < nc; i++) {
+        kept_sum += cands[i].p;
+        kept++;
+        if (kept >= 1 && (float)kept_sum >= limit) break;
+    }
+
+    *rng ^= *rng << 13; *rng ^= *rng >> 17; *rng ^= *rng << 5;
+    double r = ((double)(*rng & 0xFFFFFFu) / (double)0x1000000u) * kept_sum;
+    double cdf = 0.0;
+    int32_t sel = cands[kept - 1].id;
+    for (int i = 0; i < kept; i++) {
+        cdf += cands[i].p;
+        if (cdf >= r) { sel = cands[i].id; break; }
+    }
+    free(cands);
     free(probs);
     return sel;
 }
@@ -273,7 +325,8 @@ static int cmd_bench(const char* model_path, const char* draft_path) {
 }
 
 static void run_generate(const SilModel* m, const SilBpe* bpe, const char* backend_str,
-                         const char* draft_path, const char* prompt, int max_new, float temp) {
+                         const char* draft_path, const char* prompt, int max_new,
+                         float temp, float top_p, float rep_pen) {
     int32_t ptoks[512];
     int32_t plen = bpe_encode(bpe, prompt, strlen(prompt), ptoks, 512);
     if (plen <= 0) { ptoks[0] = 0; plen = 1; }
@@ -316,7 +369,11 @@ static void run_generate(const SilModel* m, const SilBpe* bpe, const char* backe
         gpu_warmup(gpu);
     }
 
-    float* logits = (temp > 1e-5f) ? (float*)malloc((size_t)m->cfg.vocab_size * sizeof(float)) : NULL;
+    int need_logits = (temp > 1e-5f || rep_pen > 1.0001f);
+    float* logits = need_logits ? (float*)malloc((size_t)m->cfg.vocab_size * sizeof(float)) : NULL;
+    int32_t history[512];
+    int hist_len = 0;
+    for (int i = 0; i < plen && hist_len < 512; i++) history[hist_len++] = ptoks[i];
     uint32_t rng = GetTickCount() | 1u;
     int32_t pos = 0, tok = ptoks[0];
     double t0 = wall_sec();
@@ -332,7 +389,8 @@ static void run_generate(const SilModel* m, const SilBpe* bpe, const char* backe
         int32_t next;
         if (use_cpu) next = cpu_forward_token(cpu, tok, pos, logits);
         else         next = gpu_forward_token(gpu, tok, pos, logits);
-        if (logits) next = sample_logits(logits, m->cfg.vocab_size, temp, &rng);
+        if (logits) next = sample_logits(logits, m->cfg.vocab_size, temp, top_p, rep_pen, history, hist_len, &rng);
+        if (hist_len < 512) history[hist_len++] = next;
         pos++;
         gen++;
         if (next == BPE_EOS_ID) break;
@@ -361,8 +419,9 @@ int main(int argc, char** argv) {
                "  --verify <model.sil> [draft.sil]\n"
                "  --eval <model.sil> <bpe> <corpus>\n"
                "  --bench <target.sil> [draft.sil]\n"
-               "  --generate <model.sil> <bpe> [--backend cpu|gt740m|mega|hd4000|spec_cpu|spec_hd4000] [--draft d.sil] [--prompt \"...\"] [--tokens N] [--temp T]\n"
-               "  --chat <model.sil> <bpe> [--backend ...] [--draft d.sil]\n");
+               "  --generate <model.sil> <bpe> [--backend cpu|gt740m|mega|hd4000|spec_cpu|spec_hd4000]\n"
+               "             [--draft d.sil] [--prompt \"...\"] [--tokens N] [--temp T] [--top-p P] [--rep-pen R]\n"
+               "  --chat <model.sil> <bpe> [--backend ...] [--draft d.sil] [--temp T] [--top-p P] [--rep-pen R]\n");
         return 0;
     }
 
@@ -506,19 +565,25 @@ int main(int argc, char** argv) {
         const char* draft = NULL;
         const char* prompt = "Once upon a time, there was a little ";
         int tokens = 100;
-        float temp = 0.0f;
+        float temp = is_chat ? 0.7f : 0.0f;
+        float top_p = 0.9f;
+        float rep_pen = -1.0f;
         for (int i = 4; i < argc; i++) {
             if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) backend = argv[++i];
             else if (strcmp(argv[i], "--draft") == 0 && i + 1 < argc) draft = argv[++i];
             else if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) prompt = argv[++i];
             else if (strcmp(argv[i], "--tokens") == 0 && i + 1 < argc) tokens = atoi(argv[++i]);
             else if (strcmp(argv[i], "--temp") == 0 && i + 1 < argc) temp = (float)atof(argv[++i]);
+            else if (strcmp(argv[i], "--top-p") == 0 && i + 1 < argc) top_p = (float)atof(argv[++i]);
+            else if (strcmp(argv[i], "--rep-pen") == 0 && i + 1 < argc) rep_pen = (float)atof(argv[++i]);
         }
+        if (rep_pen < 0.0f) rep_pen = (temp > 1e-5f) ? 1.15f : 1.0f;
         if (!is_chat) {
-            run_generate(m, bpe, backend, draft, prompt, tokens, temp);
+            run_generate(m, bpe, backend, draft, prompt, tokens, temp, top_p, rep_pen);
         } else {
             char line[512];
-            printf("Shale Interactive REPL (empty line to quit):\n");
+            printf("Shale Interactive REPL (temp=%.2f, top-p=%.2f, rep-pen=%.2f | empty line to quit):\n",
+                   temp, top_p, rep_pen);
             for (;;) {
                 printf("\nPrompt> ");
                 fflush(stdout);
@@ -526,7 +591,7 @@ int main(int argc, char** argv) {
                 size_t l = strlen(line);
                 while (l > 0 && (line[l-1] == '\n' || line[l-1] == '\r')) line[--l] = '\0';
                 if (l == 0) break;
-                run_generate(m, bpe, backend, draft, line, tokens, temp);
+                run_generate(m, bpe, backend, draft, line, tokens, temp, top_p, rep_pen);
             }
         }
         bpe_free(bpe);
