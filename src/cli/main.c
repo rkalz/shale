@@ -1262,6 +1262,139 @@ static void run_generate(const SilModel* m, const SilBpe* bpe, const char* backe
     sil_engine_free(eng);
 }
 
+static void run_chat_session(const SilModel* m, const SilBpe* bpe, const char* backend_str,
+                             const char* draft_path, int max_new, float temp, float top_p, float rep_pen,
+                             int fast_int8, SilKvType kv_type, uint32_t seed, int chat_fmt) {
+    char line[512];
+    if (strcmp(backend_str, "spec_cpu") == 0 || strcmp(backend_str, "spec_hd4000") == 0 || strcmp(backend_str, "spec_3way") == 0) {
+        printf("[CHAT] Note: speculative backend resets KV per turn (temp=%.2f, ctx=%d | /quit or empty line to quit):\n",
+               temp, m->cfg.max_seq_len);
+        for (;;) {
+            printf("\nPrompt> ");
+            fflush(stdout);
+            if (!fgets(line, sizeof(line), stdin)) break;
+            size_t l = strlen(line);
+            while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r')) line[--l] = '\0';
+            if (l == 0 || strcmp(line, "/quit") == 0) break;
+            run_generate(m, bpe, backend_str, draft_path, line, max_new, temp, top_p, rep_pen, fast_int8, kv_type, seed, chat_fmt);
+        }
+        return;
+    }
+
+    SilEngine* eng = sil_engine_create_ex(m, backend_str, 4, fast_int8, kv_type, "kernels");
+    if (!eng) {
+        fprintf(stderr, "[CHAT] Failed to initialize backend '%s'.\n", backend_str);
+        return;
+    }
+
+    int32_t cap = m->cfg.max_seq_len > 512 ? m->cfg.max_seq_len : 512;
+    int32_t* ptoks = (int32_t*)malloc((size_t)cap * sizeof(int32_t));
+    int32_t* history = (int32_t*)malloc((size_t)cap * sizeof(int32_t));
+    int need_logits = (temp > 1e-5f || rep_pen > 1.0001f);
+    float* logits = need_logits ? (float*)malloc((size_t)m->cfg.vocab_size * sizeof(float)) : NULL;
+    uint32_t rng = seed ? seed : sil_seed_from_clock();
+    int32_t pos = 0;
+    int hist_len = 0;
+    int turn = 0;
+    double kv_mb = (double)sil_kv_cache_bytes(&m->cfg, kv_type) / (1024.0 * 1024.0);
+
+    printf("Shale Persistent Multi-Turn Chat (backend=%s, kv=%s %.2f MB, ctx=%d, temp=%.2f, top-p=%.2f, rep-pen=%.2f | /reset /stats /quit):\n",
+           sil_engine_name(eng), sil_kv_name(kv_type), kv_mb, m->cfg.max_seq_len, temp, top_p, rep_pen);
+
+    for (;;) {
+        printf("\nPrompt> ");
+        fflush(stdout);
+        if (!fgets(line, sizeof(line), stdin)) break;
+        size_t l = strlen(line);
+        while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r')) line[--l] = '\0';
+        if (l == 0 || strcmp(line, "/quit") == 0) break;
+
+        if (strcmp(line, "/reset") == 0) {
+            sil_engine_reset_kv(eng);
+            pos = 0;
+            hist_len = 0;
+            turn = 0;
+            printf("[CHAT] KV cache reset (pos=0/%d).\n", m->cfg.max_seq_len);
+            continue;
+        }
+        if (strcmp(line, "/stats") == 0) {
+            printf("[CHAT] turns=%d | pos=%d/%d | backend=%s | kv=%s (%.2f MB)\n",
+                   turn, pos, m->cfg.max_seq_len, sil_engine_name(eng), sil_kv_name(kv_type), kv_mb);
+            continue;
+        }
+
+        size_t fl = l + 64u;
+        char* fmt_buf = (char*)malloc(fl);
+        const char* fmt_str = chat_fmt ? ((pos == 0) ? "User: %s\nAssistant: " : "\nUser: %s\nAssistant: ")
+                                       : ((pos == 0) ? "%s" : "\n%s");
+        snprintf(fmt_buf, fl, fmt_str, line);
+        int32_t plen = bpe_encode(bpe, fmt_buf, strlen(fmt_buf), ptoks, cap);
+        if (plen <= 0) { ptoks[0] = 0; plen = 1; }
+
+        if (pos + plen + 16 >= m->cfg.max_seq_len) {
+            printf("[CHAT] Context window nearly full (%d/%d) -- auto-resetting KV cache.\n", pos, m->cfg.max_seq_len);
+            sil_engine_reset_kv(eng);
+            pos = 0;
+            hist_len = 0;
+            turn = 0;
+            snprintf(fmt_buf, fl, chat_fmt ? "User: %s\nAssistant: " : "%s", line);
+            plen = bpe_encode(bpe, fmt_buf, strlen(fmt_buf), ptoks, cap);
+            if (plen <= 0) { ptoks[0] = 0; plen = 1; }
+        }
+        free(fmt_buf);
+
+        for (int i = 0; i < plen && hist_len < cap; i++) history[hist_len++] = ptoks[i];
+        int n_pre = plen - 1;
+        if (n_pre > m->cfg.max_seq_len - 1 - pos) n_pre = m->cfg.max_seq_len - 1 - pos;
+        if (n_pre < 0) n_pre = 0;
+        double tp0 = wall_sec();
+        if (n_pre > 0) {
+            sil_engine_prefill(eng, ptoks, n_pre, pos);
+            pos += n_pre;
+        }
+        double dt_pre = wall_sec() - tp0;
+
+        int32_t tok = ptoks[n_pre];
+        double t0 = wall_sec();
+        int gen = 0;
+        char tail[16] = {0};
+        for (int i = 0; i < max_new && pos < m->cfg.max_seq_len - 1; i++) {
+            int32_t next = sil_engine_forward_token(eng, tok, pos, logits);
+            if (logits) next = sample_logits(logits, m->cfg.vocab_size, temp, top_p, rep_pen, history, hist_len, &rng);
+            if (hist_len < cap) history[hist_len++] = next;
+            pos++;
+            gen++;
+            if (next == BPE_EOS_ID) break;
+            int32_t len = 0;
+            const char* s = bpe_decode_token(bpe, next, &len);
+            if (chat_fmt && len > 0 && len < 15) {
+                size_t tl = strlen(tail);
+                if (tl + (size_t)len >= sizeof(tail)) {
+                    size_t drop = tl + (size_t)len + 1 - sizeof(tail);
+                    memmove(tail, tail + drop, tl - drop + 1);
+                    tl = strlen(tail);
+                }
+                memcpy(tail + tl, s, (size_t)len);
+                tail[tl + (size_t)len] = '\0';
+                if (strstr(tail, "\nUser:") != NULL) break;
+            }
+            fwrite(s, 1, (size_t)len, stdout);
+            fflush(stdout);
+            tok = next;
+        }
+        double dt = wall_sec() - t0;
+        turn++;
+        printf("\n[STATS] %d tokens in %.3fs (%.2f tok/s | prefill=%d tok %.2f tok/s | pos=%d/%d | backend=%s | kv=%s)\n",
+               gen, dt, gen / (dt > 1e-6 ? dt : 1e-6), n_pre, n_pre / (dt_pre > 1e-6 ? dt_pre : 1e-6),
+               pos, m->cfg.max_seq_len, sil_engine_name(eng), sil_kv_name(kv_type));
+    }
+
+    free(logits);
+    free(history);
+    free(ptoks);
+    sil_engine_free(eng);
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         printf("Shale CLI (2013 Ivy Bridge + Kepler GK208 + HD 4000 LLM Engine):\n"
@@ -1282,7 +1415,7 @@ int main(int argc, char** argv) {
                "  --generate <model.sil> <bpe> [--backend scalar|cpu|cpu_int8|gt740m|mega|hd4000|hd4000_mega|spec_cpu|spec_hd4000|spec_3way]\n"
                "             [--fast-int8] [--kv fp32|fp16|int8] [--ctx N] [--chat-fmt] [--draft d.sil] [--prompt \"...\"]\n"
                "             [--tokens N] [--temp T] [--top-p P] [--rep-pen R] [--seed U]\n"
-               "  --chat <model.sil> <bpe> [--backend ...] [--fast-int8] [--kv ...] [--ctx N] [--chat-fmt] [--draft d.sil] [--temp T] [--top-p P] [--rep-pen R] [--seed U]\n");
+               "  --chat <model.sil> <bpe> [--backend ...] [--fast-int8] [--kv ...] [--ctx N] [--chat-fmt|--no-chat-fmt] [--draft d.sil] [--temp T] [--top-p P] [--rep-pen R] [--seed U]\n");
         return 0;
     }
 
@@ -1517,24 +1650,15 @@ int main(int argc, char** argv) {
             else if (strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) ctx_override = atoi(argv[++i]);
             else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) custom_seed = (uint32_t)strtoul(argv[++i], NULL, 10);
             else if (strcmp(argv[i], "--chat-fmt") == 0) chat_fmt = 1;
+            else if (strcmp(argv[i], "--no-chat-fmt") == 0) chat_fmt = 0;
         }
         if (ctx_override >= 32 && ctx_override <= 4096) m->cfg.max_seq_len = ctx_override;
+        else if (is_chat && m->cfg.max_seq_len < 512) m->cfg.max_seq_len = 512;
         if (rep_pen < 0.0f) rep_pen = (temp > 1e-5f) ? 1.15f : 1.0f;
         if (!is_chat) {
             run_generate(m, bpe, backend, draft, prompt, tokens, temp, top_p, rep_pen, fast_int8, kv_type, custom_seed, chat_fmt);
         } else {
-            char line[512];
-            printf("Shale Interactive REPL (temp=%.2f, top-p=%.2f, rep-pen=%.2f, kv=%s, ctx=%d | empty line to quit):\n",
-                   temp, top_p, rep_pen, sil_kv_name(kv_type), m->cfg.max_seq_len);
-            for (;;) {
-                printf("\nPrompt> ");
-                fflush(stdout);
-                if (!fgets(line, sizeof(line), stdin)) break;
-                size_t l = strlen(line);
-                while (l > 0 && (line[l-1] == '\n' || line[l-1] == '\r')) line[--l] = '\0';
-                if (l == 0) break;
-                run_generate(m, bpe, backend, draft, line, tokens, temp, top_p, rep_pen, fast_int8, kv_type, custom_seed, chat_fmt);
-            }
+            run_chat_session(m, bpe, backend, draft, tokens, temp, top_p, rep_pen, fast_int8, kv_type, custom_seed, chat_fmt);
         }
         bpe_free(bpe);
         sil_model_free(m);

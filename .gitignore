@@ -5,6 +5,8 @@ models/*.sil
 models/*.silckpt
 models/*.silckpt.tmp
 models/*.silbpe
+models/archive/
+models/*.zip
 *.o
 *.exe
 *.tmp
