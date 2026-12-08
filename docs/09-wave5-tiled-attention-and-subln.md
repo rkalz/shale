@@ -46,11 +46,44 @@ In Wave-4, `attn_fwd` and `attn_bwd_dq` used 1 warp per query row (`4` queries/w
 
 With Attention shrinking from `30.9%` down to `11.7%`, SGEMM tensor contractions now cleanly dominate **`71.7%`** of `13M` training step time. Meanwhile on `2M` QAT (`B=8, S=128, d=160, L=4`), Step-2 GPU kernel sum dropped to **`122.98 ms`** (`11.8%` Attention; `Attn_Bwd_dKV = 2.29 ms`), sustaining **`7,128–8,105 tok/s`**.
 
+### Wave 1 -> Wave 5 Training Throughput & Kernel Drop Charts
+
+```mermaid
+xychart-beta
+    title "13M BitNet QAT Training Throughput Across Waves (tok/s)"
+    x-axis ["Wave 1", "Wave 2", "Wave 3", "Wave 4", "Wave 5"]
+    y-axis "Tokens / Sec" 0 --> 1800
+    bar [542, 599, 890, 1227, 1625]
+    line [542, 599, 890, 1227, 1625]
+```
+
+```mermaid
+xychart-beta
+    title "13M Step-2 GPU Kernel Time (ms): Wave-4 vs Wave-5"
+    x-axis ["Total Step Sum", "Attention (All)", "SGEMM_TN", "SGEMM_NN", "SGEMM_NT"]
+    y-axis "Time (ms)" 0 --> 900
+    bar [852.5, 263.4, 195.5, 157.0, 138.5]
+    bar [587.2, 68.9, 163.4, 131.4, 125.9]
+```
+
 ---
 
 ## 3. Backwards-Compatible BitNet b1.58 `SubLN` (`--subln`)
 
 In the BitNet b1.58 architecture, placing an extra learnable RMSNorm (`SubLN`) immediately before `wo` (shape `[q_dim]`) and `w2` (shape `[d_ff]`) bounds activation variance entering ternary down-projections.
+
+```mermaid
+flowchart TD
+    XIN["Layer Input x [d]"] --> PN["Standard Pre-Norm: rms_att -> Q/K/V -> Causal GQA Attn -> xb2 [q_dim]"]
+    PN -->|"use_subln == 0"| WO0["Wo [d x q_dim] + Residual"]
+    PN -->|"use_subln == 1 (--subln)"| SA["SubLN rms_sub_att [q_dim]"]
+    SA --> WO1["Wo [d x q_dim] + Residual"]
+    WO0 --> FFN["rms_ffn -> ReLU^2(W1 * xb) * (W3 * xb) -> hb [d_ff]"]
+    WO1 --> FFN
+    FFN -->|"use_subln == 0"| W20["W2 [d x d_ff] + Residual"]
+    FFN -->|"use_subln == 1 (--subln)"| SF["SubLN rms_sub_ffn [d_ff]"]
+    SF --> W21["W2 [d x d_ff] + Residual"]
+```
 
 - **Zero-Breakage Format Design (`SIL_VERSION 1`)**: Repurposed `SilConfig.reserved[0]` as `use_subln` (keeping `SilConfig` 64 bytes and all existing non-SubLN `.sil` v1 models **100% bit-identical**).
 - **Full End-to-End Support**: Wired `rms_sub_att` and `rms_sub_ffn` into GPU forward/backward (`src/train.c` + `.silckpt`), CPU AVX1 (`src/cpu_avx1.c`), GT 740M Fused + batched speculative (`src/gpu_engine.c`), GT 740M 2-SMX Megakernel (`layer_meta` expanded from `16` to `18` ints/layer in `kernels/gk208_infer.cl`), and Intel HD 4000 SLM.
@@ -69,3 +102,12 @@ In the BitNet b1.58 architecture, placing an extra learnable RMSNorm (`SubLN`) i
 | **`shale_2m_subln`** (`--subln`, Wave-5) | Single 400-step WSD | **`59.20s`** | `5.5581 / 259.33` | `4.6912 / 108.99` | `4.2994 / 73.66` | `4.1041 / 60.59` | `16/24` / `16/24` |
 
 **Finding**: Under a short 400-step budget from random init, `SubLN` converged cleanly every 100 steps (`PPL 259.33 -> 108.99 -> 73.66 -> 60.59`, `BLiMP 16/24`) in `59.2s`, while training behind the 2-stage resumed pre-norm baseline in raw 400-step loss because two additional unit-initialized RMSNorm gates initially attenuate gradient scale before `wo` and `w2` (consistent with BitNet literature favoring `SubLN` on longer schedules or larger models). Both modes share identical `.sil` v1 compatibility via `--subln`.
+
+```mermaid
+xychart-beta
+    title "2M 400-Step Held-Out ValLoss: Pre-Norm (v2) vs SubLN"
+    x-axis ["Step 100", "Step 200", "Step 300", "Step 400"]
+    y-axis "Validation Loss" 3.5 --> 5.8
+    line [5.23, 4.38, 4.08, 3.89]
+    line [5.56, 4.69, 4.30, 4.10]
+```

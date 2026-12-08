@@ -4,6 +4,18 @@
 
 Traditional GGUF-style Array-of-Structs (`[scale, packed_weights]` interleaved inside each block) breaks GPU 128-bit memory coalescing across warps. Shale uses **Split Structure-of-Arrays (Split-SoA)** aligned cleanly to 128-byte cache lines and 4096-byte OS memory pages (`_aligned_malloc(..., 4096)`):
 
+```mermaid
+flowchart TD
+    HDR["SilConfig Header (64 Bytes, Magic SIL1, Version 1)"] --> EMB["token_emb [V x d_model] (FP32, 4 KB aligned)"]
+    EMB --> RMSF["rms_final [d_model] (FP32)"]
+    RMSF --> LMH["lm_head [V x d_model] (FP32 / Q4_0 / T158, Split-SoA)"]
+    LMH --> LAYERS["n_layers x SilLayer"]
+    LAYERS --> NORMS["Layer Norms: rms_att, rms_ffn (+ optional SubLN weights)"]
+    LAYERS --> MATS["7 Weight Matrices: wq, wk, wv, wo, w1, w3, w2"]
+    MATS --> QS["Contiguous qs Array (128B row-aligned: Q4_0 4-bit nibbles or T158 5 trits/byte = 80 weights/uint4)"]
+    MATS --> SC["Separate scales Array (64x uint16 FP16 = 128B aligned)"]
+```
+
 - **All quantized nibbles/trits** (`qs`) are stored in one contiguous array padded per row to multiples of 128 bytes.
 - **All FP16 block/row scales** (`scales`) are stored in a separate contiguous array padded to multiples of 64 `uint16_t`s (128 bytes).
 - Benefits:

@@ -10,6 +10,34 @@
 
 Despite running on decade-old mobile DDR3 hardware (`12.83 GB/s` GPU bandwidth), Shale hits **`515.07 tok/s`** (`1.94 ms/tok`) on `13M T158-TMAC` CPU inference (`483–515 tok/s` AVX1 4T, `381.90 tok/s` 1T), **`391.48 tok/s`** on `13M Q4_0` GT 740M Fused (`380.50 tok/s` 2-SMX Megakernel), **`178.55 tok/s`** (`55.7% HW BW`) on `110M Q4_0`, and **`1,625 tok/s`** GPU on-silicon `13M` BitNet QAT training (**3.00x** over Wave-1, `211.3–211.8 GFLOP/s` double-buffered `128x128` Kepler SGEMM, **`68.94 ms`** zero-shuffle tiled Attention).
 
+### Architecture & Wave 1 -> Wave 5 Progress
+
+```mermaid
+flowchart TD
+    TOK["Byte-Level BPE (V=4096) -> token_emb [d]"] --> BLK["L x Block (2M: d=160 L=4 | 13M: d=320 L=10)"]
+    BLK --> ATTN["RMSNorm -> GQA Q/K/V (5:1) -> RoPE -> Causal Attn -> Optional SubLN -> Wo + Res"]
+    ATTN --> FFN["RMSNorm -> ReLU^2-GLU Sparse Zero-Skip (W1/W3) -> Optional SubLN -> W2 + Res"]
+    FFN --> BACK["Execution Backends: CPU AVX1+F16C T-MAC | GT 740M Fused & 2-SMX Mega | HD 4000 | Speculative"]
+```
+
+```mermaid
+xychart-beta
+    title "13M BitNet QAT Training Speedup Across Waves (tok/s)"
+    x-axis ["Wave 1", "Wave 2", "Wave 3", "Wave 4", "Wave 5"]
+    y-axis "Tokens / Sec" 0 --> 1800
+    bar [542, 599, 890, 1227, 1625]
+```
+
+| Workload / Metric | Wave 1 Baseline | Wave 5 Peak | Gain |
+| :--- | :---: | :---: | :---: |
+| **`13M` QAT Training** | `542 tok/s` | **`1,625 tok/s`** (`587.15 ms` kernel sum) | **3.00x** |
+| **Toy `--train-check`** | `3,235 tok/s` | **`10,285–10,379 tok/s`** | **3.18x–3.21x** |
+| **`13M T158` CPU AVX1 (1T / 4T)** | `75.83 / 197.19 tok/s` | **`381.90 / 515.07 tok/s`** | **5.04x / 2.61x** |
+| **`13M T158` Intel HD 4000 / GT 740M Mega** | `14.35 / 212.92 tok/s` | **`70.21 / 255.40 tok/s`** | **4.89x / 1.20x** |
+| **`13M Q4_0` GT 740M Fused / Mega** | `362.59 / 309.12 tok/s` | **`391.48 / 380.50 tok/s`** | **1.08x / 1.23x** |
+| **`Stress-110M Q4_0` GT 740M Fused** | `148.68 tok/s` | **`178.55 tok/s` (`55.7%` HW BW)** | **1.20x** |
+| **Speculative `HD 4000 + GT 740M`** | `33.77 tok/s` | **`91.50 tok/s`** | **2.71x** |
+
 ---
 
 ## Highlights & Applied Techniques

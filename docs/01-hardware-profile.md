@@ -21,3 +21,13 @@ Before writing any model or kernel code, we benchmarked all three compute engine
 3. **Reversible OS Power & Timer Tuning (`scripts/tune_silicon.ps1`)**:
    - `HIGH_PRIORITY_CLASS` + `timeBeginPeriod(1)` stabilizes spin-barrier wakeups and Windows timer resolution.
    - `scripts/tune_silicon.ps1` provides `-Status`, `-Apply`, and `-Restore` to toggle High Performance power plan, 100% CPU minimum frequency, and PCIe Link State PM Off cleanly and reversibly without touching firmware or drivers.
+
+## Platform Hardware & Memory Bus Topology
+
+```mermaid
+flowchart LR
+    HOST["System RAM (7.88 GB DDR3)"] -->|"12.59 GB/s Zero-Copy (4 KB pages)"| IGPU["Intel HD 4000 (16 EUs @ 1100 MHz, 137.7 GFLOP/s, 64 KB SLM)"]
+    HOST -->|"AVX1 + F16C + 3 MB L3"| CPU["Core i5-3337U (2C/4T @ 1.8-2.7 GHz, No AVX2/FMA3)"]
+    HOST -->|"PCIe Link"| DGPU["GT 740M GK208 (2 SMX / 384 Cores @ 1032 MHz, 618.2 GFLOP/s)"]
+    VRAM["2 GB 64-bit DDR3 (12.83 GB/s Read BW)"] <-->|"~48 FLOP/Byte Compute-to-BW Ratio"| DGPU
+```

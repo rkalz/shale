@@ -14,6 +14,16 @@ To measure actual language quality beyond training loss, `--eval` scores every c
 
 *(Note: QAT trains with ternary STE quantization active in the forward pass, so exporting `FP32` or post-hoc `Q4_0` without `T158` yielded PPL ~`266-270`, confirming the master weights live cleanly around the ternary manifold while `T158` is the true forward-pass model.)*
 
+### Wave-1 Accuracy & Held-Out Perplexity Comparison
+
+```mermaid
+xychart-beta
+    title "Wave-1 Quality Benchmarks (%): 2M (450 Steps) vs 13M-v1 (240 Steps)"
+    x-axis ["2M Top-1", "13M Top-1", "2M Top-5", "13M Top-5", "2M BLiMP", "13M BLiMP", "2M Cloze", "13M Cloze"]
+    y-axis "Accuracy (%)" 0 --> 80
+    bar [29.5, 25.2, 51.0, 45.2, 62.5, 62.5, 70.8, 66.7]
+```
+
 ## Diminishing-Returns & Corpus Scaling Math
 
 - At `1,024` tokens/step (`batch=8, seq=128`), `12 MB` (`3,205,936` tokens) = **~3,130 steps per epoch**.

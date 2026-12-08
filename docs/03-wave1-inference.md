@@ -2,6 +2,32 @@
 
 Inspired by retro 1990s-hardware LLM inference (table lookups replacing floating-point multiplies) and modern BitNet b1.58 / T-MAC papers, Wave 1 built four independent execution backends that match bit-for-bit on argmax token output:
 
+## Model Layouts & Configurations
+
+| Preset | Params (`FP32`) | `d_model` | Layers (`L`) | Heads (`H` / `KV` / `hd`) | `d_ff` | Max Seq | Vocab | Notes |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`2M` (`shale_2m`)** | ~`1.82M` | `160` | `4` | `5` / `1` (`5:1 GQA`) / `32` | `480` | `256` | `4096` | Fast draft & quick ablation model |
+| **`13M` (`shale_13m`)** | ~`13.0M` | `320` | `10` | `10` / `2` (`5:1 GQA`) / `32` | `960` | `256` | `4096` | Main quality & training target |
+| **`Stress-110M`** | ~`110M` | `768` | `12` | `12` / `4` (`3:1 GQA`) / `64` | `2048` | `256` | `4096` | Bandwidth & megakernel stress test |
+
+### Pre-Norm Transformer Block Layout
+
+```mermaid
+flowchart TD
+    IN["Input Token ID -> token_emb [d=160 or 320]"] --> LSTART["Layer l = 0..L-1: x [d]"]
+    LSTART --> RNA["RMSNorm att (rms_att [d]) -> xb"]
+    RNA --> QKV["Wq [q_dim x d], Wk [kv_dim x d], Wv [kv_dim x d]"]
+    QKV --> ROPE["RoPE Rotate-Half Pairs on Q and K"]
+    ROPE --> ATT["Causal GQA Attention (5:1 KV Sharing) -> xb2 [q_dim]"]
+    ATT --> WO["O-Projection Wo [d x q_dim] + Residual -> x_mid"]
+    LSTART -->|"Residual Add"| WO
+    WO --> RNF["RMSNorm FFN (rms_ffn [d]) -> xb"]
+    RNF --> GLU["Gate W1 [d_ff x d] & Up W3 [d_ff x d] -> ReLU^2(h1) * h3 [d_ff=480 or 960]"]
+    GLU --> W2["Down-Projection W2 [d x d_ff] + Residual -> x_next"]
+    WO -->|"Residual Add"| W2
+    W2 --> FIN["Final RMSNorm (rms_final [d]) -> Tied lm_head [4096 x d] -> Logits"]
+```
+
 ## 1. CPU AVX1 + F16C + SSE4.2 (`src/cpu_avx1.c`)
 - Uses spin-barrier Win32 worker threads (`HIGH_PRIORITY_CLASS`, `timeBeginPeriod(1)`), with physical-core pinning (`LP 0` and `LP 2`) in 2T mode and full 4T Hyper-Threading support.
 - Employs `_mm256_zeroupper()` on AVX1 exits and F16C `_cvtsh_ss()` hardware FP16->FP32 conversion.
@@ -18,3 +44,9 @@ Inspired by retro 1990s-hardware LLM inference (table lookups replacing floating
 ## 4. Intel HD 4000 Zero-Copy (`kernels/hd4000_infer.cl`) & Heterogeneous Speculative Decoding
 - Intel HD 4000 (`16` EUs, `64 KB` SLM) runs zero-copy `CL_MEM_USE_HOST_PTR` over the 4 KB page-aligned model weights.
 - **Heterogeneous Speculative Decoding (`src/speculative.c`)**: Generates `K` draft tokens quickly on a tiny `2M` model running on either the i5-3337U CPU or Intel HD 4000 iGPU, then verifies all `K+1` tokens in a single batched pass on the GT 740M.
+
+```mermaid
+flowchart LR
+    DRAFT["Draft Model 2M (CPU AVX1 or HD 4000 Zero-Copy)"] -->|"Propose K=3..4 Tokens"| VERIFY["Target Model 13M on GT 740M (Batched GEMM Verify K+1)"]
+    VERIFY -->|"Accept Prefix + Bonus Token"| OUT["100% Exact Target Distribution Output"]
+```

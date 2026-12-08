@@ -5,6 +5,17 @@
 Because BitNet uses **`ReLU^2-GLU`** (`fmax(g, 0)^2 * u`) instead of dense SwiGLU, any FFN channel where the gate `g = W1[r] * x <= 0` contributes **strictly zero** to the output — making the `W3[r]` dot product dead compute and dead DRAM bandwidth!
 
 We implemented **Exact Gate-Driven `W3` Zero-Skipping** (`max_logit_err = 0.000002-0.000004`, **`100% EXACT` greedy token match** across every backend):
+
+```mermaid
+flowchart LR
+    XB["Normalized xb [d]"] --> W1["Gate Projection W1[r] * xb -> gate[r]"]
+    W1 --> CHK{"gate[r] <= 0.0?"}
+    CHK -->|"Yes (50%-69% of rows)"| SKIP["Skip W3[r] Read + Compute -> Output 0"]
+    CHK -->|"No (Active Row)"| W3["Compute W3[r] * xb -> Out = gate[r]^2 * up"]
+    SKIP --> W2["Down-Proj W2"]
+    W3 --> W2
+```
+
 - **CPU AVX1**: Fused sparse-gated `W3` workers inspect `gate[r] <= 0.0f`, pack only active row indices into `act[256]`, and execute 4-row-blocked `T158-TMAC` or 2-row-blocked `Q4_0` solely on active rows, reusing `W1`'s LUT.
 - **GT 740M 2-SMX Megakernel**: Fused `mega_ffn_gate_up_{t158,q4,fp32}` computes `W1[row] * x`, broadcasts `g` across the sub-warp via `asm volatile("shfl.idx.b32 ...")`, and **skips loading `W3[row]` entirely** when `g_b <= 0.0f`, also eliminating 10 `global_sync` barriers and `act_hb2` memory traffic per token.
 - **Restored Standalone Fused `Q4_0`**: Reverted `gemv_q4_0_sm35` to zero-barrier branchless `ldg_f4` loads, restoring and beating Wave-1 speed.
@@ -36,6 +47,24 @@ We implemented **Exact Gate-Driven `W3` Zero-Skipping** (`max_logit_err = 0.0000
   - Step `300/400`: `ValLoss=4.0806 | PPL= 59.18 | Top1=27.6% | Top5=48.7% | BLiMP=16/24 | Cloze=15/24`
   - Step `400/400`: **`ValLoss=3.8896 | PPL= 48.89 | Top1=30.6% | Top5=51.8% | BLiMP=16/24 | Cloze=18/24`** (beats Wave-1 450-step `2M` cosine run in 400 steps / `94.9s`).
 
+### `2M-v2` 400-Step Held-Out Validation Curve
+
+```mermaid
+xychart-beta
+    title "2M-v2 WSD Resume: Held-Out ValLoss (Steps 100-400)"
+    x-axis ["Step 100", "Step 200", "Step 300", "Step 400"]
+    y-axis "Validation Loss" 3.5 --> 5.5
+    line [5.23, 4.38, 4.08, 3.89]
+```
+
+```mermaid
+xychart-beta
+    title "2M-v2 WSD Resume: Held-Out Perplexity (Steps 100-400)"
+    x-axis ["Step 100", "Step 200", "Step 300", "Step 400"]
+    y-axis "Perplexity" 40 --> 200
+    bar [186.65, 79.48, 59.18, 48.89]
+```
+
 ## 3. Exact OpenCL Event GPU Kernel Profiles (`--profile`)
 
 | Bucket | `2M` (L=4, d=160) Step 2 | `13M` (L=10, d=320) Step 2 | Next Optimization Target |
@@ -47,3 +76,13 @@ We implemented **Exact Gate-Driven `W3` Zero-Skipping** (`max_logit_err = 0.0000
 | **GradNorm + AdamW** | `8.29 ms (4.7%)` | `62.82 ms (4.9%)` | FP16-compressed AdamW `(m, v)` states or fused multi-tensor update to halve DRAM traffic |
 | **Norm + RoPE + GLU + Emb** | `12.45 ms (7.1%)` | `51.03 ms (3.9%)` | Fuse `rmsnorm` / `rope` / `relu2_glu` + BitNet `SubLN` before `o_proj` & `w2` for stability |
 | **QAT STE + CrossEntropy** | `4.24 ms (2.4%)` | `11.38 ms (0.9%)` | Already negligible (`< 1%` on `13M`) |
+
+### Wave-3 `13M` GPU Step Kernel Profile (`1,294.8 ms` Total)
+
+```mermaid
+xychart-beta
+    title "Wave-3 13M Step-2 GPU Time Breakdown (ms)"
+    x-axis ["SGEMM_TN", "SGEMM_NN", "Attention", "SGEMM_NT", "GradNorm+AdamW", "Norm+RoPE+GLU", "QAT+CE"]
+    y-axis "Time (ms)" 0 --> 400
+    bar [367.9, 299.9, 253.7, 248.2, 62.8, 51.0, 11.4]
+```

@@ -8,6 +8,13 @@ Guided directly by the Wave-3 `--profile` showing SGEMM consuming `70.7%` (`915.
    - Scaled per-thread register tiling from `8x4` (`32` FMAs/k) to **`8x8` (`64` FMAs/k)**, doubling global-memory reuse per loaded operand.
    - Switched shared-memory layout to bank-conflict-free strided indexing (`As[cur][k][ty + i*16]`, `Bs[cur][k][tx + j*16]`) with prime padding `[2][8][129]`.
    - Software-pipelined double buffering issues the `k0 + 8` `ld.global.nc.v4.f32` global prefetches into registers before computing the `k = 0..7` FMA loop, overlapping DRAM latency with arithmetic using **1 barrier per `K` tile**.
+
+```mermaid
+flowchart LR
+    PRE["Prefetch K+8 Tile via ldg_f4 into Registers"] --> STORE["Store Reg Tile to As[next] and Bs[next] (Prime Padded 129)"]
+    ACT["Compute 8x8 Outer-Product FMAs (64 FMAs/k) on As[cur] and Bs[cur]"] --> BAR["Single Workgroup Barrier & Swap cur <-> next"]
+    STORE --> BAR
+```
    - Auto-dispatches `sgemm128_*` when `M >= 128 && N >= 128`, falling back to bank-conflict-free `128x64` (`sgemm_*`) for narrow `kv_dim=64` or tiny test tensors.
 2. **Vectorized `grad_sq_norm` (Multi-WG `float4`), `adamw_step_f4`, and 2D `rmsnorm_bwd_dw`**:
    - Multi-workgroup `float4` L2 norm reduction saturates GPU memory bandwidth on large parameter tensors (`1,280`-element embeddings, `307K`-element FFN matrices).
@@ -31,6 +38,15 @@ Guided directly by the Wave-3 `--profile` showing SGEMM consuming `70.7%` (`915.
 | — `SGEMM_TN (bwd_dw)` | `367.86 ms (28.4%)` | **`195.53 ms (22.9%)`** | **1.88x faster** |
 | — `GradNorm + AdamW` | `62.82 ms (4.9%)` | **`38.45 ms (4.5%)`** | **1.63x faster** |
 | — `Attention (fwd+bwd)` | `253.71 ms (19.6%)` | `263.42 ms (30.9%)` | Next top bottleneck |
+
+```mermaid
+xychart-beta
+    title "13M Training Kernel Time (ms): Wave-3 vs Wave-4"
+    x-axis ["SGEMM_TN", "SGEMM_NN", "SGEMM_NT", "Attention", "GradNorm+AdamW"]
+    y-axis "Time (ms)" 0 --> 400
+    bar [367.9, 299.9, 248.2, 253.7, 62.8]
+    bar [195.5, 157.0, 138.5, 263.4, 38.5]
+```
 
 ## 2. Inference Optimizations (`gk208_infer.cl`, `hd4000_infer.cl`, `gpu_engine.c`, `cpu_avx1.c`)
 

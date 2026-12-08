@@ -32,6 +32,22 @@ Profiling Wave-1 exposed the dominant bottlenecks: repeated per-tile `T158` Half
 
 *(Tradeoff discovered in Wave-2: adding shared-memory `sx[2048]` + `sx_bias[64]` slowed standalone Fused `Q4_0` from `362.59 -> 244.41 tok/s` on `13M` because small independent workgroups paid barrier/reduction overhead per launch — fixed in Wave-3.)*
 
+### Wave-1 -> Wave-2 `13M T158` Inference Jump (tok/s)
+
+```mermaid
+xychart-beta
+    title "13M T158 Inference Speedup (tok/s): Wave-1 vs Wave-2"
+    x-axis ["CPU 1T", "CPU 4T HT", "Intel HD 4000", "GT 740M Megakernel"]
+    y-axis "Tokens / Sec" 0 --> 520
+    bar [75.8, 197.2, 14.4, 212.9]
+    bar [308.1, 472.8, 70.2, 239.1]
+```
+
 ## `SiliconLM-13M-v2` Quality (`500` QAT Steps)
-- `ValLoss = 3.8169` (down from `4.5046`), **`PPL = 45.46`** (cut in half from `90.43`), `Top-1 = 32.4%`, `Top-5 = 53.4%`, **`BLiMP = 19/24 (79.2%)`** (+16.7 pp over v1), `Cloze = 16/24 (66.7%)`.
+
+| Model (`13M`, `T158` 1.60 bpw) | Steps | Train Time / Speed | Val Loss | PPL | Top-1 | Top-5 | BLiMP | StoryCloze |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`SiliconLM-13M-v1` (Wave-1)** | `240` | `453.3s` (`542 tok/s`) | `4.5046` | `90.43` | `25.2%` | `45.2%` | `15/24 (62.5%)` | `16/24 (66.7%)` |
+| **`SiliconLM-13M-v2` (Wave-2)** | `500` | `855.3s` (`599 tok/s`) | **`3.8169`** | **`45.46`** | **`32.4%`** | **`53.4%`** | **`19/24 (79.2%)`** | `16/24 (66.7%)` |
+
 - Greedy CPU generation: `282.00 tok/s`; GT 740M Megakernel: `173.03 tok/s` (coherent dialogue quotes and multi-clause sentences emerging at just `0.16` epochs).
