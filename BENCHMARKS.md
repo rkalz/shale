@@ -19,8 +19,8 @@ xychart-beta
     title "13M BitNet QAT Peak Training Throughput (tok/s)"
     x-axis ["Wave 1", "Wave 2", "Wave 3", "Wave 4", "Wave 5"]
     y-axis "Tokens / Sec" 0 --> 1800
-    bar [542, 599, 890, 1227, 1625]
-    line [542, 599, 890, 1227, 1625]
+    bar "13M QAT (tok/s)" [542, 599, 890, 1227, 1625]
+    line "Trend" [542, 599, 890, 1227, 1625]
 ```
 
 ---
@@ -46,9 +46,9 @@ xychart-beta
     title "13M Step-2 GPU Kernel Time Breakdown (ms): Wave 3 vs Wave 4 vs Wave 5"
     x-axis ["Total Step", "SGEMM (All 3)", "Attention (All)"]
     y-axis "Milliseconds (lower is faster)" 0 --> 1400
-    bar [1294.8, 915.9, 253.7]
-    bar [852.5, 491.1, 263.4]
-    bar [587.2, 420.8, 68.9]
+    bar "Wave 3" [1294.8, 915.9, 253.7]
+    bar "Wave 4" [852.5, 491.1, 263.4]
+    bar "Wave 5" [587.2, 420.8, 68.9]
 ```
 
 ---
@@ -80,8 +80,8 @@ xychart-beta
     title "Inference Speedup Across Key Backends (tok/s): Wave 1 vs Current Peak"
     x-axis ["13M T158 CPU-1T", "13M T158 CPU-4T", "13M T158 HD4000", "13M Q4 GT740M", "110M T158 CPU-4T", "Spec HD4000+740M"]
     y-axis "Tokens / Sec" 0 --> 580
-    bar [75.8, 197.2, 14.4, 362.6, 41.4, 33.8]
-    bar [381.9, 553.6, 77.5, 391.5, 116.0, 91.5]
+    bar "Wave 1" [75.8, 197.2, 14.4, 362.6, 41.4, 33.8]
+    bar "Current Peak" [381.9, 553.6, 77.5, 391.5, 116.0, 91.5]
 ```
 
 ---
@@ -104,6 +104,6 @@ xychart-beta
     title "13M Ternary Quality Progression: Held-Out Perplexity (lower is better)"
     x-axis ["13M-v1 (240 steps)", "13M-v2 (500 steps)", "13M-3K (1000 steps)", "13M-3K (2000 steps)", "13M-3K (3000 steps)"]
     y-axis "Perplexity" 0 --> 100
-    bar [90.43, 45.46, 28.57, 19.98, 15.27]
-    line [90.43, 45.46, 28.57, 19.98, 15.27]
+    bar "Held-Out PPL" [90.43, 45.46, 28.57, 19.98, 15.27]
+    line "PPL Trend" [90.43, 45.46, 28.57, 19.98, 15.27]
 ```

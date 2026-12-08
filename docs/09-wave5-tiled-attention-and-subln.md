@@ -53,8 +53,8 @@ xychart-beta
     title "13M BitNet QAT Training Throughput Across Waves (tok/s)"
     x-axis ["Wave 1", "Wave 2", "Wave 3", "Wave 4", "Wave 5"]
     y-axis "Tokens / Sec" 0 --> 1800
-    bar [542, 599, 890, 1227, 1625]
-    line [542, 599, 890, 1227, 1625]
+    bar "13M QAT (tok/s)" [542, 599, 890, 1227, 1625]
+    line "Trend" [542, 599, 890, 1227, 1625]
 ```
 
 ```mermaid
@@ -62,8 +62,8 @@ xychart-beta
     title "13M Step-2 GPU Kernel Time (ms): Wave-4 vs Wave-5"
     x-axis ["Total Step Sum", "Attention (All)", "SGEMM_TN", "SGEMM_NN", "SGEMM_NT"]
     y-axis "Time (ms)" 0 --> 900
-    bar [852.5, 263.4, 195.5, 157.0, 138.5]
-    bar [587.2, 68.9, 163.4, 131.4, 125.9]
+    bar "Wave 4" [852.5, 263.4, 195.5, 157.0, 138.5]
+    bar "Wave 5" [587.2, 68.9, 163.4, 131.4, 125.9]
 ```
 
 ---
@@ -108,6 +108,6 @@ xychart-beta
     title "2M 400-Step Held-Out ValLoss: Pre-Norm (v2) vs SubLN"
     x-axis ["Step 100", "Step 200", "Step 300", "Step 400"]
     y-axis "Validation Loss" 3.5 --> 5.8
-    line [5.23, 4.38, 4.08, 3.89]
-    line [5.56, 4.69, 4.30, 4.10]
+    line "Pre-Norm (2M-v2)" [5.23, 4.38, 4.08, 3.89]
+    line "SubLN (2M-SubLN)" [5.56, 4.69, 4.30, 4.10]
 ```

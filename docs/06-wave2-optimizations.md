@@ -39,8 +39,8 @@ xychart-beta
     title "13M T158 Inference Speedup (tok/s): Wave-1 vs Wave-2"
     x-axis ["CPU 1T", "CPU 4T HT", "Intel HD 4000", "GT 740M Megakernel"]
     y-axis "Tokens / Sec" 0 --> 520
-    bar [75.8, 197.2, 14.4, 212.9]
-    bar [308.1, 472.8, 70.2, 239.1]
+    bar "Wave 1" [75.8, 197.2, 14.4, 212.9]
+    bar "Wave 2" [308.1, 472.8, 70.2, 239.1]
 ```
 
 ## `SiliconLM-13M-v2` Quality (`500` QAT Steps)

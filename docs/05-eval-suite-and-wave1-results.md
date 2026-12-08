@@ -19,9 +19,10 @@ To measure actual language quality beyond training loss, `--eval` scores every c
 ```mermaid
 xychart-beta
     title "Wave-1 Quality Benchmarks (%): 2M (450 Steps) vs 13M-v1 (240 Steps)"
-    x-axis ["2M Top-1", "13M Top-1", "2M Top-5", "13M Top-5", "2M BLiMP", "13M BLiMP", "2M Cloze", "13M Cloze"]
+    x-axis ["Top-1", "Top-5", "BLiMP", "StoryCloze"]
     y-axis "Accuracy (%)" 0 --> 80
-    bar [29.5, 25.2, 51.0, 45.2, 62.5, 62.5, 70.8, 66.7]
+    bar "2M (450 steps)" [29.5, 51.0, 62.5, 70.8]
+    bar "13M-v1 (240 steps)" [25.2, 45.2, 62.5, 66.7]
 ```
 
 ## Diminishing-Returns & Corpus Scaling Math
