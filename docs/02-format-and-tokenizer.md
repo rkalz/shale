@@ -2,7 +2,7 @@
 
 ## 1. Split-SoA Binary Weight Format (`SIL1`)
 
-Traditional GGUF-style Array-of-Structs (`[scale, packed_weights]` interleaved inside each block) breaks GPU 128-bit memory coalescing across warps. Shale uses **Split Structure-of-Arrays (Split-SoA)** aligned cleanly to 128-byte cache lines and 4096-byte OS memory pages (`_aligned_malloc(..., 4096)`):
+Traditional GGUF-style Array-of-Structs (`[scale, packed_weights]` interleaved inside each block) breaks GPU 128-bit memory coalescing across warps. Shale uses **Split Structure-of-Arrays (Split-SoA)** aligned cleanly to 128-byte cache lines and 4096-byte OS memory pages (`_aligned_malloc(..., 4096)`). *(For the exact byte-by-byte binary layout, header offsets, and quantization bit-packing spec, see [`SIL-FORMAT.md`](SIL-FORMAT.md).)*
 
 ```mermaid
 flowchart TD

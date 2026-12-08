@@ -11,6 +11,7 @@
 Despite running on decade-old mobile DDR3 hardware (`12.83 GB/s` GPU bandwidth), Shale hits **`515.07 tok/s`** on `13M T158` CPU inference, **`391.48 tok/s`** on `13M Q4_0` GT 740M GPU inference, and **`1,625 tok/s`** on-silicon `13M` BitNet QAT training (`211.8 GFLOP/s` Kepler SGEMM, `68.94 ms` tiled Attention).
 
 > For wave-by-wave progression, charts, and historical baselines across Waves 1–5, see [`BENCHMARKS.md`](BENCHMARKS.md).
+> For the byte-level `.sil`, `.silckpt`, and `.silbpe` binary specification, see [`docs/SIL-FORMAT.md`](docs/SIL-FORMAT.md).
 
 ## Latest Model Layout & Current Snapshot
 
