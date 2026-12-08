@@ -1,6 +1,6 @@
 # Shale Cross-Architecture Porting Playbook
 
-Lessons distilled from **Waves 1–10** pushing zero-dependency LLM training and inference across a 2013 Ivy Bridge CPU (`AVX1`), a `64-bit DDR3` Kepler dGPU (`GT 740M`), and a `4 KB` zero-copy `Intel HD 4000` iGPU. Use this playbook when porting Shale's `SIL1` format and dual-path engines to another CPU ISA, iGPU, NPU, or discrete GPU.
+Lessons distilled from **Waves 1–10** pushing zero-dependency LLM training and inference across a 2013 Ivy Bridge CPU (`AVX1`), a `64-bit DDR3` Kepler dGPU (`GT 740M`), and a `4 KB` zero-copy `Intel HD 4000` iGPU. Use this playbook when porting Shale's `SIL1` format and dual-path engines to another CPU ISA, iGPU, NPU, or discrete GPU. For full measurements of approaches we tested and rejected, reverted, or kept strictly opt-in, see [`DEAD-ENDS.md`](DEAD-ENDS.md).
 
 ---
 

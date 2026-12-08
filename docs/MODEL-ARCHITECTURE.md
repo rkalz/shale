@@ -123,3 +123,4 @@ For chronological design decisions, ablation numbers, and how each layer or runt
 | [`14-wave9-ssse3-pshufb-int8-lut.md`](14-wave9-ssse3-pshufb-int8-lut.md) | Runtime `4`-bit pair LUT repacking and `SSSE3` `pshufb` 16-row `INT8` inference (`--fast-int8`). |
 | [`15-wave10-muon-and-porting-playbook.md`](15-wave10-muon-and-porting-playbook.md) | Hybrid GPU `Muon` (`NS5` + `AdamW`) optimizer for hidden 2D weight matrices (`--opt muon`). |
 | [`16-wave11-aligned-speculative-decoding.md`](16-wave11-aligned-speculative-decoding.md) | GPU batch `argmax_batch_sm35` (`Vec-LUT` + `SSD`) and QAT-aligned `Shale-2M-3K` draft model. |
+| [`17-wave12-shale-13m-6k-scaling.md`](17-wave12-shale-13m-6k-scaling.md) | `--eval-corpus`, `--lr`/`--min-lr` CLI controls, and `60 MB` slice `Shale-13M-6K` QAT scaling (`PPL = 12.22`). |

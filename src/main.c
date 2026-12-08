@@ -495,7 +495,8 @@ int main(int argc, char** argv) {
                "  --train-bpe <corpus> <out_bpe> [vocab=4096] [max_mb=4]\n"
                "  --train-check\n"
                "  --train <corpus> <bpe> <out_prefix> [--size 2m|13m] [--steps N] [--qat] [--subln]\n"
-               "          [--opt adamw|muon] [--lr-sched wsd|cosine] [--ckpt-every N] [--eval-every N]\n"
+               "          [--opt adamw|muon] [--lr-sched wsd|cosine] [--lr F] [--min-lr F]\n"
+               "          [--ckpt-every N] [--eval-every N] [--eval-corpus path]\n"
                "          [--resume file.silckpt] [--init-from file_fp32.sil] [--max-train-mb N] [--profile]\n"
                "  --quantize <in_fp32.sil> <out.sil> <q4|t158>\n"
                "  --verify <model.sil> [draft.sil]\n"
@@ -537,6 +538,9 @@ int main(int argc, char** argv) {
         int profile_gpu = 0;
         const char* resume_path = NULL;
         const char* init_path = NULL;
+        const char* eval_corpus = corpus;
+        float custom_lr = -1.0f;
+        float custom_min_lr = -1.0f;
         for (int i = 5; i < argc; i++) {
             if (strcmp(argv[i], "--size") == 0 && i + 1 < argc) { is_13m = (strcmp(argv[++i], "13m") == 0); }
             else if (strcmp(argv[i], "--steps") == 0 && i + 1 < argc) { steps = atoi(argv[++i]); }
@@ -547,6 +551,9 @@ int main(int argc, char** argv) {
             }
             else if (strcmp(argv[i], "--ckpt-every") == 0 && i + 1 < argc) { ckpt_every = atoi(argv[++i]); }
             else if (strcmp(argv[i], "--eval-every") == 0 && i + 1 < argc) { eval_every = atoi(argv[++i]); }
+            else if (strcmp(argv[i], "--eval-corpus") == 0 && i + 1 < argc) { eval_corpus = argv[++i]; }
+            else if (strcmp(argv[i], "--lr") == 0 && i + 1 < argc) { custom_lr = (float)atof(argv[++i]); }
+            else if (strcmp(argv[i], "--min-lr") == 0 && i + 1 < argc) { custom_min_lr = (float)atof(argv[++i]); }
             else if (strcmp(argv[i], "--max-train-mb") == 0 && i + 1 < argc) { max_train_mb = atoi(argv[++i]); }
             else if (strcmp(argv[i], "--resume") == 0 && i + 1 < argc) { resume_path = argv[++i]; }
             else if (strcmp(argv[i], "--init-from") == 0 && i + 1 < argc) { init_path = argv[++i]; }
@@ -556,7 +563,7 @@ int main(int argc, char** argv) {
                 lr_sched = (strcmp(ls, "cosine") == 0) ? 0 : 1;
             }
         }
-        if (max_train_mb > 15) {
+        if (max_train_mb > 15 && strcmp(eval_corpus, corpus) == 0) {
             printf("[WARN] --max-train-mb=%d overlaps held-out eval offset at 15 MB!\n", max_train_mb);
         }
         SilBpe* bpe = bpe_load(bpe_path);
@@ -584,8 +591,8 @@ int main(int argc, char** argv) {
         opts.batch_size   = 8;
         opts.seq_len      = 128;
         opts.steps        = steps;
-        opts.lr           = is_13m ? 8e-4f : 1.5e-3f;
-        opts.min_lr       = 1e-4f;
+        opts.lr           = (custom_lr > 0.0f) ? custom_lr : (is_13m ? 8e-4f : 1.5e-3f);
+        opts.min_lr       = (custom_min_lr > 0.0f) ? custom_min_lr : 1e-4f;
         opts.weight_decay = 0.01f;
         opts.grad_clip    = 1.0f;
         opts.qat_t158     = qat;
@@ -598,7 +605,7 @@ int main(int argc, char** argv) {
         opts.out_prefix   = prefix;
         opts.resume_path  = resume_path;
         opts.init_path    = init_path;
-        opts.corpus_path  = corpus;
+        opts.corpus_path  = eval_corpus;
         opts.bpe          = bpe;
 
         SilModel* fp32 = train_model_gt740m(&cfg, toks, n_toks, &opts, "kernels");

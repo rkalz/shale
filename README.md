@@ -8,10 +8,11 @@
 - **dGPU**: NVIDIA GeForce GT 740M (Kepler GK208, `sm_35`, 2 SMX / 384 cores, 2 GB 64-bit DDR3, `12.83 GB/s`)
 - **iGPU**: Intel HD Graphics 4000 (Ivy Bridge GT2, 16 EUs, 64 KB SLM, `12.59 GB/s` 4 KB zero-copy)
 
-Despite running on decade-old mobile DDR3 hardware (`12.83 GB/s` GPU bandwidth), Shale hits **`1,224.86 tok/s`** (`0.82 ms/tok`, `2T`) on `13M T158` `CPU SSSE3 INT8` (`--fast-int8`, `1,160.60–1,189.93` `4T`), **`1,060.42 tok/s`** (`0.94 ms/tok`) on `13M T158` GT 740M `Mega Burst`, **`409.85 tok/s`** on `110M T158` `CPU SSSE3 INT8`, **`322.63 tok/s`** heterogeneous speculative decoding (`63.3%` accept), and **`1,625 tok/s`** on-silicon `13M` BitNet QAT training (`211.8 GFLOP/s` Kepler SGEMM, `68.94 ms` tiled Attention).
+Despite running on decade-old mobile DDR3 hardware (`12.83 GB/s` GPU bandwidth), Shale hits **`1,224.86 tok/s`** (`0.82 ms/tok`, `2T`) on `13M T158` `CPU SSSE3 INT8` (`--fast-int8`, `1,160.60–1,189.93` `4T`), **`1,060.42 tok/s`** (`0.94 ms/tok`) on `13M T158` GT 740M `Mega Burst`, **`409.85 tok/s`** on `110M T158` `CPU SSSE3 INT8`, **`322.63 tok/s`** heterogeneous speculative decoding (`63.3%` accept), **`1,625 tok/s`** on-silicon `13M` BitNet QAT training (`211.8 GFLOP/s` Kepler SGEMM, `68.94 ms` tiled Attention), and **`PPL = 12.22`** on **`Shale-13M-6K`** (`60 MB` TinyStoriesV2 slice, `BLiMP 21/24`, `StoryCloze 23/24`).
 
-> For model layers and tensor shapes see [`docs/MODEL-ARCHITECTURE.md`](docs/MODEL-ARCHITECTURE.md), for wave-by-wave hardware speed & kernel profiling across Waves 1–11 see [`HARDWARE-BENCHMARKS.md`](HARDWARE-BENCHMARKS.md), and for held-out perplexity, BLiMP, and StoryCloze quality results see [`MODEL-QUALITY.md`](MODEL-QUALITY.md).
-> For the byte-level `.sil`, `.silckpt`, and `.silbpe` binary specification, see [`docs/SIL-FORMAT.md`](docs/SIL-FORMAT.md), for cross-architecture porting notes see [`docs/PORTING-PLAYBOOK.md`](docs/PORTING-PLAYBOOK.md), and for research papers & technical sources applied across Shale, see [`docs/REFERENCES.md`](docs/REFERENCES.md).
+> New to the repo? Start with [`AGENTS.md`](AGENTS.md) for reading order and contributor guidelines.
+> For model layers and tensor shapes see [`docs/MODEL-ARCHITECTURE.md`](docs/MODEL-ARCHITECTURE.md), for wave-by-wave hardware speed & kernel profiling across Waves 1–12 see [`HARDWARE-BENCHMARKS.md`](HARDWARE-BENCHMARKS.md), and for held-out perplexity, BLiMP, and StoryCloze quality results see [`MODEL-QUALITY.md`](MODEL-QUALITY.md).
+> For the byte-level `.sil`, `.silckpt`, and `.silbpe` binary specification, see [`docs/SIL-FORMAT.md`](docs/SIL-FORMAT.md), for cross-architecture porting notes see [`docs/PORTING-PLAYBOOK.md`](docs/PORTING-PLAYBOOK.md), for rejected/reverted experiments see [`docs/DEAD-ENDS.md`](docs/DEAD-ENDS.md), and for papers, vendor docs & public write-ups see [`docs/REFERENCES.md`](docs/REFERENCES.md).
 
 ## Latest Model Layout & Current Snapshot
 
@@ -23,18 +24,18 @@ flowchart TD
     FFN --> OUT["Final RMSNorm -> Tied lm_head [4096 x d] -> CPU AVX1 | GT 740M Fused & Megakernel | HD 4000"]
 ```
 
-| Workload / Model | Current Peak Result (Wave 11) |
+| Workload / Model | Current Peak Result (Wave 12) |
 | :--- | :--- |
-| **`13M` BitNet QAT Training (`GT 740M`)** | **`1,625 tok/s`** (`587.15 ms` step kernel sum; `211.3 GFLOP/s` SGEMM; `68.94 ms` Attn) |
+| **`13M` BitNet QAT Training (`GT 740M`)** | **`1,625 tok/s`** (`587.15 ms` step kernel sum; `211.3 GFLOP/s` SGEMM; `68.94 ms` Attn; `1,218 tok/s` `6K` full run) |
 | **Toy `--train-check` (`GT 740M`)** | **`10,865 tok/s`** (`loss=0.0984`, `max_err=0.000000` SGEMM, Attention, & Muon NS5) |
-| **`13M T158` CPU `SSSE3` INT8 (`2T` / `4T` / `1T`)** | **`1,224.86 tok/s`** (`0.82 ms`) / **`1,189.93 tok/s`** / **`899.40 tok/s`** (`--fast-int8`, `PPL=15.26`) |
-| **`13M T158` GT 740M (`Mega Burst` / `1-Step` / `Fused` / `HD 4000`)** | **`1,060.42 tok/s`** (`0.94 ms/tok`) / **`754.44 tok/s`** / **`405.75 tok/s`** / **`111.50 tok/s`** |
-| **`13M T158` CPU AVX1 Exact (`4T` / `2T` / `1T`)** | **`717.43 tok/s`** / **`622.78 tok/s`** / **`458.25 tok/s`** (`79.6%` FFN sparsity, gated `W2^T`) |
+| **`13M T158` CPU `SSSE3` INT8 (`2T` / `4T` / `1T`)** | **`1,224.86 tok/s`** (`0.82 ms`) / **`1,189.93 tok/s`** *(6K `1,169.68`)* / **`899.40 tok/s`** (`--fast-int8`, `13M-6K PPL=12.23`) |
+| **`13M T158` GT 740M (`Mega Burst` / `1-Step` / `Fused` / `HD 4000`)** | **`1,060.42 tok/s`** (`0.94 ms/tok`) / **`754.44 tok/s`** / **`405.75 tok/s`** / **`111.51 tok/s`** |
+| **`13M T158` CPU AVX1 Exact (`4T` / `2T` / `1T`)** | **`717.43 tok/s`** / **`622.78 tok/s`** / **`458.25 tok/s`** (`79.5%–79.6%` FFN sparsity, gated `W2^T`) |
 | **`13M Q4_0` GT 740M (`Mega Burst` / `1-Step` / `Fused`)** | **`509.20 tok/s`** (`1.96 ms/tok`) / **`453.94 tok/s`** / **`391.48 tok/s`** |
 | **`13M FP32` (`GT 740M Megakernel` / `HD 4000`)** | **`211.79 tok/s`** (`85.8%` HW BW) / **`84.61 tok/s`** |
-| **`Stress-110M` (`CPU INT8 4T` / `740M T158 Burst` / `740M Q4_0`)** | **`409.85 tok/s`** (`262.51` `1T`) / **`352.25 tok/s`** / **`185.90 tok/s`** |
-| **Speculative (`CPU+GT740M` / `HD4000+GT740M`, `Shale-2M-3K`)** | **`322.63 tok/s`** (`63.3%` accept, `ssd=10/22`) / **`146.39 tok/s`** (`100% EXACT`) |
-| **Latest Quality (`Shale-13M-3K` / Aligned `Shale-2M-3K`, `3000` steps)** | **`13M`: `PPL = 15.27`, `Cloze = 23/24`** \| **`2M`: `PPL = 18.79`, `BLiMP = 21/24`, `Cloze = 21/24`** |
+| **`Stress-110M` (`CPU INT8 4T` / `2T` / `740M T158 Burst` / `740M Q4_0`)** | **`409.85 tok/s`** / **`392.19 tok/s`** *(new `2T` peak)* / **`352.25 tok/s`** / **`185.90 tok/s`** |
+| **Speculative (`CPU+GT740M` / `HD4000+GT740M`)** | **`322.63 tok/s`** (`63.3%` accept on `13M-3K`, `ssd=10/22`) / **`146.39 tok/s`** (`274.69` / `126.17` on `13M-6K`) |
+| **Latest Quality (`Shale-13M-6K` / `Shale-2M-3K`)** | **`13M-6K`: `PPL = 12.22`, `BLiMP = 21/24`, `Cloze = 23/24`** \| **`2M-3K`: `PPL = 18.79`, `BLiMP = 21/24`, `Cloze = 21/24`** |
 
 ---
 
@@ -68,12 +69,12 @@ Common commands:
 # 3. Benchmark all backends + live ReLU^2 FFN sparsity
 .\build\shale.exe --bench models\silicon_13m_v2_fp32.sil models\silicon_2m_t158.sil
 
-# 4. Train / resume with checkpoints, WSD LR, optional Muon NS5 (--opt muon), SubLN, intermediate eval, & GPU profiling
-.\build\shale.exe --train data\corpus.txt models\tokenizer.silbpe models\shale_2m --size 2m --steps 400 --qat --subln --opt adamw --lr-sched wsd --ckpt-every 100 --eval-every 100 --profile
+# 4. Train / resume with checkpoints, WSD LR, optional Muon NS5 (--opt muon), SubLN, decoupled --eval-corpus & --lr/--min-lr
+.\build\shale.exe --train data\tinystories_train_60m.txt models\tokenizer.silbpe models\shale_13m_6k --size 13m --steps 3000 --qat --lr-sched wsd --lr 6e-4 --min-lr 5e-5 --max-train-mb 60 --eval-corpus data\corpus.txt --init-from models\shale_13m_3k_best_fp32.sil --ckpt-every 1000 --eval-every 500
 
 # 5. Evaluate quality (held-out PPL + 24 BLiMP + 24 StoryCloze) or generate text (with top-p + repetition penalty + optional --fast-int8)
-.\build\shale.exe --eval models\shale_13m_3k_best_t158.sil models\tokenizer.silbpe data\corpus.txt --fast-int8
-.\build\shale.exe --generate models\shale_13m_3k_best_t158.sil models\tokenizer.silbpe --backend cpu --fast-int8 --prompt "Once upon a time, there was a little " --tokens 100 --temp 0.7 --top-p 0.9 --rep-pen 1.15
+.\build\shale.exe --eval models\shale_13m_6k_best_t158.sil models\tokenizer.silbpe data\corpus.txt --fast-int8
+.\build\shale.exe --generate models\shale_13m_6k_best_t158.sil models\tokenizer.silbpe --backend cpu --fast-int8 --prompt "Once upon a time, there was a little " --tokens 120 --temp 0.7 --top-p 0.9 --rep-pen 1.15
 ```
 
 *(Optionally run `scripts\tune_silicon.ps1 -Apply` / `-Restore` to toggle High Performance power plan and PCIe ASPM safely and reversibly.)*
@@ -87,11 +88,13 @@ Common commands:
   - [Highlights & Applied Techniques](#highlights--applied-techniques)
   - [Build & Quick Start](#build--quick-start)
 - **Standalone Specifications, Benchmarks & Citations**
-  - [`HARDWARE-BENCHMARKS.md`](HARDWARE-BENCHMARKS.md) — Historical training, kernel-profile, inference, and speculative speed benchmarks across Waves 1–11
-  - [`MODEL-QUALITY.md`](MODEL-QUALITY.md) — Held-out validation loss/perplexity, INT8 fidelity, optimizer A/B, BLiMP, and StoryCloze quality benchmarks
+  - [`AGENTS.md`](AGENTS.md) — Guide for humans and coding agents on repo structure, reading order, doc rules, and contribution workflow
+  - [`HARDWARE-BENCHMARKS.md`](HARDWARE-BENCHMARKS.md) — Historical training, kernel-profile, inference, and speculative speed benchmarks across Waves 1–12
+  - [`MODEL-QUALITY.md`](MODEL-QUALITY.md) — Held-out validation loss/perplexity, INT8 fidelity, optimizer A/B, BLiMP, and StoryCloze quality benchmarks across Waves 1–12
   - [`docs/MODEL-ARCHITECTURE.md`](docs/MODEL-ARCHITECTURE.md) — Human-readable layer definitions, presets (`2M`, `13M`, `110M`), math, and code map
   - [`docs/SIL-FORMAT.md`](docs/SIL-FORMAT.md) — Binary `.sil`, `.silckpt`, and `.silbpe` file format specification
   - [`docs/PORTING-PLAYBOOK.md`](docs/PORTING-PLAYBOOK.md) — Hardware-first rules & porting matrix (`AVX2/VNNI`, `ARM64 NEON`, `Metal`, `RDNA`, `Intel Xe`, `RVV`)
+  - [`docs/DEAD-ENDS.md`](docs/DEAD-ENDS.md) — Rejected, reverted, and non-default experiments with measured root causes
   - [`docs/REFERENCES.md`](docs/REFERENCES.md) — Citations, papers, and technical sources mapped to Shale implementations
 - **Design & Optimization Docs**
   - [01 — Hardware Profile](docs/01-hardware-profile.md) — Platform characterization & OpenCL + inline PTX rationale
@@ -110,3 +113,10 @@ Common commands:
   - [14 — Wave-9 `SSSE3` `pshufb` 16-Way INT8 LUT](docs/14-wave9-ssse3-pshufb-int8-lut.md) — **`1,160.60 tok/s`** `13M` / **`409.85 tok/s`** `110M` (`2.68x–3.28x` CPU speedup, lossless `PPL = 15.26`) via `--fast-int8`
   - [15 — Wave-10 Hybrid GPU `Muon` (`NS5`) & Porting Playbook](docs/15-wave10-muon-and-porting-playbook.md) — `--opt muon` (`max_err=0.000000`, `PPL 80.57` vs `81.26` A/B) & [`PORTING-PLAYBOOK.md`](docs/PORTING-PLAYBOOK.md)
   - [16 — Wave-11 Aligned Speculative Decoding](docs/16-wave11-aligned-speculative-decoding.md) — **`322.63 tok/s`** `CPU+GT740M` / **`146.39 tok/s`** `HD4000+GT740M` (`63.3%` accept, `argmax_batch_sm35`, & `Shale-2M-3K` `PPL=18.79`)
+  - [17 — Wave-12 `Shale-13M-6K` Scaling (`PPL = 12.22`)](docs/17-wave12-shale-13m-6k-scaling.md) — `60 MB` TinyStoriesV2 scaling (`ValLoss=2.5032`, `PPL=12.22`, `BLiMP 21/24`, `Cloze 23/24`), `--eval-corpus`, `--lr`/`--min-lr`
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE).
