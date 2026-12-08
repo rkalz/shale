@@ -6,12 +6,25 @@
 
 static double now_sec(void) { return sil_now_sec(); }
 
+static int32_t second_best_token(const float* logits, int32_t V, int32_t best_tok) {
+    int32_t alt = (best_tok == 0 && V > 1) ? 1 : 0;
+    float best_v = -1e30f;
+    for (int32_t i = 0; i < V; i++) {
+        if (i == best_tok) continue;
+        if (logits[i] > best_v) {
+            best_v = logits[i];
+            alt = i;
+        }
+    }
+    return alt;
+}
+
 static int32_t draft_step(SpecEngine* se, int32_t tok, int32_t pos) {
 #if SIL_HAVE_OPENCL
-    if (se->draft_dev == SPEC_DRAFT_CPU_AVX1) {
-        return cpu_forward_token(se->draft_cpu, tok, pos, NULL);
-    } else {
+    if (se->draft_dev == SPEC_DRAFT_HD4000) {
         return gpu_forward_token(se->draft_gpu, tok, pos, NULL);
+    } else {
+        return cpu_forward_token(se->draft_cpu, tok, pos, NULL);
     }
 #else
     (void)se; (void)tok; (void)pos;
@@ -35,14 +48,17 @@ SpecEngine* spec_engine_create(const SilModel* target, const SilModel* draft,
 
     se->target_gpu = gpu_state_create(target, SIL_BACKEND_GT740M, kernel_dir);
     if (!se->target_gpu) { spec_engine_free(se); return NULL; }
-    if (draft_dev == SPEC_DRAFT_CPU_AVX1) {
-        se->draft_cpu = cpu_state_create_ex(draft, 4, 1);
+    if (draft_dev == SPEC_DRAFT_CPU_AVX1 || draft_dev == SPEC_DRAFT_3WAY) {
+        se->draft_cpu = cpu_state_create_ex(draft, (draft_dev == SPEC_DRAFT_3WAY) ? 2 : 4, 1);
         if (!se->draft_cpu) { spec_engine_free(se); return NULL; }
-    } else {
+    }
+    if (draft_dev == SPEC_DRAFT_HD4000 || draft_dev == SPEC_DRAFT_3WAY) {
         se->draft_gpu = gpu_state_create(draft, SIL_BACKEND_HD4000, kernel_dir);
         if (!se->draft_gpu) { spec_engine_free(se); return NULL; }
     }
-    se->logits_buf = (float*)sil_alloc_aligned((size_t)8 * target->cfg.vocab_size * sizeof(float));
+    size_t lcnt = (size_t)target->cfg.vocab_size;
+    if ((size_t)draft->cfg.vocab_size > lcnt) lcnt = (size_t)draft->cfg.vocab_size;
+    se->logits_buf = (float*)sil_alloc_aligned((size_t)8 * lcnt * sizeof(float));
     return se;
 #endif
 }
@@ -68,14 +84,28 @@ int spec_generate(SpecEngine* se, const int32_t* prompt_toks, int prompt_len,
     se->total_generated = 0;
     se->ssd_attempts = 0;
     se->ssd_hits = 0;
+    se->ssd_alt_hits = 0;
 
     int32_t max_seq = tc->max_seq_len;
     if (se->draft_model->cfg.max_seq_len < max_seq) max_seq = se->draft_model->cfg.max_seq_len;
+    if (max_seq > 512) max_seq = 512;
+
+    int32_t tok_hist[512];
+    for (int i = 0; i < prompt_len && i < 512; i++) tok_hist[i] = prompt_toks[i];
+    int32_t cpu_synced_len = 0;
+    int32_t gpu_synced_len = 0;
 
     double t0 = now_sec();
     /* Prefill prompt tokens [0 .. prompt_len - 2] */
     for (int i = 0; i < prompt_len - 1 && i < max_seq - 1; i++) {
-        draft_step(se, prompt_toks[i], i);
+        if (se->draft_cpu) {
+            cpu_forward_token(se->draft_cpu, prompt_toks[i], i, NULL);
+            cpu_synced_len = i + 1;
+        }
+        if (se->draft_gpu) {
+            gpu_forward_token(se->draft_gpu, prompt_toks[i], i, NULL);
+            gpu_synced_len = i + 1;
+        }
     }
     int32_t dummy_toks[8];
     for (int i = 0; i < prompt_len - 1 && i < max_seq - 1; i += 8) {
@@ -89,12 +119,18 @@ int spec_generate(SpecEngine* se, const int32_t* prompt_toks, int prompt_len,
     int32_t cur_tok = prompt_toks[pos];
     int gen = 0;
     int have_ssd = 0;
+    int have_alt_ssd = 0;
     int32_t ssd_draft[8];
+    int32_t ssd_alt0 = -1;
+    int32_t alt_ssd_tok = 0;
+    (void)second_best_token;
 
     while (gen < max_new_tokens && pos < max_seq - 1) {
+        tok_hist[pos] = cur_tok;
         int rem_seq = max_seq - 1 - pos;
         int rem_gen = max_new_tokens - gen;
         int k = se->draft_k;
+        if (have_alt_ssd) k = 1;
         if (k > rem_seq) k = rem_seq;
         if (k > rem_gen - 1) k = rem_gen - 1;
         if (k < 1) {
@@ -108,57 +144,116 @@ int spec_generate(SpecEngine* se, const int32_t* prompt_toks, int prompt_len,
 
         int32_t verify_in[8];
         int32_t draft_toks[8];
+        int32_t alt0 = -1;
         verify_in[0] = cur_tok;
         if (have_ssd) {
             for (int j = 0; j < k; j++) {
                 draft_toks[j] = ssd_draft[j];
                 verify_in[j + 1] = ssd_draft[j];
             }
+            alt0 = ssd_alt0;
             have_ssd = 0;
+        } else if (have_alt_ssd) {
+            draft_toks[0] = alt_ssd_tok;
+            verify_in[1] = alt_ssd_tok;
+            have_alt_ssd = 0;
         } else {
+            if (se->draft_cpu) {
+                while (cpu_synced_len < pos) {
+                    cpu_forward_token(se->draft_cpu, tok_hist[cpu_synced_len], cpu_synced_len, NULL);
+                    cpu_synced_len++;
+                }
+            }
             int32_t d_in = cur_tok;
             for (int j = 0; j < k; j++) {
-                int32_t pred = draft_step(se, d_in, pos + j);
+                int need_alt = (se->draft_dev == SPEC_DRAFT_3WAY && j == 0);
+                int32_t pred = need_alt
+                    ? cpu_forward_token(se->draft_cpu, d_in, pos + j, se->logits_buf)
+                    : draft_step(se, d_in, pos + j);
+                if (need_alt) alt0 = second_best_token(se->logits_buf, se->draft_model->cfg.vocab_size, pred);
                 draft_toks[j] = pred;
                 verify_in[j + 1] = pred;
                 d_in = pred;
             }
+            if (se->draft_cpu) cpu_synced_len = pos + k;
         }
         se->total_drafted += k;
 
-        /* Submit batched verification asynchronously, then overlap next draft on CPU (SSD / Saguaro) */
+        /* Submit batched verification asynchronously, then overlap remaining devices */
         int32_t target_toks[8];
         gpu_forward_batch_tokens_submit(se->target_gpu, verify_in, k + 1, pos, target_toks);
 
-        int can_ssd = (se->draft_dev == SPEC_DRAFT_CPU_AVX1 && k == se->draft_k &&
+        int can_ssd = (se->draft_cpu != NULL && !have_alt_ssd && k == se->draft_k &&
                        (pos + 2 * k + 1) < max_seq && (gen + k + 1) < max_new_tokens);
         int32_t pred_bonus = 0;
+        int32_t next_ssd_alt0 = -1;
         if (can_ssd) {
+            while (cpu_synced_len < pos + k) {
+                int32_t tok_at = (cpu_synced_len < pos) ? tok_hist[cpu_synced_len]
+                               : ((cpu_synced_len == pos) ? cur_tok : draft_toks[cpu_synced_len - pos - 1]);
+                cpu_forward_token(se->draft_cpu, tok_at, cpu_synced_len, NULL);
+                cpu_synced_len++;
+            }
             se->ssd_attempts++;
-            pred_bonus = draft_step(se, draft_toks[k - 1], pos + k);
+            pred_bonus = cpu_forward_token(se->draft_cpu, draft_toks[k - 1], pos + k, NULL);
             int32_t d_next = pred_bonus;
             for (int j = 0; j < k; j++) {
-                int32_t p = draft_step(se, d_next, pos + k + 1 + j);
+                int need_alt = (se->draft_dev == SPEC_DRAFT_3WAY && j == 0);
+                int32_t p = cpu_forward_token(se->draft_cpu, d_next, pos + k + 1 + j, need_alt ? se->logits_buf : NULL);
+                if (need_alt) next_ssd_alt0 = second_best_token(se->logits_buf, se->draft_model->cfg.vocab_size, p);
                 ssd_draft[j] = p;
                 d_next = p;
+            }
+            cpu_synced_len = pos + 2 * k + 1;
+        } else if (se->draft_dev == SPEC_DRAFT_3WAY && se->draft_cpu) {
+            /* Catch up CPU KV behind current round in parallel with GT 740M */
+            while (cpu_synced_len < pos) {
+                cpu_forward_token(se->draft_cpu, tok_hist[cpu_synced_len], cpu_synced_len, NULL);
+                cpu_synced_len++;
+            }
+        }
+
+        /* 3rd Silicon Device (Intel HD 4000): incremental sync + fallback branch lookahead for alt0 */
+        int ran_hd_alt = 0;
+        int32_t hd_alt_pred = -1;
+        if (se->draft_dev == SPEC_DRAFT_3WAY && se->draft_gpu && pos + 2 < max_seq) {
+            if (gpu_synced_len < pos) {
+                /* Catch up at most 2 committed tokens per verify window to avoid stalling GT 740M */
+                int steps = pos - gpu_synced_len;
+                if (steps > 2) steps = 2;
+                for (int s = 0; s < steps; s++) {
+                    gpu_forward_token(se->draft_gpu, tok_hist[gpu_synced_len], gpu_synced_len, NULL);
+                    gpu_synced_len++;
+                }
+            }
+            if (gpu_synced_len == pos && alt0 >= 0) {
+                gpu_forward_token(se->draft_gpu, cur_tok, pos, NULL);
+                gpu_synced_len = pos + 1;
+                hd_alt_pred = gpu_forward_token(se->draft_gpu, alt0, pos + 1, NULL);
+                ran_hd_alt = 1;
             }
         }
 
         gpu_forward_batch_wait(se->target_gpu);
 
         int all_accepted = 1;
+        int32_t reject_j = -1;
         for (int j = 0; j < k; j++) {
             int32_t target_tok = target_toks[j];
             if (target_tok == draft_toks[j]) {
                 out_tokens[gen++] = target_tok;
                 se->total_accepted++;
                 pos++;
+                tok_hist[pos] = target_tok;
                 if (gen >= max_new_tokens) { all_accepted = 0; break; }
             } else {
                 out_tokens[gen++] = target_tok;
                 cur_tok = target_tok;
                 pos++;
+                tok_hist[pos] = target_tok;
                 all_accepted = 0;
+                reject_j = j;
+                if (cpu_synced_len > pos) cpu_synced_len = pos;
                 break;
             }
         }
@@ -166,18 +261,25 @@ int spec_generate(SpecEngine* se, const int32_t* prompt_toks, int prompt_len,
             /* Bonus token from position pos! */
             int32_t bonus = target_toks[k];
             out_tokens[gen++] = bonus;
-            if (can_ssd) {
-                /* Draft KV at `pos` already holds draft_toks[k - 1] from overlapped SSD lookahead */
-                if (bonus == pred_bonus) {
-                    have_ssd = 1;
-                    se->ssd_hits++;
-                }
+            if (can_ssd && bonus == pred_bonus) {
+                have_ssd = 1;
+                ssd_alt0 = next_ssd_alt0;
+                se->ssd_hits++;
             } else {
-                /* Sync draft KV at `pos` with draft_toks[k-1] before advancing */
-                draft_step(se, draft_toks[k - 1], pos);
+                if (cpu_synced_len > pos + 1) cpu_synced_len = pos + 1;
+                if (!can_ssd && se->draft_dev == SPEC_DRAFT_HD4000) {
+                    draft_step(se, draft_toks[k - 1], pos);
+                }
             }
             cur_tok = bonus;
             pos++;
+            tok_hist[pos] = bonus;
+        } else if (!all_accepted && ran_hd_alt && reject_j == 0 && cur_tok == alt0 &&
+                   hd_alt_pred >= 0 && gen < max_new_tokens && pos < max_seq - 1) {
+            have_alt_ssd = 1;
+            alt_ssd_tok = hd_alt_pred;
+            gpu_synced_len = pos + 1; /* HD 4000 KV already holds alt0 at (pos - 1) and pred step ready! */
+            se->ssd_alt_hits++;
         }
     }
 

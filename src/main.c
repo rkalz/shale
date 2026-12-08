@@ -234,6 +234,20 @@ static int cmd_verify(const char* model_path, const char* draft_path) {
                 if (!match) failures++;
                 spec_engine_free(se);
             }
+            SpecEngine* se3 = spec_engine_create(m, dm, SPEC_DRAFT_3WAY, 4, "kernels");
+            if (se3) {
+                int32_t spec_out[16];
+                int n_gen = spec_generate(se3, prompt, 4, N_TEST - 3, spec_out);
+                int match = (n_gen == N_TEST - 3);
+                for (int i = 0; i < n_gen && i < N_TEST - 3; i++) {
+                    if (spec_out[i] != ref_toks[3 + i]) match = 0;
+                }
+                printf("  [%s] Speculative 3-Way Whole   | gen=%d | accepted=%d/%d | ssd=%d/%d alt=%d | greedy_match=%s\n",
+                       match ? "PASS" : "FAIL", n_gen, se3->total_accepted, se3->total_drafted,
+                       se3->ssd_hits, se3->ssd_attempts, se3->ssd_alt_hits, match ? "100% EXACT" : "MISMATCH");
+                if (!match) failures++;
+                spec_engine_free(se3);
+            }
             sil_model_free(dm);
         }
     }
@@ -350,23 +364,28 @@ static int cmd_bench(const char* model_path, const char* draft_path) {
         if (draft_path) {
             SilModel* draft = sil_model_load(draft_path);
             if (draft) {
-                const char* sname[2] = { "Speculative (CPU AVX1 Draft + GT740M)", "Speculative (HD 4000 Draft + GT740M)" };
-                SpecDraftDevice sdev[2] = { SPEC_DRAFT_CPU_AVX1, SPEC_DRAFT_HD4000 };
+                const char* sname[3] = {
+                    "Speculative (CPU AVX1 Draft + GT740M)",
+                    "Speculative (HD 4000 Draft + GT740M)",
+                    "Speculative (3-Way CPU+HD4000+740M)"
+                };
+                SpecDraftDevice sdev[3] = { SPEC_DRAFT_CPU_AVX1, SPEC_DRAFT_HD4000, SPEC_DRAFT_3WAY };
                 int32_t prompt[4] = { 1, 10, 20, 30 };
                 int32_t out_toks[128];
                 printf("\n--- Heterogeneous Speculative Decoding (Target=%s, Draft=%s) ---\n",
                        sil_quant_name(t158->cfg.quant_type), sil_quant_name(draft->cfg.quant_type));
-                for (int i = 0; i < 2; i++) {
+                for (int i = 0; i < 3; i++) {
                     SpecEngine* se = spec_engine_create(t158, draft, sdev[i], 4, "kernels");
                     if (!se) continue;
                     gpu_warmup(se->target_gpu);
+                    if (se->draft_gpu) gpu_warmup(se->draft_gpu);
                     spec_generate(se, prompt, 4, 80, out_toks);
                     double tps = (double)se->total_generated / se->elapsed_sec;
                     double acc = se->total_drafted > 0 ? (100.0 * se->total_accepted / se->total_drafted) : 0.0;
                     if (se->ssd_attempts > 0) {
-                        printf("  %-38s | %7.2f tok/s | accept=%4.1f%% (%d/%d) | ssd=%d/%d\n",
+                        printf("  %-38s | %7.2f tok/s | accept=%4.1f%% (%d/%d) | ssd=%d/%d alt=%d\n",
                                sname[i], tps, acc, se->total_accepted, se->total_drafted,
-                               se->ssd_hits, se->ssd_attempts);
+                               se->ssd_hits, se->ssd_attempts, se->ssd_alt_hits);
                     } else {
                         printf("  %-38s | %7.2f tok/s | accept=%4.1f%% (%d/%d)\n",
                                sname[i], tps, acc, se->total_accepted, se->total_drafted);
@@ -383,22 +402,27 @@ static int cmd_bench(const char* model_path, const char* draft_path) {
         if (draft_path) {
             SilModel* draft = sil_model_load(draft_path);
             if (draft) {
-                const char* sname[2] = { "Speculative (CPU AVX1 Draft + GT740M)", "Speculative (HD 4000 Draft + GT740M)" };
-                SpecDraftDevice sdev[2] = { SPEC_DRAFT_CPU_AVX1, SPEC_DRAFT_HD4000 };
+                const char* sname[3] = {
+                    "Speculative (CPU AVX1 Draft + GT740M)",
+                    "Speculative (HD 4000 Draft + GT740M)",
+                    "Speculative (3-Way CPU+HD4000+740M)"
+                };
+                SpecDraftDevice sdev[3] = { SPEC_DRAFT_CPU_AVX1, SPEC_DRAFT_HD4000, SPEC_DRAFT_3WAY };
                 int32_t prompt[4] = { 1, 10, 20, 30 };
                 int32_t out_toks[128];
                 printf("\n--- Heterogeneous Speculative Decoding ---\n");
-                for (int i = 0; i < 2; i++) {
+                for (int i = 0; i < 3; i++) {
                     SpecEngine* se = spec_engine_create(base, draft, sdev[i], 4, "kernels");
                     if (!se) continue;
                     gpu_warmup(se->target_gpu);
+                    if (se->draft_gpu) gpu_warmup(se->draft_gpu);
                     spec_generate(se, prompt, 4, 80, out_toks);
                     double tps = (double)se->total_generated / se->elapsed_sec;
                     double acc = se->total_drafted > 0 ? (100.0 * se->total_accepted / se->total_drafted) : 0.0;
                     if (se->ssd_attempts > 0) {
-                        printf("  %-38s | %7.2f tok/s | accept=%4.1f%% (%d/%d) | ssd=%d/%d\n",
+                        printf("  %-38s | %7.2f tok/s | accept=%4.1f%% (%d/%d) | ssd=%d/%d alt=%d\n",
                                sname[i], tps, acc, se->total_accepted, se->total_drafted,
-                               se->ssd_hits, se->ssd_attempts);
+                               se->ssd_hits, se->ssd_attempts, se->ssd_alt_hits);
                     } else {
                         printf("  %-38s | %7.2f tok/s | accept=%4.1f%% (%d/%d)\n",
                                sname[i], tps, acc, se->total_accepted, se->total_drafted);
@@ -448,10 +472,12 @@ static void run_generate(const SilModel* m, const SilBpe* bpe, const char* backe
     printf("%s", prompt);
     fflush(stdout);
 
-    if (strcmp(backend_str, "spec_cpu") == 0 || strcmp(backend_str, "spec_hd4000") == 0) {
+    if (strcmp(backend_str, "spec_cpu") == 0 || strcmp(backend_str, "spec_hd4000") == 0 || strcmp(backend_str, "spec_3way") == 0) {
         if (!draft_path) { fprintf(stderr, "\n[GEN] --draft required for speculative backend!\n"); return; }
         SilModel* dm = sil_model_load(draft_path);
-        SpecDraftDevice sdev = (strcmp(backend_str, "spec_hd4000") == 0) ? SPEC_DRAFT_HD4000 : SPEC_DRAFT_CPU_AVX1;
+        SpecDraftDevice sdev = SPEC_DRAFT_CPU_AVX1;
+        if (strcmp(backend_str, "spec_hd4000") == 0) sdev = SPEC_DRAFT_HD4000;
+        else if (strcmp(backend_str, "spec_3way") == 0) sdev = SPEC_DRAFT_3WAY;
         SpecEngine* se = spec_engine_create(m, dm, sdev, 4, "kernels");
         if (!se) { fprintf(stderr, "\n[GEN] Speculative backend requires OpenCL.\n"); if (dm) sil_model_free(dm); return; }
         int32_t* out = (int32_t*)malloc((size_t)max_new * sizeof(int32_t));
@@ -527,7 +553,7 @@ int main(int argc, char** argv) {
                "  --verify <model.sil> [draft.sil]\n"
                "  --eval <model.sil> <bpe> <corpus> [--fast-int8]\n"
                "  --bench <target.sil> [draft.sil]\n"
-               "  --generate <model.sil> <bpe> [--backend scalar|cpu|cpu_int8|gt740m|mega|hd4000|spec_cpu|spec_hd4000] [--fast-int8]\n"
+               "  --generate <model.sil> <bpe> [--backend scalar|cpu|cpu_int8|gt740m|mega|hd4000|spec_cpu|spec_hd4000|spec_3way] [--fast-int8]\n"
                "             [--draft d.sil] [--prompt \"...\"] [--tokens N] [--temp T] [--top-p P] [--rep-pen R]\n"
                "  --chat <model.sil> <bpe> [--backend ...] [--fast-int8] [--draft d.sil] [--temp T] [--top-p P] [--rep-pen R]\n");
         return 0;
