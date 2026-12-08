@@ -393,7 +393,7 @@ static void enqueue_gemv(SilGpuState* st, const GpuMat* gm, cl_mem x, cl_mem y, 
     size_t lws = (st->backend == SIL_BACKEND_HD4000) ? 128 : 256;
     size_t rows_per_wg;
     if (st->backend == SIL_BACKEND_HD4000) {
-        rows_per_wg = (quant == SIL_QUANT_Q4_0) ? 16 : 8;
+        rows_per_wg = (quant == SIL_QUANT_T158) ? 32 : ((quant == SIL_QUANT_Q4_0) ? 16 : 8);
     } else {
         rows_per_wg = (quant == SIL_QUANT_T158) ? 64 : (quant == SIL_QUANT_Q4_0 ? 32 : 8);
     }
@@ -446,7 +446,7 @@ int32_t gpu_forward_token(SilGpuState* st, int32_t token, int32_t pos, float* ou
         g_ocl.clSetKernelArg(k, a++, sizeof(int), &st->mega_lm_soff);
         g_ocl.clSetKernelArg(k, a++, sizeof(int), &st->mega_rms_final_off);
 
-        size_t gws = 1024, lws = 512;
+        size_t gws = 2048, lws = 1024;
         g_ocl.clEnqueueNDRangeKernel(st->queue, k, 1, NULL, &gws, &lws, 0, NULL, NULL);
         int32_t out_tok = 0;
         g_ocl.clEnqueueReadBuffer(st->queue, st->d_out_tok, CL_TRUE, 0, sizeof(int32_t), &out_tok, 0, NULL, NULL);

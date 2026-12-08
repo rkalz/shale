@@ -62,7 +62,7 @@ static int cmd_verify(const char* model_path, const char* draft_path) {
     int32_t ref_toks[16], test_toks[16];
 
     /* 1. CPU AVX1 reference */
-    SilCpuState* cpu = cpu_state_create(m, 2);
+    SilCpuState* cpu = cpu_state_create(m, 4);
     int32_t cur = prompt[0];
     for (int i = 0; i < N_TEST; i++) {
         int32_t next = cpu_forward_token(cpu, cur, i, (i == N_TEST - 1) ? ref_logits : NULL);
@@ -301,7 +301,7 @@ static void run_generate(const SilModel* m, const SilBpe* bpe, const char* backe
     SilCpuState* cpu = NULL;
     SilGpuState* gpu = NULL;
     if (use_cpu) {
-        cpu = cpu_state_create(m, 2);
+        cpu = cpu_state_create(m, 4);
     } else {
         SilGpuBackend b = SIL_BACKEND_GT740M_MEGA;
         if (strcmp(backend_str, "gt740m") == 0) b = SIL_BACKEND_GT740M;

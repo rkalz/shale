@@ -14,6 +14,19 @@ inline float fp16_to_f32(ushort h) {
     return f;
 }
 
+/* 5 unsigned trits packed 2-bits each: u_k = w_k + 1 in {0, 1, 2} for {-1, 0, +1} */
+__constant uint T158_TRITS[243] = {
+    0x000u,0x001u,0x002u,0x004u,0x005u,0x006u,0x008u,0x009u,0x00Au,0x010u,0x011u,0x012u,0x014u,0x015u,0x016u,0x018u,0x019u,0x01Au,0x020u,0x021u,0x022u,0x024u,0x025u,0x026u,0x028u,0x029u,0x02Au,
+    0x040u,0x041u,0x042u,0x044u,0x045u,0x046u,0x048u,0x049u,0x04Au,0x050u,0x051u,0x052u,0x054u,0x055u,0x056u,0x058u,0x059u,0x05Au,0x060u,0x061u,0x062u,0x064u,0x065u,0x066u,0x068u,0x069u,0x06Au,
+    0x080u,0x081u,0x082u,0x084u,0x085u,0x086u,0x088u,0x089u,0x08Au,0x090u,0x091u,0x092u,0x094u,0x095u,0x096u,0x098u,0x099u,0x09Au,0x0A0u,0x0A1u,0x0A2u,0x0A4u,0x0A5u,0x0A6u,0x0A8u,0x0A9u,0x0AAu,
+    0x100u,0x101u,0x102u,0x104u,0x105u,0x106u,0x108u,0x109u,0x10Au,0x110u,0x111u,0x112u,0x114u,0x115u,0x116u,0x118u,0x119u,0x11Au,0x120u,0x121u,0x122u,0x124u,0x125u,0x126u,0x128u,0x129u,0x12Au,
+    0x140u,0x141u,0x142u,0x144u,0x145u,0x146u,0x148u,0x149u,0x14Au,0x150u,0x151u,0x152u,0x154u,0x155u,0x156u,0x158u,0x159u,0x15Au,0x160u,0x161u,0x162u,0x164u,0x165u,0x166u,0x168u,0x169u,0x16Au,
+    0x180u,0x181u,0x182u,0x184u,0x185u,0x186u,0x188u,0x189u,0x18Au,0x190u,0x191u,0x192u,0x194u,0x195u,0x196u,0x198u,0x199u,0x19Au,0x1A0u,0x1A1u,0x1A2u,0x1A4u,0x1A5u,0x1A6u,0x1A8u,0x1A9u,0x1AAu,
+    0x200u,0x201u,0x202u,0x204u,0x205u,0x206u,0x208u,0x209u,0x20Au,0x210u,0x211u,0x212u,0x214u,0x215u,0x216u,0x218u,0x219u,0x21Au,0x220u,0x221u,0x222u,0x224u,0x225u,0x226u,0x228u,0x229u,0x22Au,
+    0x240u,0x241u,0x242u,0x244u,0x245u,0x246u,0x248u,0x249u,0x24Au,0x250u,0x251u,0x252u,0x254u,0x255u,0x256u,0x258u,0x259u,0x25Au,0x260u,0x261u,0x262u,0x264u,0x265u,0x266u,0x268u,0x269u,0x26Au,
+    0x280u,0x281u,0x282u,0x284u,0x285u,0x286u,0x288u,0x289u,0x28Au,0x290u,0x291u,0x292u,0x294u,0x295u,0x296u,0x298u,0x299u,0x29Au,0x2A0u,0x2A1u,0x2A2u,0x2A4u,0x2A5u,0x2A6u,0x2A8u,0x2A9u,0x2AAu
+};
+
 inline uint ldg_u32(const __global uint* p) {
     uint r;
     asm("ld.global.nc.u32 %0, [%1];" : "=r"(r) : "l"(p));
@@ -151,44 +164,55 @@ __kernel void gemv_fp32_sm35(__global const float* W, __global const float* x, _
     }
 }
 
-/* Q4_0 Split-SoA GEMV: 8 threads per row, each thread reads 1 uint4 (32 weights) */
+/* Q4_0 Split-SoA GEMV: Shared-Mem x[2048] + Bias-Folded sx_bias[64] */
 __kernel void gemv_q4_0_sm35(__global const uint4* qs, __global const ushort* scales,
                              __global const float* x, __global float* y,
                              int rows, int cols, int pcols, int add_res) {
+    __local float sx[2048];
+    __local float sx_bias[64];
     int lid = get_local_id(0);
+    int lsz = get_local_size(0);
     int wg  = get_group_id(0);
+    int nb = pcols >> 5;
+
+    for (int c = lid; c < pcols; c += lsz) sx[c] = (c < cols) ? x[c] : 0.0f;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int b = lid; b < nb; b += lsz) {
+        float bs = 0.0f;
+        int bb = b << 5;
+        #pragma unroll
+        for (int i = 0; i < 32; i++) bs += sx[bb + i];
+        sx_bias[b] = -8.0f * bs;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
     int sub_id = lid >> 3;
     int sub_lane = lid & 7;
-    int rows_per_wg = get_local_size(0) >> 3;
-    int row = wg * rows_per_wg + sub_id;
+    int row = wg * (lsz >> 3) + sub_id;
     if (row >= rows) return;
 
-    int nb = pcols >> 5; /* blocks of 32 per row */
     const __global uint4* qrow = qs + (size_t)row * nb;
     const __global ushort* srow = scales + (size_t)row * nb;
-    const __global float4* x4 = (const __global float4*)x;
 
     float acc = 0.0f;
     for (int b = sub_lane; b < nb; b += 8) {
         uint4 v = ldg_u4(qrow + b);
         float d = fp16_to_f32(srow[b]);
-        float bsum = 0.0f;
-        int xbase = b << 3; /* 8 float4s per 32 weights */
-
+        float bsum = sx_bias[b];
+        int xbase = b << 5;
         uint words[4] = { v.x, v.y, v.z, v.w };
         #pragma unroll
         for (int k = 0; k < 4; k++) {
             uint w = words[k];
-            float4 xv0 = ldg_f4(x4 + xbase + k * 2 + 0);
-            float4 xv1 = ldg_f4(x4 + xbase + k * 2 + 1);
-            bsum = ptx_fma((float)((int)((w >> 0)  & 0xF) - 8), xv0.x, bsum);
-            bsum = ptx_fma((float)((int)((w >> 4)  & 0xF) - 8), xv0.y, bsum);
-            bsum = ptx_fma((float)((int)((w >> 8)  & 0xF) - 8), xv0.z, bsum);
-            bsum = ptx_fma((float)((int)((w >> 12) & 0xF) - 8), xv0.w, bsum);
-            bsum = ptx_fma((float)((int)((w >> 16) & 0xF) - 8), xv1.x, bsum);
-            bsum = ptx_fma((float)((int)((w >> 20) & 0xF) - 8), xv1.y, bsum);
-            bsum = ptx_fma((float)((int)((w >> 24) & 0xF) - 8), xv1.z, bsum);
-            bsum = ptx_fma((float)((int)((w >> 28) & 0xF) - 8), xv1.w, bsum);
+            int xb = xbase + (k << 3);
+            bsum = ptx_fma((float)((w >> 0)  & 0xFu), sx[xb + 0], bsum);
+            bsum = ptx_fma((float)((w >> 4)  & 0xFu), sx[xb + 1], bsum);
+            bsum = ptx_fma((float)((w >> 8)  & 0xFu), sx[xb + 2], bsum);
+            bsum = ptx_fma((float)((w >> 12) & 0xFu), sx[xb + 3], bsum);
+            bsum = ptx_fma((float)((w >> 16) & 0xFu), sx[xb + 4], bsum);
+            bsum = ptx_fma((float)((w >> 20) & 0xFu), sx[xb + 5], bsum);
+            bsum = ptx_fma((float)((w >> 24) & 0xFu), sx[xb + 6], bsum);
+            bsum = ptx_fma((float)((w >> 28) & 0xFu), sx[xb + 7], bsum);
         }
         acc = ptx_fma(bsum, d, acc);
     }
@@ -198,48 +222,69 @@ __kernel void gemv_q4_0_sm35(__global const uint4* qs, __global const ushort* sc
     }
 }
 
-/* Zero-Multiply T158-TMAC Half-LUT GEMV: 7.69 KB __local LUT, 4 threads/row via ldg_u32 (64 rows/WG) */
+/* Zero-Barrier T158 GEMV: Shared-Mem sx[2048] + T158_TRITS[243] + Bias-Folded x_sum, 4 threads/row via ldg_u4 (64 rows/WG) */
 __kernel void gemv_t158_sm35(__global const uchar* qs, __global const ushort* scales,
                              __global const float* x, __global float* y,
                              int rows, int cols, int pcols, int add_res) {
-    __local float lut[16 * 123]; /* 7,872 bytes */
+    __local float sx[2048];
+    __local float warp_tmp[16];
     int lid = get_local_id(0);
     int lsz = get_local_size(0);
+    int wid = lid >> 5;
+    int lane = lid & 31;
     int wg  = get_group_id(0);
+
+    float psum = 0.0f;
+    for (int c = lid; c < pcols; c += lsz) {
+        float v = (c < cols) ? x[c] : 0.0f;
+        sx[c] = v;
+        psum += v;
+    }
+    psum = warp_reduce_sum(psum);
+    if (lane == 0) warp_tmp[wid] = psum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (wid == 0) {
+        float v = (lane < (lsz >> 5)) ? warp_tmp[lane] : 0.0f;
+        v = warp_reduce_sum(v);
+        if (lane == 0) warp_tmp[0] = v;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float x_sum = warp_tmp[0];
 
     int sub_id = lid >> 2;
     int sub_lane = lid & 3;
-    int rows_per_wg = lsz >> 2;
-    int row = wg * rows_per_wg + sub_id;
+    int row = wg * (lsz >> 2) + sub_id;
+    if (row >= rows) return;
 
     int ntiles = pcols / 80;
     int row_qbytes = pcols / 5;
+    const __global uint4* qrow = (const __global uint4*)(qs + (size_t)row * row_qbytes);
     float acc = 0.0f;
 
-    for (int t = 0; t < ntiles; t++) {
-        build_t158_half_lut(lut, x, t * 80, cols, lid, lsz);
-        barrier(CLK_LOCAL_MEM_FENCE);
-        if (row < rows) {
-            uint w = ldg_u32((const __global uint*)(qs + (size_t)row * row_qbytes + t * 16 + sub_lane * 4));
-            uint b0 = w & 0xFFu;
-            uint b1 = (w >> 8) & 0xFFu;
-            uint b2 = (w >> 16) & 0xFFu;
-            uint b3 = (w >> 24) & 0xFFu;
-            int g0 = (sub_lane << 2) * 123;
-            acc += (b0 <= 121u) ? lut[g0 + b0]       : -lut[g0 + (242u - b0)];
-            acc += (b1 <= 121u) ? lut[g0 + 123 + b1] : -lut[g0 + 123 + (242u - b1)];
-            acc += (b2 <= 121u) ? lut[g0 + 246 + b2] : -lut[g0 + 246 + (242u - b2)];
-            acc += (b3 <= 121u) ? lut[g0 + 369 + b3] : -lut[g0 + 369 + (242u - b3)];
+    for (int t = sub_lane; t < ntiles; t += 4) {
+        uint4 v = ldg_u4(qrow + t);
+        int base = t * 80;
+        uint words[4] = { v.x, v.y, v.z, v.w };
+        #pragma unroll
+        for (int wi = 0; wi < 4; wi++) {
+            uint w = words[wi];
+            int gbase = base + wi * 20;
+            #pragma unroll
+            for (int bi = 0; bi < 4; bi++) {
+                uint c = T158_TRITS[(w >> (bi * 8)) & 0xFFu];
+                int xb = gbase + bi * 5;
+                acc = ptx_fma((float)((c >> 0) & 3u), sx[xb + 0], acc);
+                acc = ptx_fma((float)((c >> 2) & 3u), sx[xb + 1], acc);
+                acc = ptx_fma((float)((c >> 4) & 3u), sx[xb + 2], acc);
+                acc = ptx_fma((float)((c >> 6) & 3u), sx[xb + 3], acc);
+                acc = ptx_fma((float)((c >> 8) & 3u), sx[xb + 4], acc);
+            }
         }
-        barrier(CLK_LOCAL_MEM_FENCE);
     }
-    if (row < rows) {
-        acc = warp4_reduce_sum(acc);
-        if (sub_lane == 0) {
-            float sc = fp16_to_f32(scales[row]);
-            float res = acc * sc;
-            y[row] = add_res ? (y[row] + res) : res;
-        }
+    acc = warp4_reduce_sum(acc);
+    if (sub_lane == 0) {
+        float res = (acc - x_sum) * fp16_to_f32(scales[row]);
+        y[row] = add_res ? (y[row] + res) : res;
     }
 }
 
@@ -715,7 +760,7 @@ inline void mega_rmsnorm(__local float* smem, __global const float* x, __global 
     int wid = lid >> 5;
     int lane = lid & 31;
     float ss = 0.0f;
-    for (int i = lid; i < n; i += 512) {
+    for (int i = lid; i < n; i += 1024) {
         float v = x[i];
         ss = ptx_fma(v, v, ss);
     }
@@ -723,62 +768,97 @@ inline void mega_rmsnorm(__local float* smem, __global const float* x, __global 
     if (lane == 0) smem[wid] = ss;
     barrier(CLK_LOCAL_MEM_FENCE);
     if (wid == 0) {
-        float v = (lane < 16) ? smem[lane] : 0.0f;
+        float v = smem[lane];
         v = warp_reduce_sum(v);
         if (lane == 0) smem[0] = rsqrt(v / (float)n + eps);
     }
     barrier(CLK_LOCAL_MEM_FENCE);
     float inv = smem[0];
-    for (int i = lid; i < n; i += 512) o[i] = x[i] * inv * w[i];
+    for (int i = lid; i < n; i += 1024) o[i] = x[i] * inv * w[i];
 }
 
-inline void mega_gemv_t158(__local float* lut, __global const uchar* qs, __global const ushort* scales,
+inline void mega_gemv_t158(__local float* sx, __local float* warp_tmp,
+                           __global const uchar* qs, __global const ushort* scales,
                            __global const float* x, __global float* y,
                            int rows, int cols, int pcols, int add_res, int wg, int lid) {
+    int wid = lid >> 5;
+    int lane = lid & 31;
+    float psum = 0.0f;
+    for (int c = lid; c < pcols; c += 1024) {
+        float v = (c < cols) ? x[c] : 0.0f;
+        sx[c] = v;
+        psum += v;
+    }
+    psum = warp_reduce_sum(psum);
+    if (lane == 0) warp_tmp[wid] = psum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (wid == 0) {
+        float v = warp_tmp[lane];
+        v = warp_reduce_sum(v);
+        if (lane == 0) warp_tmp[0] = v;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float x_sum = warp_tmp[0];
+
     int sub_id = lid >> 2;
     int sub_lane = lid & 3;
     int ntiles = pcols / 80;
     int row_qbytes = pcols / 5;
-    int rows_per_step = 256; /* 2 WGs * 128 rows/WG (512/4 = 128) */
+    int rows_per_step = 512; /* 2 WGs * 256 rows/WG (1024/4 = 256) */
 
     for (int rbase = 0; rbase < rows; rbase += rows_per_step) {
-        int row = rbase + wg * 128 + sub_id;
-        float acc = 0.0f;
-        for (int t = 0; t < ntiles; t++) {
-            build_t158_half_lut(lut, x, t * 80, cols, lid, 512);
-            barrier(CLK_LOCAL_MEM_FENCE);
-            if (row < rows) {
-                uint w = ldg_u32((const __global uint*)(qs + (size_t)row * row_qbytes + t * 16 + sub_lane * 4));
-                uint b0 = w & 0xFFu;
-                uint b1 = (w >> 8) & 0xFFu;
-                uint b2 = (w >> 16) & 0xFFu;
-                uint b3 = (w >> 24) & 0xFFu;
-                int g0 = (sub_lane << 2) * 123;
-                acc += (b0 <= 121u) ? lut[g0 + b0]       : -lut[g0 + (242u - b0)];
-                acc += (b1 <= 121u) ? lut[g0 + 123 + b1] : -lut[g0 + 123 + (242u - b1)];
-                acc += (b2 <= 121u) ? lut[g0 + 246 + b2] : -lut[g0 + 246 + (242u - b2)];
-                acc += (b3 <= 121u) ? lut[g0 + 369 + b3] : -lut[g0 + 369 + (242u - b3)];
-            }
-            barrier(CLK_LOCAL_MEM_FENCE);
-        }
+        int row = rbase + wg * 256 + sub_id;
         if (row < rows) {
+            const __global uint4* qrow = (const __global uint4*)(qs + (size_t)row * row_qbytes);
+            float acc = 0.0f;
+            for (int t = sub_lane; t < ntiles; t += 4) {
+                uint4 v = ldg_u4(qrow + t);
+                int base = t * 80;
+                uint words[4] = { v.x, v.y, v.z, v.w };
+                #pragma unroll
+                for (int wi = 0; wi < 4; wi++) {
+                    uint w = words[wi];
+                    int gbase = base + wi * 20;
+                    #pragma unroll
+                    for (int bi = 0; bi < 4; bi++) {
+                        uint c = T158_TRITS[(w >> (bi * 8)) & 0xFFu];
+                        int xb = gbase + bi * 5;
+                        acc = ptx_fma((float)((c >> 0) & 3u), sx[xb + 0], acc);
+                        acc = ptx_fma((float)((c >> 2) & 3u), sx[xb + 1], acc);
+                        acc = ptx_fma((float)((c >> 4) & 3u), sx[xb + 2], acc);
+                        acc = ptx_fma((float)((c >> 6) & 3u), sx[xb + 3], acc);
+                        acc = ptx_fma((float)((c >> 8) & 3u), sx[xb + 4], acc);
+                    }
+                }
+            }
             acc = warp4_reduce_sum(acc);
             if (sub_lane == 0) {
-                float res = acc * fp16_to_f32(scales[row]);
+                float res = (acc - x_sum) * fp16_to_f32(scales[row]);
                 y[row] = add_res ? (y[row] + res) : res;
             }
         }
     }
 }
 
-inline void mega_gemv_q4(__global const uint4* qs, __global const ushort* scales,
+inline void mega_gemv_q4(__local float* sx, __local float* sx_bias,
+                         __global const uint4* qs, __global const ushort* scales,
                          __global const float* x, __global float* y,
-                         int rows, int pcols, int add_res, int gid) {
+                         int rows, int cols, int pcols, int add_res, int lid, int gid) {
+    int nb = pcols >> 5;
+    for (int c = lid; c < pcols; c += 1024) sx[c] = (c < cols) ? x[c] : 0.0f;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int b = lid; b < nb; b += 1024) {
+        float bs = 0.0f;
+        int bb = b << 5;
+        #pragma unroll
+        for (int i = 0; i < 32; i++) bs += sx[bb + i];
+        sx_bias[b] = -8.0f * bs;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
     int sub_id = gid >> 3;
     int sub_lane = gid & 7;
-    int nb = pcols >> 5;
-    int total_rows_step = 128; /* 1024 / 8 */
-    const __global float4* x4 = (const __global float4*)x;
+    int total_rows_step = 256; /* 2048 / 8 */
 
     for (int row = sub_id; row < rows; row += total_rows_step) {
         const __global uint4* qrow = qs + (size_t)row * nb;
@@ -787,22 +867,21 @@ inline void mega_gemv_q4(__global const uint4* qs, __global const ushort* scales
         for (int b = sub_lane; b < nb; b += 8) {
             uint4 v = ldg_u4(qrow + b);
             float d = fp16_to_f32(srow[b]);
-            float bsum = 0.0f;
-            int xbase = b << 3;
+            float bsum = sx_bias[b];
+            int xbase = b << 5;
             uint words[4] = { v.x, v.y, v.z, v.w };
             #pragma unroll
             for (int k = 0; k < 4; k++) {
                 uint w = words[k];
-                float4 xv0 = x4[xbase + k * 2 + 0];
-                float4 xv1 = x4[xbase + k * 2 + 1];
-                bsum = ptx_fma((float)((int)((w >> 0)  & 0xF) - 8), xv0.x, bsum);
-                bsum = ptx_fma((float)((int)((w >> 4)  & 0xF) - 8), xv0.y, bsum);
-                bsum = ptx_fma((float)((int)((w >> 8)  & 0xF) - 8), xv0.z, bsum);
-                bsum = ptx_fma((float)((int)((w >> 12) & 0xF) - 8), xv0.w, bsum);
-                bsum = ptx_fma((float)((int)((w >> 16) & 0xF) - 8), xv1.x, bsum);
-                bsum = ptx_fma((float)((int)((w >> 20) & 0xF) - 8), xv1.y, bsum);
-                bsum = ptx_fma((float)((int)((w >> 24) & 0xF) - 8), xv1.z, bsum);
-                bsum = ptx_fma((float)((int)((w >> 28) & 0xF) - 8), xv1.w, bsum);
+                int xb = xbase + (k << 3);
+                bsum = ptx_fma((float)((w >> 0)  & 0xFu), sx[xb + 0], bsum);
+                bsum = ptx_fma((float)((w >> 4)  & 0xFu), sx[xb + 1], bsum);
+                bsum = ptx_fma((float)((w >> 8)  & 0xFu), sx[xb + 2], bsum);
+                bsum = ptx_fma((float)((w >> 12) & 0xFu), sx[xb + 3], bsum);
+                bsum = ptx_fma((float)((w >> 16) & 0xFu), sx[xb + 4], bsum);
+                bsum = ptx_fma((float)((w >> 20) & 0xFu), sx[xb + 5], bsum);
+                bsum = ptx_fma((float)((w >> 24) & 0xFu), sx[xb + 6], bsum);
+                bsum = ptx_fma((float)((w >> 28) & 0xFu), sx[xb + 7], bsum);
             }
             acc = ptx_fma(bsum, d, acc);
         }
@@ -815,7 +894,7 @@ inline void mega_gemv_fp32(__global const float* W, __global const float* x, __g
                            int rows, int cols, int add_res, int gid) {
     int wid = gid >> 5;
     int lane = gid & 31;
-    for (int row = wid; row < rows; row += 32) {
+    for (int row = wid; row < rows; row += 64) {
         const __global float* wrow = W + (size_t)row * cols;
         float acc = 0.0f;
         for (int c = lane; c < cols; c += 32) acc = ptx_fma(wrow[c], x[c], acc);
@@ -851,7 +930,8 @@ __kernel void gk208_megakernel(
     int vocab_size, int d_model, int n_layers, int n_heads, int n_kv_heads, int head_dim, int d_ff, int max_seq,
     float rms_eps, int lm_qoff_bytes, int lm_soff, int rms_final_off)
 {
-    __local float smem[16 * 123]; /* 7.69 KB shared memory (also holds rmsnorm 16 floats) */
+    __local float sx[2048];     /* 8 KB shared activation cache */
+    __local float smem[64];     /* warp reduction + Q4 block bias cache */
     int lid = get_local_id(0);
     int wg  = get_group_id(0);
     int gid = get_global_id(0);
@@ -867,7 +947,7 @@ __kernel void gk208_megakernel(
     int p_ff = (quant_type == 2) ? (((d_ff + 79) / 80) * 80)    : ((d_ff + 31) & ~31);
 
     /* 1. Embedding lookup */
-    for (int i = gid; i < d_model; i += 1024) {
+    for (int i = gid; i < d_model; i += 2048) {
         act_x[i] = token_emb[(size_t)token * d_model + i];
     }
     global_sync(bar_cnt, bar_gen, lid, &local_gen);
@@ -883,13 +963,13 @@ __kernel void gk208_megakernel(
 
         /* Q, K, V */
         if (quant_type == 2) {
-            mega_gemv_t158(smem, all_qs + M[2], all_scales + M[9],  act_xb, act_q, q_dim,  d_model, p_d, 0, wg, lid);
-            mega_gemv_t158(smem, all_qs + M[3], all_scales + M[10], act_xb, act_k, kv_dim, d_model, p_d, 0, wg, lid);
-            mega_gemv_t158(smem, all_qs + M[4], all_scales + M[11], act_xb, act_v, kv_dim, d_model, p_d, 0, wg, lid);
+            mega_gemv_t158(sx, smem, all_qs + M[2], all_scales + M[9],  act_xb, act_q, q_dim,  d_model, p_d, 0, wg, lid);
+            mega_gemv_t158(sx, smem, all_qs + M[3], all_scales + M[10], act_xb, act_k, kv_dim, d_model, p_d, 0, wg, lid);
+            mega_gemv_t158(sx, smem, all_qs + M[4], all_scales + M[11], act_xb, act_v, kv_dim, d_model, p_d, 0, wg, lid);
         } else if (quant_type == 1) {
-            mega_gemv_q4((const __global uint4*)(all_qs + M[2]), all_scales + M[9],  act_xb, act_q, q_dim,  p_d, 0, gid);
-            mega_gemv_q4((const __global uint4*)(all_qs + M[3]), all_scales + M[10], act_xb, act_k, kv_dim, p_d, 0, gid);
-            mega_gemv_q4((const __global uint4*)(all_qs + M[4]), all_scales + M[11], act_xb, act_v, kv_dim, p_d, 0, gid);
+            mega_gemv_q4(sx, smem, (const __global uint4*)(all_qs + M[2]), all_scales + M[9],  act_xb, act_q, q_dim,  d_model, p_d, 0, lid, gid);
+            mega_gemv_q4(sx, smem, (const __global uint4*)(all_qs + M[3]), all_scales + M[10], act_xb, act_k, kv_dim, d_model, p_d, 0, lid, gid);
+            mega_gemv_q4(sx, smem, (const __global uint4*)(all_qs + M[4]), all_scales + M[11], act_xb, act_v, kv_dim, d_model, p_d, 0, lid, gid);
         } else {
             mega_gemv_fp32((const __global float*)(all_qs + M[2]), act_xb, act_q, q_dim,  d_model, 0, gid);
             mega_gemv_fp32((const __global float*)(all_qs + M[3]), act_xb, act_k, kv_dim, d_model, 0, gid);
@@ -976,9 +1056,9 @@ __kernel void gk208_megakernel(
 
         /* O-proj + residual */
         if (quant_type == 2) {
-            mega_gemv_t158(smem, all_qs + M[5], all_scales + M[12], act_xb2, act_x, d_model, q_dim, p_q, 1, wg, lid);
+            mega_gemv_t158(sx, smem, all_qs + M[5], all_scales + M[12], act_xb2, act_x, d_model, q_dim, p_q, 1, wg, lid);
         } else if (quant_type == 1) {
-            mega_gemv_q4((const __global uint4*)(all_qs + M[5]), all_scales + M[12], act_xb2, act_x, d_model, p_q, 1, gid);
+            mega_gemv_q4(sx, smem, (const __global uint4*)(all_qs + M[5]), all_scales + M[12], act_xb2, act_x, d_model, q_dim, p_q, 1, lid, gid);
         } else {
             mega_gemv_fp32((const __global float*)(all_qs + M[5]), act_xb2, act_x, d_model, q_dim, 1, gid);
         }
@@ -990,11 +1070,11 @@ __kernel void gk208_megakernel(
 
         /* W1, W3 */
         if (quant_type == 2) {
-            mega_gemv_t158(smem, all_qs + M[6], all_scales + M[13], act_xb, act_hb,  d_ff, d_model, p_d, 0, wg, lid);
-            mega_gemv_t158(smem, all_qs + M[7], all_scales + M[14], act_xb, act_hb2, d_ff, d_model, p_d, 0, wg, lid);
+            mega_gemv_t158(sx, smem, all_qs + M[6], all_scales + M[13], act_xb, act_hb,  d_ff, d_model, p_d, 0, wg, lid);
+            mega_gemv_t158(sx, smem, all_qs + M[7], all_scales + M[14], act_xb, act_hb2, d_ff, d_model, p_d, 0, wg, lid);
         } else if (quant_type == 1) {
-            mega_gemv_q4((const __global uint4*)(all_qs + M[6]), all_scales + M[13], act_xb, act_hb,  d_ff, p_d, 0, gid);
-            mega_gemv_q4((const __global uint4*)(all_qs + M[7]), all_scales + M[14], act_xb, act_hb2, d_ff, p_d, 0, gid);
+            mega_gemv_q4(sx, smem, (const __global uint4*)(all_qs + M[6]), all_scales + M[13], act_xb, act_hb,  d_ff, d_model, p_d, 0, lid, gid);
+            mega_gemv_q4(sx, smem, (const __global uint4*)(all_qs + M[7]), all_scales + M[14], act_xb, act_hb2, d_ff, d_model, p_d, 0, lid, gid);
         } else {
             mega_gemv_fp32((const __global float*)(all_qs + M[6]), act_xb, act_hb,  d_ff, d_model, 0, gid);
             mega_gemv_fp32((const __global float*)(all_qs + M[7]), act_xb, act_hb2, d_ff, d_model, 0, gid);
@@ -1002,7 +1082,7 @@ __kernel void gk208_megakernel(
         global_sync(bar_cnt, bar_gen, lid, &local_gen);
 
         /* ReLU^2-GLU */
-        for (int i = gid; i < d_ff; i += 1024) {
+        for (int i = gid; i < d_ff; i += 2048) {
             float g = act_hb[i];
             float r = fmax(g, 0.0f);
             act_hb[i] = (r * r) * act_hb2[i];
@@ -1011,9 +1091,9 @@ __kernel void gk208_megakernel(
 
         /* W2 + residual */
         if (quant_type == 2) {
-            mega_gemv_t158(smem, all_qs + M[8], all_scales + M[15], act_hb, act_x, d_model, d_ff, p_ff, 1, wg, lid);
+            mega_gemv_t158(sx, smem, all_qs + M[8], all_scales + M[15], act_hb, act_x, d_model, d_ff, p_ff, 1, wg, lid);
         } else if (quant_type == 1) {
-            mega_gemv_q4((const __global uint4*)(all_qs + M[8]), all_scales + M[15], act_hb, act_x, d_model, p_ff, 1, gid);
+            mega_gemv_q4(sx, smem, (const __global uint4*)(all_qs + M[8]), all_scales + M[15], act_hb, act_x, d_model, d_ff, p_ff, 1, lid, gid);
         } else {
             mega_gemv_fp32((const __global float*)(all_qs + M[8]), act_hb, act_x, d_model, d_ff, 1, gid);
         }
@@ -1026,22 +1106,22 @@ __kernel void gk208_megakernel(
 
     /* LM Head */
     if (quant_type == 2) {
-        mega_gemv_t158(smem, all_qs + lm_qoff_bytes, all_scales + lm_soff, act_xb, logits, vocab_size, d_model, p_d, 0, wg, lid);
+        mega_gemv_t158(sx, smem, all_qs + lm_qoff_bytes, all_scales + lm_soff, act_xb, logits, vocab_size, d_model, p_d, 0, wg, lid);
     } else if (quant_type == 1) {
-        mega_gemv_q4((const __global uint4*)(all_qs + lm_qoff_bytes), all_scales + lm_soff, act_xb, logits, vocab_size, p_d, 0, gid);
+        mega_gemv_q4(sx, smem, (const __global uint4*)(all_qs + lm_qoff_bytes), all_scales + lm_soff, act_xb, logits, vocab_size, d_model, p_d, 0, lid, gid);
     } else {
         mega_gemv_fp32((const __global float*)(all_qs + lm_qoff_bytes), act_xb, logits, vocab_size, d_model, 0, gid);
     }
     global_sync(bar_cnt, bar_gen, lid, &local_gen);
 
-    /* Argmax on WG 0 */
+    /* Argmax on WG 0 (32 warps = 1024 threads) */
     if (wg == 0) {
         int wid = lid >> 5;
         int lane = lid & 31;
         __local float* sval = smem;
-        __local int*   sidx = (__local int*)(smem + 16);
+        __local int*   sidx = (__local int*)(smem + 32);
         float bv = -1e30f; int bi = 0;
-        for (int i = lid; i < vocab_size; i += 512) {
+        for (int i = lid; i < vocab_size; i += 1024) {
             float v = logits[i];
             if (v > bv) { bv = v; bi = i; }
         }
@@ -1055,8 +1135,8 @@ __kernel void gk208_megakernel(
         if (lane == 0) { sval[wid] = bv; sidx[wid] = bi; }
         barrier(CLK_LOCAL_MEM_FENCE);
         if (wid == 0) {
-            float v = (lane < 16) ? sval[lane] : -1e30f;
-            int   i = (lane < 16) ? sidx[lane] : 0;
+            float v = sval[lane];
+            int   i = sidx[lane];
             #pragma unroll
             for (int off = 16; off > 0; off >>= 1) {
                 float ov; int oi;

@@ -128,7 +128,7 @@ SilCpuState* cpu_state_create(const SilModel* m, int num_threads) {
     if (q_dim > max_in) max_in = q_dim;
     if (c->d_ff > max_in) max_in = c->d_ff;
     int32_t max_pcols = ((max_in + 79) / 80) * 80;
-    st->t158_lut = (float*)sil_alloc_aligned((size_t)(max_pcols / 5) * 123u * sizeof(float));
+    st->t158_lut = (float*)sil_alloc_aligned((size_t)(max_pcols / 5) * 256u * sizeof(float));
 
     size_t kv_sz = (size_t)c->n_layers * c->max_seq_len * kv_dim * sizeof(float);
     st->k_cache = (float*)sil_alloc_aligned(kv_sz);
@@ -230,11 +230,9 @@ static void rmsnorm_avx1(float* o, const float* x, const float* w, int32_t n, fl
     _mm256_zeroupper();
 }
 
-/* Zero-Multiply Mirror-Symmetry T158-TMAC Half-LUT builder: 122 entries per 5-weight group (fits in 32KB L1d!) */
-void cpu_build_t158_lut(const float* x, int32_t cols, float* lut_out) {
-    int32_t pcols = ((cols + 79) / 80) * 80;
-    int32_t ng = pcols / 5;
-    for (int32_t g = 0; g < ng; g++) {
+/* Branchless Zero-Multiply T158-TMAC LUT builder: power-of-2 stride 256 floats/group */
+static void build_t158_lut_range(const float* x, int32_t cols, int32_t g0, int32_t g1, float* lut_out) {
+    for (int32_t g = g0; g < g1; g++) {
         int32_t base = g * 5;
         float x0 = (base + 0 < cols) ? x[base + 0] : 0.0f;
         float x1 = (base + 1 < cols) ? x[base + 1] : 0.0f;
@@ -248,7 +246,7 @@ void cpu_build_t158_lut(const float* x, int32_t cols, float* lut_out) {
         float a3[3] = { -x3, 0.0f, x3 };
         float a4[3] = { -x4, 0.0f, x4 };
 
-        float t3[27];
+        float t3[32];
         for (int i2 = 0; i2 < 3; i2++) {
             for (int i1 = 0; i1 < 3; i1++) {
                 float s12 = a1[i1] + a2[i2];
@@ -258,39 +256,52 @@ void cpu_build_t158_lut(const float* x, int32_t cols, float* lut_out) {
                 t3[idx + 2] = s12 + a0[2];
             }
         }
-        float* dst = lut_out + (size_t)g * 123;
-        /* i4=0 (0..80): all 81 entries */
-        for (int i3 = 0; i3 < 3; i3++) {
-            float bias = a3[i3] + a4[0];
-            float* d = dst + i3 * 27;
-            __m256 vb = _mm256_set1_ps(bias);
-            _mm256_storeu_ps(d + 0,  _mm256_add_ps(_mm256_loadu_ps(t3 + 0),  vb));
-            _mm256_storeu_ps(d + 8,  _mm256_add_ps(_mm256_loadu_ps(t3 + 8),  vb));
-            _mm256_storeu_ps(d + 16, _mm256_add_ps(_mm256_loadu_ps(t3 + 16), vb));
-            d[24] = t3[24] + bias;
-            d[25] = t3[25] + bias;
-            d[26] = t3[26] + bias;
-        }
-        /* i4=1, i3=0 (81..107): 27 entries */
-        {
-            float bias = a3[0] + a4[1];
-            float* d = dst + 81;
-            __m256 vb = _mm256_set1_ps(bias);
-            _mm256_storeu_ps(d + 0,  _mm256_add_ps(_mm256_loadu_ps(t3 + 0),  vb));
-            _mm256_storeu_ps(d + 8,  _mm256_add_ps(_mm256_loadu_ps(t3 + 8),  vb));
-            _mm256_storeu_ps(d + 16, _mm256_add_ps(_mm256_loadu_ps(t3 + 16), vb));
-            d[24] = t3[24] + bias;
-            d[25] = t3[25] + bias;
-            d[26] = t3[26] + bias;
-        }
-        /* i4=1, i3=1 (108..121): 14 entries */
-        {
-            float bias = a3[1] + a4[1];
-            float* d = dst + 108;
-            for (int k = 0; k <= 13; k++) d[k] = t3[k] + bias;
+        float* dst = lut_out + ((size_t)g << 8);
+        for (int i4 = 0; i4 < 3; i4++) {
+            for (int i3 = 0; i3 < 3; i3++) {
+                float bias = a3[i3] + a4[i4];
+                float* d = dst + i4 * 81 + i3 * 27;
+                __m256 vb = _mm256_set1_ps(bias);
+                _mm256_storeu_ps(d + 0,  _mm256_add_ps(_mm256_loadu_ps(t3 + 0),  vb));
+                _mm256_storeu_ps(d + 8,  _mm256_add_ps(_mm256_loadu_ps(t3 + 8),  vb));
+                _mm256_storeu_ps(d + 16, _mm256_add_ps(_mm256_loadu_ps(t3 + 16), vb));
+                d[24] = t3[24] + bias;
+                d[25] = t3[25] + bias;
+                d[26] = t3[26] + bias;
+            }
         }
     }
     _mm256_zeroupper();
+}
+
+void cpu_build_t158_lut(const float* x, int32_t cols, float* lut_out) {
+    int32_t pcols = ((cols + 79) / 80) * 80;
+    build_t158_lut_range(x, cols, 0, pcols / 5, lut_out);
+}
+
+typedef struct {
+    const float* x;
+    int32_t cols;
+    int32_t ng;
+    float* lut;
+} CpuLutCtx;
+
+static void lut_build_worker(void* vctx, int tid, int nthreads) {
+    CpuLutCtx* ctx = (CpuLutCtx*)vctx;
+    int32_t g0 = (ctx->ng * tid) / nthreads;
+    int32_t g1 = (ctx->ng * (tid + 1)) / nthreads;
+    build_t158_lut_range(ctx->x, ctx->cols, g0, g1, ctx->lut);
+}
+
+static void cpu_build_t158_lut_parallel(SilCpuState* st, const float* x, int32_t cols) {
+    int32_t pcols = ((cols + 79) / 80) * 80;
+    int32_t ng = pcols / 5;
+    if (st->num_threads <= 1 || ng < 16) {
+        build_t158_lut_range(x, cols, 0, ng, st->t158_lut);
+        return;
+    }
+    CpuLutCtx lctx = { x, cols, ng, st->t158_lut };
+    cpu_parallel_for(st, lut_build_worker, &lctx);
 }
 
 typedef struct {
@@ -347,7 +358,58 @@ static void gemv_q4_0_worker(void* vctx, int tid, int nthreads) {
     const __m128i mask0f = _mm_set1_epi8(0x0F);
     const __m128i bias8  = _mm_set1_epi8(8);
 
-    for (int32_t r = r0; r < r1; r++) {
+    int32_t r = r0;
+    /* 2-row blocked Q4_0: share x vector loads across 2 rows */
+    for (; r + 1 < r1; r += 2) {
+        const uint8_t* qrow0 = w->qs + (size_t)r * row_qbytes;
+        const uint8_t* qrow1 = qrow0 + row_qbytes;
+        const uint16_t* srow0 = w->scales + (size_t)r * nb;
+        const uint16_t* srow1 = srow0 + nb;
+        float tot0 = 0.0f, tot1 = 0.0f;
+
+        for (int32_t b = 0; b < nb; b++) {
+            float sc0 = _cvtsh_ss(srow0[b]);
+            float sc1 = _cvtsh_ss(srow1[b]);
+            const float* xb = x + b * 32;
+            __m256 xv0 = _mm256_loadu_ps(xb + 0);
+            __m256 xv1 = _mm256_loadu_ps(xb + 8);
+            __m256 xv2 = _mm256_loadu_ps(xb + 16);
+            __m256 xv3 = _mm256_loadu_ps(xb + 24);
+
+            __m128i raw0 = _mm_loadu_si128((const __m128i*)(qrow0 + b * 16));
+            __m128i lo0 = _mm_sub_epi8(_mm_and_si128(raw0, mask0f), bias8);
+            __m128i hi0 = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(raw0, 4), mask0f), bias8);
+            __m128i a0_15 = _mm_unpacklo_epi8(lo0, hi0);
+            __m128i a16_31 = _mm_unpackhi_epi8(lo0, hi0);
+
+            __m128i raw1 = _mm_loadu_si128((const __m128i*)(qrow1 + b * 16));
+            __m128i lo1 = _mm_sub_epi8(_mm_and_si128(raw1, mask0f), bias8);
+            __m128i hi1 = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(raw1, 4), mask0f), bias8);
+            __m128i b0_15 = _mm_unpacklo_epi8(lo1, hi1);
+            __m128i b16_31 = _mm_unpackhi_epi8(lo1, hi1);
+
+            #define Q4_DOT_ROW(w015, w1631, out_sum) do { \
+                __m256 fw0 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_cvtepi32_ps(_mm_cvtepi8_epi32(w015))), _mm_cvtepi32_ps(_mm_cvtepi8_epi32(_mm_srli_si128(w015, 4))), 1); \
+                __m256 fw1 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_cvtepi32_ps(_mm_cvtepi8_epi32(_mm_srli_si128(w015, 8)))), _mm_cvtepi32_ps(_mm_cvtepi8_epi32(_mm_srli_si128(w015, 12))), 1); \
+                __m256 fw2 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_cvtepi32_ps(_mm_cvtepi8_epi32(w1631))), _mm_cvtepi32_ps(_mm_cvtepi8_epi32(_mm_srli_si128(w1631, 4))), 1); \
+                __m256 fw3 = _mm256_insertf128_ps(_mm256_castps128_ps256(_mm_cvtepi32_ps(_mm_cvtepi8_epi32(_mm_srli_si128(w1631, 8)))), _mm_cvtepi32_ps(_mm_cvtepi8_epi32(_mm_srli_si128(w1631, 12))), 1); \
+                __m256 bs = _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(fw0, xv0), _mm256_mul_ps(fw1, xv1)), \
+                                          _mm256_add_ps(_mm256_mul_ps(fw2, xv2), _mm256_mul_ps(fw3, xv3))); \
+                out_sum += hsum_avx(bs); \
+            } while(0)
+
+            float d0 = 0.0f, d1 = 0.0f;
+            Q4_DOT_ROW(a0_15, a16_31, d0);
+            Q4_DOT_ROW(b0_15, b16_31, d1);
+            #undef Q4_DOT_ROW
+            tot0 += d0 * sc0;
+            tot1 += d1 * sc1;
+        }
+        y[r]     = tot0;
+        y[r + 1] = tot1;
+    }
+
+    for (; r < r1; r++) {
         const uint8_t* qrow = w->qs + (size_t)r * row_qbytes;
         const uint16_t* srow = w->scales + (size_t)r * nb;
         float total = 0.0f;
@@ -361,7 +423,6 @@ static void gemv_q4_0_worker(void* vctx, int tid, int nthreads) {
             __m128i lo_b = _mm_sub_epi8(_mm_and_si128(raw, mask0f), bias8);
             __m128i hi_b = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(raw, 4), mask0f), bias8);
 
-            /* Even weights 0,2,4... in lo_b; odd weights 1,3,5... in hi_b -> unpacklo/hi interleaves them! */
             __m128i w0_15 = _mm_unpacklo_epi8(lo_b, hi_b);
             __m128i w16_31 = _mm_unpackhi_epi8(lo_b, hi_b);
 
@@ -394,10 +455,6 @@ static void gemv_q4_0_worker(void* vctx, int tid, int nthreads) {
     _mm256_zeroupper();
 }
 
-static inline float tmac_half_lookup(const float* lb, uint8_t b) {
-    return (b <= 121u) ? lb[b] : -lb[242u - b];
-}
-
 static void gemv_t158_worker(void* vctx, int tid, int nthreads) {
     CpuGemvCtx* ctx = (CpuGemvCtx*)vctx;
     const SilMatrix* w = ctx->w;
@@ -408,21 +465,40 @@ static void gemv_t158_worker(void* vctx, int tid, int nthreads) {
     int32_t r0 = (rows * tid) / nthreads;
     int32_t r1 = (rows * (tid + 1)) / nthreads;
 
-    for (int32_t r = r0; r < r1; r++) {
+    int32_t r = r0;
+    /* 4-row blocked branchless T158-TMAC lookup */
+    for (; r + 3 < r1; r += 4) {
+        const uint8_t* q0 = w->qs + (size_t)r * ng;
+        const uint8_t* q1 = q0 + ng;
+        const uint8_t* q2 = q1 + ng;
+        const uint8_t* q3 = q2 + ng;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+        for (int32_t g = 0; g < ng; g += 4) {
+            const float* l0 = lut + ((size_t)(g + 0) << 8);
+            const float* l1 = lut + ((size_t)(g + 1) << 8);
+            const float* l2 = lut + ((size_t)(g + 2) << 8);
+            const float* l3 = lut + ((size_t)(g + 3) << 8);
+            a0 += l0[q0[g + 0]] + l1[q0[g + 1]]; b0 += l2[q0[g + 2]] + l3[q0[g + 3]];
+            a1 += l0[q1[g + 0]] + l1[q1[g + 1]]; b1 += l2[q1[g + 2]] + l3[q1[g + 3]];
+            a2 += l0[q2[g + 0]] + l1[q2[g + 1]]; b2 += l2[q2[g + 2]] + l3[q2[g + 3]];
+            a3 += l0[q3[g + 0]] + l1[q3[g + 1]]; b3 += l2[q3[g + 2]] + l3[q3[g + 3]];
+        }
+        y[r + 0] = (a0 + b0) * _cvtsh_ss(w->scales[r + 0]);
+        y[r + 1] = (a1 + b1) * _cvtsh_ss(w->scales[r + 1]);
+        y[r + 2] = (a2 + b2) * _cvtsh_ss(w->scales[r + 2]);
+        y[r + 3] = (a3 + b3) * _cvtsh_ss(w->scales[r + 3]);
+    }
+    for (; r < r1; r++) {
         const uint8_t* qrow = w->qs + (size_t)r * ng;
         float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
         for (int32_t g = 0; g < ng; g += 16) {
-            _mm_prefetch((const char*)(qrow + g + 64), _MM_HINT_T0);
-            const float* lb = lut + (size_t)g * 123;
+            const float* lb = lut + ((size_t)g << 8);
             const uint8_t* q = qrow + g;
-            s0 += tmac_half_lookup(lb + 0  * 123, q[0])  + tmac_half_lookup(lb + 4  * 123, q[4])
-                + tmac_half_lookup(lb + 8  * 123, q[8])  + tmac_half_lookup(lb + 12 * 123, q[12]);
-            s1 += tmac_half_lookup(lb + 1  * 123, q[1])  + tmac_half_lookup(lb + 5  * 123, q[5])
-                + tmac_half_lookup(lb + 9  * 123, q[9])  + tmac_half_lookup(lb + 13 * 123, q[13]);
-            s2 += tmac_half_lookup(lb + 2  * 123, q[2])  + tmac_half_lookup(lb + 6  * 123, q[6])
-                + tmac_half_lookup(lb + 10 * 123, q[10]) + tmac_half_lookup(lb + 14 * 123, q[14]);
-            s3 += tmac_half_lookup(lb + 3  * 123, q[3])  + tmac_half_lookup(lb + 7  * 123, q[7])
-                + tmac_half_lookup(lb + 11 * 123, q[11]) + tmac_half_lookup(lb + 15 * 123, q[15]);
+            s0 += lb[(0 << 8) + q[0]]  + lb[(4 << 8) + q[4]]  + lb[(8 << 8) + q[8]]   + lb[(12 << 8) + q[12]];
+            s1 += lb[(1 << 8) + q[1]]  + lb[(5 << 8) + q[5]]  + lb[(9 << 8) + q[9]]   + lb[(13 << 8) + q[13]];
+            s2 += lb[(2 << 8) + q[2]]  + lb[(6 << 8) + q[6]]  + lb[(10 << 8) + q[10]] + lb[(14 << 8) + q[14]];
+            s3 += lb[(3 << 8) + q[3]]  + lb[(7 << 8) + q[7]]  + lb[(11 << 8) + q[11]] + lb[(15 << 8) + q[15]];
         }
         y[r] = ((s0 + s1) + (s2 + s3)) * _cvtsh_ss(w->scales[r]);
     }
@@ -439,7 +515,7 @@ void cpu_gemv(SilCpuState* st, const SilMatrix* w, const float* x, float* y) {
     } else if (w->quant_type == SIL_QUANT_Q4_0) {
         cpu_parallel_for(st, gemv_q4_0_worker, &ctx);
     } else if (w->quant_type == SIL_QUANT_T158) {
-        cpu_build_t158_lut(x, w->cols, st->t158_lut);
+        cpu_build_t158_lut_parallel(st, x, w->cols);
         cpu_parallel_for(st, gemv_t158_worker, &ctx);
     }
 }
@@ -465,7 +541,7 @@ int32_t cpu_forward_token(SilCpuState* st, int32_t token, int32_t pos, float* ou
 
         /* Q, K, V projections (T158 shares LUT since xb is identical!) */
         if (L->wq.quant_type == SIL_QUANT_T158) {
-            cpu_build_t158_lut(st->xb, d, st->t158_lut);
+            cpu_build_t158_lut_parallel(st, st->xb, d);
             CpuGemvCtx c0 = { &L->wq, st->xb, st->t158_lut, st->q };
             CpuGemvCtx c1 = { &L->wk, st->xb, st->t158_lut, st->k };
             CpuGemvCtx c2 = { &L->wv, st->xb, st->t158_lut, st->v };
@@ -539,7 +615,7 @@ int32_t cpu_forward_token(SilCpuState* st, int32_t token, int32_t pos, float* ou
         /* FFN SwiGLU */
         rmsnorm_avx1(st->xb, st->x, L->rms_ffn, d, c->rms_eps);
         if (L->w1.quant_type == SIL_QUANT_T158) {
-            cpu_build_t158_lut(st->xb, d, st->t158_lut);
+            cpu_build_t158_lut_parallel(st, st->xb, d);
             CpuGemvCtx c1 = { &L->w1, st->xb, st->t158_lut, st->hb };
             CpuGemvCtx c3 = { &L->w3, st->xb, st->t158_lut, st->hb2 };
             cpu_parallel_for(st, gemv_t158_worker, &c1);
