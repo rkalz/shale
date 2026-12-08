@@ -44,9 +44,10 @@ xychart-beta
     title "13M Training Kernel Time (ms): Wave-3 vs Wave-4"
     x-axis ["SGEMM_TN", "SGEMM_NN", "SGEMM_NT", "Attention", "GradNorm+AdamW"]
     y-axis "Time (ms)" 0 --> 400
-    bar "Wave 3" [367.9, 299.9, 248.2, 253.7, 62.8]
-    bar "Wave 4" [195.5, 157.0, 138.5, 263.4, 38.5]
+    bar [367.9, 299.9, 248.2, 253.7, 62.8]
+    bar [195.5, 157.0, 138.5, 263.4, 38.5]
 ```
+*Bars (left to right): **Bar 1** = Wave 3, **Bar 2** = Wave 4.*
 
 ## 2. Inference Optimizations (`gk208_infer.cl`, `hd4000_infer.cl`, `gpu_engine.c`, `cpu_avx1.c`)
 

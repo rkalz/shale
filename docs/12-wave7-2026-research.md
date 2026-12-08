@@ -69,6 +69,7 @@ xychart-beta
     title "Wave 6 vs Wave 7 Peak Inference Speedups (tok/s)"
     x-axis ["13M T158 740M-Mega", "13M Q4 740M-Mega", "Spec CPU+740M", "Spec HD4000+740M", "110M T158 740M-Mega", "110M Q4 740M-Fused"]
     y-axis "Tokens / Sec" 0 --> 780
-    bar "Wave 6" [707.4, 380.5, 157.9, 86.7, 278.2, 179.4]
-    bar "Wave 7" [754.4, 453.9, 220.6, 113.1, 287.1, 185.9]
+    bar [707.4, 380.5, 157.9, 86.7, 278.2, 179.4]
+    bar [754.4, 453.9, 220.6, 113.1, 287.1, 185.9]
 ```
+*Bars (left to right): **Bar 1** = Wave 6, **Bar 2** = Wave 7.*

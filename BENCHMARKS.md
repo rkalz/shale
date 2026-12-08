@@ -19,9 +19,10 @@ xychart-beta
     title "13M BitNet QAT Peak Training Throughput (tok/s)"
     x-axis ["Wave 1", "Wave 2", "Wave 3", "Wave 4", "Wave 5"]
     y-axis "Tokens / Sec" 0 --> 1800
-    bar "13M QAT (tok/s)" [542, 599, 890, 1227, 1625]
-    line "Trend" [542, 599, 890, 1227, 1625]
+    bar [542, 599, 890, 1227, 1625]
+    line [542, 599, 890, 1227, 1625]
 ```
+*Series: **Bar 1 / Line 1** = `13M` QAT training throughput (`tok/s`).*
 
 ---
 
@@ -46,10 +47,11 @@ xychart-beta
     title "13M Step-2 GPU Kernel Time Breakdown (ms): Wave 3 vs Wave 4 vs Wave 5"
     x-axis ["Total Step", "SGEMM (All 3)", "Attention (All)"]
     y-axis "Milliseconds (lower is faster)" 0 --> 1400
-    bar "Wave 3" [1294.8, 915.9, 253.7]
-    bar "Wave 4" [852.5, 491.1, 263.4]
-    bar "Wave 5" [587.2, 420.8, 68.9]
+    bar [1294.8, 915.9, 253.7]
+    bar [852.5, 491.1, 263.4]
+    bar [587.2, 420.8, 68.9]
 ```
+*Bars (left to right): **Bar 1** = Wave 3, **Bar 2** = Wave 4, **Bar 3** = Wave 5.*
 
 ---
 
@@ -83,9 +85,10 @@ xychart-beta
     title "Inference Speedup Across Key Backends (tok/s): Wave 1 vs Wave 7 Peak"
     x-axis ["13M T158 740M-Mega", "13M T158 CPU-4T", "13M Q4 740M-Mega", "110M T158 740M-Mega", "Spec CPU+740M", "110M T158 CPU-4T"]
     y-axis "Tokens / Sec" 0 --> 780
-    bar "Wave 1" [212.9, 197.2, 309.1, 70.9, 150.7, 41.4]
-    bar "Wave 7 Peak" [754.4, 617.5, 453.9, 287.1, 220.6, 157.7]
+    bar [212.9, 197.2, 309.1, 70.9, 150.7, 41.4]
+    bar [754.4, 617.5, 453.9, 287.1, 220.6, 157.7]
 ```
+*Bars (left to right): **Bar 1** = Wave 1 (or initial baseline), **Bar 2** = Wave 7 Peak.*
 
 ---
 
@@ -107,6 +110,7 @@ xychart-beta
     title "13M Ternary Quality Progression: Held-Out Perplexity (lower is better)"
     x-axis ["13M-v1 (240 steps)", "13M-v2 (500 steps)", "13M-3K (1000 steps)", "13M-3K (2000 steps)", "13M-3K (3000 steps)"]
     y-axis "Perplexity" 0 --> 100
-    bar "Held-Out PPL" [90.43, 45.46, 28.57, 19.98, 15.27]
-    line "PPL Trend" [90.43, 45.46, 28.57, 19.98, 15.27]
+    bar [90.43, 45.46, 28.57, 19.98, 15.27]
+    line [90.43, 45.46, 28.57, 19.98, 15.27]
 ```
+*Series: **Bar 1 / Line 1** = Held-out validation perplexity (lower is better).*

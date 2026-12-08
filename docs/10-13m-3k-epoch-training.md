@@ -40,7 +40,7 @@ xychart-beta
     title "Shale-13M-3K Held-Out Validation Loss & Perplexity (Steps 250-3000)"
     x-axis ["250", "500", "750", "1000", "1250", "1500", "1750", "2000", "2250", "2500", "2750", "3000"]
     y-axis "Validation Loss" 2.5 --> 4.3
-    line "Held-Out ValLoss" [4.09, 3.73, 3.47, 3.35, 3.22, 3.14, 3.12, 2.99, 3.00, 2.95, 2.82, 2.73]
+    line [4.09, 3.73, 3.47, 3.35, 3.22, 3.14, 3.12, 2.99, 3.00, 2.95, 2.82, 2.73]
 ```
 
 ```mermaid
@@ -48,7 +48,7 @@ xychart-beta
     title "Shale-13M-3K Perplexity Curve (Steps 250-3000)"
     x-axis ["250", "500", "750", "1000", "1250", "1500", "1750", "2000", "2250", "2500", "2750", "3000"]
     y-axis "Perplexity" 10 --> 65
-    bar "Held-Out PPL" [59.8, 41.6, 32.0, 28.6, 25.1, 23.0, 22.6, 20.0, 20.1, 19.1, 16.8, 15.3]
+    bar [59.8, 41.6, 32.0, 28.6, 25.1, 23.0, 22.6, 20.0, 20.1, 19.1, 16.8, 15.3]
 ```
 
 ```mermaid
@@ -56,9 +56,10 @@ xychart-beta
     title "Shale-13M-3K BLiMP Grammar & StoryCloze Score (/24)"
     x-axis ["250", "500", "750", "1000", "1250", "1500", "1750", "2000", "2250", "2500", "2750", "3000"]
     y-axis "Correct Pairs (/24)" 12 --> 24
-    line "BLiMP Grammar" [17, 16, 15, 21, 18, 19, 19, 20, 19, 19, 21, 18]
-    line "StoryCloze" [15, 16, 21, 21, 19, 20, 21, 22, 21, 23, 23, 23]
+    line [17, 16, 15, 21, 18, 19, 19, 20, 19, 19, 21, 18]
+    line [15, 16, 21, 21, 19, 20, 21, 22, 21, 23, 23, 23]
 ```
+*Lines: **Line 1** = BLiMP Grammar, **Line 2** = StoryCloze.*
 
 ### Key Observations
 - **WSD Cooldown Effect (`2400 -> 3000`)**: Once LR decayed cleanly from `8e-4` to `1e-4`, `ValLoss` dropped sharply (`2.99 -> 2.7256`, **`PPL 20.0 -> 15.27`**) with zero plateau — confirming Muennighoff's scaling expectation that even after 1 full epoch, this `13M` model still has substantial headroom for longer runs or a larger corpus.

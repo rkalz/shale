@@ -82,6 +82,7 @@ xychart-beta
     title "Wave 5 vs Wave 6 Ternary (T158) Throughput (tok/s)"
     x-axis ["13M GT740M Mega", "13M CPU 4T", "13M CPU 2T", "13M HD4000", "110M GT740M Mega", "110M GT740M Fused", "110M CPU 4T"]
     y-axis "Tokens / Sec" 0 --> 750
-    bar "Wave 5" [269.4, 553.6, 383.9, 77.5, 70.9, 73.7, 115.8]
-    bar "Wave 6" [707.4, 618.7, 527.9, 102.0, 278.2, 177.6, 144.9]
+    bar [269.4, 553.6, 383.9, 77.5, 70.9, 73.7, 115.8]
+    bar [707.4, 618.7, 527.9, 102.0, 278.2, 177.6, 144.9]
 ```
+*Bars (left to right): **Bar 1** = Wave 5, **Bar 2** = Wave 6.*

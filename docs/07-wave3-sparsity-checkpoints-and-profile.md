@@ -54,7 +54,7 @@ xychart-beta
     title "2M-v2 WSD Resume: Held-Out ValLoss (Steps 100-400)"
     x-axis ["Step 100", "Step 200", "Step 300", "Step 400"]
     y-axis "Validation Loss" 3.5 --> 5.5
-    line "2M-v2 ValLoss" [5.23, 4.38, 4.08, 3.89]
+    line [5.23, 4.38, 4.08, 3.89]
 ```
 
 ```mermaid
@@ -62,7 +62,7 @@ xychart-beta
     title "2M-v2 WSD Resume: Held-Out Perplexity (Steps 100-400)"
     x-axis ["Step 100", "Step 200", "Step 300", "Step 400"]
     y-axis "Perplexity" 40 --> 200
-    bar "2M-v2 PPL" [186.65, 79.48, 59.18, 48.89]
+    bar [186.65, 79.48, 59.18, 48.89]
 ```
 
 ## 3. Exact OpenCL Event GPU Kernel Profiles (`--profile`)
@@ -84,5 +84,5 @@ xychart-beta
     title "Wave-3 13M Step-2 GPU Time Breakdown (ms)"
     x-axis ["SGEMM_TN", "SGEMM_NN", "Attention", "SGEMM_NT", "GradNorm+AdamW", "Norm+RoPE+GLU", "QAT+CE"]
     y-axis "Time (ms)" 0 --> 400
-    bar "Wave-3 Time (ms)" [367.9, 299.9, 253.7, 248.2, 62.8, 51.0, 11.4]
+    bar [367.9, 299.9, 253.7, 248.2, 62.8, 51.0, 11.4]
 ```

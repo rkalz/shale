@@ -21,9 +21,10 @@ xychart-beta
     title "Wave-1 Quality Benchmarks (%): 2M (450 Steps) vs 13M-v1 (240 Steps)"
     x-axis ["Top-1", "Top-5", "BLiMP", "StoryCloze"]
     y-axis "Accuracy (%)" 0 --> 80
-    bar "2M (450 steps)" [29.5, 51.0, 62.5, 70.8]
-    bar "13M-v1 (240 steps)" [25.2, 45.2, 62.5, 66.7]
+    bar [29.5, 51.0, 62.5, 70.8]
+    bar [25.2, 45.2, 62.5, 66.7]
 ```
+*Bars (left to right): **Bar 1** = `2M` (450 steps), **Bar 2** = `13M-v1` (240 steps).*
 
 ## Diminishing-Returns & Corpus Scaling Math
 
