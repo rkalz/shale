@@ -1301,7 +1301,7 @@ __kernel void gk208_megakernel(
     __global const float*  all_norms,
     __global const uchar*  all_qs,
     __global const ushort* all_scales,
-    __global const int*    layer_meta, /* 16 ints per layer */
+    __global const int*    layer_meta, /* 18 ints per layer */
     __global const float*  rope_cos,
     __global const float*  rope_sin,
     __global float*        act_x,
@@ -1348,7 +1348,7 @@ __kernel void gk208_megakernel(
     float inv_sqrt_hd = rsqrt((float)head_dim);
 
     for (int l = 0; l < n_layers; l++) {
-        __global const int* M = layer_meta + l * 16;
+        __global const int* M = layer_meta + l * 18;
 
         /* RMSNorm att */
         if (wg == 0) mega_rmsnorm(smem, act_x, all_norms + M[0], act_xb, d_model, rms_eps, lid);
@@ -1447,7 +1447,11 @@ __kernel void gk208_megakernel(
         }
         global_sync(bar_cnt, bar_gen, lid, &local_gen);
 
-        /* O-proj + residual */
+        /* SubLN att (optional) + O-proj + residual */
+        if (M[16] >= 0) {
+            if (wg == 0) mega_rmsnorm(smem, act_xb2, all_norms + M[16], act_xb2, q_dim, rms_eps, lid);
+            global_sync(bar_cnt, bar_gen, lid, &local_gen);
+        }
         if (quant_type == 2) {
             mega_gemv_t158(sx, smem, all_qs + M[5], all_scales + M[12], act_xb2, act_x, d_model, q_dim, p_q, 1, wg, lid);
         } else if (quant_type == 1) {
@@ -1475,7 +1479,11 @@ __kernel void gk208_megakernel(
         }
         global_sync(bar_cnt, bar_gen, lid, &local_gen);
 
-        /* W2 + residual */
+        /* SubLN ffn (optional) + W2 + residual */
+        if (M[17] >= 0) {
+            if (wg == 0) mega_rmsnorm(smem, act_hb, all_norms + M[17], act_hb, d_ff, rms_eps, lid);
+            global_sync(bar_cnt, bar_gen, lid, &local_gen);
+        }
         if (quant_type == 2) {
             mega_gemv_t158(sx, smem, all_qs + M[8], all_scales + M[15], act_hb, act_x, d_model, d_ff, p_ff, 1, wg, lid);
         } else if (quant_type == 1) {

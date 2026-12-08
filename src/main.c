@@ -354,7 +354,7 @@ int main(int argc, char** argv) {
         printf("Shale CLI (2013 Ivy Bridge + Kepler GK208 + HD 4000 LLM Engine):\n"
                "  --train-bpe <corpus> <out_bpe> [vocab=4096] [max_mb=4]\n"
                "  --train-check\n"
-               "  --train <corpus> <bpe> <out_prefix> [--size 2m|13m] [--steps N] [--qat]\n"
+               "  --train <corpus> <bpe> <out_prefix> [--size 2m|13m] [--steps N] [--qat] [--subln]\n"
                "          [--lr-sched wsd|cosine] [--ckpt-every N] [--eval-every N]\n"
                "          [--resume file.silckpt] [--init-from file_fp32.sil] [--max-train-mb N] [--profile]\n"
                "  --quantize <in_fp32.sil> <out.sil> <q4|t158>\n"
@@ -387,6 +387,7 @@ int main(int argc, char** argv) {
         int is_13m = 1;
         int steps = 350;
         int qat = 0;
+        int use_subln = 0;
         int lr_sched = 1; /* default WSD */
         int ckpt_every = 100;
         int eval_every = 100;
@@ -398,6 +399,7 @@ int main(int argc, char** argv) {
             if (strcmp(argv[i], "--size") == 0 && i + 1 < argc) { is_13m = (strcmp(argv[++i], "13m") == 0); }
             else if (strcmp(argv[i], "--steps") == 0 && i + 1 < argc) { steps = atoi(argv[++i]); }
             else if (strcmp(argv[i], "--qat") == 0) { qat = 1; }
+            else if (strcmp(argv[i], "--subln") == 0) { use_subln = 1; }
             else if (strcmp(argv[i], "--ckpt-every") == 0 && i + 1 < argc) { ckpt_every = atoi(argv[++i]); }
             else if (strcmp(argv[i], "--eval-every") == 0 && i + 1 < argc) { eval_every = atoi(argv[++i]); }
             else if (strcmp(argv[i], "--max-train-mb") == 0 && i + 1 < argc) { max_train_mb = atoi(argv[++i]); }
@@ -431,6 +433,7 @@ int main(int argc, char** argv) {
         cfg.rms_eps    = 1e-5f;
         cfg.quant_type = SIL_QUANT_FP32;
         cfg.tied_embeddings = 1;
+        cfg.use_subln = use_subln;
 
         SilTrainOpts opts = {0};
         opts.batch_size   = 8;

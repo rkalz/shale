@@ -46,6 +46,24 @@ inline float warp_reduce_max(float v) {
     return v;
 }
 
+inline float halfwarp_reduce_sum(float v) {
+    float t;
+    asm volatile("shfl.bfly.b32 %0, %1, 8, 31;" : "=f"(t) : "f"(v)); v += t;
+    asm volatile("shfl.bfly.b32 %0, %1, 4, 31;" : "=f"(t) : "f"(v)); v += t;
+    asm volatile("shfl.bfly.b32 %0, %1, 2, 31;" : "=f"(t) : "f"(v)); v += t;
+    asm volatile("shfl.bfly.b32 %0, %1, 1, 31;" : "=f"(t) : "f"(v)); v += t;
+    return v;
+}
+
+inline float halfwarp_reduce_max(float v) {
+    float t;
+    asm volatile("shfl.bfly.b32 %0, %1, 8, 31;" : "=f"(t) : "f"(v)); v = fmax(v, t);
+    asm volatile("shfl.bfly.b32 %0, %1, 4, 31;" : "=f"(t) : "f"(v)); v = fmax(v, t);
+    asm volatile("shfl.bfly.b32 %0, %1, 2, 31;" : "=f"(t) : "f"(v)); v = fmax(v, t);
+    asm volatile("shfl.bfly.b32 %0, %1, 1, 31;" : "=f"(t) : "f"(v)); v = fmax(v, t);
+    return v;
+}
+
 /* ======================== KEPLER 128x64 REGISTER-TILED SGEMM ======================== */
 /* C[M, N] = beta * C[M, N] + A_op * B_op, 16x16 threads/WG, each thread computes 8x4 output tile (32 FMAs/k).
  * Local sizes MUST be (16, 16), global sizes (((N+63)/64)*16, ((M+127)/128)*16).
@@ -739,26 +757,24 @@ __kernel void rope_fwd_bwd(__global float* X, __global const float* rope_cos, __
     X[base + half_hd] = x0 * sn + x1 * c;
 }
 
-/* 4-Warp Cooperative SLM Tiled Causal GQA Attention Forward (lws=128 = 100% SMX occupancy) */
+/* Wave-5 Zero-Shuffle 16-Query Tiled Causal GQA Attention Forward (lws=256) */
 __kernel void attn_fwd(__global const float* Q, __global const float* K, __global const float* V,
                        __global float* O, __global float* P_probs,
                        int B, int S, int n_heads, int n_kv_heads, int head_dim) {
+    __local float sQ[16][33];
     __local float sKV[32][33];
-    __local float s_p[4][256];
+    __local float s_p[16][257];
     int lid = get_local_id(0);
-    int wid = lid >> 5;
-    int lane = lid & 31;
 
     if (head_dim <= 32 && S <= 256) {
         int wg = get_group_id(0);
-        int n_qblocks = (S + 3) >> 2;
+        int n_qblocks = (S + 15) >> 4;
         int q_block = wg % n_qblocks;
         int tmp = wg / n_qblocks;
         int h = tmp % n_heads;
         int b = tmp / n_heads;
-        int q_base = q_block << 2;
-        int q_pos = q_base + wid;
-        int q_end = q_base + 4;
+        int q_base = q_block << 4;
+        int q_end = q_base + 16;
         if (q_end > S) q_end = S;
 
         int kv_mul = n_heads / n_kv_heads;
@@ -767,83 +783,110 @@ __kernel void attn_fwd(__global const float* Q, __global const float* K, __globa
         int kv_dim = n_kv_heads * head_dim;
         float inv_sqrt = rsqrt((float)head_dim);
 
-        const __global float* qh = Q + (size_t)(b * S + ((q_pos < S) ? q_pos : q_base)) * q_dim + h * head_dim;
-        float q0 = (q_pos < S && lane < head_dim) ? ldg_f1(qh + lane) : 0.0f;
+        int ty = lid >> 4; /* 0..15 query row */
+        int tx = lid & 15; /* 0..15 half-tile col */
+        int q_pos = q_base + ty;
+
+        const __global float* qbase = Q + (size_t)(b * S) * q_dim + h * head_dim;
         const __global float* kbase = K + (size_t)(b * S) * kv_dim + kvh * head_dim;
         const __global float* vbase = V + (size_t)(b * S) * kv_dim + kvh * head_dim;
 
-        float max_s = -1e30f;
+        /* Cooperatively load sQ[16][32] (2 floats/thread) */
+        int lc = lid & 31;
+        int lr0 = lid >> 5;
+        #pragma unroll
+        for (int k = 0; k < 2; k++) {
+            int r = lr0 + (k << 3);
+            int qp = q_base + r;
+            sQ[r][lc] = (qp < S && lc < head_dim) ? ldg_f1(qbase + (size_t)qp * q_dim + lc) : 0.0f;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        /* Phase 1: S = Q @ K^T (ZERO warp shuffles) */
         for (int t0 = 0; t0 < q_end; t0 += 32) {
-            for (int dt = wid; dt < 32; dt += 4) {
+            #pragma unroll
+            for (int k = 0; k < 4; k++) {
+                int dt = lr0 + (k << 3);
                 int t = t0 + dt;
-                sKV[dt][lane] = (t < q_end && lane < head_dim) ? ldg_f1(kbase + (size_t)t * kv_dim + lane) : 0.0f;
+                sKV[lc][dt] = (t < q_end && lc < head_dim) ? ldg_f1(kbase + (size_t)t * kv_dim + lc) : 0.0f;
             }
             barrier(CLK_LOCAL_MEM_FENCE);
-            if (q_pos < S) {
-                int dt_lim = q_pos - t0 + 1;
-                if (dt_lim > 32) dt_lim = 32;
-                for (int dt = 0; dt < dt_lim; dt++) {
-                    float dot = warp_reduce_sum(q0 * sKV[dt][lane]) * inv_sqrt;
-                    float bcast;
-                    asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bcast) : "f"(dot));
-                    dot = bcast;
-                    if (lane == 0) s_p[wid][t0 + dt] = dot;
-                    if (dot > max_s) max_s = dot;
-                }
+
+            float s0 = 0.0f, s1 = 0.0f;
+            #pragma unroll 8
+            for (int d = 0; d < head_dim; d++) {
+                float qv = sQ[ty][d];
+                s0 = ptx_fma(qv, sKV[d][tx], s0);
+                s1 = ptx_fma(qv, sKV[d][tx + 16], s1);
             }
+            s_p[ty][t0 + tx]      = s0 * inv_sqrt;
+            s_p[ty][t0 + tx + 16] = s1 * inv_sqrt;
             barrier(CLK_LOCAL_MEM_FENCE);
         }
 
+        /* Phase 2: Half-warp Softmax (16 lanes/row) + coalesced P_probs write */
         if (q_pos < S) {
-            __global float* ph = P_probs + ((size_t)(b * n_heads + h) * S + q_pos) * S;
+            float max_s = -1e30f;
+            for (int t = tx; t <= q_pos; t += 16) max_s = fmax(max_s, s_p[ty][t]);
+            max_s = halfwarp_reduce_max(max_s);
+
             float sum_e = 0.0f;
-            for (int t = lane; t <= q_pos; t += 32) {
-                float e = exp(s_p[wid][t] - max_s);
-                s_p[wid][t] = e;
+            for (int t = tx; t <= q_pos; t += 16) {
+                float e = exp(s_p[ty][t] - max_s);
+                s_p[ty][t] = e;
                 sum_e += e;
             }
-            sum_e = warp_reduce_sum(sum_e);
-            float bcast_se;
-            asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bcast_se) : "f"(sum_e));
-            float inv_se = 1.0f / bcast_se;
-            for (int t = lane; t <= q_pos; t += 32) {
-                float p = s_p[wid][t] * inv_se;
-                s_p[wid][t] = p;
+            sum_e = halfwarp_reduce_sum(sum_e);
+            float inv_se = 1.0f / sum_e;
+
+            __global float* ph = P_probs + ((size_t)(b * n_heads + h) * S + q_pos) * S;
+            for (int t = tx; t <= q_pos; t += 16) {
+                float p = s_p[ty][t] * inv_se;
+                s_p[ty][t] = p;
                 ph[t] = p;
             }
-            mem_fence(CLK_LOCAL_MEM_FENCE);
         }
+        barrier(CLK_LOCAL_MEM_FENCE);
 
-        float o0 = 0.0f;
+        /* Phase 3: O = P @ V (ZERO warp shuffles) */
+        float o0 = 0.0f, o1 = 0.0f;
         for (int t0 = 0; t0 < q_end; t0 += 32) {
-            for (int dt = wid; dt < 32; dt += 4) {
+            #pragma unroll
+            for (int k = 0; k < 4; k++) {
+                int dt = lr0 + (k << 3);
                 int t = t0 + dt;
-                sKV[dt][lane] = (t < q_end && lane < head_dim) ? ldg_f1(vbase + (size_t)t * kv_dim + lane) : 0.0f;
+                sKV[dt][lc] = (t < q_end && lc < head_dim) ? ldg_f1(vbase + (size_t)t * kv_dim + lc) : 0.0f;
             }
             barrier(CLK_LOCAL_MEM_FENCE);
+
             if (q_pos < S) {
                 int dt_lim = q_pos - t0 + 1;
                 if (dt_lim > 32) dt_lim = 32;
                 for (int dt = 0; dt < dt_lim; dt++) {
-                    o0 = ptx_fma(s_p[wid][t0 + dt], sKV[dt][lane], o0);
+                    float pv = s_p[ty][t0 + dt];
+                    o0 = ptx_fma(pv, sKV[dt][tx], o0);
+                    o1 = ptx_fma(pv, sKV[dt][tx + 16], o1);
                 }
             }
             barrier(CLK_LOCAL_MEM_FENCE);
         }
-        if (q_pos < S && lane < head_dim) {
-            O[(size_t)(b * S + q_pos) * q_dim + h * head_dim + lane] = o0;
+        if (q_pos < S) {
+            __global float* oh = O + (size_t)(b * S + q_pos) * q_dim + h * head_dim;
+            if (tx < head_dim)      oh[tx]      = o0;
+            if (tx + 16 < head_dim) oh[tx + 16] = o1;
         }
         return;
     }
 
-    int n_qblocks = (S + 3) >> 2;
+    int wid = lid >> 5;
+    int lane = lid & 31;
+    int n_qblocks = (S + 15) >> 4;
     int wgid = get_group_id(0);
     int q_block = wgid % n_qblocks;
     int tmp = wgid / n_qblocks;
     int h = tmp % n_heads;
     int b = tmp / n_heads;
-    int q_pos = (q_block << 2) + wid;
-    if (b >= B || q_pos >= S) return;
+    if (b >= B) return;
 
     int kv_mul = n_heads / n_kv_heads;
     int kvh = h / kv_mul;
@@ -851,72 +894,75 @@ __kernel void attn_fwd(__global const float* Q, __global const float* K, __globa
     int kv_dim = n_kv_heads * head_dim;
     float inv_sqrt = rsqrt((float)head_dim);
 
-    const __global float* qh = Q + (size_t)(b * S + q_pos) * q_dim + h * head_dim;
-    __global float* ph = P_probs + ((size_t)(b * n_heads + h) * S + q_pos) * S;
+    for (int qi = 0; qi < 2; qi++) {
+        int q_pos = (q_block << 4) + (wid << 1) + qi;
+        if (q_pos >= S) continue;
 
-    float q0 = (lane < head_dim) ? ldg_f1(qh + lane) : 0.0f;
-    float q1 = (lane + 32 < head_dim) ? ldg_f1(qh + lane + 32) : 0.0f;
+        const __global float* qh = Q + (size_t)(b * S + q_pos) * q_dim + h * head_dim;
+        __global float* ph = P_probs + ((size_t)(b * n_heads + h) * S + q_pos) * S;
 
-    float max_s = -1e30f;
-    for (int t = 0; t <= q_pos; t++) {
-        const __global float* kh = K + (size_t)(b * S + t) * kv_dim + kvh * head_dim;
-        float dot = 0.0f;
-        if (lane < head_dim)      dot = ptx_fma(q0, ldg_f1(kh + lane), dot);
-        if (lane + 32 < head_dim) dot = ptx_fma(q1, ldg_f1(kh + lane + 32), dot);
-        dot = warp_reduce_sum(dot) * inv_sqrt;
-        float bcast;
-        asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bcast) : "f"(dot));
-        dot = bcast;
-        if (lane == 0) ph[t] = dot;
-        if (dot > max_s) max_s = dot;
+        float q0 = (lane < head_dim) ? ldg_f1(qh + lane) : 0.0f;
+        float q1 = (lane + 32 < head_dim) ? ldg_f1(qh + lane + 32) : 0.0f;
+
+        float max_s = -1e30f;
+        for (int t = 0; t <= q_pos; t++) {
+            const __global float* kh = K + (size_t)(b * S + t) * kv_dim + kvh * head_dim;
+            float dot = 0.0f;
+            if (lane < head_dim)      dot = ptx_fma(q0, ldg_f1(kh + lane), dot);
+            if (lane + 32 < head_dim) dot = ptx_fma(q1, ldg_f1(kh + lane + 32), dot);
+            dot = warp_reduce_sum(dot) * inv_sqrt;
+            float bcast;
+            asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bcast) : "f"(dot));
+            dot = bcast;
+            if (lane == 0) ph[t] = dot;
+            if (dot > max_s) max_s = dot;
+        }
+        mem_fence(CLK_GLOBAL_MEM_FENCE);
+
+        float sum_e = 0.0f;
+        for (int t = lane; t <= q_pos; t += 32) {
+            float e = exp(ph[t] - max_s);
+            ph[t] = e;
+            sum_e += e;
+        }
+        sum_e = warp_reduce_sum(sum_e);
+        float bcast_se;
+        asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bcast_se) : "f"(sum_e));
+        float inv_se = 1.0f / bcast_se;
+        for (int t = lane; t <= q_pos; t += 32) ph[t] *= inv_se;
+        mem_fence(CLK_GLOBAL_MEM_FENCE);
+
+        float o0 = 0.0f, o1 = 0.0f;
+        for (int t = 0; t <= q_pos; t++) {
+            float p = ph[t];
+            const __global float* vh = V + (size_t)(b * S + t) * kv_dim + kvh * head_dim;
+            if (lane < head_dim)      o0 = ptx_fma(p, ldg_f1(vh + lane), o0);
+            if (lane + 32 < head_dim) o1 = ptx_fma(p, ldg_f1(vh + lane + 32), o1);
+        }
+        __global float* oh = O + (size_t)(b * S + q_pos) * q_dim + h * head_dim;
+        if (lane < head_dim)      oh[lane]      = o0;
+        if (lane + 32 < head_dim) oh[lane + 32] = o1;
     }
-    mem_fence(CLK_GLOBAL_MEM_FENCE);
-
-    float sum_e = 0.0f;
-    for (int t = lane; t <= q_pos; t += 32) {
-        float e = exp(ph[t] - max_s);
-        ph[t] = e;
-        sum_e += e;
-    }
-    sum_e = warp_reduce_sum(sum_e);
-    float bcast_se;
-    asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bcast_se) : "f"(sum_e));
-    float inv_se = 1.0f / bcast_se;
-    for (int t = lane; t <= q_pos; t += 32) ph[t] *= inv_se;
-    mem_fence(CLK_GLOBAL_MEM_FENCE);
-
-    float o0 = 0.0f, o1 = 0.0f;
-    for (int t = 0; t <= q_pos; t++) {
-        float p = ph[t];
-        const __global float* vh = V + (size_t)(b * S + t) * kv_dim + kvh * head_dim;
-        if (lane < head_dim)      o0 = ptx_fma(p, ldg_f1(vh + lane), o0);
-        if (lane + 32 < head_dim) o1 = ptx_fma(p, ldg_f1(vh + lane + 32), o1);
-    }
-    __global float* oh = O + (size_t)(b * S + q_pos) * q_dim + h * head_dim;
-    if (lane < head_dim)      oh[lane]      = o0;
-    if (lane + 32 < head_dim) oh[lane + 32] = o1;
 }
 
-/* 4-Warp Cooperative SLM Tiled Attention Backward dQ (lws=128) */
+/* Wave-5 Zero-Shuffle 16-Query Tiled Attention Backward dQ (lws=256) */
 __kernel void attn_bwd_dq(__global const float* dO, __global const float* K, __global const float* V,
                           __global const float* P_probs, __global float* dS_buf, __global float* dQ,
                           int B, int S, int n_heads, int n_kv_heads, int head_dim) {
+    __local float sdO[16][33];
     __local float sKV[32][33];
-    __local float s_dp[4][256];
+    __local float s_ds[16][257];
     int lid = get_local_id(0);
-    int wid = lid >> 5;
-    int lane = lid & 31;
 
     if (head_dim <= 32 && S <= 256) {
         int wg = get_group_id(0);
-        int n_qblocks = (S + 3) >> 2;
+        int n_qblocks = (S + 15) >> 4;
         int q_block = wg % n_qblocks;
         int tmp = wg / n_qblocks;
         int h = tmp % n_heads;
         int b = tmp / n_heads;
-        int q_base = q_block << 2;
-        int q_pos = q_base + wid;
-        int q_end = q_base + 4;
+        int q_base = q_block << 4;
+        int q_end = q_base + 16;
         if (q_end > S) q_end = S;
 
         int kv_mul = n_heads / n_kv_heads;
@@ -925,75 +971,103 @@ __kernel void attn_bwd_dq(__global const float* dO, __global const float* K, __g
         int kv_dim = n_kv_heads * head_dim;
         float inv_sqrt = rsqrt((float)head_dim);
 
-        const __global float* doh = dO + (size_t)(b * S + ((q_pos < S) ? q_pos : q_base)) * q_dim + h * head_dim;
-        float do0 = (q_pos < S && lane < head_dim) ? ldg_f1(doh + lane) : 0.0f;
-        const __global float* ph = P_probs + ((size_t)(b * n_heads + h) * S + ((q_pos < S) ? q_pos : q_base)) * S;
-        const __global float* kbase = K + (size_t)(b * S) * kv_dim + kvh * head_dim;
-        const __global float* vbase = V + (size_t)(b * S) * kv_dim + kvh * head_dim;
+        int ty = lid >> 4;
+        int tx = lid & 15;
+        int q_pos = q_base + ty;
 
-        float D = 0.0f;
+        const __global float* dobase = dO + (size_t)(b * S) * q_dim + h * head_dim;
+        const __global float* ph     = P_probs + ((size_t)(b * n_heads + h) * S + ((q_pos < S) ? q_pos : q_base)) * S;
+        __global float* dsh          = dS_buf  + ((size_t)(b * n_heads + h) * S + ((q_pos < S) ? q_pos : q_base)) * S;
+        const __global float* kbase  = K + (size_t)(b * S) * kv_dim + kvh * head_dim;
+        const __global float* vbase  = V + (size_t)(b * S) * kv_dim + kvh * head_dim;
+
+        int lc = lid & 31;
+        int lr0 = lid >> 5;
+        #pragma unroll
+        for (int k = 0; k < 2; k++) {
+            int r = lr0 + (k << 3);
+            int qp = q_base + r;
+            sdO[r][lc] = (qp < S && lc < head_dim) ? ldg_f1(dobase + (size_t)qp * q_dim + lc) : 0.0f;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        /* Phase 1: dP = dO @ V^T + half-warp sum for D */
+        float D_part = 0.0f;
         for (int t0 = 0; t0 < q_end; t0 += 32) {
-            for (int dt = wid; dt < 32; dt += 4) {
+            #pragma unroll
+            for (int k = 0; k < 4; k++) {
+                int dt = lr0 + (k << 3);
                 int t = t0 + dt;
-                sKV[dt][lane] = (t < q_end && lane < head_dim) ? ldg_f1(vbase + (size_t)t * kv_dim + lane) : 0.0f;
+                sKV[lc][dt] = (t < q_end && lc < head_dim) ? ldg_f1(vbase + (size_t)t * kv_dim + lc) : 0.0f;
             }
             barrier(CLK_LOCAL_MEM_FENCE);
+
+            float dp0 = 0.0f, dp1 = 0.0f;
+            #pragma unroll 8
+            for (int d = 0; d < head_dim; d++) {
+                float dov = sdO[ty][d];
+                dp0 = ptx_fma(dov, sKV[d][tx], dp0);
+                dp1 = ptx_fma(dov, sKV[d][tx + 16], dp1);
+            }
+            s_ds[ty][t0 + tx]      = dp0;
+            s_ds[ty][t0 + tx + 16] = dp1;
+            if (q_pos < S) {
+                if (t0 + tx <= q_pos)      D_part = ptx_fma(ldg_f1(ph + t0 + tx), dp0, D_part);
+                if (t0 + tx + 16 <= q_pos) D_part = ptx_fma(ldg_f1(ph + t0 + tx + 16), dp1, D_part);
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        float D = halfwarp_reduce_sum(D_part);
+
+        /* Phase 2: dS = P * (dP - D) * inv_sqrt */
+        if (q_pos < S) {
+            for (int t = tx; t <= q_pos; t += 16) {
+                float ds = ldg_f1(ph + t) * (s_ds[ty][t] - D) * inv_sqrt;
+                s_ds[ty][t] = ds;
+                dsh[t] = ds;
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        /* Phase 3: dQ = dS @ K */
+        float dq0 = 0.0f, dq1 = 0.0f;
+        for (int t0 = 0; t0 < q_end; t0 += 32) {
+            #pragma unroll
+            for (int k = 0; k < 4; k++) {
+                int dt = lr0 + (k << 3);
+                int t = t0 + dt;
+                sKV[dt][lc] = (t < q_end && lc < head_dim) ? ldg_f1(kbase + (size_t)t * kv_dim + lc) : 0.0f;
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+
             if (q_pos < S) {
                 int dt_lim = q_pos - t0 + 1;
                 if (dt_lim > 32) dt_lim = 32;
                 for (int dt = 0; dt < dt_lim; dt++) {
-                    float dp = warp_reduce_sum(do0 * sKV[dt][lane]);
-                    float bcast_dp;
-                    asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bcast_dp) : "f"(dp));
-                    if (lane == 0) {
-                        s_dp[wid][t0 + dt] = bcast_dp;
-                        D = ptx_fma(ldg_f1(ph + t0 + dt), bcast_dp, D);
-                    }
+                    float dsv = s_ds[ty][t0 + dt];
+                    dq0 = ptx_fma(dsv, sKV[dt][tx], dq0);
+                    dq1 = ptx_fma(dsv, sKV[dt][tx + 16], dq1);
                 }
             }
             barrier(CLK_LOCAL_MEM_FENCE);
         }
         if (q_pos < S) {
-            float bcast_D;
-            asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bcast_D) : "f"(D));
-            D = bcast_D;
-            mem_fence(CLK_LOCAL_MEM_FENCE);
-        }
-
-        __global float* dsh = dS_buf + ((size_t)(b * n_heads + h) * S + ((q_pos < S) ? q_pos : q_base)) * S;
-        float dq0 = 0.0f;
-        for (int t0 = 0; t0 < q_end; t0 += 32) {
-            for (int dt = wid; dt < 32; dt += 4) {
-                int t = t0 + dt;
-                sKV[dt][lane] = (t < q_end && lane < head_dim) ? ldg_f1(kbase + (size_t)t * kv_dim + lane) : 0.0f;
-            }
-            barrier(CLK_LOCAL_MEM_FENCE);
-            if (q_pos < S) {
-                int dt_lim = q_pos - t0 + 1;
-                if (dt_lim > 32) dt_lim = 32;
-                for (int dt = 0; dt < dt_lim; dt++) {
-                    int t = t0 + dt;
-                    float ds = ldg_f1(ph + t) * (s_dp[wid][t] - D) * inv_sqrt;
-                    if (lane == 0) dsh[t] = ds;
-                    dq0 = ptx_fma(ds, sKV[dt][lane], dq0);
-                }
-            }
-            barrier(CLK_LOCAL_MEM_FENCE);
-        }
-        if (q_pos < S && lane < head_dim) {
-            dQ[(size_t)(b * S + q_pos) * q_dim + h * head_dim + lane] = dq0;
+            __global float* dqh = dQ + (size_t)(b * S + q_pos) * q_dim + h * head_dim;
+            if (tx < head_dim)      dqh[tx]      = dq0;
+            if (tx + 16 < head_dim) dqh[tx + 16] = dq1;
         }
         return;
     }
 
-    int n_qblocks = (S + 3) >> 2;
+    int wid = lid >> 5;
+    int lane = lid & 31;
+    int n_qblocks = (S + 15) >> 4;
     int wgid = get_group_id(0);
     int q_block = wgid % n_qblocks;
     int tmp = wgid / n_qblocks;
     int h = tmp % n_heads;
     int b = tmp / n_heads;
-    int q_pos = (q_block << 2) + wid;
-    if (b >= B || q_pos >= S) return;
+    if (b >= B) return;
 
     int kv_mul = n_heads / n_kv_heads;
     int kvh = h / kv_mul;
@@ -1001,89 +1075,180 @@ __kernel void attn_bwd_dq(__global const float* dO, __global const float* K, __g
     int kv_dim = n_kv_heads * head_dim;
     float inv_sqrt = rsqrt((float)head_dim);
 
-    const __global float* doh = dO + (size_t)(b * S + q_pos) * q_dim + h * head_dim;
-    const __global float* ph = P_probs + ((size_t)(b * n_heads + h) * S + q_pos) * S;
-    __global float* dsh = dS_buf + ((size_t)(b * n_heads + h) * S + q_pos) * S;
+    for (int qi = 0; qi < 2; qi++) {
+        int q_pos = (q_block << 4) + (wid << 1) + qi;
+        if (q_pos >= S) continue;
 
-    float do0 = (lane < head_dim) ? ldg_f1(doh + lane) : 0.0f;
-    float do1 = (lane + 32 < head_dim) ? ldg_f1(doh + lane + 32) : 0.0f;
+        const __global float* doh = dO + (size_t)(b * S + q_pos) * q_dim + h * head_dim;
+        const __global float* ph = P_probs + ((size_t)(b * n_heads + h) * S + q_pos) * S;
+        __global float* dsh = dS_buf + ((size_t)(b * n_heads + h) * S + q_pos) * S;
 
-    float D = 0.0f;
-    for (int t = 0; t <= q_pos; t++) {
-        const __global float* vh = V + (size_t)(b * S + t) * kv_dim + kvh * head_dim;
-        float dp = 0.0f;
-        if (lane < head_dim)      dp = ptx_fma(do0, ldg_f1(vh + lane), dp);
-        if (lane + 32 < head_dim) dp = ptx_fma(do1, ldg_f1(vh + lane + 32), dp);
-        dp = warp_reduce_sum(dp);
-        float bcast_dp;
-        asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bcast_dp) : "f"(dp));
-        float p = ldg_f1(ph + t);
-        if (lane == 0) {
-            s_dp[wid][t] = bcast_dp;
-            D = ptx_fma(p, bcast_dp, D);
+        float do0 = (lane < head_dim) ? ldg_f1(doh + lane) : 0.0f;
+        float do1 = (lane + 32 < head_dim) ? ldg_f1(doh + lane + 32) : 0.0f;
+
+        float D = 0.0f;
+        for (int t = 0; t <= q_pos; t++) {
+            const __global float* vh = V + (size_t)(b * S + t) * kv_dim + kvh * head_dim;
+            float dp = 0.0f;
+            if (lane < head_dim)      dp = ptx_fma(do0, ldg_f1(vh + lane), dp);
+            if (lane + 32 < head_dim) dp = ptx_fma(do1, ldg_f1(vh + lane + 32), dp);
+            dp = warp_reduce_sum(dp);
+            float bcast_dp;
+            asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bcast_dp) : "f"(dp));
+            float p = ldg_f1(ph + t);
+            if (lane == 0) {
+                dsh[t] = bcast_dp;
+                D = ptx_fma(p, bcast_dp, D);
+            }
         }
-    }
-    float bcast_D;
-    asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bcast_D) : "f"(D));
-    D = bcast_D;
-    mem_fence(CLK_LOCAL_MEM_FENCE);
+        float bcast_D;
+        asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bcast_D) : "f"(D));
+        D = bcast_D;
+        mem_fence(CLK_GLOBAL_MEM_FENCE);
 
-    float dq0 = 0.0f, dq1 = 0.0f;
-    for (int t = 0; t <= q_pos; t++) {
-        float ds = ldg_f1(ph + t) * (s_dp[wid][t] - D) * inv_sqrt;
-        if (lane == 0) dsh[t] = ds;
-        const __global float* kh = K + (size_t)(b * S + t) * kv_dim + kvh * head_dim;
-        if (lane < head_dim)      dq0 = ptx_fma(ds, ldg_f1(kh + lane), dq0);
-        if (lane + 32 < head_dim) dq1 = ptx_fma(ds, ldg_f1(kh + lane + 32), dq1);
+        float dq0 = 0.0f, dq1 = 0.0f;
+        for (int t = 0; t <= q_pos; t++) {
+            float ds = ldg_f1(ph + t) * (dsh[t] - D) * inv_sqrt;
+            if (lane == 0) dsh[t] = ds;
+            const __global float* kh = K + (size_t)(b * S + t) * kv_dim + kvh * head_dim;
+            if (lane < head_dim)      dq0 = ptx_fma(ds, ldg_f1(kh + lane), dq0);
+            if (lane + 32 < head_dim) dq1 = ptx_fma(ds, ldg_f1(kh + lane + 32), dq1);
+        }
+        __global float* dqh = dQ + (size_t)(b * S + q_pos) * q_dim + h * head_dim;
+        if (lane < head_dim)      dqh[lane]      = dq0;
+        if (lane + 32 < head_dim) dqh[lane + 32] = dq1;
     }
-    __global float* dqh = dQ + (size_t)(b * S + q_pos) * q_dim + h * head_dim;
-    if (lane < head_dim)      dqh[lane]      = dq0;
-    if (lane + 32 < head_dim) dqh[lane + 32] = dq1;
 }
 
-/* 4-Warp Attention Backward dK/dV (lws=128) */
+/* Wave-5 Coalesced 16-Column Tiled Attention Backward dK/dV (lws=128) */
 __kernel void attn_bwd_dkv(__global const float* dO, __global const float* Q,
                            __global const float* P_probs, __global const float* dS_buf,
                            __global float* dK, __global float* dV,
                            int B, int S, int n_heads, int n_kv_heads, int head_dim) {
+    __local float sQ[16][33];
+    __local float sdO[16][33];
+    __local float sP[16][17];
+    __local float sdS[16][17];
     int lid = get_local_id(0);
     int wid = lid >> 5;
     int lane = lid & 31;
-    int wg = get_group_id(0) * 4 + wid;
-    if (wg >= B * n_kv_heads * S) return;
 
-    int t = wg % S;
-    int tmp = wg / S;
+    if (head_dim <= 32 && S <= 256) {
+        int wg = get_group_id(0);
+        int n_tblocks = (S + 15) >> 4;
+        int t_block = wg % n_tblocks;
+        int tmp = wg / n_tblocks;
+        int kvh = tmp % n_kv_heads;
+        int b = tmp / n_kv_heads;
+        int t_base = t_block << 4;
+
+        int kv_mul = n_heads / n_kv_heads;
+        int q_dim = n_heads * head_dim;
+        int kv_dim = n_kv_heads * head_dim;
+        int tc = wid << 2; /* warp owns 4 contiguous t columns: tc + 0..3 */
+
+        float dk0 = 0.0f, dk1 = 0.0f, dk2 = 0.0f, dk3 = 0.0f;
+        float dv0 = 0.0f, dv1 = 0.0f, dv2 = 0.0f, dv3 = 0.0f;
+
+        for (int g = 0; g < kv_mul; g++) {
+            int h = kvh * kv_mul + g;
+            const __global float* qbase  = Q       + (size_t)(b * S) * q_dim + h * head_dim;
+            const __global float* dobase = dO      + (size_t)(b * S) * q_dim + h * head_dim;
+            const __global float* pbase  = P_probs + (size_t)(b * n_heads + h) * S * S;
+            const __global float* dsbase = dS_buf  + (size_t)(b * n_heads + h) * S * S;
+
+            for (int q0 = t_base; q0 < S; q0 += 16) {
+                /* Cooperatively load sQ[16][32] & sdO[16][32] */
+                for (int dq = wid; dq < 16; dq += 4) {
+                    int qp = q0 + dq;
+                    int ok = (qp < S && lane < head_dim);
+                    sQ[dq][lane]  = ok ? ldg_f1(qbase  + (size_t)qp * q_dim + lane) : 0.0f;
+                    sdO[dq][lane] = ok ? ldg_f1(dobase + (size_t)qp * q_dim + lane) : 0.0f;
+                }
+                /* Cooperatively load sP[16][16] & sdS[16][16] with 100% coalesced row reads + causal mask */
+                #pragma unroll
+                for (int k = 0; k < 2; k++) {
+                    int idx = lid + (k << 7);
+                    int dq = idx >> 4;
+                    int dt = idx & 15;
+                    int qp = q0 + dq;
+                    int tp = t_base + dt;
+                    int valid = (qp < S && tp <= qp && tp < S);
+                    size_t poff = (size_t)qp * S + tp;
+                    sP[dq][dt]  = valid ? ldg_f1(pbase  + poff) : 0.0f;
+                    sdS[dq][dt] = valid ? ldg_f1(dsbase + poff) : 0.0f;
+                }
+                barrier(CLK_LOCAL_MEM_FENCE);
+
+                #pragma unroll 4
+                for (int dq = 0; dq < 16; dq++) {
+                    float qv  = sQ[dq][lane];
+                    float dov = sdO[dq][lane];
+                    dk0 = ptx_fma(sdS[dq][tc + 0], qv, dk0); dv0 = ptx_fma(sP[dq][tc + 0], dov, dv0);
+                    dk1 = ptx_fma(sdS[dq][tc + 1], qv, dk1); dv1 = ptx_fma(sP[dq][tc + 1], dov, dv1);
+                    dk2 = ptx_fma(sdS[dq][tc + 2], qv, dk2); dv2 = ptx_fma(sP[dq][tc + 2], dov, dv2);
+                    dk3 = ptx_fma(sdS[dq][tc + 3], qv, dk3); dv3 = ptx_fma(sP[dq][tc + 3], dov, dv3);
+                }
+                barrier(CLK_LOCAL_MEM_FENCE);
+            }
+        }
+
+        if (lane < head_dim) {
+            float dks[4] = { dk0, dk1, dk2, dk3 };
+            float dvs[4] = { dv0, dv1, dv2, dv3 };
+            #pragma unroll
+            for (int k = 0; k < 4; k++) {
+                int t = t_base + tc + k;
+                if (t < S) {
+                    size_t off = (size_t)(b * S + t) * kv_dim + kvh * head_dim + lane;
+                    dK[off] = dks[k];
+                    dV[off] = dvs[k];
+                }
+            }
+        }
+        return;
+    }
+
+    int n_tblocks = (S + 15) >> 4;
+    int wg = get_group_id(0);
+    int t_block = wg % n_tblocks;
+    int tmp = wg / n_tblocks;
     int kvh = tmp % n_kv_heads;
     int b = tmp / n_kv_heads;
+    if (b >= B) return;
 
     int kv_mul = n_heads / n_kv_heads;
     int q_dim = n_heads * head_dim;
     int kv_dim = n_kv_heads * head_dim;
 
-    float dk0 = 0.0f, dk1 = 0.0f;
-    float dv0 = 0.0f, dv1 = 0.0f;
-    for (int g = 0; g < kv_mul; g++) {
-        int h = kvh * kv_mul + g;
-        for (int q_pos = t; q_pos < S; q_pos++) {
-            float p  = ldg_f1(P_probs + ((size_t)(b * n_heads + h) * S + q_pos) * S + t);
-            float ds = ldg_f1(dS_buf  + ((size_t)(b * n_heads + h) * S + q_pos) * S + t);
-            const __global float* qh  = Q  + (size_t)(b * S + q_pos) * q_dim + h * head_dim;
-            const __global float* doh = dO + (size_t)(b * S + q_pos) * q_dim + h * head_dim;
-            if (lane < head_dim) {
-                dk0 = ptx_fma(ds, ldg_f1(qh + lane), dk0);
-                dv0 = ptx_fma(p, ldg_f1(doh + lane), dv0);
-            }
-            if (lane + 32 < head_dim) {
-                dk1 = ptx_fma(ds, ldg_f1(qh + lane + 32), dk1);
-                dv1 = ptx_fma(p, ldg_f1(doh + lane + 32), dv1);
+    for (int ti = 0; ti < 4; ti++) {
+        int t = (t_block << 4) + (wid << 2) + ti;
+        if (t >= S) continue;
+
+        float dk0 = 0.0f, dk1 = 0.0f;
+        float dv0 = 0.0f, dv1 = 0.0f;
+        for (int g = 0; g < kv_mul; g++) {
+            int h = kvh * kv_mul + g;
+            for (int q_pos = t; q_pos < S; q_pos++) {
+                float p  = ldg_f1(P_probs + ((size_t)(b * n_heads + h) * S + q_pos) * S + t);
+                float ds = ldg_f1(dS_buf  + ((size_t)(b * n_heads + h) * S + q_pos) * S + t);
+                const __global float* qh  = Q  + (size_t)(b * S + q_pos) * q_dim + h * head_dim;
+                const __global float* doh = dO + (size_t)(b * S + q_pos) * q_dim + h * head_dim;
+                if (lane < head_dim) {
+                    dk0 = ptx_fma(ds, ldg_f1(qh + lane), dk0);
+                    dv0 = ptx_fma(p, ldg_f1(doh + lane), dv0);
+                }
+                if (lane + 32 < head_dim) {
+                    dk1 = ptx_fma(ds, ldg_f1(qh + lane + 32), dk1);
+                    dv1 = ptx_fma(p, ldg_f1(doh + lane + 32), dv1);
+                }
             }
         }
+        __global float* dkh = dK + (size_t)(b * S + t) * kv_dim + kvh * head_dim;
+        __global float* dvh = dV + (size_t)(b * S + t) * kv_dim + kvh * head_dim;
+        if (lane < head_dim)      { dkh[lane] = dk0; dvh[lane] = dv0; }
+        if (lane + 32 < head_dim) { dkh[lane + 32] = dk1; dvh[lane + 32] = dv1; }
     }
-    __global float* dkh = dK + (size_t)(b * S + t) * kv_dim + kvh * head_dim;
-    __global float* dvh = dV + (size_t)(b * S + t) * kv_dim + kvh * head_dim;
-    if (lane < head_dim)      { dkh[lane] = dk0; dvh[lane] = dv0; }
-    if (lane + 32 < head_dim) { dkh[lane + 32] = dk1; dvh[lane + 32] = dv1; }
 }
 
 __kernel void swiglu_fwd(__global const float* h1, __global const float* h3, __global float* out, int total) {
@@ -1095,6 +1260,15 @@ __kernel void swiglu_fwd(__global const float* h1, __global const float* h3, __g
     }
 }
 
+__kernel void swiglu_fwd_f4(__global const float4* h1, __global const float4* h3, __global float4* out, int n4) {
+    int i = get_global_id(0);
+    if (i < n4) {
+        float4 g = h1[i];
+        float4 r = fmax(g, (float4)(0.0f));
+        out[i] = (r * r) * h3[i];
+    }
+}
+
 __kernel void swiglu_bwd(__global const float* h1, __global const float* h3, __global const float* d_out,
                          __global float* d_h1, __global float* d_h3, int total) {
     int i = get_global_id(0);
@@ -1102,6 +1276,18 @@ __kernel void swiglu_bwd(__global const float* h1, __global const float* h3, __g
         float g = h1[i];
         float r = fmax(g, 0.0f);
         float dout = d_out[i];
+        d_h1[i] = dout * h3[i] * (2.0f * r);
+        d_h3[i] = dout * (r * r);
+    }
+}
+
+__kernel void swiglu_bwd_f4(__global const float4* h1, __global const float4* h3, __global const float4* d_out,
+                            __global float4* d_h1, __global float4* d_h3, int n4) {
+    int i = get_global_id(0);
+    if (i < n4) {
+        float4 g = h1[i];
+        float4 r = fmax(g, (float4)(0.0f));
+        float4 dout = d_out[i];
         d_h1[i] = dout * h3[i] * (2.0f * r);
         d_h3[i] = dout * (r * r);
     }

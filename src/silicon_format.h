@@ -32,7 +32,8 @@ typedef struct {
     float    rms_eps;
     int32_t  quant_type;
     int32_t  tied_embeddings;
-    int32_t  reserved[2];
+    int32_t  use_subln;
+    int32_t  reserved[1];
 } SilConfig;
 
 /* 16-byte aligned Split-SoA quantized matrix */
@@ -49,8 +50,10 @@ typedef struct {
 } SilMatrix;
 
 typedef struct {
-    float*    rms_att;    /* [d_model] */
-    float*    rms_ffn;    /* [d_model] */
+    float*    rms_att;     /* [d_model] */
+    float*    rms_ffn;     /* [d_model] */
+    float*    rms_sub_att; /* [n_heads * head_dim] when use_subln != 0 */
+    float*    rms_sub_ffn; /* [d_ff] when use_subln != 0 */
     SilMatrix wq;         /* [n_heads * head_dim, d_model] */
     SilMatrix wk;         /* [n_kv_heads * head_dim, d_model] */
     SilMatrix wv;         /* [n_kv_heads * head_dim, d_model] */

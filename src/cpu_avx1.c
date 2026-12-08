@@ -830,6 +830,7 @@ int32_t cpu_forward_token(SilCpuState* st, int32_t token, int32_t pos, float* ou
         }
         _mm256_zeroupper();
 
+        if (c->use_subln) rmsnorm_avx1(st->xb2, st->xb2, L->rms_sub_att, c->n_heads * hd, c->rms_eps);
         cpu_gemv(st, &L->wo, st->xb2, st->xb);
         for (int32_t i = 0; i < d; i++) st->x[i] += st->xb[i];
 
@@ -851,6 +852,7 @@ int32_t cpu_forward_token(SilCpuState* st, int32_t token, int32_t pos, float* ou
         } else {
             cpu_parallel_for(st, gemv_fp32_sparse_glu_worker, &cf);
         }
+        if (c->use_subln) rmsnorm_avx1(st->hb, st->hb, L->rms_sub_ffn, c->d_ff, c->rms_eps);
         cpu_gemv(st, &L->w2, st->hb, st->xb);
         for (int32_t i = 0; i < d; i++) st->x[i] += st->xb[i];
     }

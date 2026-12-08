@@ -192,6 +192,12 @@ SilModel* sil_model_create(const SilConfig* cfg) {
         SilLayer* L = &m->layers[l];
         L->rms_att = (float*)sil_alloc_aligned((size_t)cfg->d_model * sizeof(float));
         L->rms_ffn = (float*)sil_alloc_aligned((size_t)cfg->d_model * sizeof(float));
+        if (cfg->use_subln) {
+            L->rms_sub_att = (float*)sil_alloc_aligned((size_t)qdim * sizeof(float));
+            L->rms_sub_ffn = (float*)sil_alloc_aligned((size_t)cfg->d_ff * sizeof(float));
+            for (int32_t i = 0; i < qdim; i++) L->rms_sub_att[i] = 1.0f;
+            for (int32_t i = 0; i < cfg->d_ff; i++) L->rms_sub_ffn[i] = 1.0f;
+        }
         sil_matrix_alloc(&L->wq, qdim, cfg->d_model, cfg->quant_type);
         sil_matrix_alloc(&L->wk, kvdim, cfg->d_model, cfg->quant_type);
         sil_matrix_alloc(&L->wv, kvdim, cfg->d_model, cfg->quant_type);
@@ -213,6 +219,8 @@ void sil_model_free(SilModel* m) {
             SilLayer* L = &m->layers[l];
             sil_free_aligned(L->rms_att);
             sil_free_aligned(L->rms_ffn);
+            sil_free_aligned(L->rms_sub_att);
+            sil_free_aligned(L->rms_sub_ffn);
             sil_matrix_free(&L->wq);
             sil_matrix_free(&L->wk);
             sil_matrix_free(&L->wv);
@@ -249,6 +257,13 @@ SilModel* sil_model_quantize(const SilModel* src, int32_t target_quant) {
         dL->rms_ffn = (float*)sil_alloc_aligned((size_t)cfg.d_model * sizeof(float));
         memcpy(dL->rms_att, sL->rms_att, (size_t)cfg.d_model * sizeof(float));
         memcpy(dL->rms_ffn, sL->rms_ffn, (size_t)cfg.d_model * sizeof(float));
+        if (cfg.use_subln) {
+            int32_t qdim = cfg.n_heads * cfg.head_dim;
+            dL->rms_sub_att = (float*)sil_alloc_aligned((size_t)qdim * sizeof(float));
+            dL->rms_sub_ffn = (float*)sil_alloc_aligned((size_t)cfg.d_ff * sizeof(float));
+            memcpy(dL->rms_sub_att, sL->rms_sub_att, (size_t)qdim * sizeof(float));
+            memcpy(dL->rms_sub_ffn, sL->rms_sub_ffn, (size_t)cfg.d_ff * sizeof(float));
+        }
         sil_quantize_matrix(sL->wq.f32, sL->wq.rows, sL->wq.cols, target_quant, &dL->wq);
         sil_quantize_matrix(sL->wk.f32, sL->wk.rows, sL->wk.cols, target_quant, &dL->wk);
         sil_quantize_matrix(sL->wv.f32, sL->wv.rows, sL->wv.cols, target_quant, &dL->wv);
@@ -331,6 +346,11 @@ int sil_model_save(const SilModel* m, const char* path) {
         const SilLayer* L = &m->layers[l];
         if (fwrite(L->rms_att, sizeof(float), (size_t)m->cfg.d_model, f) != (size_t)m->cfg.d_model) { fclose(f); return -1; }
         if (fwrite(L->rms_ffn, sizeof(float), (size_t)m->cfg.d_model, f) != (size_t)m->cfg.d_model) { fclose(f); return -1; }
+        if (m->cfg.use_subln) {
+            size_t qdim = (size_t)m->cfg.n_heads * m->cfg.head_dim;
+            if (fwrite(L->rms_sub_att, sizeof(float), qdim, f) != qdim) { fclose(f); return -1; }
+            if (fwrite(L->rms_sub_ffn, sizeof(float), (size_t)m->cfg.d_ff, f) != (size_t)m->cfg.d_ff) { fclose(f); return -1; }
+        }
         if (write_matrix(f, &L->wq) != 0) { fclose(f); return -1; }
         if (write_matrix(f, &L->wk) != 0) { fclose(f); return -1; }
         if (write_matrix(f, &L->wv) != 0) { fclose(f); return -1; }
@@ -360,6 +380,11 @@ SilModel* sil_model_load(const char* path) {
         SilLayer* L = &m->layers[l];
         if (fread(L->rms_att, sizeof(float), (size_t)cfg.d_model, f) != (size_t)cfg.d_model) goto err;
         if (fread(L->rms_ffn, sizeof(float), (size_t)cfg.d_model, f) != (size_t)cfg.d_model) goto err;
+        if (cfg.use_subln) {
+            size_t qdim = (size_t)cfg.n_heads * cfg.head_dim;
+            if (fread(L->rms_sub_att, sizeof(float), qdim, f) != qdim) goto err;
+            if (fread(L->rms_sub_ffn, sizeof(float), (size_t)cfg.d_ff, f) != (size_t)cfg.d_ff) goto err;
+        }
         if (read_matrix(f, &L->wq) != 0) goto err;
         if (read_matrix(f, &L->wk) != 0) goto err;
         if (read_matrix(f, &L->wv) != 0) goto err;
@@ -388,6 +413,9 @@ size_t sil_model_active_bytes(const SilModel* m) {
     for (int32_t l = 0; l < m->cfg.n_layers; l++) {
         const SilLayer* L = &m->layers[l];
         b += (size_t)m->cfg.d_model * sizeof(float) * 2;
+        if (m->cfg.use_subln) {
+            b += (size_t)(m->cfg.n_heads * m->cfg.head_dim + m->cfg.d_ff) * sizeof(float);
+        }
         b += mat_bytes(&L->wq) + mat_bytes(&L->wk) + mat_bytes(&L->wv) + mat_bytes(&L->wo);
         b += mat_bytes(&L->w1) + mat_bytes(&L->w3) + mat_bytes(&L->w2);
     }

@@ -15,6 +15,7 @@ typedef struct {
 
 typedef struct {
     cl_mem rms_att, rms_ffn;
+    cl_mem rms_sub_att, rms_sub_ffn;
     GpuMat wq, wk, wv, wo, w1, w3, w2;
 } GpuLayer;
 
@@ -187,7 +188,8 @@ SilGpuState* gpu_state_create(const SilModel* m, SilGpuBackend backend, const ch
 
     if (backend == SIL_BACKEND_GT740M_MEGA) {
         /* Pack all weights into contiguous 128-byte aligned buffers for single-launch megakernel */
-        size_t total_norms = (size_t)(2 * c->n_layers + 1) * c->d_model;
+        size_t total_norms = (size_t)(2 * c->n_layers + 1) * c->d_model
+                           + (c->use_subln ? (size_t)c->n_layers * (size_t)(q_dim + c->d_ff) : 0u);
         size_t total_qs = 0, total_scales = 0;
         for (int l = 0; l < c->n_layers; l++) {
             const SilLayer* L = &m->layers[l];
@@ -204,16 +206,25 @@ SilGpuState* gpu_state_create(const SilModel* m, SilGpuBackend backend, const ch
         float* h_norms = (float*)calloc(total_norms, sizeof(float));
         uint8_t* h_qs  = (uint8_t*)calloc(total_qs, 1);
         uint16_t* h_sc = (uint16_t*)calloc(total_scales, sizeof(uint16_t));
-        int32_t* h_meta = (int32_t*)calloc((size_t)c->n_layers * 16, sizeof(int32_t));
+        int32_t* h_meta = (int32_t*)calloc((size_t)c->n_layers * 18, sizeof(int32_t));
 
         size_t noff = 0, qoff = 0, soff = 0;
         for (int l = 0; l < c->n_layers; l++) {
             const SilLayer* L = &m->layers[l];
-            int32_t* M = h_meta + l * 16;
+            int32_t* M = h_meta + l * 18;
             memcpy(h_norms + noff, L->rms_att, (size_t)c->d_model * sizeof(float));
             M[0] = (int32_t)noff; noff += c->d_model;
             memcpy(h_norms + noff, L->rms_ffn, (size_t)c->d_model * sizeof(float));
             M[1] = (int32_t)noff; noff += c->d_model;
+            if (c->use_subln) {
+                memcpy(h_norms + noff, L->rms_sub_att, (size_t)q_dim * sizeof(float));
+                M[16] = (int32_t)noff; noff += q_dim;
+                memcpy(h_norms + noff, L->rms_sub_ffn, (size_t)c->d_ff * sizeof(float));
+                M[17] = (int32_t)noff; noff += c->d_ff;
+            } else {
+                M[16] = -1;
+                M[17] = -1;
+            }
 
             const SilMatrix* mats[7] = { &L->wq, &L->wk, &L->wv, &L->wo, &L->w1, &L->w3, &L->w2 };
             for (int k = 0; k < 7; k++) {
@@ -241,7 +252,7 @@ SilGpuState* gpu_state_create(const SilModel* m, SilGpuBackend backend, const ch
         st->d_all_norms  = make_ro_buf(st->ctx, h_norms, total_norms * sizeof(float), 0);
         st->d_all_qs     = make_ro_buf(st->ctx, h_qs, total_qs, 0);
         st->d_all_scales = make_ro_buf(st->ctx, h_sc, total_scales * sizeof(uint16_t), 0);
-        st->d_layer_meta = make_ro_buf(st->ctx, h_meta, (size_t)c->n_layers * 16 * sizeof(int32_t), 0);
+        st->d_layer_meta = make_ro_buf(st->ctx, h_meta, (size_t)c->n_layers * 18 * sizeof(int32_t), 0);
         int zero = 0;
         st->d_bar_cnt = g_ocl.clCreateBuffer(st->ctx, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, sizeof(int), &zero, &err);
         st->d_bar_gen = g_ocl.clCreateBuffer(st->ctx, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, sizeof(int), &zero, &err);
@@ -263,6 +274,10 @@ SilGpuState* gpu_state_create(const SilModel* m, SilGpuBackend backend, const ch
             GpuLayer* G = &st->d_layers[l];
             G->rms_att = make_ro_buf(st->ctx, L->rms_att, (size_t)c->d_model * sizeof(float), zc);
             G->rms_ffn = make_ro_buf(st->ctx, L->rms_ffn, (size_t)c->d_model * sizeof(float), zc);
+            if (c->use_subln) {
+                G->rms_sub_att = make_ro_buf(st->ctx, L->rms_sub_att, (size_t)q_dim * sizeof(float), zc);
+                G->rms_sub_ffn = make_ro_buf(st->ctx, L->rms_sub_ffn, (size_t)c->d_ff * sizeof(float), zc);
+            }
             upload_mat(st->ctx, &L->wq, &G->wq, zc);
             upload_mat(st->ctx, &L->wk, &G->wk, zc);
             upload_mat(st->ctx, &L->wv, &G->wv, zc);
@@ -322,6 +337,8 @@ void gpu_state_free(SilGpuState* st) {
             GpuLayer* G = &st->d_layers[l];
             if (G->rms_att) g_ocl.clReleaseMemObject(G->rms_att);
             if (G->rms_ffn) g_ocl.clReleaseMemObject(G->rms_ffn);
+            if (G->rms_sub_att) g_ocl.clReleaseMemObject(G->rms_sub_att);
+            if (G->rms_sub_ffn) g_ocl.clReleaseMemObject(G->rms_sub_ffn);
             free_mat(&G->wq); free_mat(&G->wk); free_mat(&G->wv); free_mat(&G->wo);
             free_mat(&G->w1); free_mat(&G->w3); free_mat(&G->w2);
         }
@@ -549,7 +566,16 @@ int32_t gpu_forward_token(SilGpuState* st, int32_t token, int32_t pos, float* ou
         size_t g_att = (size_t)c->n_heads * lws_attn;
         g_ocl.clEnqueueNDRangeKernel(st->queue, st->k_attn, 1, NULL, &g_att, &lws_attn, 0, NULL, NULL);
 
-        /* O-proj + residual */
+        /* SubLN att + O-proj + residual */
+        if (c->use_subln) {
+            int qd = c->n_heads * c->head_dim;
+            g_ocl.clSetKernelArg(st->k_rmsnorm, 0, sizeof(cl_mem), &st->d_xb2);
+            g_ocl.clSetKernelArg(st->k_rmsnorm, 1, sizeof(cl_mem), &G->rms_sub_att);
+            g_ocl.clSetKernelArg(st->k_rmsnorm, 2, sizeof(cl_mem), &st->d_xb2);
+            g_ocl.clSetKernelArg(st->k_rmsnorm, 3, sizeof(int), &qd);
+            g_ocl.clSetKernelArg(st->k_rmsnorm, 4, sizeof(float), &c->rms_eps);
+            g_ocl.clEnqueueNDRangeKernel(st->queue, st->k_rmsnorm, 1, NULL, &lws_norm, &lws_norm, 0, NULL, NULL);
+        }
         enqueue_gemv(st, &G->wo, st->d_xb2, st->d_x, 1);
 
         /* RMSNorm FFN */
@@ -560,8 +586,16 @@ int32_t gpu_forward_token(SilGpuState* st, int32_t token, int32_t pos, float* ou
         g_ocl.clSetKernelArg(st->k_rmsnorm, 4, sizeof(float), &c->rms_eps);
         g_ocl.clEnqueueNDRangeKernel(st->queue, st->k_rmsnorm, 1, NULL, &lws_norm, &lws_norm, 0, NULL, NULL);
 
-        /* Fused Sparse-Gated ReLU^2-GLU (W1 + gate-driven W3 zero-skipping) + W2 + residual */
+        /* Fused Sparse-Gated ReLU^2-GLU (W1 + gate-driven W3 zero-skipping) + SubLN ffn + W2 + residual */
         enqueue_ffn_gate_up(st, &G->w1, &G->w3, st->d_xb, st->d_hb);
+        if (c->use_subln) {
+            g_ocl.clSetKernelArg(st->k_rmsnorm, 0, sizeof(cl_mem), &st->d_hb);
+            g_ocl.clSetKernelArg(st->k_rmsnorm, 1, sizeof(cl_mem), &G->rms_sub_ffn);
+            g_ocl.clSetKernelArg(st->k_rmsnorm, 2, sizeof(cl_mem), &st->d_hb);
+            g_ocl.clSetKernelArg(st->k_rmsnorm, 3, sizeof(int), &c->d_ff);
+            g_ocl.clSetKernelArg(st->k_rmsnorm, 4, sizeof(float), &c->rms_eps);
+            g_ocl.clEnqueueNDRangeKernel(st->queue, st->k_rmsnorm, 1, NULL, &lws_norm, &lws_norm, 0, NULL, NULL);
+        }
         enqueue_gemv(st, &G->w2, st->d_hb, st->d_x, 1);
     }
 
@@ -689,6 +723,15 @@ int gpu_forward_batch(SilGpuState* st, const int32_t* tokens, int K, int32_t sta
         size_t l_ab = 32, g_ab = (size_t)K * c->n_heads * 32;
         g_ocl.clEnqueueNDRangeKernel(st->queue, st->k_attn_batch, 1, NULL, &g_ab, &l_ab, 0, NULL, NULL);
 
+        if (c->use_subln) {
+            g_ocl.clSetKernelArg(st->k_rmsnorm_batch, 0, sizeof(cl_mem), &st->d_xb2);
+            g_ocl.clSetKernelArg(st->k_rmsnorm_batch, 1, sizeof(cl_mem), &G->rms_sub_att);
+            g_ocl.clSetKernelArg(st->k_rmsnorm_batch, 2, sizeof(cl_mem), &st->d_xb2);
+            g_ocl.clSetKernelArg(st->k_rmsnorm_batch, 3, sizeof(int), &q_dim);
+            g_ocl.clSetKernelArg(st->k_rmsnorm_batch, 4, sizeof(int), &q_dim);
+            g_ocl.clSetKernelArg(st->k_rmsnorm_batch, 5, sizeof(float), &c->rms_eps);
+            g_ocl.clEnqueueNDRangeKernel(st->queue, st->k_rmsnorm_batch, 1, NULL, &g_norm, &l_norm, 0, NULL, NULL);
+        }
         enqueue_gemm_batch(st, &G->wo, st->d_xb2, st->d_x, K, q_dim, d, 1);
 
         g_ocl.clSetKernelArg(st->k_rmsnorm_batch, 0, sizeof(cl_mem), &st->d_x);
@@ -710,6 +753,15 @@ int gpu_forward_batch(SilGpuState* st, const int32_t* tokens, int K, int32_t sta
         size_t l_sb = 256, g_sb = ((size_t)(c->d_ff + 255) / 256) * 256;
         g_ocl.clEnqueueNDRangeKernel(st->queue, st->k_swiglu_batch, 1, NULL, &g_sb, &l_sb, 0, NULL, NULL);
 
+        if (c->use_subln) {
+            g_ocl.clSetKernelArg(st->k_rmsnorm_batch, 0, sizeof(cl_mem), &st->d_hb);
+            g_ocl.clSetKernelArg(st->k_rmsnorm_batch, 1, sizeof(cl_mem), &G->rms_sub_ffn);
+            g_ocl.clSetKernelArg(st->k_rmsnorm_batch, 2, sizeof(cl_mem), &st->d_hb);
+            g_ocl.clSetKernelArg(st->k_rmsnorm_batch, 3, sizeof(int), &c->d_ff);
+            g_ocl.clSetKernelArg(st->k_rmsnorm_batch, 4, sizeof(int), &c->d_ff);
+            g_ocl.clSetKernelArg(st->k_rmsnorm_batch, 5, sizeof(float), &c->rms_eps);
+            g_ocl.clEnqueueNDRangeKernel(st->queue, st->k_rmsnorm_batch, 1, NULL, &g_norm, &l_norm, 0, NULL, NULL);
+        }
         enqueue_gemm_batch(st, &G->w2, st->d_hb, st->d_x, K, c->d_ff, d, 1);
     }
 
