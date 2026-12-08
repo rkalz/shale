@@ -272,7 +272,8 @@ static inline void    sil_mem_barrier(void) { __atomic_thread_fence(__ATOMIC_SEQ
 typedef SilThreadRet (*SilThreadFn)(void* arg);
 
 static inline SilThread sil_thread_create(SilThreadFn fn, void* arg) {
-    SilThread t = 0;
+    SilThread t;
+    memset(&t, 0, sizeof(t));
     pthread_create(&t, NULL, fn, arg);
     return t;
 }

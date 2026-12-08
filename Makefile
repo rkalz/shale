@@ -1,6 +1,8 @@
 CC ?= gcc
 PORTABLE ?= 0
 SINGLE_THREAD ?= 0
+NO_OPENCL ?= 0
+WERROR ?= 0
 
 SRCS = src/core/silicon_format.c src/core/bpe.c \
        src/backends/cpu/cpu_scalar.c src/backends/cpu/cpu_avx1.c \
@@ -9,6 +11,9 @@ SRCS = src/core/silicon_format.c src/core/bpe.c \
        src/train/train.c src/cli/main.c
 
 CFLAGS_COMMON = -O3 -Wall -Wextra -Isrc
+ifeq ($(WERROR),1)
+  CFLAGS_COMMON += -Werror
+endif
 
 ifeq ($(PORTABLE),1)
   OUT ?= build/shale_portable
@@ -18,6 +23,9 @@ else
   OUT ?= build/shale
   ARCH_FLAGS ?= -march=ivybridge -mavx -mf16c -msse4.2
   CFLAGS = $(CFLAGS_COMMON) $(ARCH_FLAGS) $(EXTRA_CFLAGS)
+  ifeq ($(NO_OPENCL),1)
+    CFLAGS += -DSIL_NO_OPENCL
+  endif
   ifeq ($(OS),Windows_NT)
     LDFLAGS = -lwinmm -lm
   else
@@ -37,7 +45,11 @@ $(OUT): $(SRCS)
 portable:
 	$(MAKE) PORTABLE=1
 
+test: $(OUT)
+	./$(OUT) --backends
+	./$(OUT) --self-test
+
 clean:
 	rm -rf build/shale build/shale.exe build/shale_portable build/shale_portable.exe
 
-.PHONY: all portable clean
+.PHONY: all portable test clean

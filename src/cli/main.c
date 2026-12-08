@@ -681,6 +681,228 @@ static int cmd_bench_power(const char* model_path, double dur_sec) {
     return 0;
 }
 
+static void st_run_scalar(const SilModel* m, SilKvType kv, const int32_t* toks, int n_toks,
+                          float* out_logits, int32_t* out_next) {
+    SilScalarState* sc = cpu_scalar_create_kv(m, 1, 0, kv);
+    int32_t cur = toks[0];
+    for (int i = 0; i < n_toks; i++) {
+        int32_t next = cpu_scalar_forward_token(sc, cur, i, (i == n_toks - 1) ? out_logits : NULL);
+        out_next[i] = next;
+        cur = (i + 1 < n_toks) ? toks[i + 1] : next;
+    }
+    cpu_scalar_free(sc);
+}
+
+#if SIL_HAVE_X86_AVX1
+static void st_run_avx(const SilModel* m, int fast_int8, SilKvType kv, const int32_t* toks, int n_toks,
+                       float* out_logits, int32_t* out_next) {
+    SilCpuState* cpu = cpu_state_create_opts(m, 2, fast_int8, kv);
+    int32_t cur = toks[0];
+    for (int i = 0; i < n_toks; i++) {
+        int32_t next = cpu_forward_token(cpu, cur, i, (i == n_toks - 1) ? out_logits : NULL);
+        out_next[i] = next;
+        cur = (i + 1 < n_toks) ? toks[i + 1] : next;
+    }
+    cpu_state_free(cpu);
+}
+#endif
+
+static void st_check_logits(const char* label, const float* ref, const float* test, int V,
+                            const int32_t* ref_next, const int32_t* test_next, int n_toks,
+                            float tol, int require_exact, int* failures) {
+    float md = 0.0f;
+    int non_finite = 0;
+    for (int v = 0; v < V; v++) {
+        if (!isfinite(test[v]) || !isfinite(ref[v])) { non_finite = 1; break; }
+        float d = fabsf(test[v] - ref[v]);
+        if (d > md) md = d;
+    }
+    int matched = 0;
+    for (int i = 0; i < n_toks; i++) {
+        if (test_next[i] == ref_next[i]) matched++;
+    }
+    int ok = !non_finite && (md <= tol) && (!require_exact || matched == n_toks);
+    printf("  [%s] %-34s | max_err=%.6f | match=%d/%d\n",
+           ok ? "PASS" : "FAIL", label, md, matched, n_toks);
+    if (!ok) (*failures)++;
+}
+
+static int cmd_self_test(void) {
+    printf("[SELF-TEST] Running self-contained Shale verification suite...\n");
+    int failures = 0;
+
+    SilConfig cfg = {0};
+    cfg.vocab_size = 256;
+    cfg.d_model = 160;
+    cfg.n_layers = 2;
+    cfg.n_heads = 5;
+    cfg.n_kv_heads = 1;
+    cfg.head_dim = 32;
+    cfg.d_ff = 320;
+    cfg.max_seq_len = 64;
+    cfg.rope_theta = 10000.0f;
+    cfg.rms_eps = 1e-5f;
+    cfg.quant_type = SIL_QUANT_FP32;
+    cfg.tied_embeddings = 1;
+
+    SilModel* fp32 = sil_model_create_synthetic(&cfg, 12345u);
+    SilModel* q4   = fp32 ? sil_model_quantize(fp32, SIL_QUANT_Q4_0) : NULL;
+    SilModel* t158 = fp32 ? sil_model_quantize(fp32, SIL_QUANT_T158) : NULL;
+
+    SilConfig cfg_flags = cfg;
+    cfg_flags.use_subln = 1;
+    cfg_flags.arch_flags = SIL_FLAG_QKNORM | SIL_FLAG_VRES | SIL_FLAG_SOFTCAP;
+    SilModel* fp32_flags = sil_model_create_synthetic(&cfg_flags, 54321u);
+    SilModel* t158_flags = fp32_flags ? sil_model_quantize(fp32_flags, SIL_QUANT_T158) : NULL;
+
+    if (!fp32 || !q4 || !t158 || !fp32_flags || !t158_flags) {
+        fprintf(stderr, "  [FAIL] Synthetic model allocation failed\n");
+        sil_model_free(t158_flags);
+        sil_model_free(fp32_flags);
+        sil_model_free(t158);
+        sil_model_free(q4);
+        sil_model_free(fp32);
+        return 1;
+    }
+
+    const int32_t seq8[8] = { 1, 17, 42, 99, 130, 200, 12, 77 };
+    const int V = cfg.vocab_size;
+    float* ref_logits  = (float*)malloc((size_t)V * sizeof(float));
+    float* test_logits = (float*)malloc((size_t)V * sizeof(float));
+    int32_t ref_next[8], test_next[8];
+
+    /* 1. .sil save/load round-trip check */
+    const char* tmp_sil = "shale_selftest_tmp.sil";
+    if (sil_model_save(t158, tmp_sil) != 0) {
+        printf("  [FAIL] .sil save failed\n");
+        failures++;
+    } else {
+        SilModel* reloaded = sil_model_load(tmp_sil);
+        remove(tmp_sil);
+        if (!reloaded) {
+            printf("  [FAIL] .sil load failed\n");
+            failures++;
+        } else {
+            st_run_scalar(t158, SIL_KV_FP32, seq8, 6, ref_logits, ref_next);
+            st_run_scalar(reloaded, SIL_KV_FP32, seq8, 6, test_logits, test_next);
+            st_check_logits("SIL save/load round-trip", ref_logits, test_logits, V,
+                            ref_next, test_next, 6, 1e-6f, 1, &failures);
+            sil_model_free(reloaded);
+        }
+    }
+
+    /* 2. Portable C99 Scalar KV quantization parity + byte sizing */
+    size_t kv32 = sil_kv_cache_bytes(&cfg, SIL_KV_FP32);
+    size_t kv16 = sil_kv_cache_bytes(&cfg, SIL_KV_FP16);
+    size_t kv8  = sil_kv_cache_bytes(&cfg, SIL_KV_INT8);
+    int kv_sz_ok = (kv16 * 2u == kv32) && (kv8 < kv16);
+    printf("  [%s] %-34s | fp32=%zu fp16=%zu int8=%zu bytes\n",
+           kv_sz_ok ? "PASS" : "FAIL", "KV Cache size calculation", kv32, kv16, kv8);
+    if (!kv_sz_ok) failures++;
+
+    st_run_scalar(t158, SIL_KV_FP32, seq8, 8, ref_logits, ref_next);
+    st_run_scalar(t158, SIL_KV_FP16, seq8, 8, test_logits, test_next);
+    st_check_logits("Scalar T158 KV-FP16", ref_logits, test_logits, V, ref_next, test_next, 8, 0.05f, 1, &failures);
+    st_run_scalar(t158, SIL_KV_INT8, seq8, 8, test_logits, test_next);
+    st_check_logits("Scalar T158 KV-INT8", ref_logits, test_logits, V, ref_next, test_next, 8, 0.15f, 1, &failures);
+
+#if SIL_HAVE_X86_AVX1
+    /* 3. Native x86 AVX1/F16C/SSSE3 parity across FP32, Q4_0, T158, Arch Flags & KV */
+    st_run_scalar(fp32, SIL_KV_FP32, seq8, 8, ref_logits, ref_next);
+    st_run_avx(fp32, 0, SIL_KV_FP32, seq8, 8, test_logits, test_next);
+    st_check_logits("CPU AVX1 FP32 vs Scalar", ref_logits, test_logits, V, ref_next, test_next, 8, 1e-4f, 1, &failures);
+
+    st_run_scalar(q4, SIL_KV_FP32, seq8, 8, ref_logits, ref_next);
+    st_run_avx(q4, 0, SIL_KV_FP32, seq8, 8, test_logits, test_next);
+    st_check_logits("CPU AVX1 Q4_0 vs Scalar", ref_logits, test_logits, V, ref_next, test_next, 8, 1e-4f, 1, &failures);
+
+    st_run_scalar(t158, SIL_KV_FP32, seq8, 8, ref_logits, ref_next);
+    st_run_avx(t158, 0, SIL_KV_FP32, seq8, 8, test_logits, test_next);
+    st_check_logits("CPU AVX1 T158 vs Scalar", ref_logits, test_logits, V, ref_next, test_next, 8, 1e-4f, 1, &failures);
+
+    st_run_avx(t158, 0, SIL_KV_FP16, seq8, 8, test_logits, test_next);
+    st_check_logits("CPU AVX1 KV-FP16 (F16C)", ref_logits, test_logits, V, ref_next, test_next, 8, 0.05f, 1, &failures);
+
+    st_run_avx(t158, 0, SIL_KV_INT8, seq8, 8, test_logits, test_next);
+    st_check_logits("CPU AVX1 KV-INT8 (SSE4.1)", ref_logits, test_logits, V, ref_next, test_next, 8, 0.15f, 1, &failures);
+
+    st_run_avx(t158, 1, SIL_KV_FP32, seq8, 8, test_logits, test_next);
+    st_check_logits("CPU SSSE3 INT8 (--fast-int8)", ref_logits, test_logits, V, ref_next, test_next, 8, 0.50f, 0, &failures);
+
+    st_run_scalar(t158_flags, SIL_KV_FP32, seq8, 6, ref_logits, ref_next);
+    st_run_avx(t158_flags, 0, SIL_KV_FP32, seq8, 6, test_logits, test_next);
+    st_check_logits("CPU AVX1 T158 SubLN+QKNorm+VRes+Cap", ref_logits, test_logits, V, ref_next, test_next, 6, 1e-4f, 1, &failures);
+#endif
+
+    /* 4. BPE train + save/load + encode/decode round-trip */
+    const char* tmp_corp = "shale_selftest_corpus.txt";
+    const char* tmp_bpe  = "shale_selftest_tmp.silbpe";
+    FILE* cf = fopen(tmp_corp, "wb");
+    if (!cf) {
+        printf("  [FAIL] Cannot create temp BPE corpus\n");
+        failures++;
+    } else {
+        const char* sample_lines =
+            "Once upon a time, a little brown dog ran across the green meadow.\n"
+            "The quick brown fox jumps over the lazy dog near the quiet river.\n"
+            "Shale runs fast on constrained silicon with zero external dependencies.\n";
+        for (int r = 0; r < 24; r++) fwrite(sample_lines, 1, strlen(sample_lines), cf);
+        fclose(cf);
+
+        SilBpe* bpe = bpe_train(tmp_corp, 300, 8192);
+        remove(tmp_corp);
+        if (!bpe || bpe_save(bpe, tmp_bpe) != 0) {
+            printf("  [FAIL] BPE train/save failed\n");
+            failures++;
+            bpe_free(bpe);
+        } else {
+            bpe_free(bpe);
+            SilBpe* loaded_bpe = bpe_load(tmp_bpe);
+            remove(tmp_bpe);
+            const char* phrase = "The quick brown fox jumps over the lazy dog. Shale runs fast on 2013 silicon!";
+            int32_t ids[256];
+            char decoded[512];
+            size_t dpos = 0;
+            int bpe_ok = 0;
+            if (loaded_bpe) {
+                int32_t nids = bpe_encode(loaded_bpe, phrase, strlen(phrase), ids, 256);
+                for (int32_t i = 0; i < nids; i++) {
+                    int32_t tlen = 0;
+                    const char* s = bpe_decode_token(loaded_bpe, ids[i], &tlen);
+                    if (s && tlen > 0 && dpos + (size_t)tlen < sizeof(decoded)) {
+                        memcpy(decoded + dpos, s, (size_t)tlen);
+                        dpos += (size_t)tlen;
+                    }
+                }
+                decoded[dpos] = '\0';
+                bpe_ok = (nids > 0 && strcmp(phrase, decoded) == 0);
+                printf("  [%s] %-34s | tokens=%d/%zu bytes\n",
+                       bpe_ok ? "PASS" : "FAIL", "BPE train/save/load/round-trip",
+                       (int)nids, strlen(phrase));
+                bpe_free(loaded_bpe);
+            } else {
+                printf("  [FAIL] BPE reload failed\n");
+            }
+            if (!bpe_ok) failures++;
+        }
+    }
+
+    free(ref_logits);
+    free(test_logits);
+    sil_model_free(t158_flags);
+    sil_model_free(fp32_flags);
+    sil_model_free(t158);
+    sil_model_free(q4);
+    sil_model_free(fp32);
+
+    if (failures == 0) {
+        printf("[SELF-TEST] ALL CHECKS PASSED\n");
+        return 0;
+    }
+    printf("[SELF-TEST] FAILED (%d check(s))\n", failures);
+    return 1;
+}
+
 static int load_sft_dataset(const SilBpe* bpe, const char* path, int32_t S,
                             int32_t** out_in, int32_t** out_tgt, size_t* out_n) {
     FILE* f = fopen(path, "rb");
@@ -866,6 +1088,7 @@ int main(int argc, char** argv) {
     if (argc < 2) {
         printf("Shale CLI (2013 Ivy Bridge + Kepler GK208 + HD 4000 LLM Engine):\n"
                "  --backends\n"
+               "  --self-test\n"
                "  --train-bpe <corpus> <out_bpe> [vocab=4096] [max_mb=4]\n"
                "  --train-check\n"
                "  --train <corpus> <bpe> <out_prefix> [--size 2m|13m|25m] [--steps N] [--max-seq N] [--qat] [--sft]\n"
@@ -888,6 +1111,10 @@ int main(int argc, char** argv) {
     if (strcmp(argv[1], "--backends") == 0) {
         sil_backend_list_print();
         return 0;
+    }
+
+    if (strcmp(argv[1], "--self-test") == 0) {
+        return cmd_self_test();
     }
 
     if (strcmp(argv[1], "--train-bpe") == 0 && argc >= 4) {

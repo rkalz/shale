@@ -284,13 +284,28 @@ SilBpe* bpe_load(const char* path) {
     if (!f) return NULL;
     uint32_t magic = 0;
     if (fread(&magic, sizeof(uint32_t), 1, f) != 1 || magic != BPE_MAGIC) { fclose(f); return NULL; }
+    int32_t vocab_size = 0, num_merges = 0;
+    if (fread(&vocab_size, sizeof(int32_t), 1, f) != 1 ||
+        fread(&num_merges, sizeof(int32_t), 1, f) != 1 ||
+        vocab_size < 256 || num_merges < 0) {
+        fclose(f);
+        return NULL;
+    }
     SilBpe* bpe = (SilBpe*)calloc(1, sizeof(SilBpe));
-    fread(&bpe->vocab_size, sizeof(int32_t), 1, f);
-    fread(&bpe->num_merges, sizeof(int32_t), 1, f);
-    bpe->merge_left  = (uint16_t*)malloc(sizeof(uint16_t) * (size_t)bpe->num_merges);
-    bpe->merge_right = (uint16_t*)malloc(sizeof(uint16_t) * (size_t)bpe->num_merges);
-    fread(bpe->merge_left, sizeof(uint16_t), (size_t)bpe->num_merges, f);
-    fread(bpe->merge_right, sizeof(uint16_t), (size_t)bpe->num_merges, f);
+    if (!bpe) { fclose(f); return NULL; }
+    bpe->vocab_size = vocab_size;
+    bpe->num_merges = num_merges;
+    if (num_merges > 0) {
+        bpe->merge_left  = (uint16_t*)malloc(sizeof(uint16_t) * (size_t)num_merges);
+        bpe->merge_right = (uint16_t*)malloc(sizeof(uint16_t) * (size_t)num_merges);
+        if (!bpe->merge_left || !bpe->merge_right ||
+            fread(bpe->merge_left, sizeof(uint16_t), (size_t)num_merges, f) != (size_t)num_merges ||
+            fread(bpe->merge_right, sizeof(uint16_t), (size_t)num_merges, f) != (size_t)num_merges) {
+            fclose(f);
+            bpe_free(bpe);
+            return NULL;
+        }
+    }
     fclose(f);
     bpe_build_tables(bpe);
     return bpe;
