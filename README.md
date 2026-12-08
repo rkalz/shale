@@ -33,6 +33,7 @@ flowchart TD
 | **`13M FP32` (`GT 740M Megakernel` / `HD 4000`)** | **`211.79 tok/s`** (`85.8%` HW BW) / **`84.61 tok/s`** |
 | **`Stress-110M` (`GT 740M Q4_0` / `CPU T158 4T`)** | **`178.55 tok/s`** (`55.7%` HW BW) / **`115.96 tok/s`** |
 | **Speculative (`CPU+GT740M` / `HD4000+GT740M`)** | **`179.99 tok/s`** / **`91.50 tok/s`** (`100% EXACT` parity) |
+| **Latest `13M T158` Quality (`Shale-13M-3K`, `3000` steps)** | **`ValLoss = 2.7256`**, **`PPL = 15.27`**, **`Top-1 = 43.4%`**, **`Top-5 = 68.2%`**, **`Cloze = 23/24 (95.8%)`** |
 
 ---
 
@@ -95,3 +96,4 @@ git log --oneline
 7. [`docs/07-wave3-sparsity-checkpoints-and-profile.md`](docs/07-wave3-sparsity-checkpoints-and-profile.md) — Exact `ReLU^2` zero-skipping, 4-warp SLM attention, checkpoints/WSD, & per-kernel GPU profiles
 8. [`docs/08-wave4-sgemm128-and-fused-sparsity.md`](docs/08-wave4-sgemm128-and-fused-sparsity.md) — `128x128` double-buffered Kepler SGEMM (`211.8 GFLOP/s`), cooperative tiled attention, `float4` AdamW, & fused sparse FFN across all GPUs (`1,227 tok/s` train, `391.48 tok/s` `13M Q4_0`)
 9. [`docs/09-wave5-tiled-attention-and-subln.md`](docs/09-wave5-tiled-attention-and-subln.md) — Zero-shuffle 16-query & coalesced `dK/dV` Attention (**3.82x** Attention speedup, **`1,625 tok/s`** `13M` QAT = `3.00x` vs Wave-1), split GPU profiler, & BitNet b1.58 `SubLN` (`--subln`)
+10. [`docs/10-13m-3k-epoch-training.md`](docs/10-13m-3k-epoch-training.md) — 3,000-step (~1 full epoch) `13M` BitNet QAT run (`ValLoss=2.7256`, **`PPL=15.27`**, `Cloze=23/24`, `100% EXACT` parity & greedy generation samples)

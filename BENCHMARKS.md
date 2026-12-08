@@ -96,4 +96,14 @@ Evaluated on strictly disjoint held-out data (`64 KB` @ `15 MB` offset of `TinyS
 | **`SiliconLM-2M-v2`** | Wave 3 | `400` steps WSD (`200+200` resume, `94.9s`) | **`3.8896`** | **`48.89`** | **`30.6%`** | **`51.8%`** | **`16/24 (66.7%)`** | **`18/24 (75.0%)`** |
 | **`Shale-2M-SubLN`** | Wave 5 | `400` steps WSD `--subln` (`59.2s`) | `4.1041` | `60.59` | `27.5%` | `49.4%` | `16/24 (66.7%)` | `16/24 (66.7%)` |
 | **`SiliconLM-13M-v1`** | Wave 1 | `240` steps Cosine (`453.3s`) | `4.5046` | `90.43` | `25.2%` | `45.2%` | `15/24 (62.5%)` | `16/24 (66.7%)` |
-| **`SiliconLM-13M-v2`** | Wave 2 | `500` steps Cosine (`855.3s`, `0.16` epochs) | **`3.8169`** | **`45.46`** | **`32.4%`** | **`53.4%`** | **`19/24 (79.2%)`** | `16/24 (66.7%)` |
+| **`SiliconLM-13M-v2`** | Wave 2 | `500` steps Cosine (`855.3s`, `0.16` epochs) | `3.8169` | `45.46` | `32.4%` | `53.4%` | `19/24 (79.2%)` | `16/24 (66.7%)` |
+| **`Shale-13M-3K`** | Wave 5 | `3000` steps WSD (`2,466.2s`, `0.96` epochs) | **`2.7256`** | **`15.27`** | **`43.4%`** | **`68.2%`** | `18/24 (75.0%)` *(peak `21/24`)* | **`23/24 (95.8%)`** |
+
+```mermaid
+xychart-beta
+    title "13M Ternary Quality Progression: Held-Out Perplexity (lower is better)"
+    x-axis ["13M-v1 (240 steps)", "13M-v2 (500 steps)", "13M-3K (1000 steps)", "13M-3K (2000 steps)", "13M-3K (3000 steps)"]
+    y-axis "Perplexity" 0 --> 100
+    bar [90.43, 45.46, 28.57, 19.98, 15.27]
+    line [90.43, 45.46, 28.57, 19.98, 15.27]
+```
