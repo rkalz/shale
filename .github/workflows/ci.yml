@@ -62,7 +62,7 @@ jobs:
           )
           gcc -O3 -std=c99 -Wall -Wextra -Werror -Isrc -DSIL_NO_OPENCL -DSIL_NO_X86_SIMD -DSIL_SINGLE_THREAD @srcs -o build/shale_portable.exe -lm
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          gcc -O3 -march=ivybridge -mavx -mf16c -msse4.2 -Wall -Wextra -Werror -Isrc -DSIL_NO_OPENCL @srcs -o build/shale.exe -lwinmm -lm
+          gcc -O3 "-march=ivybridge" -mavx -mf16c "-msse4.2" -Wall -Wextra -Werror -Isrc -DSIL_NO_OPENCL @srcs -o build/shale.exe -lwinmm -lm
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Run portable & AVX1 self-tests
         run: |
