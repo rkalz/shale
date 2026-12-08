@@ -17,6 +17,9 @@ static void wrap_scalar_reset(void* ctx) { cpu_scalar_reset_kv((SilScalarState*)
 static int32_t wrap_scalar_fwd(void* ctx, int32_t tok, int32_t pos, float* out) {
     return cpu_scalar_forward_token((SilScalarState*)ctx, tok, pos, out);
 }
+static int wrap_scalar_prefill(void* ctx, const int32_t* tokens, int n_tokens, int32_t start_pos) {
+    return cpu_scalar_prefill_tokens((SilScalarState*)ctx, tokens, n_tokens, start_pos);
+}
 static double wrap_scalar_sparsity(const void* ctx) {
     return cpu_scalar_get_ffn_sparsity((const SilScalarState*)ctx);
 }
@@ -36,6 +39,9 @@ static void wrap_cpu_reset(void* ctx) { cpu_state_reset_kv((SilCpuState*)ctx); }
 static int32_t wrap_cpu_fwd(void* ctx, int32_t tok, int32_t pos, float* out) {
     return cpu_forward_token((SilCpuState*)ctx, tok, pos, out);
 }
+static int wrap_cpu_prefill(void* ctx, const int32_t* tokens, int n_tokens, int32_t start_pos) {
+    return cpu_prefill_tokens((SilCpuState*)ctx, tokens, n_tokens, start_pos);
+}
 static double wrap_cpu_sparsity(const void* ctx) {
     return cpu_get_ffn_sparsity((const SilCpuState*)ctx);
 }
@@ -45,30 +51,26 @@ static double wrap_cpu_sparsity(const void* ctx) {
 /* ---- OpenCL + Inline PTX GPU Wrappers ---- */
 static void* wrap_gt740m_create(const SilModel* m, int num_threads, int fast_int8, SilKvType kv_type, const char* kernel_dir) {
     (void)num_threads; (void)fast_int8;
-    if (kv_type != SIL_KV_FP32) fprintf(stderr, "[BACKEND] Note: GPU backends use FP32 KV cache (--kv %s applies to CPU/scalar).\n", sil_kv_name(kv_type));
-    SilGpuState* g = gpu_state_create(m, SIL_BACKEND_GT740M, kernel_dir);
+    SilGpuState* g = gpu_state_create_kv(m, SIL_BACKEND_GT740M, kv_type, kernel_dir);
     if (g) gpu_warmup(g);
     return g;
 }
 static void* wrap_mega_create(const SilModel* m, int num_threads, int fast_int8, SilKvType kv_type, const char* kernel_dir) {
     (void)num_threads; (void)fast_int8;
-    if (kv_type != SIL_KV_FP32) fprintf(stderr, "[BACKEND] Note: GPU backends use FP32 KV cache (--kv %s applies to CPU/scalar).\n", sil_kv_name(kv_type));
-    SilGpuState* g = gpu_state_create(m, SIL_BACKEND_GT740M_MEGA, kernel_dir);
+    SilGpuState* g = gpu_state_create_kv(m, SIL_BACKEND_GT740M_MEGA, kv_type, kernel_dir);
     if (g) gpu_warmup(g);
     return g;
 }
 static void* wrap_hd4000_mega_create(const SilModel* m, int num_threads, int fast_int8, SilKvType kv_type, const char* kernel_dir) {
     (void)num_threads; (void)fast_int8;
-    if (kv_type != SIL_KV_FP32) fprintf(stderr, "[BACKEND] Note: GPU backends use FP32 KV cache (--kv %s applies to CPU/scalar).\n", sil_kv_name(kv_type));
-    SilGpuState* g = gpu_state_create(m, SIL_BACKEND_HD4000_MEGA, kernel_dir);
+    SilGpuState* g = gpu_state_create_kv(m, SIL_BACKEND_HD4000_MEGA, kv_type, kernel_dir);
     if (g) gpu_warmup(g);
     return g;
 }
 static void* wrap_hd4000_create(const SilModel* m, int num_threads, int fast_int8, SilKvType kv_type, const char* kernel_dir) {
     (void)num_threads; (void)fast_int8;
-    if (kv_type != SIL_KV_FP32) fprintf(stderr, "[BACKEND] Note: GPU backends use FP32 KV cache (--kv %s applies to CPU/scalar).\n", sil_kv_name(kv_type));
-    SilGpuState* g = gpu_state_create(m, SIL_BACKEND_HD4000_MEGA, kernel_dir);
-    if (!g) g = gpu_state_create(m, SIL_BACKEND_HD4000, kernel_dir);
+    SilGpuState* g = gpu_state_create_kv(m, SIL_BACKEND_HD4000_MEGA, kv_type, kernel_dir);
+    if (!g) g = gpu_state_create_kv(m, SIL_BACKEND_HD4000, kv_type, kernel_dir);
     if (g) gpu_warmup(g);
     return g;
 }
@@ -77,27 +79,30 @@ static void wrap_gpu_reset(void* ctx) { gpu_state_reset_kv((SilGpuState*)ctx); }
 static int32_t wrap_gpu_fwd(void* ctx, int32_t tok, int32_t pos, float* out) {
     return gpu_forward_token((SilGpuState*)ctx, tok, pos, out);
 }
+static int wrap_gpu_prefill(void* ctx, const int32_t* tokens, int n_tokens, int32_t start_pos) {
+    return gpu_prefill_tokens((SilGpuState*)ctx, tokens, n_tokens, start_pos);
+}
 static double wrap_gpu_sparsity(const void* ctx) { (void)ctx; return 0.0; }
 #endif
 
 static const SilBackendOps g_backends[] = {
     { "scalar", "Portable ISO C99 reference (zero SIMD/OS/GPU deps)", 0,
-      wrap_scalar_create, wrap_scalar_free, wrap_scalar_reset, wrap_scalar_fwd, wrap_scalar_sparsity },
+      wrap_scalar_create, wrap_scalar_free, wrap_scalar_reset, wrap_scalar_fwd, wrap_scalar_prefill, wrap_scalar_sparsity },
 #if SIL_HAVE_X86_AVX1
     { "cpu", "x86-64 Ivy Bridge AVX1 + F16C + sparse W2^T", 1,
-      wrap_cpu_avx_create, wrap_cpu_free, wrap_cpu_reset, wrap_cpu_fwd, wrap_cpu_sparsity },
+      wrap_cpu_avx_create, wrap_cpu_free, wrap_cpu_reset, wrap_cpu_fwd, wrap_cpu_prefill, wrap_cpu_sparsity },
     { "cpu_int8", "x86-64 SSSE3 pshufb 16-way INT8 LUT", 1,
-      wrap_cpu_int8_create, wrap_cpu_free, wrap_cpu_reset, wrap_cpu_fwd, wrap_cpu_sparsity },
+      wrap_cpu_int8_create, wrap_cpu_free, wrap_cpu_reset, wrap_cpu_fwd, wrap_cpu_prefill, wrap_cpu_sparsity },
 #endif
 #if SIL_HAVE_OPENCL
     { "mega", "NVIDIA GT 740M (Kepler sm_35 2-SMX persistent megakernel)", 1,
-      wrap_mega_create, wrap_gpu_free, wrap_gpu_reset, wrap_gpu_fwd, wrap_gpu_sparsity },
+      wrap_mega_create, wrap_gpu_free, wrap_gpu_reset, wrap_gpu_fwd, wrap_gpu_prefill, wrap_gpu_sparsity },
     { "gt740m", "NVIDIA GT 740M (Kepler sm_35 fused PTX kernels)", 1,
-      wrap_gt740m_create, wrap_gpu_free, wrap_gpu_reset, wrap_gpu_fwd, wrap_gpu_sparsity },
+      wrap_gt740m_create, wrap_gpu_free, wrap_gpu_reset, wrap_gpu_fwd, wrap_gpu_prefill, wrap_gpu_sparsity },
     { "hd4000", "Intel HD Graphics 4000 (1-WG SLM megakernel / zero-copy OpenCL)", 1,
-      wrap_hd4000_create, wrap_gpu_free, wrap_gpu_reset, wrap_gpu_fwd, wrap_gpu_sparsity },
+      wrap_hd4000_create, wrap_gpu_free, wrap_gpu_reset, wrap_gpu_fwd, wrap_gpu_prefill, wrap_gpu_sparsity },
     { "hd4000_mega", "Intel HD Graphics 4000 (explicit Gen7 1-WG persistent megakernel)", 1,
-      wrap_hd4000_mega_create, wrap_gpu_free, wrap_gpu_reset, wrap_gpu_fwd, wrap_gpu_sparsity },
+      wrap_hd4000_mega_create, wrap_gpu_free, wrap_gpu_reset, wrap_gpu_fwd, wrap_gpu_prefill, wrap_gpu_sparsity },
 #endif
 };
 
@@ -153,6 +158,15 @@ void sil_engine_reset_kv(SilEngine* e) {
 int32_t sil_engine_forward_token(SilEngine* e, int32_t token, int32_t pos, float* out_logits) {
     if (!e || !e->ops || !e->ops->forward_token) return -1;
     return e->ops->forward_token(e->ctx, token, pos, out_logits);
+}
+
+int sil_engine_prefill(SilEngine* e, const int32_t* tokens, int n_tokens, int32_t start_pos) {
+    if (!e || !e->ops) return -1;
+    if (e->ops->prefill_tokens) return e->ops->prefill_tokens(e->ctx, tokens, n_tokens, start_pos);
+    for (int i = 0; i < n_tokens; i++) {
+        e->ops->forward_token(e->ctx, tokens[i], start_pos + i, NULL);
+    }
+    return 0;
 }
 
 const char* sil_engine_name(const SilEngine* e) {

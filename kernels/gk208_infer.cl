@@ -14,6 +14,22 @@ inline float fp16_to_f32(ushort h) {
     return f;
 }
 
+inline ushort f32_to_fp16(float f) {
+    ushort h;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(f));
+    return h;
+}
+
+#ifdef SIL_GPU_KV_FP16
+typedef ushort kv_t;
+#define KV_LOAD(x)  fp16_to_f32(x)
+#define KV_STORE(x) f32_to_fp16(x)
+#else
+typedef float kv_t;
+#define KV_LOAD(x)  (x)
+#define KV_STORE(x) (x)
+#endif
+
 /* 5 unsigned trits packed 2-bits each: u_k = w_k + 1 in {0, 1, 2} for {-1, 0, +1} */
 __constant uint T158_TRITS[243] = {
     0x000u,0x001u,0x002u,0x004u,0x005u,0x006u,0x008u,0x009u,0x00Au,0x010u,0x011u,0x012u,0x014u,0x015u,0x016u,0x018u,0x019u,0x01Au,0x020u,0x021u,0x022u,0x024u,0x025u,0x026u,0x028u,0x029u,0x02Au,
@@ -690,7 +706,7 @@ __kernel void gemm_batch_fp32_sm35(__global const float* W, __global const float
 /* ======================== FUSED ROPE + KV + GQA ATTENTION ======================== */
 
 __kernel void rope_kv_write_sm35(__global float* q, __global float* k, __global const float* v,
-                                 __global float* k_cache, __global float* v_cache,
+                                 __global kv_t* k_cache, __global kv_t* v_cache,
                                  __global const float* rope_cos, __global const float* rope_sin,
                                  int pos, int n_heads, int n_kv_heads, int head_dim, int layer_kv_off) {
     int tid = get_global_id(0);
@@ -723,15 +739,15 @@ __kernel void rope_kv_write_sm35(__global float* q, __global float* k, __global 
         k[idx]           = rk0;
         k[idx + half_hd] = rk1;
         int dst = layer_kv_off + pos * kv_dim + idx;
-        k_cache[dst]           = rk0;
-        k_cache[dst + half_hd] = rk1;
-        v_cache[dst]           = v[idx];
-        v_cache[dst + half_hd] = v[idx + half_hd];
+        k_cache[dst]           = KV_STORE(rk0);
+        k_cache[dst + half_hd] = KV_STORE(rk1);
+        v_cache[dst]           = KV_STORE(v[idx]);
+        v_cache[dst + half_hd] = KV_STORE(v[idx + half_hd]);
     }
 }
 
 /* One workgroup (32 lanes = 1 warp) per attention head! Supports head_dim <= 64 cleanly */
-__kernel void gqa_attn_sm35(__global const float* q, __global const float* k_cache, __global const float* v_cache,
+__kernel void gqa_attn_sm35(__global const float* q, __global const kv_t* k_cache, __global const kv_t* v_cache,
                             __global float* out, int pos, int n_heads, int n_kv_heads, int head_dim,
                             int layer_kv_off, __global float* att_scratch, int max_seq) {
     int h = get_group_id(0);
@@ -750,10 +766,10 @@ __kernel void gqa_attn_sm35(__global const float* q, __global const float* k_cac
 
     float max_s = -1e30f;
     for (int t = 0; t <= pos; t++) {
-        const __global float* kh = k_cache + layer_kv_off + t * kv_dim + kvh * head_dim;
+        const __global kv_t* kh = k_cache + layer_kv_off + t * kv_dim + kvh * head_dim;
         float dot = 0.0f;
-        if (lane < head_dim)      dot = ptx_fma(q0, kh[lane], dot);
-        if (lane + 32 < head_dim) dot = ptx_fma(q1, kh[lane + 32], dot);
+        if (lane < head_dim)      dot = ptx_fma(q0, KV_LOAD(kh[lane]), dot);
+        if (lane + 32 < head_dim) dot = ptx_fma(q1, KV_LOAD(kh[lane + 32]), dot);
         dot = warp_reduce_sum(dot) * inv_sqrt;
         float bcast;
         asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bcast) : "f"(dot));
@@ -778,9 +794,9 @@ __kernel void gqa_attn_sm35(__global const float* q, __global const float* k_cac
     float o0 = 0.0f, o1 = 0.0f;
     for (int t = 0; t <= pos; t++) {
         float a = ah[t] * inv_se;
-        const __global float* vh = v_cache + layer_kv_off + t * kv_dim + kvh * head_dim;
-        if (lane < head_dim)      o0 = ptx_fma(a, vh[lane], o0);
-        if (lane + 32 < head_dim) o1 = ptx_fma(a, vh[lane + 32], o1);
+        const __global kv_t* vh = v_cache + layer_kv_off + t * kv_dim + kvh * head_dim;
+        if (lane < head_dim)      o0 = ptx_fma(a, KV_LOAD(vh[lane]), o0);
+        if (lane + 32 < head_dim) o1 = ptx_fma(a, KV_LOAD(vh[lane + 32]), o1);
     }
     __global float* oh = out + h * head_dim;
     if (lane < head_dim)      oh[lane]      = o0;
@@ -850,7 +866,7 @@ __kernel void embed_batch_sm35(__global const float* emb, __global float* out,
 }
 
 __kernel void rope_kv_batch_sm35(__global float* q_batch, __global float* k_batch, __global const float* v_batch,
-                                 __global float* k_cache, __global float* v_cache,
+                                 __global kv_t* k_cache, __global kv_t* v_cache,
                                  __global const float* rope_cos, __global const float* rope_sin,
                                  int start_pos, int K, int n_heads, int n_kv_heads, int head_dim, int layer_kv_off) {
     int j = get_group_id(0);
@@ -890,14 +906,14 @@ __kernel void rope_kv_batch_sm35(__global float* q_batch, __global float* k_batc
         k[idx]           = rk0;
         k[idx + half_hd] = rk1;
         int dst = layer_kv_off + pos * kv_dim + idx;
-        k_cache[dst]           = rk0;
-        k_cache[dst + half_hd] = rk1;
-        v_cache[dst]           = v[idx];
-        v_cache[dst + half_hd] = v[idx + half_hd];
+        k_cache[dst]           = KV_STORE(rk0);
+        k_cache[dst + half_hd] = KV_STORE(rk1);
+        v_cache[dst]           = KV_STORE(v[idx]);
+        v_cache[dst + half_hd] = KV_STORE(v[idx + half_hd]);
     }
 }
 
-__kernel void gqa_attn_batch_sm35(__global const float* q_batch, __global const float* k_cache, __global const float* v_cache,
+__kernel void gqa_attn_batch_sm35(__global const float* q_batch, __global const kv_t* k_cache, __global const kv_t* v_cache,
                                   __global float* out_batch, int start_pos, int K, int n_heads, int n_kv_heads, int head_dim,
                                   int layer_kv_off, __global float* att_scratch, int max_seq) {
     int wg = get_group_id(0);
@@ -921,10 +937,10 @@ __kernel void gqa_attn_batch_sm35(__global const float* q_batch, __global const 
 
     float max_s = -1e30f;
     for (int t = 0; t <= pos; t++) {
-        const __global float* kh = k_cache + layer_kv_off + t * kv_dim + kvh * head_dim;
+        const __global kv_t* kh = k_cache + layer_kv_off + t * kv_dim + kvh * head_dim;
         float dot = 0.0f;
-        if (lane < head_dim)      dot = ptx_fma(q0, kh[lane], dot);
-        if (lane + 32 < head_dim) dot = ptx_fma(q1, kh[lane + 32], dot);
+        if (lane < head_dim)      dot = ptx_fma(q0, KV_LOAD(kh[lane]), dot);
+        if (lane + 32 < head_dim) dot = ptx_fma(q1, KV_LOAD(kh[lane + 32]), dot);
         dot = warp_reduce_sum(dot) * inv_sqrt;
         float bcast;
         asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bcast) : "f"(dot));
@@ -949,9 +965,9 @@ __kernel void gqa_attn_batch_sm35(__global const float* q_batch, __global const 
     float o0 = 0.0f, o1 = 0.0f;
     for (int t = 0; t <= pos; t++) {
         float a = ah[t] * inv_se;
-        const __global float* vh = v_cache + layer_kv_off + t * kv_dim + kvh * head_dim;
-        if (lane < head_dim)      o0 = ptx_fma(a, vh[lane], o0);
-        if (lane + 32 < head_dim) o1 = ptx_fma(a, vh[lane + 32], o1);
+        const __global kv_t* vh = v_cache + layer_kv_off + t * kv_dim + kvh * head_dim;
+        if (lane < head_dim)      o0 = ptx_fma(a, KV_LOAD(vh[lane]), o0);
+        if (lane + 32 < head_dim) o1 = ptx_fma(a, KV_LOAD(vh[lane + 32]), o1);
     }
     __global float* oh = out_batch + (size_t)j * q_dim + h * head_dim;
     if (lane < head_dim)      oh[lane]      = o0;
@@ -1561,7 +1577,7 @@ inline void mega_ffn_gate_up_fp32(__global const float* W1, __global const float
 /* Shared Zero-Global-Barrier RoPE + KV Cache + SLM GQA Attention helper (runs on wg == 0) */
 inline void mega_rope_attn_slm(__local float* ah_pool,
                                __global float* act_q, __global const float* act_k, __global const float* act_v,
-                               __global float* k_cache, __global float* v_cache, __global float* act_xb2,
+                               __global kv_t* k_cache, __global kv_t* v_cache, __global float* act_xb2,
                                __global const float* rope_cos, __global const float* rope_sin,
                                int pos, int n_heads, int n_kv_heads, int head_dim, int max_seq,
                                int layer_kv_off, float inv_sqrt_hd, int arch_flags, int layer_idx, float rms_eps, int lid) {
@@ -1589,16 +1605,16 @@ inline void mega_rope_attn_slm(__local float* ah_pool,
         float rk0 = k0 * c - k1 * s;
         float rk1 = k0 * s + k1 * c;
         int dst = layer_kv_off + pos * kv_dim + idx;
-        k_cache[dst]           = rk0;
-        k_cache[dst + half_hd] = rk1;
+        k_cache[dst]           = KV_STORE(rk0);
+        k_cache[dst + half_hd] = KV_STORE(rk1);
         float v0 = act_v[idx], v1 = act_v[idx + half_hd];
         if ((arch_flags & 2) && layer_idx > 0) {
             int dst0 = pos * kv_dim + idx;
-            v0 = 0.5f * (v0 + v_cache[dst0]);
-            v1 = 0.5f * (v1 + v_cache[dst0 + half_hd]);
+            v0 = 0.5f * (v0 + KV_LOAD(v_cache[dst0]));
+            v1 = 0.5f * (v1 + KV_LOAD(v_cache[dst0 + half_hd]));
         }
-        v_cache[dst]           = v0;
-        v_cache[dst + half_hd] = v1;
+        v_cache[dst]           = KV_STORE(v0);
+        v_cache[dst + half_hd] = KV_STORE(v1);
     }
     barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
 
@@ -1617,15 +1633,15 @@ inline void mega_rope_attn_slm(__local float* ah_pool,
             if (qk_lane + 32 < head_dim) qh[qk_lane + 32] = q1 * iq;
         }
         if (qk_warp < n_kv_heads) {
-            __global float* kc = k_cache + layer_kv_off + pos * kv_dim + qk_warp * head_dim;
-            float k0 = (qk_lane < head_dim) ? kc[qk_lane] : 0.0f;
-            float k1 = (qk_lane + 32 < head_dim) ? kc[qk_lane + 32] : 0.0f;
+            __global kv_t* kc = k_cache + layer_kv_off + pos * kv_dim + qk_warp * head_dim;
+            float k0 = (qk_lane < head_dim) ? KV_LOAD(kc[qk_lane]) : 0.0f;
+            float k1 = (qk_lane + 32 < head_dim) ? KV_LOAD(kc[qk_lane + 32]) : 0.0f;
             float ssk = warp_reduce_sum(k0 * k0 + k1 * k1);
             float bssk;
             asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bssk) : "f"(ssk));
             float ik = rsqrt(bssk / (float)head_dim + rms_eps);
-            if (qk_lane < head_dim)      kc[qk_lane]      = k0 * ik;
-            if (qk_lane + 32 < head_dim) kc[qk_lane + 32] = k1 * ik;
+            if (qk_lane < head_dim)      kc[qk_lane]      = KV_STORE(k0 * ik);
+            if (qk_lane + 32 < head_dim) kc[qk_lane + 32] = KV_STORE(k1 * ik);
         }
         barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
     }
@@ -1641,10 +1657,10 @@ inline void mega_rope_attn_slm(__local float* ah_pool,
         float q1 = (lane + 32 < head_dim) ? qh[lane + 32] : 0.0f;
         float max_s = -1e30f;
         for (int t = 0; t <= pos; t++) {
-            const __global float* kh = k_cache + layer_kv_off + t * kv_dim + kvh * head_dim;
+            const __global kv_t* kh = k_cache + layer_kv_off + t * kv_dim + kvh * head_dim;
             float dot = 0.0f;
-            if (lane < head_dim)      dot = ptx_fma(q0, kh[lane], dot);
-            if (lane + 32 < head_dim) dot = ptx_fma(q1, kh[lane + 32], dot);
+            if (lane < head_dim)      dot = ptx_fma(q0, KV_LOAD(kh[lane]), dot);
+            if (lane + 32 < head_dim) dot = ptx_fma(q1, KV_LOAD(kh[lane + 32]), dot);
             dot = warp_reduce_sum(dot) * inv_sqrt_hd;
             float bcast;
             asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bcast) : "f"(dot));
@@ -1667,9 +1683,9 @@ inline void mega_rope_attn_slm(__local float* ah_pool,
         float o0 = 0.0f, o1 = 0.0f;
         for (int t = 0; t <= pos; t++) {
             float a = ah[t] * inv_se;
-            const __global float* vh = v_cache + layer_kv_off + t * kv_dim + kvh * head_dim;
-            if (lane < head_dim)      o0 = ptx_fma(a, vh[lane], o0);
-            if (lane + 32 < head_dim) o1 = ptx_fma(a, vh[lane + 32], o1);
+            const __global kv_t* vh = v_cache + layer_kv_off + t * kv_dim + kvh * head_dim;
+            if (lane < head_dim)      o0 = ptx_fma(a, KV_LOAD(vh[lane]), o0);
+            if (lane + 32 < head_dim) o1 = ptx_fma(a, KV_LOAD(vh[lane + 32]), o1);
         }
         __global float* oh = act_xb2 + h * head_dim;
         if (lane < head_dim)      oh[lane]      = o0;
@@ -1679,7 +1695,7 @@ inline void mega_rope_attn_slm(__local float* ah_pool,
 
 /* Global-scratch fallback RoPE + GQA Attention (for large n_heads / max_seq outside SLM pool) */
 inline void mega_rope_attn_global(__global float* act_q, __global const float* act_k, __global const float* act_v,
-                                  __global float* k_cache, __global float* v_cache, __global float* act_xb2,
+                                  __global kv_t* k_cache, __global kv_t* v_cache, __global float* act_xb2,
                                   __global float* att_scratch, __global const float* rope_cos, __global const float* rope_sin,
                                   int pos, int n_heads, int n_kv_heads, int head_dim, int max_seq,
                                   int layer_kv_off, float inv_sqrt_hd, int arch_flags, int layer_idx, float rms_eps, int gid, int lid,
@@ -1707,16 +1723,16 @@ inline void mega_rope_attn_global(__global float* act_q, __global const float* a
         float rk0 = k0 * c - k1 * s;
         float rk1 = k0 * s + k1 * c;
         int dst = layer_kv_off + pos * kv_dim + idx;
-        k_cache[dst]           = rk0;
-        k_cache[dst + half_hd] = rk1;
+        k_cache[dst]           = KV_STORE(rk0);
+        k_cache[dst + half_hd] = KV_STORE(rk1);
         float v0 = act_v[idx], v1 = act_v[idx + half_hd];
         if ((arch_flags & 2) && layer_idx > 0) {
             int dst0 = pos * kv_dim + idx;
-            v0 = 0.5f * (v0 + v_cache[dst0]);
-            v1 = 0.5f * (v1 + v_cache[dst0 + half_hd]);
+            v0 = 0.5f * (v0 + KV_LOAD(v_cache[dst0]));
+            v1 = 0.5f * (v1 + KV_LOAD(v_cache[dst0 + half_hd]));
         }
-        v_cache[dst]           = v0;
-        v_cache[dst + half_hd] = v1;
+        v_cache[dst]           = KV_STORE(v0);
+        v_cache[dst + half_hd] = KV_STORE(v1);
     }
     global_sync(bar_cnt, bar_gen, lid, local_gen);
 
@@ -1735,15 +1751,15 @@ inline void mega_rope_attn_global(__global float* act_q, __global const float* a
             if (qk_lane + 32 < head_dim) qh[qk_lane + 32] = q1 * iq;
         }
         if (qk_warp < n_kv_heads) {
-            __global float* kc = k_cache + layer_kv_off + pos * kv_dim + qk_warp * head_dim;
-            float k0 = (qk_lane < head_dim) ? kc[qk_lane] : 0.0f;
-            float k1 = (qk_lane + 32 < head_dim) ? kc[qk_lane + 32] : 0.0f;
+            __global kv_t* kc = k_cache + layer_kv_off + pos * kv_dim + qk_warp * head_dim;
+            float k0 = (qk_lane < head_dim) ? KV_LOAD(kc[qk_lane]) : 0.0f;
+            float k1 = (qk_lane + 32 < head_dim) ? KV_LOAD(kc[qk_lane + 32]) : 0.0f;
             float ssk = warp_reduce_sum(k0 * k0 + k1 * k1);
             float bssk;
             asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bssk) : "f"(ssk));
             float ik = rsqrt(bssk / (float)head_dim + rms_eps);
-            if (qk_lane < head_dim)      kc[qk_lane]      = k0 * ik;
-            if (qk_lane + 32 < head_dim) kc[qk_lane + 32] = k1 * ik;
+            if (qk_lane < head_dim)      kc[qk_lane]      = KV_STORE(k0 * ik);
+            if (qk_lane + 32 < head_dim) kc[qk_lane + 32] = KV_STORE(k1 * ik);
         }
         global_sync(bar_cnt, bar_gen, lid, local_gen);
     }
@@ -1759,10 +1775,10 @@ inline void mega_rope_attn_global(__global float* act_q, __global const float* a
         float q1 = (lane + 32 < head_dim) ? qh[lane + 32] : 0.0f;
         float max_s = -1e30f;
         for (int t = 0; t <= pos; t++) {
-            const __global float* kh = k_cache + layer_kv_off + t * kv_dim + kvh * head_dim;
+            const __global kv_t* kh = k_cache + layer_kv_off + t * kv_dim + kvh * head_dim;
             float dot = 0.0f;
-            if (lane < head_dim)      dot = ptx_fma(q0, kh[lane], dot);
-            if (lane + 32 < head_dim) dot = ptx_fma(q1, kh[lane + 32], dot);
+            if (lane < head_dim)      dot = ptx_fma(q0, KV_LOAD(kh[lane]), dot);
+            if (lane + 32 < head_dim) dot = ptx_fma(q1, KV_LOAD(kh[lane + 32]), dot);
             dot = warp_reduce_sum(dot) * inv_sqrt_hd;
             float bcast;
             asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bcast) : "f"(dot));
@@ -1785,9 +1801,9 @@ inline void mega_rope_attn_global(__global float* act_q, __global const float* a
         float o0 = 0.0f, o1 = 0.0f;
         for (int t = 0; t <= pos; t++) {
             float a = ah[t] * inv_se;
-            const __global float* vh = v_cache + layer_kv_off + t * kv_dim + kvh * head_dim;
-            if (lane < head_dim)      o0 = ptx_fma(a, vh[lane], o0);
-            if (lane + 32 < head_dim) o1 = ptx_fma(a, vh[lane + 32], o1);
+            const __global kv_t* vh = v_cache + layer_kv_off + t * kv_dim + kvh * head_dim;
+            if (lane < head_dim)      o0 = ptx_fma(a, KV_LOAD(vh[lane]), o0);
+            if (lane + 32 < head_dim) o1 = ptx_fma(a, KV_LOAD(vh[lane + 32]), o1);
         }
         __global float* oh = act_xb2 + h * head_dim;
         if (lane < head_dim)      oh[lane]      = o0;
@@ -1847,8 +1863,8 @@ __kernel void gk208_megakernel_t158(
     __global float*        act_k,
     __global float*        act_v,
     __global float*        att_scratch,
-    __global float*        k_cache,
-    __global float*        v_cache,
+    __global kv_t*         k_cache,
+    __global kv_t*         v_cache,
     __global float*        logits,
     __global volatile int* bar_cnt,
     __global volatile int* bar_gen,
@@ -1875,8 +1891,10 @@ __kernel void gk208_megakernel_t158(
     int p_ff = ((d_ff + 79) / 80) * 80;
     float inv_sqrt_hd = rsqrt((float)head_dim);
 
-    int cur_tok = token;
-    for (int step = 0; step < n_steps; step++) {
+    int is_prefill = (n_steps < 0);
+    int total_steps = is_prefill ? (-n_steps) : n_steps;
+    int cur_tok = is_prefill ? out_tok[0] : token;
+    for (int step = 0; step < total_steps; step++) {
         int cur_pos = pos + step;
         for (int i = gid; i < d_model; i += 2048) act_x[i] = token_emb[(size_t)cur_tok * d_model + i];
         global_sync(bar_cnt, bar_gen, lid, &local_gen);
@@ -1939,6 +1957,11 @@ __kernel void gk208_megakernel_t158(
             global_sync(bar_cnt, bar_gen, lid, &local_gen);
         }
 
+        if (is_prefill) {
+            if (step + 1 < total_steps) cur_tok = out_tok[step + 1];
+            continue;
+        }
+
         if (p_d <= 1200) {
             mega_rmsnorm_to_t23_lut(smem, s_xn, lut2, lut3, act_x, all_norms + rms_final_off, d_model, p_d / 5, rms_eps, lid);
             mega_gemv_t158(lut2, lut3, all_qs + lm_qoff_bytes, all_scales + lm_soff, act_xb, logits, vocab_size, d_model, p_d, 0, 1, wg, lid);
@@ -1954,7 +1977,7 @@ __kernel void gk208_megakernel_t158(
             global_sync(bar_cnt, bar_gen, lid, &local_gen);
         }
         if (wg == 0) mega_argmax_wg0(smem, logits, out_tok + step, vocab_size, lid);
-        if (step + 1 < n_steps) {
+        if (step + 1 < total_steps) {
             global_sync(bar_cnt, bar_gen, lid, &local_gen);
             cur_tok = out_tok[step];
         }
@@ -1979,8 +2002,8 @@ __kernel void gk208_megakernel_q4(
     __global float*        act_k,
     __global float*        act_v,
     __global float*        att_scratch,
-    __global float*        k_cache,
-    __global float*        v_cache,
+    __global kv_t*         k_cache,
+    __global kv_t*         v_cache,
     __global float*        logits,
     __global volatile int* bar_cnt,
     __global volatile int* bar_gen,
@@ -2005,8 +2028,10 @@ __kernel void gk208_megakernel_q4(
     int p_ff = (d_ff + 31) & ~31;
     float inv_sqrt_hd = rsqrt((float)head_dim);
 
-    int cur_tok = token;
-    for (int step = 0; step < n_steps; step++) {
+    int is_prefill = (n_steps < 0);
+    int total_steps = is_prefill ? (-n_steps) : n_steps;
+    int cur_tok = is_prefill ? out_tok[0] : token;
+    for (int step = 0; step < total_steps; step++) {
         int cur_pos = pos + step;
         for (int i = gid; i < d_model; i += 2048) act_x[i] = token_emb[(size_t)cur_tok * d_model + i];
         global_sync(bar_cnt, bar_gen, lid, &local_gen);
@@ -2071,6 +2096,11 @@ __kernel void gk208_megakernel_q4(
             global_sync(bar_cnt, bar_gen, lid, &local_gen);
         }
 
+        if (is_prefill) {
+            if (step + 1 < total_steps) cur_tok = out_tok[step + 1];
+            continue;
+        }
+
         if (p_d <= 2048) {
             mega_rmsnorm_to_q4_sx(smem, sx, act_x, all_norms + rms_final_off, d_model, p_d, rms_eps, lid);
             mega_gemv_q4(sx, smem, (const __global uint4*)(all_qs + lm_qoff_bytes), all_scales + lm_soff, act_xb, logits, vocab_size, d_model, p_d, 0, 1, lid, gid);
@@ -2111,8 +2141,8 @@ __kernel void gk208_megakernel_fp32(
     __global float*        act_k,
     __global float*        act_v,
     __global float*        att_scratch,
-    __global float*        k_cache,
-    __global float*        v_cache,
+    __global kv_t*         k_cache,
+    __global kv_t*         v_cache,
     __global float*        logits,
     __global volatile int* bar_cnt,
     __global volatile int* bar_gen,
@@ -2134,8 +2164,10 @@ __kernel void gk208_megakernel_fp32(
     int half_hd = head_dim >> 1;
     float inv_sqrt_hd = rsqrt((float)head_dim);
 
-    int cur_tok = token;
-    for (int step = 0; step < n_steps; step++) {
+    int is_prefill = (n_steps < 0);
+    int total_steps = is_prefill ? (-n_steps) : n_steps;
+    int cur_tok = is_prefill ? out_tok[0] : token;
+    for (int step = 0; step < total_steps; step++) {
         int cur_pos = pos + step;
         for (int i = gid; i < d_model; i += 2048) act_x[i] = token_emb[(size_t)cur_tok * d_model + i];
         global_sync(bar_cnt, bar_gen, lid, &local_gen);
@@ -2187,6 +2219,11 @@ __kernel void gk208_megakernel_fp32(
             global_sync(bar_cnt, bar_gen, lid, &local_gen);
         }
 
+        if (is_prefill) {
+            if (step + 1 < total_steps) cur_tok = out_tok[step + 1];
+            continue;
+        }
+
         if (wg == 0) mega_rmsnorm(smem, act_x, all_norms + rms_final_off, act_xb, d_model, rms_eps, lid);
         global_sync(bar_cnt, bar_gen, lid, &local_gen);
 
@@ -2205,7 +2242,7 @@ __kernel void gk208_megakernel_fp32(
     }
 }
 
-__kernel void qknorm_vres_sm35(__global float* q, __global float* k, __global float* k_cache, __global float* v_cache,
+__kernel void qknorm_vres_sm35(__global float* q, __global float* k, __global kv_t* k_cache, __global kv_t* v_cache,
                                __global const float* v, int pos, int n_heads, int n_kv_heads, int head_dim,
                                int layer_kv_off, int layer_idx, int arch_flags, float eps) {
     int h = get_group_id(0);
@@ -2227,7 +2264,7 @@ __kernel void qknorm_vres_sm35(__global float* q, __global float* k, __global fl
 
         if (h < n_kv_heads) {
             __global float* kh = k + h * head_dim;
-            __global float* kc = k_cache + layer_kv_off + pos * kv_dim + h * head_dim;
+            __global kv_t* kc = k_cache + layer_kv_off + pos * kv_dim + h * head_dim;
             float ssk = 0.0f;
             for (int i = lane; i < head_dim; i += 32) {
                 float x = kh[i];
@@ -2240,19 +2277,19 @@ __kernel void qknorm_vres_sm35(__global float* q, __global float* k, __global fl
             for (int i = lane; i < head_dim; i += 32) {
                 float nv = kh[i] * ik;
                 kh[i] = nv;
-                kc[i] = nv;
+                kc[i] = KV_STORE(nv);
             }
         }
     }
     if ((arch_flags & 2) && layer_idx > 0 && h < n_kv_heads) {
         const __global float* vh = v + h * head_dim;
-        __global float* vc = v_cache + layer_kv_off + pos * kv_dim + h * head_dim;
-        const __global float* vc0 = v_cache + pos * kv_dim + h * head_dim;
-        for (int i = lane; i < head_dim; i += 32) vc[i] = 0.5f * (vh[i] + vc0[i]);
+        __global kv_t* vc = v_cache + layer_kv_off + pos * kv_dim + h * head_dim;
+        const __global kv_t* vc0 = v_cache + pos * kv_dim + h * head_dim;
+        for (int i = lane; i < head_dim; i += 32) vc[i] = KV_STORE(0.5f * (vh[i] + KV_LOAD(vc0[i])));
     }
 }
 
-__kernel void qknorm_vres_batch_sm35(__global float* q, __global float* k, __global float* k_cache, __global float* v_cache,
+__kernel void qknorm_vres_batch_sm35(__global float* q, __global float* k, __global kv_t* k_cache, __global kv_t* v_cache,
                                      __global const float* v, int start_pos, int K, int n_heads, int n_kv_heads, int head_dim,
                                      int layer_kv_off, int layer_idx, int arch_flags, float eps) {
     int gid = get_group_id(0);
@@ -2277,7 +2314,7 @@ __kernel void qknorm_vres_batch_sm35(__global float* q, __global float* k, __glo
 
         if (h < n_kv_heads) {
             __global float* kh = k + (size_t)tok * kv_dim + h * head_dim;
-            __global float* kc = k_cache + layer_kv_off + pos * kv_dim + h * head_dim;
+            __global kv_t* kc = k_cache + layer_kv_off + pos * kv_dim + h * head_dim;
             float ssk = 0.0f;
             for (int i = lane; i < head_dim; i += 32) {
                 float x = kh[i];
@@ -2290,15 +2327,15 @@ __kernel void qknorm_vres_batch_sm35(__global float* q, __global float* k, __glo
             for (int i = lane; i < head_dim; i += 32) {
                 float nv = kh[i] * ik;
                 kh[i] = nv;
-                kc[i] = nv;
+                kc[i] = KV_STORE(nv);
             }
         }
     }
     if ((arch_flags & 2) && layer_idx > 0 && h < n_kv_heads) {
         const __global float* vh = v + (size_t)tok * kv_dim + h * head_dim;
-        __global float* vc = v_cache + layer_kv_off + pos * kv_dim + h * head_dim;
-        const __global float* vc0 = v_cache + pos * kv_dim + h * head_dim;
-        for (int i = lane; i < head_dim; i += 32) vc[i] = 0.5f * (vh[i] + vc0[i]);
+        __global kv_t* vc = v_cache + layer_kv_off + pos * kv_dim + h * head_dim;
+        const __global kv_t* vc0 = v_cache + pos * kv_dim + h * head_dim;
+        for (int i = lane; i < head_dim; i += 32) vc[i] = KV_STORE(0.5f * (vh[i] + KV_LOAD(vc0[i])));
     }
 }
 

@@ -1352,7 +1352,7 @@ static void gemv_t158_int8_sparse_glu_worker(void* vctx, int tid, int nthreads) 
     }
 }
 
-int32_t cpu_forward_token(SilCpuState* st, int32_t token, int32_t pos, float* out_logits) {
+static int32_t cpu_forward_token_internal(SilCpuState* st, int32_t token, int32_t pos, float* out_logits, int skip_lm_head) {
     const SilModel* m = st->m;
     const SilConfig* c = &m->cfg;
     int32_t d = c->d_model;
@@ -1664,6 +1664,7 @@ int32_t cpu_forward_token(SilCpuState* st, int32_t token, int32_t pos, float* ou
             for (int32_t i = 0; i < d; i++) st->x[i] += st->xb[i];
         }
     }
+    if (skip_lm_head) return 0;
 
     rmsnorm_avx1(st->xb, st->x, m->rms_final, d, c->rms_eps);
     if (st->fast_int8 && st->p_layers && m->lm_head.quant_type == SIL_QUANT_T158) {
@@ -1688,6 +1689,20 @@ int32_t cpu_forward_token(SilCpuState* st, int32_t token, int32_t pos, float* ou
     return best;
 }
 
+int32_t cpu_forward_token(SilCpuState* st, int32_t token, int32_t pos, float* out_logits) {
+    return cpu_forward_token_internal(st, token, pos, out_logits, 0);
+}
+
+int cpu_prefill_tokens(SilCpuState* st, const int32_t* tokens, int n_tokens, int32_t start_pos) {
+    if (!st || !tokens || n_tokens <= 0) return 0;
+    const SilConfig* c = &st->m->cfg;
+    if (start_pos < 0 || start_pos + n_tokens > c->max_seq_len) return -1;
+    for (int i = 0; i < n_tokens; i++) {
+        cpu_forward_token_internal(st, tokens[i], start_pos + i, NULL, 1);
+    }
+    return 0;
+}
+
 #else /* !SIL_HAVE_X86_AVX1: cleanly delegate default CPU calls to portable ISO C99 backend */
 
 SilCpuState* cpu_state_create_opts(const SilModel* m, int num_threads, int fast_int8, SilKvType kv_type) {
@@ -1703,6 +1718,9 @@ void   cpu_state_free(SilCpuState* st) { cpu_scalar_free((SilScalarState*)st); }
 void   cpu_state_reset_kv(SilCpuState* st) { cpu_scalar_reset_kv((SilScalarState*)st); }
 int32_t cpu_forward_token(SilCpuState* st, int32_t token, int32_t pos, float* out_logits) {
     return cpu_scalar_forward_token((SilScalarState*)st, token, pos, out_logits);
+}
+int cpu_prefill_tokens(SilCpuState* st, const int32_t* tokens, int n_tokens, int32_t start_pos) {
+    return cpu_scalar_prefill_tokens((SilScalarState*)st, tokens, n_tokens, start_pos);
 }
 void   cpu_build_t158_lut(const float* x, int32_t cols, float* lut_out) {
     cpu_scalar_build_t158_lut(x, cols, lut_out);

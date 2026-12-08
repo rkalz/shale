@@ -245,7 +245,7 @@ double cpu_scalar_get_ffn_sparsity(const SilScalarState* st) {
     return 100.0 * (double)st->ffn_zero_count / (double)st->ffn_total_count;
 }
 
-int32_t cpu_scalar_forward_token(SilScalarState* st, int32_t token, int32_t pos, float* out_logits) {
+static int32_t cpu_scalar_forward_token_internal(SilScalarState* st, int32_t token, int32_t pos, float* out_logits, int skip_lm_head) {
     const SilModel* m = st->m;
     const SilConfig* c = &m->cfg;
     int32_t d = c->d_model;
@@ -415,6 +415,7 @@ int32_t cpu_scalar_forward_token(SilScalarState* st, int32_t token, int32_t pos,
         cpu_scalar_gemv(st, &L->w2, st->hb, st->xb);
         for (int32_t i = 0; i < d; i++) st->x[i] += st->xb[i];
     }
+    if (skip_lm_head) return 0;
 
     scalar_rmsnorm(st->xb, st->x, m->rms_final, d, c->rms_eps);
     cpu_scalar_gemv(st, &m->lm_head, st->xb, st->logits);
@@ -431,4 +432,18 @@ int32_t cpu_scalar_forward_token(SilScalarState* st, int32_t token, int32_t pos,
         if (st->logits[i] > best_v) { best_v = st->logits[i]; best = i; }
     }
     return best;
+}
+
+int32_t cpu_scalar_forward_token(SilScalarState* st, int32_t token, int32_t pos, float* out_logits) {
+    return cpu_scalar_forward_token_internal(st, token, pos, out_logits, 0);
+}
+
+int cpu_scalar_prefill_tokens(SilScalarState* st, const int32_t* tokens, int n_tokens, int32_t start_pos) {
+    if (!st || !tokens || n_tokens <= 0) return 0;
+    const SilConfig* c = &st->m->cfg;
+    if (start_pos < 0 || start_pos + n_tokens > c->max_seq_len) return -1;
+    for (int i = 0; i < n_tokens; i++) {
+        cpu_scalar_forward_token_internal(st, tokens[i], start_pos + i, NULL, 1);
+    }
+    return 0;
 }

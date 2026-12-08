@@ -24,6 +24,7 @@ typedef struct {
 struct SilGpuState {
     const SilModel* m;
     SilGpuBackend backend;
+    SilKvType kv_type;
     char dev_name[256];
 
     cl_platform_id   plat;
@@ -118,13 +119,18 @@ static void free_mat(GpuMat* gm) {
 
 static size_t align128(size_t v) { return (v + 127u) & ~127u; }
 
-SilGpuState* gpu_state_create(const SilModel* m, SilGpuBackend backend, const char* kernel_dir) {
+SilGpuState* gpu_state_create_kv(const SilModel* m, SilGpuBackend backend, SilKvType kv_type, const char* kernel_dir) {
     int is_intel = (backend == SIL_BACKEND_HD4000 || backend == SIL_BACKEND_HD4000_MEGA);
     int is_mega  = (backend == SIL_BACKEND_GT740M_MEGA || backend == SIL_BACKEND_HD4000_MEGA);
+    SilKvType eff_kv = (kv_type == SIL_KV_INT8) ? SIL_KV_FP16 : kv_type;
+    if (kv_type == SIL_KV_INT8) {
+        fprintf(stderr, "[GPU] Note: GPU backends map INT8 KV request to packed FP16 KV cache (2.0x RAM savings).\n");
+    }
     SilOclTarget target = is_intel ? SIL_DEV_INTEL_GPU : SIL_DEV_NVIDIA_GPU;
     SilGpuState* st = (SilGpuState*)calloc(1, sizeof(SilGpuState));
     st->m = m;
     st->backend = backend;
+    st->kv_type = eff_kv;
 
     if (ocl_find_device(target, &st->plat, &st->dev, st->dev_name, sizeof(st->dev_name)) != 0) {
         fprintf(stderr, "[GPU] Failed to find target OpenCL device (backend=%d)\n", backend);
@@ -139,15 +145,19 @@ SilGpuState* gpu_state_create(const SilModel* m, SilGpuBackend backend, const ch
     if (!st->queue || err != CL_SUCCESS) { gpu_state_free(st); return NULL; }
 
     char kpath[512];
+    const char* kv_def = (eff_kv == SIL_KV_FP16) ? " -DSIL_GPU_KV_FP16" : "";
+    char bopts[256];
     if (is_intel) {
         snprintf(kpath, sizeof(kpath), "%s/hd4000_infer.cl", kernel_dir);
-        st->prog = ocl_build_program_from_file(st->ctx, st->dev, kpath,
-            "-cl-fast-relaxed-math -cl-mad-enable", NULL);
+        snprintf(bopts, sizeof(bopts), "-cl-fast-relaxed-math -cl-mad-enable%s", kv_def);
+        st->prog = ocl_build_program_from_file(st->ctx, st->dev, kpath, bopts, NULL);
     } else {
         snprintf(kpath, sizeof(kpath), "%s/gk208_infer.cl", kernel_dir);
-        st->prog = ocl_build_program_from_file(st->ctx, st->dev, kpath,
-            "-cl-fast-relaxed-math -cl-mad-enable -cl-no-signed-zeros -cl-nv-opt-level=3 -cl-nv-maxrregcount=48",
-            "build/gk208_infer.ptx");
+        snprintf(bopts, sizeof(bopts),
+                 "-cl-fast-relaxed-math -cl-mad-enable -cl-no-signed-zeros -cl-nv-opt-level=3 -cl-nv-maxrregcount=48%s",
+                 kv_def);
+        const char* ptx_cache = (eff_kv == SIL_KV_FP16) ? "build/gk208_infer_kv16.ptx" : "build/gk208_infer.ptx";
+        st->prog = ocl_build_program_from_file(st->ctx, st->dev, kpath, bopts, ptx_cache);
     }
     if (!st->prog) { gpu_state_free(st); return NULL; }
 
@@ -176,6 +186,7 @@ SilGpuState* gpu_state_create(const SilModel* m, SilGpuBackend backend, const ch
     st->d_token_emb = make_ro_buf(st->ctx, m->token_emb, (size_t)c->vocab_size * c->d_model * sizeof(float), zc);
 
     int batch_cap = (backend == SIL_BACKEND_GT740M) ? GPU_MAX_BATCH : 1;
+    size_t kv_elem_bytes = (eff_kv == SIL_KV_FP16) ? sizeof(uint16_t) : sizeof(float);
     st->d_x       = make_rw_zero_buf(st->ctx, (size_t)batch_cap * pad160_f32(c->d_model), zc);
     st->d_xb      = make_rw_zero_buf(st->ctx, (size_t)batch_cap * pad160_f32(c->d_model), zc);
     st->d_xb2     = make_rw_zero_buf(st->ctx, (size_t)batch_cap * pad160_f32(q_dim), zc);
@@ -185,8 +196,8 @@ SilGpuState* gpu_state_create(const SilModel* m, SilGpuBackend backend, const ch
     st->d_k       = make_rw_buf(st->ctx, (size_t)batch_cap * kv_dim * sizeof(float), zc);
     st->d_v       = make_rw_buf(st->ctx, (size_t)batch_cap * kv_dim * sizeof(float), zc);
     st->d_att     = make_rw_buf(st->ctx, (size_t)batch_cap * c->n_heads * c->max_seq_len * sizeof(float), zc);
-    st->d_k_cache = make_rw_buf(st->ctx, (size_t)c->n_layers * c->max_seq_len * kv_dim * sizeof(float), zc);
-    st->d_v_cache = make_rw_buf(st->ctx, (size_t)c->n_layers * c->max_seq_len * kv_dim * sizeof(float), zc);
+    st->d_k_cache = make_rw_buf(st->ctx, (size_t)c->n_layers * c->max_seq_len * kv_dim * kv_elem_bytes, zc);
+    st->d_v_cache = make_rw_buf(st->ctx, (size_t)c->n_layers * c->max_seq_len * kv_dim * kv_elem_bytes, zc);
     st->d_logits  = make_rw_buf(st->ctx, (size_t)batch_cap * c->vocab_size * sizeof(float), zc);
     st->d_out_tok = make_rw_buf(st->ctx, 256u * sizeof(int32_t), zc);
     st->d_batch_toks = make_rw_buf(st->ctx, sizeof(int32_t) * GPU_MAX_BATCH, 0);
@@ -337,6 +348,10 @@ SilGpuState* gpu_state_create(const SilModel* m, SilGpuBackend backend, const ch
     return st;
 }
 
+SilGpuState* gpu_state_create(const SilModel* m, SilGpuBackend backend, const char* kernel_dir) {
+    return gpu_state_create_kv(m, backend, SIL_KV_FP32, kernel_dir);
+}
+
 void gpu_state_free(SilGpuState* st) {
     if (!st) return;
     if (st->k_embed) g_ocl.clReleaseKernel(st->k_embed);
@@ -472,12 +487,8 @@ static void enqueue_ffn_gate_up(SilGpuState* st, const GpuMat* w1, const GpuMat*
     g_ocl.clEnqueueNDRangeKernel(st->queue, k, 1, NULL, &gws, &lws, 0, NULL, NULL);
 }
 
-int gpu_forward_tokens_mega(SilGpuState* st, int32_t start_tok, int32_t start_pos, int n_steps, int32_t* out_toks) {
-    if (!st || (st->backend != SIL_BACKEND_GT740M_MEGA && st->backend != SIL_BACKEND_HD4000_MEGA) || !out_toks) return -1;
+static void gpu_enqueue_mega_steps(SilGpuState* st, int32_t start_tok, int32_t start_pos, int n_steps_arg) {
     const SilConfig* c = &st->m->cfg;
-    if (n_steps < 1 || n_steps > 256 || start_pos < 0 || start_pos + n_steps > c->max_seq_len) return -1;
-    if (start_tok < 0 || start_tok >= c->vocab_size) start_tok = 0;
-
     cl_kernel k = st->k_mega;
     int a = 0;
     g_ocl.clSetKernelArg(k, a++, sizeof(cl_mem), &st->d_token_emb);
@@ -518,11 +529,20 @@ int gpu_forward_tokens_mega(SilGpuState* st, int32_t start_tok, int32_t start_po
     g_ocl.clSetKernelArg(k, a++, sizeof(int), &st->mega_lm_qoff);
     g_ocl.clSetKernelArg(k, a++, sizeof(int), &st->mega_lm_soff);
     g_ocl.clSetKernelArg(k, a++, sizeof(int), &st->mega_rms_final_off);
-    g_ocl.clSetKernelArg(k, a++, sizeof(int), &n_steps);
+    g_ocl.clSetKernelArg(k, a++, sizeof(int), &n_steps_arg);
 
     size_t lws = st->mega_lws ? st->mega_lws : 256;
     size_t gws = (st->backend == SIL_BACKEND_GT740M_MEGA) ? 2048 : lws;
     g_ocl.clEnqueueNDRangeKernel(st->queue, k, 1, NULL, &gws, &lws, 0, NULL, NULL);
+}
+
+int gpu_forward_tokens_mega(SilGpuState* st, int32_t start_tok, int32_t start_pos, int n_steps, int32_t* out_toks) {
+    if (!st || (st->backend != SIL_BACKEND_GT740M_MEGA && st->backend != SIL_BACKEND_HD4000_MEGA) || !out_toks) return -1;
+    const SilConfig* c = &st->m->cfg;
+    if (n_steps < 1 || n_steps > 256 || start_pos < 0 || start_pos + n_steps > c->max_seq_len) return -1;
+    if (start_tok < 0 || start_tok >= c->vocab_size) start_tok = 0;
+
+    gpu_enqueue_mega_steps(st, start_tok, start_pos, n_steps);
     g_ocl.clEnqueueReadBuffer(st->queue, st->d_out_tok, CL_TRUE, 0, (size_t)n_steps * sizeof(int32_t), out_toks, 0, NULL, NULL);
     return 0;
 }
@@ -727,7 +747,7 @@ static void enqueue_gemm_batch(SilGpuState* st, const GpuMat* gm, cl_mem X, cl_m
     g_ocl.clEnqueueNDRangeKernel(st->queue, k, 1, NULL, &gws, &lws, 0, NULL, NULL);
 }
 
-static int gpu_forward_batch_core(SilGpuState* st, const int32_t* tokens, int K, int32_t start_pos) {
+static int gpu_forward_batch_core(SilGpuState* st, const int32_t* tokens, int K, int32_t start_pos, int skip_lm_head) {
     if (!st || st->backend != SIL_BACKEND_GT740M || K < 1 || K > GPU_MAX_BATCH) return -1;
     const SilConfig* c = &st->m->cfg;
     int32_t d = c->d_model;
@@ -855,6 +875,7 @@ static int gpu_forward_batch_core(SilGpuState* st, const int32_t* tokens, int K,
         }
         enqueue_gemm_batch(st, &G->w2, st->d_hb, st->d_x, K, c->d_ff, d, 1);
     }
+    if (skip_lm_head) return 0;
 
     g_ocl.clSetKernelArg(st->k_rmsnorm_batch, 0, sizeof(cl_mem), &st->d_x);
     g_ocl.clSetKernelArg(st->k_rmsnorm_batch, 1, sizeof(cl_mem), &st->d_rms_final);
@@ -878,7 +899,7 @@ static int gpu_forward_batch_core(SilGpuState* st, const int32_t* tokens, int K,
 }
 
 int gpu_forward_batch_submit(SilGpuState* st, const int32_t* tokens, int K, int32_t start_pos, float* out_logits_batch) {
-    int rc = gpu_forward_batch_core(st, tokens, K, start_pos);
+    int rc = gpu_forward_batch_core(st, tokens, K, start_pos, 0);
     if (rc != 0) return rc;
     g_ocl.clEnqueueReadBuffer(st->queue, st->d_logits, CL_FALSE, 0,
         (size_t)K * st->m->cfg.vocab_size * sizeof(float), out_logits_batch, 0, NULL, NULL);
@@ -887,7 +908,7 @@ int gpu_forward_batch_submit(SilGpuState* st, const int32_t* tokens, int K, int3
 }
 
 int gpu_forward_batch_tokens_submit(SilGpuState* st, const int32_t* tokens, int K, int32_t start_pos, int32_t* out_toks_batch) {
-    int rc = gpu_forward_batch_core(st, tokens, K, start_pos);
+    int rc = gpu_forward_batch_core(st, tokens, K, start_pos, 0);
     if (rc != 0) return rc;
     const SilConfig* c = &st->m->cfg;
     g_ocl.clSetKernelArg(st->k_argmax_batch, 0, sizeof(cl_mem), &st->d_logits);
@@ -914,11 +935,53 @@ int gpu_forward_batch(SilGpuState* st, const int32_t* tokens, int K, int32_t sta
     return gpu_forward_batch_wait(st);
 }
 
+int gpu_prefill_tokens(SilGpuState* st, const int32_t* tokens, int n_tokens, int32_t start_pos) {
+    if (!st || !tokens || n_tokens <= 0) return 0;
+    const SilConfig* c = &st->m->cfg;
+    if (start_pos < 0 || start_pos + n_tokens > c->max_seq_len) return -1;
+
+    if (st->backend == SIL_BACKEND_GT740M_MEGA || st->backend == SIL_BACKEND_HD4000_MEGA) {
+        int max_chunk = (st->backend == SIL_BACKEND_HD4000_MEGA) ? 16 : 64;
+        int off = 0;
+        while (off < n_tokens) {
+            int rem = n_tokens - off;
+            int chunk = (rem > max_chunk) ? max_chunk : rem;
+            g_ocl.clEnqueueWriteBuffer(st->queue, st->d_out_tok, CL_TRUE, 0,
+                                       (size_t)chunk * sizeof(int32_t), tokens + off, 0, NULL, NULL);
+            gpu_enqueue_mega_steps(st, tokens[off], start_pos + off, -chunk);
+            g_ocl.clFinish(st->queue);
+            off += chunk;
+        }
+        return 0;
+    }
+
+    if (st->backend == SIL_BACKEND_GT740M) {
+        int off = 0;
+        while (off < n_tokens) {
+            int rem = n_tokens - off;
+            int K = (rem > GPU_MAX_BATCH) ? GPU_MAX_BATCH : rem;
+            if (gpu_forward_batch_core(st, tokens + off, K, start_pos + off, 1) != 0) return -1;
+            off += K;
+        }
+        g_ocl.clFinish(st->queue);
+        return 0;
+    }
+
+    for (int i = 0; i < n_tokens; i++) {
+        gpu_forward_token(st, tokens[i], start_pos + i, NULL);
+    }
+    return 0;
+}
+
 const char* gpu_device_name(const SilGpuState* st) {
     return st ? st->dev_name : "none";
 }
 
 #else
+SilGpuState* gpu_state_create_kv(const SilModel* m, SilGpuBackend backend, SilKvType kv_type, const char* kernel_dir) {
+    (void)m; (void)backend; (void)kv_type; (void)kernel_dir;
+    return NULL;
+}
 SilGpuState* gpu_state_create(const SilModel* m, SilGpuBackend backend, const char* kernel_dir) {
     (void)m; (void)backend; (void)kernel_dir;
     return NULL;
@@ -932,6 +995,10 @@ int32_t gpu_forward_token(SilGpuState* st, int32_t token, int32_t pos, float* ou
 }
 int gpu_forward_tokens_mega(SilGpuState* st, int32_t start_tok, int32_t start_pos, int n_steps, int32_t* out_toks) {
     (void)st; (void)start_tok; (void)start_pos; (void)n_steps; (void)out_toks;
+    return -1;
+}
+int gpu_prefill_tokens(SilGpuState* st, const int32_t* tokens, int n_tokens, int32_t start_pos) {
+    (void)st; (void)tokens; (void)n_tokens; (void)start_pos;
     return -1;
 }
 int gpu_forward_batch_submit(SilGpuState* st, const int32_t* tokens, int K, int32_t start_pos, float* out_logits_batch) {

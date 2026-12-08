@@ -14,6 +14,7 @@ SilScalarState* cpu_scalar_create_kv(const SilModel* m, int num_threads, int fas
 void            cpu_scalar_free(SilScalarState* st);
 void            cpu_scalar_reset_kv(SilScalarState* st);
 int32_t         cpu_scalar_forward_token(SilScalarState* st, int32_t token, int32_t pos, float* out_logits);
+int             cpu_scalar_prefill_tokens(SilScalarState* st, const int32_t* tokens, int n_tokens, int32_t start_pos);
 void            cpu_scalar_build_t158_lut(const float* x, int32_t cols, float* lut_out);
 void            cpu_scalar_gemv(SilScalarState* st, const SilMatrix* w, const float* x, float* y);
 double          cpu_scalar_get_ffn_sparsity(const SilScalarState* st);
