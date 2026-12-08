@@ -1,0 +1,99 @@
+# Shale Performance & Benchmarks History
+
+> End-to-end measured performance and quality progression on 2013 Toshiba laptop silicon (**Intel Core i5-3337U** Ivy Bridge 2C/4T AVX1+F16C, **NVIDIA GeForce GT 740M** Kepler GK208 `sm_35` 64-bit DDR3 `12.83 GB/s`, and **Intel HD Graphics 4000** 16 EUs `12.59 GB/s` 4 KB zero-copy).
+
+Every single inference backend verified **`100% EXACT` greedy token parity** against CPU AVX1 reference at every optimization wave (`max_logit_err <= 0.000004`).
+
+---
+
+## 1. Training Throughput Over Time (GT 740M GK208)
+
+| Benchmark | Wave 1 | Wave 2 | Wave 3 | Wave 4 | Wave 5 | Total Gain |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`13M` BitNet QAT (`B=8, S=128`)** | `542 tok/s` | `599 tok/s` | `890 tok/s` | `1,227 tok/s` | **`1,625 tok/s`** | **3.00x** |
+| **Toy `--train-check` (`80` steps)** | `3,235 tok/s` | `8,865 tok/s` | `9,437 tok/s` | **`10,379 tok/s`** | `10,285 tok/s` | **3.18x–3.21x** |
+| **Kepler SGEMM (`512^3`, `max_err=0.000000`)** | `64x64` baseline | `131.1 GFLOP/s` (`128x64`) | `128.1 GFLOP/s` | **`211.8 GFLOP/s`** (`128x128`) | `211.3 GFLOP/s` | **+65%** vs Wave 3 |
+
+```mermaid
+xychart-beta
+    title "13M BitNet QAT Peak Training Throughput (tok/s)"
+    x-axis ["Wave 1", "Wave 2", "Wave 3", "Wave 4", "Wave 5"]
+    y-axis "Tokens / Sec" 0 --> 1800
+    bar [542, 599, 890, 1227, 1625]
+    line [542, 599, 890, 1227, 1625]
+```
+
+---
+
+## 2. `13M` GPU Kernel Profile Over Time (`--profile` Step 2, `B=8, S=128`)
+
+| Kernel Bucket | Wave 3 | Wave 4 | Wave 5 | Wave 3 -> 5 Speedup |
+| :--- | :---: | :---: | :---: | :---: |
+| **Step 2 Total GPU Kernel Sum** | `1,294.84 ms` | `852.46 ms` | **`587.15 ms`** | **2.21x** |
+| — `SGEMM_TN` (`bwd_dw`) | `367.86 ms (28.4%)` | `195.53 ms (22.9%)` | **`163.42 ms (27.8%)`** | **2.25x** |
+| — `SGEMM_NN` (`bwd_dx`) | `299.86 ms (23.2%)` | `157.02 ms (18.4%)` | **`131.43 ms (22.4%)`** | **2.28x** |
+| — `SGEMM_NT` (`fwd`) | `248.19 ms (19.2%)` | `138.53 ms (16.3%)` | **`125.92 ms (21.4%)`** | **1.97x** |
+| — **`Attention` Total (`fwd + dQ + dKV`)** | `253.71 ms (19.6%)` | `263.42 ms (30.9%)` | **`68.94 ms (11.7%)`** | **3.68x** (`3.82x` vs W4) |
+| &nbsp;&nbsp;&nbsp;• `Attn_Fwd` (`10 calls`) | — | — | `28.54 ms (4.9%)` | Zero-shuffle 16Q |
+| &nbsp;&nbsp;&nbsp;• `Attn_Bwd_dQ` (`10 calls`) | — | — | `29.52 ms (5.0%)` | Zero-shuffle 16Q |
+| &nbsp;&nbsp;&nbsp;• `Attn_Bwd_dKV` (`10 calls`) | — | — | **`10.88 ms (1.9%)`** | Coalesced 16-col tile |
+| — `Norm + RoPE + GLU + Emb` | `51.03 ms (3.9%)` | `48.16 ms (5.6%)` | `48.08 ms (8.2%)` | `float4` GLU |
+| — `GradNorm + AdamW` | `62.82 ms (4.9%)` | `38.45 ms (4.5%)` | **`38.24 ms (6.5%)`** | **1.64x** (`float4`) |
+| — `QAT_STE` + `CrossEntropy` | `11.38 ms (0.9%)` | `11.35 ms (1.3%)` | `11.13 ms (1.9%)` | `< 2%` |
+
+```mermaid
+xychart-beta
+    title "13M Step-2 GPU Kernel Time Breakdown (ms): Wave 3 vs Wave 4 vs Wave 5"
+    x-axis ["Total Step", "SGEMM (All 3)", "Attention (All)"]
+    y-axis "Milliseconds (lower is faster)" 0 --> 1400
+    bar [1294.8, 915.9, 253.7]
+    bar [852.5, 491.1, 263.4]
+    bar [587.2, 420.8, 68.9]
+```
+
+---
+
+## 3. Inference Throughput Over Time (`--bench`, `tok/s`)
+
+| Model & Backend | Wave 1 | Wave 2 | Wave 3 | Waves 4–5 Peak | Gain vs W1 |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`13M T158` CPU AVX1 (1T)** | `75.83` | `308.10` | `316.44` | **`381.90`** | **5.04x** |
+| **`13M T158` CPU AVX1 (4T HT)** | `197.19` | `472.79` | **`515.07`** | `483.39–515.07` | **2.61x** |
+| **`13M T158` Intel HD 4000 SLM** | `14.35` | **`70.21`** | — | `70.21` | **4.89x** |
+| **`13M T158` GT 740M Fused** | `185.41` | — | `207.76` | **`242.31`** | **1.31x** |
+| **`13M T158` GT 740M Megakernel** | `212.92` | `239.10` | `252.24` | **`255.40`** | **1.20x** |
+| **`13M Q4_0` GT 740M Fused** | `362.59` | `244.41` *(regressed)* | `350.53` | **`391.48`** (`2.55 ms/tok`) | **1.08x** |
+| **`13M Q4_0` GT 740M Megakernel** | `309.12` | `333.32` | `355.56` | **`380.50`** | **1.23x** |
+| **`13M FP32` GT 740M Megakernel** | `163.52` | `188.42` | `206.90` | **`211.79`** (`85.8%` HW BW) | **1.30x** |
+| **`13M FP32` Intel HD 4000** | — | — | `75.10` | **`84.61`** | **+12.7%** vs W3 |
+| **`Stress-110M T158` CPU 4T HT** | `41.39` | `105.41` | `115.21` | **`115.96`** | **2.80x** |
+| **`Stress-110M T158` Intel HD 4000** | `3.08` | **`28.97`** | — | `28.97` | **9.41x** |
+| **`Stress-110M T158` GT 740M Fused** | `61.04` | — | `69.42` | **`73.88`** | **1.21x** |
+| **`Stress-110M Q4_0` GT 740M Fused** | `148.68` | `114.81` *(regressed)* | `166.30` | **`178.55`** (`55.7%` HW BW) | **1.20x** |
+| **Speculative `HD 4000 + GT 740M`** | `33.77` | `72.81` | `86.34` | **`91.50`** | **2.71x** |
+| **Speculative `CPU + GT 740M`** | — | `150.70` | **`179.99`** | `179.70` | **+19.4%** vs W2 |
+
+*(Live PowerInfer/TurboSparse exact `ReLU^2` FFN zero-skipping activation sparsity measured in `--bench`: **`61.9%`** on `13M T158`, **`68.3%`** on `13M Q4_0`, **`69.1%`** on `13M FP32`, and **`50.2%–50.5%`** on `Stress-110M`.)*
+
+```mermaid
+xychart-beta
+    title "Inference Speedup Across Key Backends (tok/s): Wave 1 vs Current Peak"
+    x-axis ["13M T158 CPU-1T", "13M T158 CPU-4T", "13M T158 HD4000", "13M Q4 GT740M", "110M T158 CPU-4T", "Spec HD4000+740M"]
+    y-axis "Tokens / Sec" 0 --> 550
+    bar [75.8, 197.2, 14.4, 362.6, 41.4, 33.8]
+    bar [381.9, 515.1, 70.2, 391.5, 116.0, 91.5]
+```
+
+---
+
+## 4. Model Quality Progression (`--eval` Held-Out Benchmarks)
+
+Evaluated on strictly disjoint held-out data (`64 KB` @ `15 MB` offset of `TinyStoriesV2-GPT4-valid.txt`), plus 24 BLiMP syntax pairs and 24 StoryCloze completions:
+
+| Model (`T158` 1.60 bpw) | Wave | Schedule / Notes | Val Loss | PPL | Top-1 | Top-5 | BLiMP | StoryCloze |
+| :--- | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`SiliconLM-2M`** | Wave 1 | `450` steps Cosine (`137.8s`) | `4.0049` | `54.87` | `29.5%` | `51.0%` | `15/24 (62.5%)` | `17/24 (70.8%)` |
+| **`SiliconLM-2M-v2`** | Wave 3 | `400` steps WSD (`200+200` resume, `94.9s`) | **`3.8896`** | **`48.89`** | **`30.6%`** | **`51.8%`** | **`16/24 (66.7%)`** | **`18/24 (75.0%)`** |
+| **`Shale-2M-SubLN`** | Wave 5 | `400` steps WSD `--subln` (`59.2s`) | `4.1041` | `60.59` | `27.5%` | `49.4%` | `16/24 (66.7%)` | `16/24 (66.7%)` |
+| **`SiliconLM-13M-v1`** | Wave 1 | `240` steps Cosine (`453.3s`) | `4.5046` | `90.43` | `25.2%` | `45.2%` | `15/24 (62.5%)` | `16/24 (66.7%)` |
+| **`SiliconLM-13M-v2`** | Wave 2 | `500` steps Cosine (`855.3s`, `0.16` epochs) | **`3.8169`** | **`45.46`** | **`32.4%`** | **`53.4%`** | **`19/24 (79.2%)`** | `16/24 (66.7%)` |

@@ -8,35 +8,30 @@
 - **dGPU**: NVIDIA GeForce GT 740M (Kepler GK208, `sm_35`, 2 SMX / 384 cores, 2 GB 64-bit DDR3, `12.83 GB/s`)
 - **iGPU**: Intel HD Graphics 4000 (Ivy Bridge GT2, 16 EUs, 64 KB SLM, `12.59 GB/s` 4 KB zero-copy)
 
-Despite running on decade-old mobile DDR3 hardware (`12.83 GB/s` GPU bandwidth), Shale hits **`515.07 tok/s`** (`1.94 ms/tok`) on `13M T158-TMAC` CPU inference (`483–515 tok/s` AVX1 4T, `381.90 tok/s` 1T), **`391.48 tok/s`** on `13M Q4_0` GT 740M Fused (`380.50 tok/s` 2-SMX Megakernel), **`178.55 tok/s`** (`55.7% HW BW`) on `110M Q4_0`, and **`1,625 tok/s`** GPU on-silicon `13M` BitNet QAT training (**3.00x** over Wave-1, `211.3–211.8 GFLOP/s` double-buffered `128x128` Kepler SGEMM, **`68.94 ms`** zero-shuffle tiled Attention).
+Despite running on decade-old mobile DDR3 hardware (`12.83 GB/s` GPU bandwidth), Shale hits **`515.07 tok/s`** on `13M T158` CPU inference, **`391.48 tok/s`** on `13M Q4_0` GT 740M GPU inference, and **`1,625 tok/s`** on-silicon `13M` BitNet QAT training (`211.8 GFLOP/s` Kepler SGEMM, `68.94 ms` tiled Attention).
 
-### Architecture & Wave 1 -> Wave 5 Progress
+> For wave-by-wave progression, charts, and historical baselines across Waves 1–5, see [`BENCHMARKS.md`](BENCHMARKS.md).
+
+## Latest Model Layout & Current Snapshot
 
 ```mermaid
 flowchart TD
-    TOK["Byte-Level BPE (V=4096) -> token_emb [d]"] --> BLK["L x Block (2M: d=160 L=4 | 13M: d=320 L=10)"]
-    BLK --> ATTN["RMSNorm -> GQA Q/K/V (5:1) -> RoPE -> Causal Attn -> Optional SubLN -> Wo + Res"]
-    ATTN --> FFN["RMSNorm -> ReLU^2-GLU Sparse Zero-Skip (W1/W3) -> Optional SubLN -> W2 + Res"]
-    FFN --> BACK["Execution Backends: CPU AVX1+F16C T-MAC | GT 740M Fused & 2-SMX Mega | HD 4000 | Speculative"]
+    IN["Byte-Level BPE Token ID (V=4096) -> token_emb [d=160 or 320]"] --> BLK["L x Block (2M: L=4, H=5/1, ff=480 | 13M: L=10, H=10/2, ff=960)"]
+    BLK --> ATTN["RMSNorm -> GQA Q/K/V (5:1, hd=32) -> RoPE -> Causal Attn -> Optional SubLN -> Wo + Residual"]
+    ATTN --> FFN["RMSNorm -> Gate W1 / Up W3 -> ReLU^2 Sparse Zero-Skip (50-69%) -> Optional SubLN -> W2 + Residual"]
+    FFN --> OUT["Final RMSNorm -> Tied lm_head [4096 x d] -> CPU AVX1 | GT 740M Fused & Megakernel | HD 4000"]
 ```
 
-```mermaid
-xychart-beta
-    title "13M BitNet QAT Training Speedup Across Waves (tok/s)"
-    x-axis ["Wave 1", "Wave 2", "Wave 3", "Wave 4", "Wave 5"]
-    y-axis "Tokens / Sec" 0 --> 1800
-    bar [542, 599, 890, 1227, 1625]
-```
-
-| Workload / Metric | Wave 1 Baseline | Wave 5 Peak | Gain |
-| :--- | :---: | :---: | :---: |
-| **`13M` QAT Training** | `542 tok/s` | **`1,625 tok/s`** (`587.15 ms` kernel sum) | **3.00x** |
-| **Toy `--train-check`** | `3,235 tok/s` | **`10,285–10,379 tok/s`** | **3.18x–3.21x** |
-| **`13M T158` CPU AVX1 (1T / 4T)** | `75.83 / 197.19 tok/s` | **`381.90 / 515.07 tok/s`** | **5.04x / 2.61x** |
-| **`13M T158` Intel HD 4000 / GT 740M Mega** | `14.35 / 212.92 tok/s` | **`70.21 / 255.40 tok/s`** | **4.89x / 1.20x** |
-| **`13M Q4_0` GT 740M Fused / Mega** | `362.59 / 309.12 tok/s` | **`391.48 / 380.50 tok/s`** | **1.08x / 1.23x** |
-| **`Stress-110M Q4_0` GT 740M Fused** | `148.68 tok/s` | **`178.55 tok/s` (`55.7%` HW BW)** | **1.20x** |
-| **Speculative `HD 4000 + GT 740M`** | `33.77 tok/s` | **`91.50 tok/s`** | **2.71x** |
+| Workload / Model | Current Peak Result (Wave 5) |
+| :--- | :--- |
+| **`13M` BitNet QAT Training (`GT 740M`)** | **`1,625 tok/s`** (`587.15 ms` step kernel sum; `211.3 GFLOP/s` SGEMM; `68.94 ms` Attn) |
+| **Toy `--train-check` (`GT 740M`)** | **`10,285 tok/s`** (`loss=0.0984`, `max_err=0.000000` SGEMM & Attention) |
+| **`13M T158` CPU AVX1 (`4T` / `1T`)** | **`515.07 tok/s`** (`1.94 ms/tok`) / **`381.90 tok/s`** (`61.9%` FFN sparsity) |
+| **`13M Q4_0` GT 740M (`Fused` / `2-SMX Megakernel`)** | **`391.48 tok/s`** (`2.55 ms/tok`) / **`380.50 tok/s`** |
+| **`13M T158` GT 740M (`Megakernel` / `Fused`)** | **`255.40 tok/s`** / **`242.31 tok/s`** |
+| **`13M FP32` (`GT 740M Megakernel` / `HD 4000`)** | **`211.79 tok/s`** (`85.8%` HW BW) / **`84.61 tok/s`** |
+| **`Stress-110M` (`GT 740M Q4_0` / `CPU T158 4T`)** | **`178.55 tok/s`** (`55.7%` HW BW) / **`115.96 tok/s`** |
+| **Speculative (`CPU+GT740M` / `HD4000+GT740M`)** | **`179.99 tok/s`** / **`91.50 tok/s`** (`100% EXACT` parity) |
 
 ---
 
