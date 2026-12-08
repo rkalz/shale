@@ -97,7 +97,7 @@ Because `.sil` separates quantized weights (`qs[]`) from scales (`scales[]`) in 
 | **`OpenGL 2.1` (`GLSL 120`) / `Direct3D 9` (`PS 3.0`) / `PS3 RSX`** | `RGBA8 UNORM` (`20` trits/fetch); `LUMINANCE32F`/`R32F` `scales` | Zero-integer `256 × n_groups` `NEAREST` LUT texture + `4× MRT` `RGBA32F` FBOs | On PS3 (`RSX` G70-class + `256 MB` GDDR3), pair with `Section 2B` Cell `SPU` attention/LUT |
 | **`Direct3D 10/11` (PS `FL 10_0+`) / `Xbox 360 Xenos` / `Wii U GX2`** | `Texture2D<uint4>` (`80` trits/fetch, exact `.sil` alignment); `Buffer<float>` | `4× MRT` `RGBA32F` RTVs (`16` rows/draw); **Xbox 360**: use `memexport` in vertex/pixel shader to scatter-write activations directly to DDR3 bypassing `10 MB` eDRAM | `memexport` avoids eDRAM resolve/copy stalls on every Transformer layer |
 | **`OpenGL ES 2.0` + Extensions** *(Legacy Mobile)* | `RGBA8 UNORM` + `OES_texture_float` | Single `RGBA32F` RT (`EXT_color_buffer_float` required; `WEBGL_draw_buffers` for MRT) | If float render targets are unsupported by device, auto-fallback to `Section 2B` CPU `NEON` |
-| **Fixed-Function / Non-Float-RT** *(Wii `Hollywood TEV`, `3DS PICA200`, `PSP`)* | *Do not force onto 3D pipeline* | Lacks `FP16`/`FP32` FBOs (`8`-bit UNORM truncation corrupts RMSNorm & attention `exp`) | Run `Section 2B` CPU `T158` LUT (e.g., `2.57 MB` fits cleanly in Wii `24 MB` `MEM1` SRAM) |
+| **Fixed-Function / Pre-SM3.0 GPUs** *(Xbox `NV2A`, PS2 `GS`/`VU1`, GameCube/Wii `TEV`, `3DS PICA200`)* | `IDTEX8`/`CI8` `256`-entry `CLUT`/`TLUT` palette, `S10`/Reg Combiners, or `VS`/`VU` units | Lacks `FP32` FBOs for `exp()`/`RMSNorm` -> **offload `T158` GEMV to GPU, keep `FP32` norms/attention on CPU (`Section 2D`)** | Zero pixel-shader float precision loss while still saturating console VRAM/eDRAM bandwidth |
 
 ### Four Practical 3D-Pipeline Primitives for Transformers
 
@@ -105,6 +105,29 @@ Because `.sil` separates quantized weights (`qs[]`) from scales (`scales[]`) in 
 2. **Two-Pass `4`-Byte Argmax Readback**: Never `glReadPixels` all `4096` logits (`16 KB` GPU->CPU stall). Run a `4096 -> 64` fragment max-index reduction followed by a `64 -> 1` draw into a `1×1` `R32F`/`RGBA32F` pixel (`4 B` readback, analogous to `argmax_batch_sm35`).
 3. **Batched `K+1` Speculative Verify via Quad Width**: For speculative verification, simply expand the draw quad width from `1` pixel to `K+1` pixels (`[ceil(rows/4), K+1]`). Every weight fetch from `qs` stays hot in the TMU L1 cache across all `K+1` draft tokens simultaneously (`Vec-LUT` via rasterizer!).
 4. **Exact `ReLU^2` Sparse `W3` Skipping via `discard` / Early-Z**: Write active FFN indices (`W1 xb > 0`) as `1.0` vs `0.0` depth (`gl_FragDepth` or `discard`) in an active-neuron mask pass, then render `W3` with **Early-Z / `Hi-Z` culling enabled** so inactive neurons skip `W3` weight texture fetches automatically.
+
+---
+
+## 2D. Sixth-Gen & Fixed-Function GPU Offload (Original Xbox, PS2, GameCube/Wii, 3DS)
+
+Even **sixth-generation and handheld GPUs** lacking `SM 3.0` float render targets (`FP16`/`FP32` FBOs) can accelerate the `>90%` matrix-multiply bottleneck of `Shale-2M` (`~3 MB`) and **`Shale-13M-12K`** (`~8.1 MB` total, `2.57 MB/tok` active).
+
+### The Hybrid Split Rule
+
+Keep `RMSNorm`, `RoPE`, `exp()` Softmax, `Q·K^T` Attention, and per-row `scales[r]` rescaling in scalar/SIMD `FP32` on the host CPU over `d = 160..320` elements (`< 5%` of FLOPs), while **offloading `T158` ternary GEMV** to the console GPU's fixed-function combiners, hardware palette LUTs (`CLUT` / `TLUT`), and programmable vertex/vector units (`VS 1.1` / `VU1`):
+
+| Console / Fixed-Function GPU | RAM & Endianness | Hardware `T158` Primitive | GPU Offload & Vertex/Vector Synergy |
+| :--- | :--- | :--- | :--- |
+| **Original Xbox** (`NVIDIA NV2A`, `233 MHz`, `Pentium III 733 MHz`) | `64 MB` **UMA DDR** (`6.4 GB/s`), **little-endian** (zero `.sil` byte-swap or PCIe copy) | **8-stage Register Combiners** (`EXPAND_NORMAL` signed `[-1,+1]` + `DOT3`) + additive blend | **`NV2A` Dual `FP32` Vertex Shaders (`VS 1.1`, `96` `float4` constants = `384` floats)**: hold the entire `Shale-13M` `d_model = 320` (`80` `float4`s) vector resident on-chip for `dp4` dot products; pair pixel-shader combiners with `SSE1` + `16 KB` L1d CPU norms/attention |
+| **PlayStation 2** (`GS` `48 GB/s` `4 MB` eDRAM + `VU0`/`VU1`, `EE R5900`) | `32 MB` RDRAM (`3.2 GB/s`), **little-endian** (loads `.sil` verbatim) | **`GS` `256`-entry `IDTEX8` `CLUT` hardware palette** = **native `5`-trit `T-MAC`!** | Index `T158` bytes (`0..242`) directly into per-group `RGBA32` `CLUT` entries in `4 MB` eDRAM + hardware additive blend (`Cs + Cd`, `16` px/clk) — **AND/OR** run **`VU1`** (`16 KB` VU Mem + `VIF1` `XTOP` double-buffering) `4`-wide `FP32` `ADD.xyzw`/`MADD` GEMV microcode ahead of `EE` `16 KB` Scratchpad (`SPR`) norms (`rms_eps = 1e-5` / `--softcap` fit PS2 non-IEEE FPU cleanly) |
+| **GameCube (`Flipper`) & Wii (`Hollywood`)** (`GX` + `PowerPC 750`) | `24 MB` `1T-SRAM` (+ `64 MB` `MEM2` Wii), **big-endian** (Section 2B bswap) | **`CI8` `256`-entry `TLUT` hardware palette** + **`16`-stage `S10` `TEV`** | Map `T158` bytes (`0..242`) through `CI8` `TLUT` into fixed-point sums accumulated inside `TEV`'s **signed `11-bit` (`S10`, `[-1024..+1023]`) registers** across `16` chained stages before `EFB` blend and compact `d_model` readback to PowerPC Paired-Singles (`ps_*`) |
+| **Nintendo 3DS** (`DMP PICA200`, `4×` `FP24` VS + `6`-stage `TEV`) | `6 MB` VRAM + `128 MB` FCRAM, **little-endian** | **`4× FP24` Programmable Vertex Shaders** (`96` `float4` regs) + **`6`-stage `TEV`** | Run `d = 160` (`40` `float4`s) or `d = 320` (`80` `float4`s) `FP24` vertex shader GEMVs or `TEV` fixed-point combiners into `6 MB` VRAM (`2.57 MB` active weights fits entirely in VRAM) |
+
+### Avoiding `8`-Bit Fixed-Point Saturation (`NV2A` / `GS` / `TEV`)
+
+Because fixed-function `RGBA8` blenders clamp each channel to `[0, 255]`:
+1. **Split-Sign `R+G` / `B+A` Encoding**: Encode positive partial sums into `R` (low byte) + `G` (carry/high bits) and negative partial sums into `B` + `A` across additive blend passes, subtracting `(pos - neg)` on CPU before multiplying by row `scales[r]`.
+2. **Bounded `80`-Column Chunks**: Quantize activations dynamically per `80`-column block (identical to Wave 9/13 `--fast-int8`) so each tile's partial sum stays strictly within signed/unsigned integer bounds over `4–8` passes before CPU rescaling.
 
 ---
 
