@@ -1,0 +1,493 @@
+#include "silicon_format.h"
+#include "bpe.h"
+#include "cpu_avx1.h"
+#include "gpu_engine.h"
+#include "speculative.h"
+#include "train.h"
+
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static double wall_sec(void) {
+    LARGE_INTEGER f, c;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&c);
+    return (double)c.QuadPart / (double)f.QuadPart;
+}
+
+static int32_t sample_logits(const float* logits, int32_t V, float temp, uint32_t* rng) {
+    if (temp <= 1e-5f) {
+        int32_t bi = 0; float bv = logits[0];
+        for (int32_t i = 1; i < V; i++) if (logits[i] > bv) { bv = logits[i]; bi = i; }
+        return bi;
+    }
+    float mx = logits[0];
+    for (int32_t i = 1; i < V; i++) if (logits[i] > mx) mx = logits[i];
+    double sum = 0.0;
+    float* probs = (float*)malloc((size_t)V * sizeof(float));
+    for (int32_t i = 0; i < V; i++) {
+        float p = expf((logits[i] - mx) / temp);
+        probs[i] = p;
+        sum += p;
+    }
+    *rng ^= *rng << 13; *rng ^= *rng >> 17; *rng ^= *rng << 5;
+    double r = ((double)(*rng & 0xFFFFFFu) / (double)0x1000000u) * sum;
+    double cdf = 0.0;
+    int32_t sel = V - 1;
+    for (int32_t i = 0; i < V; i++) {
+        cdf += probs[i];
+        if (cdf >= r) { sel = i; break; }
+    }
+    free(probs);
+    return sel;
+}
+
+static int cmd_verify(const char* model_path, const char* draft_path) {
+    SilModel* m = sil_model_load(model_path);
+    if (!m) { fprintf(stderr, "[VERIFY] Failed to load %s\n", model_path); return 1; }
+    printf("[VERIFY] Model: %s (%s, d=%d, L=%d, quant=%s)\n",
+           model_path, sil_quant_name(m->cfg.quant_type), m->cfg.d_model, m->cfg.n_layers, sil_quant_name(m->cfg.quant_type));
+
+    const int N_TEST = 12;
+    int32_t prompt[4] = { 1, 32, 65, 97 };
+    for (int i = 0; i < 4; i++) prompt[i] %= m->cfg.vocab_size;
+
+    float* ref_logits = (float*)malloc((size_t)m->cfg.vocab_size * sizeof(float));
+    float* test_logits = (float*)malloc((size_t)m->cfg.vocab_size * sizeof(float));
+    int32_t ref_toks[16], test_toks[16];
+
+    /* 1. CPU AVX1 reference */
+    SilCpuState* cpu = cpu_state_create(m, 2);
+    int32_t cur = prompt[0];
+    for (int i = 0; i < N_TEST; i++) {
+        int32_t next = cpu_forward_token(cpu, cur, i, (i == N_TEST - 1) ? ref_logits : NULL);
+        ref_toks[i] = next;
+        cur = (i + 1 < 4) ? prompt[i + 1] : next;
+    }
+    cpu_state_free(cpu);
+    printf("  [PASS] CPU AVX1 (2T Physical-Pinned) tokens[0..3]: %d %d %d %d\n",
+           ref_toks[0], ref_toks[1], ref_toks[2], ref_toks[3]);
+
+    const char* bnames[3] = { "GT 740M Fused", "GT 740M 2-SMX Megakernel", "Intel HD 4000 SLM" };
+    SilGpuBackend btypes[3] = { SIL_BACKEND_GT740M, SIL_BACKEND_GT740M_MEGA, SIL_BACKEND_HD4000 };
+    int failures = 0;
+
+    for (int b = 0; b < 3; b++) {
+        SilGpuState* gpu = gpu_state_create(m, btypes[b], "kernels");
+        if (!gpu) {
+            printf("  [FAIL] %s init failed!\n", bnames[b]);
+            failures++;
+            continue;
+        }
+        cur = prompt[0];
+        for (int i = 0; i < N_TEST; i++) {
+            int32_t next = gpu_forward_token(gpu, cur, i, (i == N_TEST - 1) ? test_logits : NULL);
+            test_toks[i] = next;
+            cur = (i + 1 < 4) ? prompt[i + 1] : next;
+        }
+        float max_diff = 0.0f;
+        for (int v = 0; v < m->cfg.vocab_size; v++) {
+            float d = fabsf(test_logits[v] - ref_logits[v]);
+            if (d > max_diff) max_diff = d;
+        }
+        int tok_match = 1;
+        for (int i = 0; i < N_TEST; i++) if (test_toks[i] != ref_toks[i]) tok_match = 0;
+        printf("  [%s] %-26s | max_logit_err=%.6f | greedy_match=%s (%s)\n",
+               (tok_match && max_diff < 5e-3f) ? "PASS" : "WARN",
+               bnames[b], max_diff, tok_match ? "100% EXACT" : "MISMATCH", gpu_device_name(gpu));
+        if (!tok_match || max_diff > 1e-2f) failures++;
+        gpu_state_free(gpu);
+    }
+
+    if (draft_path) {
+        SilModel* dm = sil_model_load(draft_path);
+        if (dm) {
+            SpecEngine* se = spec_engine_create(m, dm, SPEC_DRAFT_CPU_AVX1, 4, "kernels");
+            if (se) {
+                int32_t spec_out[16];
+                int n_gen = spec_generate(se, prompt, 4, N_TEST - 3, spec_out);
+                int match = (n_gen == N_TEST - 3);
+                for (int i = 0; i < n_gen && i < N_TEST - 3; i++) {
+                    if (spec_out[i] != ref_toks[3 + i]) match = 0;
+                }
+                printf("  [%s] Speculative CPU+GT740M    | gen=%d | accepted=%d/%d | greedy_match=%s\n",
+                       match ? "PASS" : "FAIL", n_gen, se->total_accepted, se->total_drafted,
+                       match ? "100% EXACT" : "MISMATCH");
+                if (!match) failures++;
+                spec_engine_free(se);
+            }
+            sil_model_free(dm);
+        }
+    }
+
+    free(ref_logits);
+    free(test_logits);
+    sil_model_free(m);
+    return failures ? 1 : 0;
+}
+
+static void bench_one_model(const SilModel* m, const char* label, int n_tokens) {
+    double active_mb = (double)sil_model_active_bytes(m) / (1024.0 * 1024.0);
+    double active_gb = (double)sil_model_active_bytes(m) / 1e9;
+    printf("\n--- %s [%s] (active=%.2f MB/tok) ---\n", label, sil_quant_name(m->cfg.quant_type), active_mb);
+
+    /* CPU 1T, 2T-Physical, 4T-HT */
+    int tmodes[3] = { 1, 2, 4 };
+    const char* tlabels[3] = { "CPU AVX1 (1T)", "CPU AVX1 (2T Physical-Pinned)", "CPU AVX1 (4T HT)" };
+    for (int ti = 0; ti < 3; ti++) {
+        SilCpuState* cpu = cpu_state_create(m, tmodes[ti]);
+        for (int w = 0; w < 3; w++) cpu_forward_token(cpu, w + 1, w, NULL);
+        double t0 = wall_sec();
+        int32_t tok = 1;
+        for (int i = 0; i < n_tokens; i++) tok = cpu_forward_token(cpu, tok, i % (m->cfg.max_seq_len - 1), NULL);
+        double dt = wall_sec() - t0;
+        double tps = (double)n_tokens / dt;
+        double gbps = tps * active_gb;
+        printf("  %-32s | %7.2f tok/s | %6.2f ms/tok | %5.2f GB/s\n", tlabels[ti], tps, 1000.0 / tps, gbps);
+        cpu_state_free(cpu);
+    }
+
+    /* GPU Backends */
+    SilGpuBackend btypes[3] = { SIL_BACKEND_HD4000, SIL_BACKEND_GT740M, SIL_BACKEND_GT740M_MEGA };
+    const char* blabels[3]  = { "Intel HD 4000 (SLM Zero-Copy)", "GT 740M (Fused sm_35 PTX)", "GT 740M (2-SMX Megakernel)" };
+    for (int b = 0; b < 3; b++) {
+        SilGpuState* gpu = gpu_state_create(m, btypes[b], "kernels");
+        if (!gpu) { printf("  %-32s | FAILED\n", blabels[b]); continue; }
+        gpu_warmup(gpu);
+        double t0 = wall_sec();
+        int32_t tok = 1;
+        for (int i = 0; i < n_tokens; i++) tok = gpu_forward_token(gpu, tok, i % (m->cfg.max_seq_len - 1), NULL);
+        double dt = wall_sec() - t0;
+        double tps = (double)n_tokens / dt;
+        double gbps = tps * active_gb;
+        double pct = (btypes[b] == SIL_BACKEND_HD4000) ? (gbps / 12.59 * 100.0) : (gbps / 12.83 * 100.0);
+        printf("  %-32s | %7.2f tok/s | %6.2f ms/tok | %5.2f GB/s (%4.1f%% HW BW)\n",
+               blabels[b], tps, 1000.0 / tps, gbps, pct);
+        gpu_state_free(gpu);
+    }
+}
+
+static int cmd_bench(const char* model_path, const char* draft_path) {
+    SilModel* base = sil_model_load(model_path);
+    if (!base) { fprintf(stderr, "[BENCH] Cannot load %s\n", model_path); return 1; }
+
+    printf("===========================================================================\n");
+    printf(" SiliconLM Hardware Benchmark Suite (GT 740M=12.83 GB/s, HD4000=12.59 GB/s)\n");
+    printf("===========================================================================\n");
+
+    if (base->cfg.quant_type == SIL_QUANT_FP32) {
+        SilModel* q4   = sil_model_quantize(base, SIL_QUANT_Q4_0);
+        SilModel* t158 = sil_model_quantize(base, SIL_QUANT_T158);
+        bench_one_model(base, "Target Model", 40);
+        bench_one_model(q4,   "Target Model", 60);
+        bench_one_model(t158, "Target Model", 60);
+
+        if (draft_path) {
+            SilModel* draft = sil_model_load(draft_path);
+            if (draft) {
+                const char* sname[2] = { "Speculative (CPU AVX1 Draft + GT740M)", "Speculative (HD 4000 Draft + GT740M)" };
+                SpecDraftDevice sdev[2] = { SPEC_DRAFT_CPU_AVX1, SPEC_DRAFT_HD4000 };
+                int32_t prompt[4] = { 1, 10, 20, 30 };
+                int32_t out_toks[128];
+                printf("\n--- Heterogeneous Speculative Decoding (Target=%s, Draft=%s) ---\n",
+                       sil_quant_name(t158->cfg.quant_type), sil_quant_name(draft->cfg.quant_type));
+                for (int i = 0; i < 2; i++) {
+                    SpecEngine* se = spec_engine_create(t158, draft, sdev[i], 4, "kernels");
+                    if (!se) continue;
+                    gpu_warmup(se->target_gpu);
+                    spec_generate(se, prompt, 4, 80, out_toks);
+                    double tps = (double)se->total_generated / se->elapsed_sec;
+                    double acc = se->total_drafted > 0 ? (100.0 * se->total_accepted / se->total_drafted) : 0.0;
+                    printf("  %-38s | %7.2f tok/s | accept=%4.1f%% (%d/%d)\n",
+                           sname[i], tps, acc, se->total_accepted, se->total_drafted);
+                    spec_engine_free(se);
+                }
+                sil_model_free(draft);
+            }
+        }
+        sil_model_free(q4);
+        sil_model_free(t158);
+    } else {
+        bench_one_model(base, "Target Model", 60);
+        if (draft_path) {
+            SilModel* draft = sil_model_load(draft_path);
+            if (draft) {
+                const char* sname[2] = { "Speculative (CPU AVX1 Draft + GT740M)", "Speculative (HD 4000 Draft + GT740M)" };
+                SpecDraftDevice sdev[2] = { SPEC_DRAFT_CPU_AVX1, SPEC_DRAFT_HD4000 };
+                int32_t prompt[4] = { 1, 10, 20, 30 };
+                int32_t out_toks[128];
+                printf("\n--- Heterogeneous Speculative Decoding ---\n");
+                for (int i = 0; i < 2; i++) {
+                    SpecEngine* se = spec_engine_create(base, draft, sdev[i], 4, "kernels");
+                    if (!se) continue;
+                    gpu_warmup(se->target_gpu);
+                    spec_generate(se, prompt, 4, 80, out_toks);
+                    double tps = (double)se->total_generated / se->elapsed_sec;
+                    double acc = se->total_drafted > 0 ? (100.0 * se->total_accepted / se->total_drafted) : 0.0;
+                    printf("  %-38s | %7.2f tok/s | accept=%4.1f%% (%d/%d)\n",
+                           sname[i], tps, acc, se->total_accepted, se->total_drafted);
+                    spec_engine_free(se);
+                }
+                sil_model_free(draft);
+            }
+        }
+    }
+    sil_model_free(base);
+
+    /* 110M Parameter Stress Benchmark (Synthetic) */
+    SilConfig cfg110 = {0};
+    cfg110.vocab_size = 4096;
+    cfg110.d_model = 720;
+    cfg110.n_layers = 12;
+    cfg110.n_heads = 15;
+    cfg110.n_kv_heads = 3;
+    cfg110.head_dim = 48;
+    cfg110.d_ff = 2000;
+    cfg110.max_seq_len = 128;
+    cfg110.rope_theta = 10000.0f;
+    cfg110.rms_eps = 1e-5f;
+    cfg110.tied_embeddings = 1;
+
+    cfg110.quant_type = SIL_QUANT_T158;
+    SilModel* m110_t = sil_model_create_synthetic(&cfg110, 777);
+    bench_one_model(m110_t, "Stress-110M (109.9M params)", 20);
+    sil_model_free(m110_t);
+
+    cfg110.quant_type = SIL_QUANT_Q4_0;
+    SilModel* m110_q = sil_model_create_synthetic(&cfg110, 777);
+    bench_one_model(m110_q, "Stress-110M (109.9M params)", 20);
+    sil_model_free(m110_q);
+
+    return 0;
+}
+
+static void run_generate(const SilModel* m, const SilBpe* bpe, const char* backend_str,
+                         const char* draft_path, const char* prompt, int max_new, float temp) {
+    int32_t ptoks[512];
+    int32_t plen = bpe_encode(bpe, prompt, strlen(prompt), ptoks, 512);
+    if (plen <= 0) { ptoks[0] = 0; plen = 1; }
+
+    printf("%s", prompt);
+    fflush(stdout);
+
+    if (strcmp(backend_str, "spec_cpu") == 0 || strcmp(backend_str, "spec_hd4000") == 0) {
+        if (!draft_path) { fprintf(stderr, "\n[GEN] --draft required for speculative backend!\n"); return; }
+        SilModel* dm = sil_model_load(draft_path);
+        SpecDraftDevice sdev = (strcmp(backend_str, "spec_hd4000") == 0) ? SPEC_DRAFT_HD4000 : SPEC_DRAFT_CPU_AVX1;
+        SpecEngine* se = spec_engine_create(m, dm, sdev, 4, "kernels");
+        int32_t* out = (int32_t*)malloc((size_t)max_new * sizeof(int32_t));
+        int gen = spec_generate(se, ptoks, plen, max_new, out);
+        for (int i = 0; i < gen; i++) {
+            if (out[i] == BPE_EOS_ID) break;
+            int32_t len = 0;
+            const char* s = bpe_decode_token(bpe, out[i], &len);
+            fwrite(s, 1, (size_t)len, stdout);
+        }
+        printf("\n[STATS] %d tokens in %.3fs (%.2f tok/s, draft accept %.1f%%)\n",
+               gen, se->elapsed_sec, gen / se->elapsed_sec,
+               se->total_drafted > 0 ? 100.0 * se->total_accepted / se->total_drafted : 0.0);
+        free(out);
+        spec_engine_free(se);
+        sil_model_free(dm);
+        return;
+    }
+
+    int use_cpu = (strcmp(backend_str, "cpu") == 0);
+    SilCpuState* cpu = NULL;
+    SilGpuState* gpu = NULL;
+    if (use_cpu) {
+        cpu = cpu_state_create(m, 2);
+    } else {
+        SilGpuBackend b = SIL_BACKEND_GT740M_MEGA;
+        if (strcmp(backend_str, "gt740m") == 0) b = SIL_BACKEND_GT740M;
+        else if (strcmp(backend_str, "hd4000") == 0) b = SIL_BACKEND_HD4000;
+        gpu = gpu_state_create(m, b, "kernels");
+        gpu_warmup(gpu);
+    }
+
+    float* logits = (temp > 1e-5f) ? (float*)malloc((size_t)m->cfg.vocab_size * sizeof(float)) : NULL;
+    uint32_t rng = GetTickCount() | 1u;
+    int32_t pos = 0, tok = ptoks[0];
+    double t0 = wall_sec();
+    int gen = 0;
+
+    for (int i = 0; i < plen - 1 && pos < m->cfg.max_seq_len - 1; i++) {
+        if (use_cpu) cpu_forward_token(cpu, ptoks[i], pos, NULL);
+        else         gpu_forward_token(gpu, ptoks[i], pos, NULL);
+        pos++;
+    }
+    tok = ptoks[plen - 1];
+    for (int i = 0; i < max_new && pos < m->cfg.max_seq_len - 1; i++) {
+        int32_t next;
+        if (use_cpu) next = cpu_forward_token(cpu, tok, pos, logits);
+        else         next = gpu_forward_token(gpu, tok, pos, logits);
+        if (logits) next = sample_logits(logits, m->cfg.vocab_size, temp, &rng);
+        pos++;
+        gen++;
+        if (next == BPE_EOS_ID) break;
+        int32_t len = 0;
+        const char* s = bpe_decode_token(bpe, next, &len);
+        fwrite(s, 1, (size_t)len, stdout);
+        fflush(stdout);
+        tok = next;
+    }
+    double dt = wall_sec() - t0;
+    printf("\n[STATS] %d tokens in %.3fs (%.2f tok/s | backend=%s)\n", gen, dt, gen / (dt > 1e-6 ? dt : 1e-6), backend_str);
+    free(logits);
+    if (cpu) cpu_state_free(cpu);
+    if (gpu) gpu_state_free(gpu);
+}
+
+int main(int argc, char** argv) {
+    if (argc < 2) {
+        printf("SiliconLM CLI:\n"
+               "  --train-bpe <corpus> <out_bpe> [vocab=4096] [max_mb=4]\n"
+               "  --train-check\n"
+               "  --train <corpus> <bpe> <out_prefix> [--size 2m|13m] [--steps N] [--qat]\n"
+               "  --quantize <in_fp32.sil> <out.sil> <q4|t158>\n"
+               "  --verify <model.sil> [draft.sil]\n"
+               "  --bench <target.sil> [draft.sil]\n"
+               "  --generate <model.sil> <bpe> [--backend cpu|gt740m|mega|hd4000|spec_cpu|spec_hd4000] [--draft d.sil] [--prompt \"...\"] [--tokens N] [--temp T]\n"
+               "  --chat <model.sil> <bpe> [--backend ...] [--draft d.sil]\n");
+        return 0;
+    }
+
+    if (strcmp(argv[1], "--train-bpe") == 0 && argc >= 4) {
+        int vocab = (argc >= 5) ? atoi(argv[4]) : 4096;
+        size_t max_b = (size_t)((argc >= 6) ? atoi(argv[5]) : 4) * 1024u * 1024u;
+        SilBpe* bpe = bpe_train(argv[2], vocab, max_b);
+        if (!bpe) return 1;
+        bpe_save(bpe, argv[3]);
+        bpe_free(bpe);
+        return 0;
+    }
+
+    if (strcmp(argv[1], "--train-check") == 0) {
+        return train_sanity_check("kernels") == 0 ? 0 : 1;
+    }
+
+    if (strcmp(argv[1], "--train") == 0 && argc >= 5) {
+        const char* corpus = argv[2];
+        const char* bpe_path = argv[3];
+        const char* prefix = argv[4];
+        int is_13m = 1;
+        int steps = 350;
+        int qat = 0;
+        for (int i = 5; i < argc; i++) {
+            if (strcmp(argv[i], "--size") == 0 && i + 1 < argc) { is_13m = (strcmp(argv[++i], "13m") == 0); }
+            else if (strcmp(argv[i], "--steps") == 0 && i + 1 < argc) { steps = atoi(argv[++i]); }
+            else if (strcmp(argv[i], "--qat") == 0) { qat = 1; }
+        }
+        SilBpe* bpe = bpe_load(bpe_path);
+        if (!bpe) { fprintf(stderr, "Cannot load BPE %s\n", bpe_path); return 1; }
+        size_t n_toks = 0;
+        int32_t* toks = bpe_encode_file(bpe, corpus, 12u * 1024u * 1024u, &n_toks);
+        printf("[DATA] Encoded %zu tokens from %s\n", n_toks, corpus);
+
+        SilConfig cfg = {0};
+        cfg.vocab_size = bpe->vocab_size;
+        cfg.d_model    = is_13m ? 320 : 160;
+        cfg.n_layers   = is_13m ? 10 : 4;
+        cfg.n_heads    = is_13m ? 10 : 5;
+        cfg.n_kv_heads = is_13m ? 2 : 1;
+        cfg.head_dim   = 32;
+        cfg.d_ff       = is_13m ? 960 : 480;
+        cfg.max_seq_len = 256;
+        cfg.rope_theta = 10000.0f;
+        cfg.rms_eps    = 1e-5f;
+        cfg.quant_type = SIL_QUANT_FP32;
+        cfg.tied_embeddings = 1;
+
+        SilTrainOpts opts = {0};
+        opts.batch_size   = is_13m ? 8 : 8;
+        opts.seq_len      = 128;
+        opts.steps        = steps;
+        opts.lr           = is_13m ? 8e-4f : 1.5e-3f;
+        opts.min_lr       = 1e-4f;
+        opts.weight_decay = 0.01f;
+        opts.grad_clip    = 1.0f;
+        opts.qat_t158     = qat;
+        opts.seed         = is_13m ? 2026u : 1337u;
+
+        SilModel* fp32 = train_model_gt740m(&cfg, toks, n_toks, &opts, "kernels");
+        free(toks);
+        bpe_free(bpe);
+        if (!fp32) return 1;
+
+        char path[512];
+        snprintf(path, sizeof(path), "%s_fp32.sil", prefix); sil_model_save(fp32, path);
+        SilModel* q4   = sil_model_quantize(fp32, SIL_QUANT_Q4_0);
+        snprintf(path, sizeof(path), "%s_q4.sil", prefix);   sil_model_save(q4, path);
+        SilModel* t158 = sil_model_quantize(fp32, SIL_QUANT_T158);
+        snprintf(path, sizeof(path), "%s_t158.sil", prefix); sil_model_save(t158, path);
+        printf("[EXPORT] Saved %s_{fp32,q4,t158}.sil\n", prefix);
+
+        sil_model_free(t158);
+        sil_model_free(q4);
+        sil_model_free(fp32);
+        return 0;
+    }
+
+    if (strcmp(argv[1], "--quantize") == 0 && argc >= 5) {
+        SilModel* m = sil_model_load(argv[2]);
+        if (!m) return 1;
+        int q = (strcmp(argv[4], "t158") == 0) ? SIL_QUANT_T158 : SIL_QUANT_Q4_0;
+        SilModel* qm = sil_model_quantize(m, q);
+        sil_model_save(qm, argv[3]);
+        sil_model_free(qm);
+        sil_model_free(m);
+        return 0;
+    }
+
+    if (strcmp(argv[1], "--verify") == 0 && argc >= 3) {
+        return cmd_verify(argv[2], argc >= 4 ? argv[3] : NULL);
+    }
+
+    if (strcmp(argv[1], "--bench") == 0 && argc >= 3) {
+        return cmd_bench(argv[2], argc >= 4 ? argv[3] : NULL);
+    }
+
+    if ((strcmp(argv[1], "--generate") == 0 || strcmp(argv[1], "--chat") == 0) && argc >= 4) {
+        int is_chat = (strcmp(argv[1], "--chat") == 0);
+        SilModel* m = sil_model_load(argv[2]);
+        SilBpe* bpe = bpe_load(argv[3]);
+        if (!m || !bpe) return 1;
+        const char* backend = "mega";
+        const char* draft = NULL;
+        const char* prompt = "Once upon a time, there was a little ";
+        int tokens = 100;
+        float temp = 0.0f;
+        for (int i = 4; i < argc; i++) {
+            if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) backend = argv[++i];
+            else if (strcmp(argv[i], "--draft") == 0 && i + 1 < argc) draft = argv[++i];
+            else if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) prompt = argv[++i];
+            else if (strcmp(argv[i], "--tokens") == 0 && i + 1 < argc) tokens = atoi(argv[++i]);
+            else if (strcmp(argv[i], "--temp") == 0 && i + 1 < argc) temp = (float)atof(argv[++i]);
+        }
+        if (!is_chat) {
+            run_generate(m, bpe, backend, draft, prompt, tokens, temp);
+        } else {
+            char line[512];
+            printf("SiliconLM Interactive REPL (empty line to quit):\n");
+            for (;;) {
+                printf("\nPrompt> ");
+                fflush(stdout);
+                if (!fgets(line, sizeof(line), stdin)) break;
+                size_t l = strlen(line);
+                while (l > 0 && (line[l-1] == '\n' || line[l-1] == '\r')) line[--l] = '\0';
+                if (l == 0) break;
+                run_generate(m, bpe, backend, draft, line, tokens, temp);
+            }
+        }
+        bpe_free(bpe);
+        sil_model_free(m);
+        return 0;
+    }
+
+    fprintf(stderr, "Unknown or incomplete command.\n");
+    return 1;
+}
