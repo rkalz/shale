@@ -14,7 +14,7 @@ typedef struct {
     const char* name;
     const char* desc;
     int         is_native_intrinsic;
-    void*     (*create)(const SilModel* m, int num_threads, int fast_int8, const char* kernel_dir);
+    void*     (*create)(const SilModel* m, int num_threads, int fast_int8, SilKvType kv_type, const char* kernel_dir);
     void      (*free)(void* ctx);
     void      (*reset_kv)(void* ctx);
     int32_t   (*forward_token)(void* ctx, int32_t token, int32_t pos, float* out_logits);
@@ -24,6 +24,7 @@ typedef struct {
 typedef struct SilEngine SilEngine;
 
 SilEngine*  sil_engine_create(const SilModel* m, const char* backend_name, int num_threads, int fast_int8, const char* kernel_dir);
+SilEngine*  sil_engine_create_ex(const SilModel* m, const char* backend_name, int num_threads, int fast_int8, SilKvType kv_type, const char* kernel_dir);
 void        sil_engine_free(SilEngine* e);
 void        sil_engine_reset_kv(SilEngine* e);
 int32_t     sil_engine_forward_token(SilEngine* e, int32_t token, int32_t pos, float* out_logits);

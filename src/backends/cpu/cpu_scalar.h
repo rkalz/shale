@@ -10,6 +10,7 @@ extern "C" {
 typedef struct SilScalarState SilScalarState;
 
 SilScalarState* cpu_scalar_create(const SilModel* m, int num_threads, int fast_int8);
+SilScalarState* cpu_scalar_create_kv(const SilModel* m, int num_threads, int fast_int8, SilKvType kv_type);
 void            cpu_scalar_free(SilScalarState* st);
 void            cpu_scalar_reset_kv(SilScalarState* st);
 int32_t         cpu_scalar_forward_token(SilScalarState* st, int32_t token, int32_t pos, float* out_logits);

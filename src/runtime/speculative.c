@@ -89,10 +89,10 @@ int spec_generate(SpecEngine* se, const int32_t* prompt_toks, int prompt_len,
 
     int32_t max_seq = tc->max_seq_len;
     if (se->draft_model->cfg.max_seq_len < max_seq) max_seq = se->draft_model->cfg.max_seq_len;
-    if (max_seq > 512) max_seq = 512;
+    if (max_seq > 2048) max_seq = 2048;
 
-    int32_t tok_hist[512];
-    for (int i = 0; i < prompt_len && i < 512; i++) tok_hist[i] = prompt_toks[i];
+    int32_t tok_hist[2048];
+    for (int i = 0; i < prompt_len && i < 2048; i++) tok_hist[i] = prompt_toks[i];
     int32_t cpu_synced_len = 0;
     int32_t gpu_synced_len = 0;
 

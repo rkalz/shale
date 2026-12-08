@@ -297,4 +297,105 @@ static inline void sil_thread_pin_and_boost(SilThread t, int core_id) { (void)t;
 static inline void sil_os_tune_process(int num_threads) { (void)num_threads; }
 #endif
 
+/* -------------------------------------------------------------------------
+ * Process CPU-Time & Host Battery/Power Telemetry (Zero External Link Deps)
+ * ------------------------------------------------------------------------- */
+typedef struct {
+    int      ac_online;     /* 1 = AC, 0 = battery, -1 = unknown */
+    int      battery_pct;   /* 0..100, or -1 if unavailable */
+    int      discharging;   /* 1 if actively discharging on battery */
+    uint32_t discharge_mw;  /* live discharge power in mW (0 if AC / unavailable) */
+    uint32_t remaining_mwh; /* remaining capacity in mWh (0 if unavailable) */
+} SilPowerInfo;
+
+static inline double sil_process_cpu_sec(void) {
+#if defined(_WIN32)
+    FILETIME ct, et, kt, ut;
+    if (GetProcessTimes(GetCurrentProcess(), &ct, &et, &kt, &ut)) {
+        ULARGE_INTEGER k, u;
+        k.LowPart = kt.dwLowDateTime; k.HighPart = kt.dwHighDateTime;
+        u.LowPart = ut.dwLowDateTime; u.HighPart = ut.dwHighDateTime;
+        return (double)(k.QuadPart + u.QuadPart) * 1e-7;
+    }
+    return 0.0;
+#elif defined(CLOCK_PROCESS_CPUTIME_ID)
+    struct timespec ts;
+    if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts) == 0) {
+        return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+    }
+    return (double)clock() / (double)CLOCKS_PER_SEC;
+#else
+    return (double)clock() / (double)CLOCKS_PER_SEC;
+#endif
+}
+
+static inline void sil_query_power_info(SilPowerInfo* out) {
+    if (!out) return;
+    out->ac_online = -1;
+    out->battery_pct = -1;
+    out->discharging = 0;
+    out->discharge_mw = 0;
+    out->remaining_mwh = 0;
+#if defined(_WIN32)
+    SYSTEM_POWER_STATUS sps;
+    if (GetSystemPowerStatus(&sps)) {
+        if (sps.ACLineStatus == 0 || sps.ACLineStatus == 1) out->ac_online = (int)sps.ACLineStatus;
+        if (sps.BatteryLifePercent <= 100) out->battery_pct = (int)sps.BatteryLifePercent;
+    }
+    {
+        typedef struct {
+            uint8_t  AcOnLine;
+            uint8_t  BatteryPresent;
+            uint8_t  Charging;
+            uint8_t  Discharging;
+            uint8_t  Spare1[3];
+            uint8_t  Tag;
+            uint32_t MaxCapacity;
+            uint32_t RemainingCapacity;
+            int32_t  Rate;
+            uint32_t EstimatedTime;
+            uint32_t DefaultAlert1;
+            uint32_t DefaultAlert2;
+        } SilWinBatteryState;
+        typedef int32_t (WINAPI *pfn_CallNtPowerInformation)(int, void*, uint32_t, void*, uint32_t);
+        HMODULE pp = LoadLibraryA("powrprof.dll");
+        if (pp) {
+            pfn_CallNtPowerInformation fn = (pfn_CallNtPowerInformation)(void*)GetProcAddress(pp, "CallNtPowerInformation");
+            if (fn) {
+                SilWinBatteryState sbs;
+                memset(&sbs, 0, sizeof(sbs));
+                if (fn(5 /* SystemBatteryState */, NULL, 0, &sbs, (uint32_t)sizeof(sbs)) == 0 && sbs.BatteryPresent) {
+                    out->ac_online = sbs.AcOnLine ? 1 : 0;
+                    out->discharging = sbs.Discharging ? 1 : 0;
+                    out->remaining_mwh = sbs.RemainingCapacity;
+                    if (sbs.MaxCapacity > 0 && out->battery_pct < 0) {
+                        out->battery_pct = (int)((uint64_t)sbs.RemainingCapacity * 100u / sbs.MaxCapacity);
+                    }
+                    if (sbs.Discharging && sbs.Rate < 0) {
+                        out->discharge_mw = (uint32_t)(-sbs.Rate);
+                    }
+                }
+            }
+            FreeLibrary(pp);
+        }
+    }
+#elif defined(__linux__)
+    {
+        FILE* f = fopen("/sys/class/power_supply/BAT0/status", "r");
+        if (f) {
+            char buf[32] = {0};
+            if (fgets(buf, sizeof(buf), f)) {
+                if (strncmp(buf, "Discharging", 11) == 0) { out->ac_online = 0; out->discharging = 1; }
+                else if (strncmp(buf, "Charging", 8) == 0 || strncmp(buf, "Full", 4) == 0) { out->ac_online = 1; }
+            }
+            fclose(f);
+        }
+        f = fopen("/sys/class/power_supply/BAT0/capacity", "r");
+        if (f) { int cap = -1; if (fscanf(f, "%d", &cap) == 1) out->battery_pct = cap; fclose(f); }
+        f = fopen("/sys/class/power_supply/BAT0/power_now", "r");
+        if (f) { unsigned long uw = 0; if (fscanf(f, "%lu", &uw) == 1) out->discharge_mw = (uint32_t)(uw / 1000ul); fclose(f); }
+    }
+#endif
+}
+
 #endif

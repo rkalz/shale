@@ -18,8 +18,16 @@ struct SilScalarState {
     float* att;
     float* logits;
     float* t158_lut;
-    float* k_cache;
-    float* v_cache;
+    SilKvType kv_type;
+    float*    k_cache;
+    float*    v_cache;
+    uint16_t* k_cache_f16;
+    uint16_t* v_cache_f16;
+    int8_t*   k_cache_i8;
+    int8_t*   v_cache_i8;
+    float*    k_scales;
+    float*    v_scales;
+    float*    v0_cur;
     uint64_t ffn_zero_count;
     uint64_t ffn_total_count;
 };
@@ -107,11 +115,34 @@ void cpu_scalar_gemv(SilScalarState* st, const SilMatrix* w, const float* x, flo
     }
 }
 
-SilScalarState* cpu_scalar_create(const SilModel* m, int num_threads, int fast_int8) {
+static void scalar_quant_kv_i8(const float* src, int32_t n_kv, int32_t hd, int8_t* dst, float* scales) {
+    for (int32_t h = 0; h < n_kv; h++) {
+        const float* x = src + (size_t)h * hd;
+        float mx = 0.0f;
+        for (int32_t i = 0; i < hd; i++) {
+            float a = fabsf(x[i]);
+            if (a > mx) mx = a;
+        }
+        float s = (mx > 1e-12f) ? (mx / 127.0f) : 1.0f;
+        float inv_s = 1.0f / s;
+        scales[h] = s;
+        int8_t* qd = dst + (size_t)h * hd;
+        for (int32_t i = 0; i < hd; i++) {
+            float v = x[i] * inv_s;
+            int32_t q = (int32_t)(v >= 0.0f ? (v + 0.5f) : (v - 0.5f));
+            if (q > 127) q = 127;
+            if (q < -127) q = -127;
+            qd[i] = (int8_t)q;
+        }
+    }
+}
+
+SilScalarState* cpu_scalar_create_kv(const SilModel* m, int num_threads, int fast_int8, SilKvType kv_type) {
     (void)num_threads; (void)fast_int8;
     SilScalarState* st = (SilScalarState*)sil_alloc_aligned(sizeof(SilScalarState));
     if (!st) return NULL;
     st->m = m;
+    st->kv_type = kv_type;
     const SilConfig* c = &m->cfg;
     int32_t q_dim  = c->n_heads * c->head_dim;
     int32_t kv_dim = c->n_kv_heads * c->head_dim;
@@ -124,6 +155,7 @@ SilScalarState* cpu_scalar_create(const SilModel* m, int num_threads, int fast_i
     st->q      = (float*)sil_alloc_aligned((size_t)q_dim * sizeof(float));
     st->k      = (float*)sil_alloc_aligned((size_t)kv_dim * sizeof(float));
     st->v      = (float*)sil_alloc_aligned((size_t)kv_dim * sizeof(float));
+    st->v0_cur = (float*)sil_alloc_aligned((size_t)kv_dim * sizeof(float));
     st->att    = (float*)sil_alloc_aligned((size_t)c->n_heads * c->max_seq_len * sizeof(float));
     st->logits = (float*)sil_alloc_aligned((size_t)c->vocab_size * sizeof(float));
 
@@ -133,9 +165,20 @@ SilScalarState* cpu_scalar_create(const SilModel* m, int num_threads, int fast_i
     int32_t max_pcols = ((max_in + 79) / 80) * 80;
     st->t158_lut = (float*)sil_alloc_aligned((size_t)(max_pcols / 5) * 256u * sizeof(float));
 
-    size_t kv_sz = (size_t)c->n_layers * c->max_seq_len * kv_dim * sizeof(float);
-    st->k_cache = (float*)sil_alloc_aligned(kv_sz);
-    st->v_cache = (float*)sil_alloc_aligned(kv_sz);
+    size_t kv_elems = (size_t)c->n_layers * c->max_seq_len * kv_dim;
+    if (kv_type == SIL_KV_FP16) {
+        st->k_cache_f16 = (uint16_t*)sil_alloc_aligned(kv_elems * sizeof(uint16_t));
+        st->v_cache_f16 = (uint16_t*)sil_alloc_aligned(kv_elems * sizeof(uint16_t));
+    } else if (kv_type == SIL_KV_INT8) {
+        size_t s_elems = (size_t)c->n_layers * c->max_seq_len * c->n_kv_heads;
+        st->k_cache_i8 = (int8_t*)sil_alloc_aligned(kv_elems * sizeof(int8_t));
+        st->v_cache_i8 = (int8_t*)sil_alloc_aligned(kv_elems * sizeof(int8_t));
+        st->k_scales   = (float*)sil_alloc_aligned(s_elems * sizeof(float));
+        st->v_scales   = (float*)sil_alloc_aligned(s_elems * sizeof(float));
+    } else {
+        st->k_cache = (float*)sil_alloc_aligned(kv_elems * sizeof(float));
+        st->v_cache = (float*)sil_alloc_aligned(kv_elems * sizeof(float));
+    }
 
     int32_t half_hd = c->head_dim / 2;
     st->rope_cos = (float*)sil_alloc_aligned((size_t)c->max_seq_len * half_hd * sizeof(float));
@@ -151,6 +194,10 @@ SilScalarState* cpu_scalar_create(const SilModel* m, int num_threads, int fast_i
     return st;
 }
 
+SilScalarState* cpu_scalar_create(const SilModel* m, int num_threads, int fast_int8) {
+    return cpu_scalar_create_kv(m, num_threads, fast_int8, SIL_KV_FP32);
+}
+
 void cpu_scalar_free(SilScalarState* st) {
     if (!st) return;
     sil_free_aligned(st->rope_cos);
@@ -163,20 +210,32 @@ void cpu_scalar_free(SilScalarState* st) {
     sil_free_aligned(st->q);
     sil_free_aligned(st->k);
     sil_free_aligned(st->v);
+    sil_free_aligned(st->v0_cur);
     sil_free_aligned(st->att);
     sil_free_aligned(st->logits);
     sil_free_aligned(st->t158_lut);
     sil_free_aligned(st->k_cache);
     sil_free_aligned(st->v_cache);
+    sil_free_aligned(st->k_cache_f16);
+    sil_free_aligned(st->v_cache_f16);
+    sil_free_aligned(st->k_cache_i8);
+    sil_free_aligned(st->v_cache_i8);
+    sil_free_aligned(st->k_scales);
+    sil_free_aligned(st->v_scales);
     sil_free_aligned(st);
 }
 
 void cpu_scalar_reset_kv(SilScalarState* st) {
     if (!st) return;
     const SilConfig* c = &st->m->cfg;
-    size_t kv_sz = (size_t)c->n_layers * c->max_seq_len * (c->n_kv_heads * c->head_dim) * sizeof(float);
-    memset(st->k_cache, 0, kv_sz);
-    memset(st->v_cache, 0, kv_sz);
+    size_t kv_elems = (size_t)c->n_layers * c->max_seq_len * (c->n_kv_heads * c->head_dim);
+    if (st->k_cache) { memset(st->k_cache, 0, kv_elems * sizeof(float)); memset(st->v_cache, 0, kv_elems * sizeof(float)); }
+    if (st->k_cache_f16) { memset(st->k_cache_f16, 0, kv_elems * sizeof(uint16_t)); memset(st->v_cache_f16, 0, kv_elems * sizeof(uint16_t)); }
+    if (st->k_cache_i8) {
+        size_t s_elems = (size_t)c->n_layers * c->max_seq_len * c->n_kv_heads;
+        memset(st->k_cache_i8, 0, kv_elems); memset(st->v_cache_i8, 0, kv_elems);
+        memset(st->k_scales, 0, s_elems * sizeof(float)); memset(st->v_scales, 0, s_elems * sizeof(float));
+    }
     st->ffn_zero_count = 0;
     st->ffn_total_count = 0;
 }
@@ -250,14 +309,31 @@ int32_t cpu_scalar_forward_token(SilScalarState* st, int32_t token, int32_t pos,
                 for (int32_t i = 0; i < c->head_dim; i++) kh[i] *= inv;
             }
         }
-        if ((c->arch_flags & SIL_FLAG_VRES) && l > 0) {
-            const float* v0 = st->v_cache + (size_t)pos * kv_dim;
-            for (int32_t i = 0; i < kv_dim; i++) st->v[i] = 0.5f * (st->v[i] + v0[i]);
+        if (c->arch_flags & SIL_FLAG_VRES) {
+            if (l == 0) {
+                memcpy(st->v0_cur, st->v, (size_t)kv_dim * sizeof(float));
+            } else {
+                for (int32_t i = 0; i < kv_dim; i++) st->v[i] = 0.5f * (st->v[i] + st->v0_cur[i]);
+            }
         }
 
         size_t layer_off = (size_t)l * c->max_seq_len * kv_dim;
-        memcpy(st->k_cache + layer_off + (size_t)pos * kv_dim, st->k, (size_t)kv_dim * sizeof(float));
-        memcpy(st->v_cache + layer_off + (size_t)pos * kv_dim, st->v, (size_t)kv_dim * sizeof(float));
+        size_t slot_off  = layer_off + (size_t)pos * kv_dim;
+        if (st->kv_type == SIL_KV_FP16) {
+            uint16_t* kd = st->k_cache_f16 + slot_off;
+            uint16_t* vd = st->v_cache_f16 + slot_off;
+            for (int32_t i = 0; i < kv_dim; i++) {
+                kd[i] = sil_fp32_to_fp16(st->k[i]);
+                vd[i] = sil_fp32_to_fp16(st->v[i]);
+            }
+        } else if (st->kv_type == SIL_KV_INT8) {
+            size_t s_off = ((size_t)l * c->max_seq_len + pos) * c->n_kv_heads;
+            scalar_quant_kv_i8(st->k, c->n_kv_heads, c->head_dim, st->k_cache_i8 + slot_off, st->k_scales + s_off);
+            scalar_quant_kv_i8(st->v, c->n_kv_heads, c->head_dim, st->v_cache_i8 + slot_off, st->v_scales + s_off);
+        } else {
+            memcpy(st->k_cache + slot_off, st->k, (size_t)kv_dim * sizeof(float));
+            memcpy(st->v_cache + slot_off, st->v, (size_t)kv_dim * sizeof(float));
+        }
 
         int32_t hd = c->head_dim;
         for (int32_t h = 0; h < c->n_heads; h++) {
@@ -266,10 +342,22 @@ int32_t cpu_scalar_forward_token(SilScalarState* st, int32_t token, int32_t pos,
             float* ah = st->att + h * c->max_seq_len;
             float max_s = -1e30f;
             for (int32_t t = 0; t <= pos; t++) {
-                const float* kh = st->k_cache + layer_off + (size_t)t * kv_dim + kvh * hd;
                 float dot = 0.0f;
-                for (int32_t i = 0; i < hd; i++) dot += qh[i] * kh[i];
-                dot *= inv_sqrt_hd;
+                size_t toff = layer_off + (size_t)t * kv_dim + (size_t)kvh * hd;
+                if (st->kv_type == SIL_KV_FP16) {
+                    const uint16_t* kh = st->k_cache_f16 + toff;
+                    for (int32_t i = 0; i < hd; i++) dot += qh[i] * sil_fp16_to_fp32(kh[i]);
+                    dot *= inv_sqrt_hd;
+                } else if (st->kv_type == SIL_KV_INT8) {
+                    const int8_t* kh = st->k_cache_i8 + toff;
+                    float ks = st->k_scales[((size_t)l * c->max_seq_len + t) * c->n_kv_heads + kvh];
+                    for (int32_t i = 0; i < hd; i++) dot += qh[i] * (float)kh[i];
+                    dot *= ks * inv_sqrt_hd;
+                } else {
+                    const float* kh = st->k_cache + toff;
+                    for (int32_t i = 0; i < hd; i++) dot += qh[i] * kh[i];
+                    dot *= inv_sqrt_hd;
+                }
                 ah[t] = dot;
                 if (dot > max_s) max_s = dot;
             }
@@ -285,9 +373,19 @@ int32_t cpu_scalar_forward_token(SilScalarState* st, int32_t token, int32_t pos,
             float* oh = st->xb2 + h * hd;
             memset(oh, 0, (size_t)hd * sizeof(float));
             for (int32_t t = 0; t <= pos; t++) {
-                const float* vh = st->v_cache + layer_off + (size_t)t * kv_dim + kvh * hd;
                 float a = ah[t];
-                for (int32_t i = 0; i < hd; i++) oh[i] += a * vh[i];
+                size_t toff = layer_off + (size_t)t * kv_dim + (size_t)kvh * hd;
+                if (st->kv_type == SIL_KV_FP16) {
+                    const uint16_t* vh = st->v_cache_f16 + toff;
+                    for (int32_t i = 0; i < hd; i++) oh[i] += a * sil_fp16_to_fp32(vh[i]);
+                } else if (st->kv_type == SIL_KV_INT8) {
+                    const int8_t* vh = st->v_cache_i8 + toff;
+                    float av = a * st->v_scales[((size_t)l * c->max_seq_len + t) * c->n_kv_heads + kvh];
+                    for (int32_t i = 0; i < hd; i++) oh[i] += av * (float)vh[i];
+                } else {
+                    const float* vh = st->v_cache + toff;
+                    for (int32_t i = 0; i < hd; i++) oh[i] += a * vh[i];
+                }
             }
         }
 

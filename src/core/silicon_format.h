@@ -100,8 +100,16 @@ int       sil_model_save(const SilModel* m, const char* path);
 SilModel* sil_model_load(const char* path);
 
 /* Stats */
-size_t sil_model_active_bytes(const SilModel* m);
+typedef enum {
+    SIL_KV_FP32 = 0,
+    SIL_KV_FP16 = 1,
+    SIL_KV_INT8 = 2
+} SilKvType;
+
+size_t      sil_model_active_bytes(const SilModel* m);
+size_t      sil_kv_cache_bytes(const SilConfig* c, SilKvType kv_type);
 const char* sil_quant_name(int32_t q);
+const char* sil_kv_name(SilKvType kv_type);
 
 #ifdef __cplusplus
 }

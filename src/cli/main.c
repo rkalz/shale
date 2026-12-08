@@ -97,6 +97,12 @@ static int32_t sample_logits(float* logits, int32_t V, float temp, float top_p, 
     return sel;
 }
 
+static SilKvType parse_kv_type(const char* s) {
+    if (s && strcmp(s, "fp16") == 0) return SIL_KV_FP16;
+    if (s && strcmp(s, "int8") == 0) return SIL_KV_INT8;
+    return SIL_KV_FP32;
+}
+
 static int cmd_verify(const char* model_path, const char* draft_path) {
     SilModel* m = sil_model_load(model_path);
     if (!m) { fprintf(stderr, "[VERIFY] Failed to load %s\n", model_path); return 1; }
@@ -170,6 +176,57 @@ static int cmd_verify(const char* model_path, const char* draft_path) {
                max_diff8, matched, N_TEST,
                (matched == N_TEST) ? "100% EXACT" : "--fast-int8");
         if (max_diff8 > 0.5f) failures++;
+    }
+
+    {
+        SilKvType kv_tests[2] = { SIL_KV_FP16, SIL_KV_INT8 };
+        const char* kv_labels[2] = { "CPU AVX1 KV-FP16 (F16C)", "CPU AVX1 KV-INT8" };
+        float kv_tol[2] = { 0.05f, 0.25f };
+        for (int kti = 0; kti < 2; kti++) {
+            SilCpuState* ck = cpu_state_create_opts(m, 2, 0, kv_tests[kti]);
+            cur = prompt[0];
+            for (int i = 0; i < N_TEST; i++) {
+                int32_t next = cpu_forward_token(ck, cur, i, (i == N_TEST - 1) ? test_logits : NULL);
+                test_toks[i] = next;
+                cur = (i + 1 < 4) ? prompt[i + 1] : next;
+            }
+            cpu_state_free(ck);
+            float md = 0.0f;
+            for (int v = 0; v < m->cfg.vocab_size; v++) {
+                float d = fabsf(test_logits[v] - ref_logits[v]);
+                if (d > md) md = d;
+            }
+            int kmatch = 0;
+            for (int i = 0; i < N_TEST; i++) if (test_toks[i] == ref_toks[i]) kmatch++;
+            printf("  [%s] %-26s | max_logit_err=%.6f | greedy_match=%d/%d (%s)\n",
+                   (md <= kv_tol[kti]) ? "PASS" : "WARN",
+                   kv_labels[kti], md, kmatch, N_TEST,
+                   (kmatch == N_TEST) ? "100% EXACT" : sil_kv_name(kv_tests[kti]));
+            if (md > kv_tol[kti]) failures++;
+        }
+    }
+#else
+    {
+        SilScalarState* sk = cpu_scalar_create_kv(m, 1, 0, SIL_KV_FP16);
+        cur = prompt[0];
+        for (int i = 0; i < N_TEST; i++) {
+            int32_t next = cpu_scalar_forward_token(sk, cur, i, (i == N_TEST - 1) ? test_logits : NULL);
+            test_toks[i] = next;
+            cur = (i + 1 < 4) ? prompt[i + 1] : next;
+        }
+        cpu_scalar_free(sk);
+        float md = 0.0f;
+        for (int v = 0; v < m->cfg.vocab_size; v++) {
+            float d = fabsf(test_logits[v] - ref_logits[v]);
+            if (d > md) md = d;
+        }
+        int kmatch = 0;
+        for (int i = 0; i < N_TEST; i++) if (test_toks[i] == ref_toks[i]) kmatch++;
+        printf("  [%s] %-26s | max_logit_err=%.6f | greedy_match=%d/%d (%s)\n",
+               (md <= 0.05f) ? "PASS" : "WARN",
+               "Portable Scalar KV-FP16", md, kmatch, N_TEST,
+               (kmatch == N_TEST) ? "100% EXACT" : "fp16");
+        if (md > 0.05f) failures++;
     }
 #endif
 
@@ -467,24 +524,184 @@ static int cmd_bench(const char* model_path, const char* draft_path) {
     return 0;
 }
 
+static int cmd_bench_power(const char* model_path, double dur_sec) {
+    SilModel* m = sil_model_load(model_path);
+    if (!m) { fprintf(stderr, "[POWER] Cannot load %s\n", model_path); return 1; }
+    if (dur_sec < 0.5) dur_sec = 0.5;
+    if (dur_sec > 30.0) dur_sec = 30.0;
+
+    SilPowerInfo p0;
+    sil_query_power_info(&p0);
+    printf("==================================================================================\n");
+    printf(" Shale Efficiency, Power & KV-Cache Benchmark (duration=%.1fs/backend)\n", dur_sec);
+    printf("==================================================================================\n");
+    printf("Host Power State : %s",
+           (p0.ac_online == 1) ? "AC Online" : ((p0.ac_online == 0) ? "Battery" : "Unknown"));
+    if (p0.battery_pct >= 0) printf(" (%d%% charge", p0.battery_pct);
+    if (p0.remaining_mwh > 0) printf(", %u mWh remaining", p0.remaining_mwh);
+    if (p0.battery_pct >= 0) printf(")");
+    if (p0.discharging && p0.discharge_mw > 0) printf(" | Live Draw: %.2f W", (double)p0.discharge_mw / 1000.0);
+    printf("\n");
+
+    SilConfig c_kv = m->cfg;
+    printf("KV Cache Footprint (%s, L=%d, kv_heads=%d, head_dim=%d):\n",
+           sil_quant_name(m->cfg.quant_type), c_kv.n_layers, c_kv.n_kv_heads, c_kv.head_dim);
+    int ctxs[3] = { 256, 512, 1024 };
+    for (int ci = 0; ci < 3; ci++) {
+        c_kv.max_seq_len = ctxs[ci];
+        double mb_f32 = (double)sil_kv_cache_bytes(&c_kv, SIL_KV_FP32) / (1024.0 * 1024.0);
+        double mb_f16 = (double)sil_kv_cache_bytes(&c_kv, SIL_KV_FP16) / (1024.0 * 1024.0);
+        double mb_i8  = (double)sil_kv_cache_bytes(&c_kv, SIL_KV_INT8) / (1024.0 * 1024.0);
+        printf("  ctx=%-4d | FP32=%5.2f MB | FP16=%5.2f MB (%.1fx) | INT8=%5.2f MB (%.1fx)\n",
+               ctxs[ci], mb_f32, mb_f16, mb_f32 / mb_f16, mb_i8, mb_f32 / mb_i8);
+    }
+
+    printf("\n  %-30s | %9s | %7s | %8s | %9s | %s\n",
+           "Backend", "tok/s", "ms/tok", "CPU_util", "tok/CPU-s", "dGPU / Live Power");
+    printf("  -------------------------------+-----------+---------+----------+-----------+------------------\n");
+
+    /* CPU matrix runs (sequential) */
+    const char* clabels[8] = {
+        "CPU AVX1 (1T)", "CPU AVX1 (2T)", "CPU AVX1 (4T)",
+        "CPU SSSE3 INT8 (1T)", "CPU SSSE3 INT8 (2T)", "CPU SSSE3 INT8 (4T)",
+        "CPU INT8 (2T, KV-FP16 ctx512)", "CPU INT8 (2T, KV-INT8 ctx512)"
+    };
+    int cthreads[8]    = { 1, 2, 4, 1, 2, 4, 2, 2 };
+    int cfint8[8]      = { 0, 0, 0, 1, 1, 1, 1, 1 };
+    SilKvType ckv[8]   = { SIL_KV_FP32, SIL_KV_FP32, SIL_KV_FP32, SIL_KV_FP32, SIL_KV_FP32, SIL_KV_FP32, SIL_KV_FP16, SIL_KV_INT8 };
+    int32_t orig_seq   = m->cfg.max_seq_len;
+
+    for (int ci = 0; ci < 8; ci++) {
+        if (cfint8[ci] && m->cfg.quant_type != SIL_QUANT_T158) continue;
+        ((SilModel*)m)->cfg.max_seq_len = (ci >= 6) ? 512 : orig_seq;
+        SilCpuState* cpu = cpu_state_create_opts(m, cthreads[ci], cfint8[ci], ckv[ci]);
+        if (!cpu) continue;
+        for (int w = 0; w < 4; w++) cpu_forward_token(cpu, w + 1, w, NULL);
+        SilPowerInfo ps, pe;
+        sil_query_power_info(&ps);
+        double cpu0 = sil_process_cpu_sec();
+        double w0 = wall_sec();
+        double w_end = w0 + dur_sec;
+        int n = 0;
+        int32_t tok = 1;
+        while (wall_sec() < w_end || n < 20) {
+            tok = cpu_forward_token(cpu, tok, n % (m->cfg.max_seq_len - 1), NULL);
+            n++;
+        }
+        double w1 = wall_sec();
+        double cpu1 = sil_process_cpu_sec();
+        sil_query_power_info(&pe);
+        double dw = w1 - w0;
+        double dcpu = cpu1 - cpu0;
+        double tps = (double)n / dw;
+        double util = (dw > 1e-6) ? (100.0 * dcpu / dw) : 0.0;
+        double t_per_cpusec = (dcpu > 1e-6) ? ((double)n / dcpu) : tps;
+        if (pe.discharging && pe.discharge_mw > 0) {
+            double watts = (double)pe.discharge_mw / 1000.0;
+            printf("  %-30s | %9.2f | %7.2f | %7.1f%% | %9.1f | NO  | %.2fW (%.1f tok/W)\n",
+                   clabels[ci], tps, 1000.0 / tps, util, t_per_cpusec, watts, tps / watts);
+        } else {
+            printf("  %-30s | %9.2f | %7.2f | %7.1f%% | %9.1f | NO  | AC (low-power CPU)\n",
+                   clabels[ci], tps, 1000.0 / tps, util, t_per_cpusec);
+        }
+        cpu_state_free(cpu);
+    }
+    ((SilModel*)m)->cfg.max_seq_len = orig_seq;
+
+#if SIL_HAVE_OPENCL
+    SilGpuBackend gtypes[2] = { SIL_BACKEND_HD4000_MEGA, SIL_BACKEND_GT740M_MEGA };
+    const char* glabels[2]  = { "Intel HD 4000 (1-WG Mega)", "GT 740M (2-SMX Mega)" };
+    const char* gblabels[2] = { "Intel HD 4000 (1-WG Burst)", "GT 740M (2-SMX Burst)" };
+    int g_dgpus[2] = { 0, 1 };
+    for (int gi = 0; gi < 2; gi++) {
+        SilGpuState* gpu = gpu_state_create(m, gtypes[gi], "kernels");
+        if (!gpu) continue;
+        gpu_warmup(gpu);
+        SilPowerInfo ps, pe;
+        sil_query_power_info(&ps);
+        double cpu0 = sil_process_cpu_sec();
+        double w0 = wall_sec();
+        double w_end = w0 + dur_sec;
+        int n = 0;
+        int32_t tok = 1;
+        while (wall_sec() < w_end || n < 20) {
+            tok = gpu_forward_token(gpu, tok, n % (m->cfg.max_seq_len - 1), NULL);
+            n++;
+        }
+        double w1 = wall_sec();
+        double cpu1 = sil_process_cpu_sec();
+        sil_query_power_info(&pe);
+        double dw = w1 - w0, dcpu = cpu1 - cpu0;
+        double tps = (double)n / dw, util = 100.0 * dcpu / dw;
+        double t_per_cpusec = (dcpu > 1e-6) ? ((double)n / dcpu) : tps;
+        if (pe.discharging && pe.discharge_mw > 0) {
+            double watts = (double)pe.discharge_mw / 1000.0;
+            printf("  %-30s | %9.2f | %7.2f | %7.1f%% | %9.1f | %-3s | %.2fW (%.1f tok/W)\n",
+                   glabels[gi], tps, 1000.0 / tps, util, t_per_cpusec, g_dgpus[gi] ? "YES" : "NO", watts, tps / watts);
+        } else {
+            printf("  %-30s | %9.2f | %7.2f | %7.1f%% | %9.1f | %-3s | AC (%s)\n",
+                   glabels[gi], tps, 1000.0 / tps, util, t_per_cpusec,
+                   g_dgpus[gi] ? "YES" : "NO", g_dgpus[gi] ? "dGPU active" : "iGPU only");
+        }
+
+        int burst_step = (m->cfg.max_seq_len > 64) ? 64 : (m->cfg.max_seq_len - 1);
+        if (burst_step >= 16) {
+            int32_t btoks[256];
+            gpu_state_reset_kv(gpu);
+            cpu0 = sil_process_cpu_sec();
+            w0 = wall_sec();
+            w_end = w0 + dur_sec;
+            n = 0;
+            while (wall_sec() < w_end || n < burst_step) {
+                gpu_state_reset_kv(gpu);
+                gpu_forward_tokens_mega(gpu, 1, 0, burst_step, btoks);
+                n += burst_step;
+            }
+            w1 = wall_sec();
+            cpu1 = sil_process_cpu_sec();
+            sil_query_power_info(&pe);
+            dw = w1 - w0; dcpu = cpu1 - cpu0;
+            tps = (double)n / dw; util = 100.0 * dcpu / dw;
+            t_per_cpusec = (dcpu > 1e-6) ? ((double)n / dcpu) : tps;
+            if (pe.discharging && pe.discharge_mw > 0) {
+                double watts = (double)pe.discharge_mw / 1000.0;
+                printf("  %-30s | %9.2f | %7.2f | %7.1f%% | %9.1f | %-3s | %.2fW (%.1f tok/W)\n",
+                       gblabels[gi], tps, 1000.0 / tps, util, t_per_cpusec, g_dgpus[gi] ? "YES" : "NO", watts, tps / watts);
+            } else {
+                printf("  %-30s | %9.2f | %7.2f | %7.1f%% | %9.1f | %-3s | AC (%s)\n",
+                       gblabels[gi], tps, 1000.0 / tps, util, t_per_cpusec,
+                       g_dgpus[gi] ? "YES" : "NO", g_dgpus[gi] ? "dGPU active" : "iGPU only");
+            }
+        }
+        gpu_state_free(gpu);
+    }
+#endif
+
+    sil_model_free(m);
+    return 0;
+}
+
 static void run_generate(const SilModel* m, const SilBpe* bpe, const char* backend_str,
                          const char* draft_path, const char* prompt, int max_new,
-                         float temp, float top_p, float rep_pen, int fast_int8) {
-    int32_t ptoks[512];
-    int32_t plen = bpe_encode(bpe, prompt, strlen(prompt), ptoks, 512);
+                         float temp, float top_p, float rep_pen, int fast_int8,
+                         SilKvType kv_type, uint32_t seed) {
+    int32_t cap = m->cfg.max_seq_len > 512 ? m->cfg.max_seq_len : 512;
+    int32_t* ptoks = (int32_t*)malloc((size_t)cap * sizeof(int32_t));
+    int32_t plen = bpe_encode(bpe, prompt, strlen(prompt), ptoks, cap);
     if (plen <= 0) { ptoks[0] = 0; plen = 1; }
 
     printf("%s", prompt);
     fflush(stdout);
 
     if (strcmp(backend_str, "spec_cpu") == 0 || strcmp(backend_str, "spec_hd4000") == 0 || strcmp(backend_str, "spec_3way") == 0) {
-        if (!draft_path) { fprintf(stderr, "\n[GEN] --draft required for speculative backend!\n"); return; }
+        if (!draft_path) { fprintf(stderr, "\n[GEN] --draft required for speculative backend!\n"); free(ptoks); return; }
         SilModel* dm = sil_model_load(draft_path);
+        if (dm && m->cfg.max_seq_len > dm->cfg.max_seq_len) dm->cfg.max_seq_len = m->cfg.max_seq_len;
         SpecDraftDevice sdev = SPEC_DRAFT_CPU_AVX1;
         if (strcmp(backend_str, "spec_hd4000") == 0) sdev = SPEC_DRAFT_HD4000;
         else if (strcmp(backend_str, "spec_3way") == 0) sdev = SPEC_DRAFT_3WAY;
         SpecEngine* se = spec_engine_create(m, dm, sdev, 4, "kernels");
-        if (!se) { fprintf(stderr, "\n[GEN] Speculative backend requires OpenCL.\n"); if (dm) sil_model_free(dm); return; }
+        if (!se) { fprintf(stderr, "\n[GEN] Speculative backend requires OpenCL.\n"); if (dm) sil_model_free(dm); free(ptoks); return; }
         int32_t* out = (int32_t*)malloc((size_t)max_new * sizeof(int32_t));
         int gen = spec_generate(se, ptoks, plen, max_new, out);
         for (int i = 0; i < gen; i++) {
@@ -493,27 +710,30 @@ static void run_generate(const SilModel* m, const SilBpe* bpe, const char* backe
             const char* s = bpe_decode_token(bpe, out[i], &len);
             fwrite(s, 1, (size_t)len, stdout);
         }
-        printf("\n[STATS] %d tokens in %.3fs (%.2f tok/s, draft accept %.1f%%)\n",
+        printf("\n[STATS] %d tokens in %.3fs (%.2f tok/s, draft accept %.1f%% | ctx=%d)\n",
                gen, se->elapsed_sec, gen / se->elapsed_sec,
-               se->total_drafted > 0 ? 100.0 * se->total_accepted / se->total_drafted : 0.0);
+               se->total_drafted > 0 ? 100.0 * se->total_accepted / se->total_drafted : 0.0,
+               m->cfg.max_seq_len);
         free(out);
         spec_engine_free(se);
         sil_model_free(dm);
+        free(ptoks);
         return;
     }
 
-    SilEngine* eng = sil_engine_create(m, backend_str, 4, fast_int8, "kernels");
+    SilEngine* eng = sil_engine_create_ex(m, backend_str, 4, fast_int8, kv_type, "kernels");
     if (!eng) {
         fprintf(stderr, "\n[GEN] Failed to initialize backend '%s'.\n", backend_str);
+        free(ptoks);
         return;
     }
 
     int need_logits = (temp > 1e-5f || rep_pen > 1.0001f);
     float* logits = need_logits ? (float*)malloc((size_t)m->cfg.vocab_size * sizeof(float)) : NULL;
-    int32_t history[512];
+    int32_t* history = (int32_t*)malloc((size_t)cap * sizeof(int32_t));
     int hist_len = 0;
-    for (int i = 0; i < plen && hist_len < 512; i++) history[hist_len++] = ptoks[i];
-    uint32_t rng = sil_seed_from_clock();
+    for (int i = 0; i < plen && hist_len < cap; i++) history[hist_len++] = ptoks[i];
+    uint32_t rng = seed ? seed : sil_seed_from_clock();
     int32_t pos = 0, tok = ptoks[0];
     double t0 = wall_sec();
     int gen = 0;
@@ -526,7 +746,7 @@ static void run_generate(const SilModel* m, const SilBpe* bpe, const char* backe
     for (int i = 0; i < max_new && pos < m->cfg.max_seq_len - 1; i++) {
         int32_t next = sil_engine_forward_token(eng, tok, pos, logits);
         if (logits) next = sample_logits(logits, m->cfg.vocab_size, temp, top_p, rep_pen, history, hist_len, &rng);
-        if (hist_len < 512) history[hist_len++] = next;
+        if (hist_len < cap) history[hist_len++] = next;
         pos++;
         gen++;
         if (next == BPE_EOS_ID) break;
@@ -537,8 +757,10 @@ static void run_generate(const SilModel* m, const SilBpe* bpe, const char* backe
         tok = next;
     }
     double dt = wall_sec() - t0;
-    printf("\n[STATS] %d tokens in %.3fs (%.2f tok/s | backend=%s)\n",
-           gen, dt, gen / (dt > 1e-6 ? dt : 1e-6), sil_engine_name(eng));
+    printf("\n[STATS] %d tokens in %.3fs (%.2f tok/s | backend=%s | kv=%s | ctx=%d)\n",
+           gen, dt, gen / (dt > 1e-6 ? dt : 1e-6), sil_engine_name(eng), sil_kv_name(kv_type), m->cfg.max_seq_len);
+    free(history);
+    free(ptoks);
     free(logits);
     sil_engine_free(eng);
 }
@@ -549,7 +771,7 @@ int main(int argc, char** argv) {
                "  --backends\n"
                "  --train-bpe <corpus> <out_bpe> [vocab=4096] [max_mb=4]\n"
                "  --train-check\n"
-               "  --train <corpus> <bpe> <out_prefix> [--size 2m|13m] [--steps N] [--qat] [--subln]\n"
+               "  --train <corpus> <bpe> <out_prefix> [--size 2m|13m] [--steps N] [--max-seq N] [--qat] [--subln]\n"
                "          [--opt adamw|muon] [--qknorm] [--vres] [--softcap] [--seed U]\n"
                "          [--lr-sched wsd|cosine] [--lr F] [--min-lr F] [--ckpt-every N] [--eval-every N]\n"
                "          [--eval-corpus path] [--resume file.silckpt] [--init-from file_fp32.sil]\n"
@@ -558,9 +780,11 @@ int main(int argc, char** argv) {
                "  --verify <model.sil> [draft.sil]\n"
                "  --eval <model.sil> <bpe> <corpus> [--fast-int8]\n"
                "  --bench <target.sil> [draft.sil]\n"
-               "  --generate <model.sil> <bpe> [--backend scalar|cpu|cpu_int8|gt740m|mega|hd4000|spec_cpu|spec_hd4000|spec_3way] [--fast-int8]\n"
-               "             [--draft d.sil] [--prompt \"...\"] [--tokens N] [--temp T] [--top-p P] [--rep-pen R]\n"
-               "  --chat <model.sil> <bpe> [--backend ...] [--fast-int8] [--draft d.sil] [--temp T] [--top-p P] [--rep-pen R]\n");
+               "  --bench-power <model.sil> [seconds=2]\n"
+               "  --generate <model.sil> <bpe> [--backend scalar|cpu|cpu_int8|gt740m|mega|hd4000|hd4000_mega|spec_cpu|spec_hd4000|spec_3way]\n"
+               "             [--fast-int8] [--kv fp32|fp16|int8] [--ctx N] [--draft d.sil] [--prompt \"...\"]\n"
+               "             [--tokens N] [--temp T] [--top-p P] [--rep-pen R] [--seed U]\n"
+               "  --chat <model.sil> <bpe> [--backend ...] [--fast-int8] [--kv ...] [--ctx N] [--draft d.sil] [--temp T] [--top-p P] [--rep-pen R] [--seed U]\n");
         return 0;
     }
 
@@ -598,6 +822,7 @@ int main(int argc, char** argv) {
         int ckpt_every = 100;
         int eval_every = 100;
         int max_train_mb = 12;
+        int max_seq = 256;
         int profile_gpu = 0;
         const char* resume_path = NULL;
         const char* init_path = NULL;
@@ -622,6 +847,11 @@ int main(int argc, char** argv) {
             else if (strcmp(argv[i], "--lr") == 0 && i + 1 < argc) { custom_lr = (float)atof(argv[++i]); }
             else if (strcmp(argv[i], "--min-lr") == 0 && i + 1 < argc) { custom_min_lr = (float)atof(argv[++i]); }
             else if (strcmp(argv[i], "--max-train-mb") == 0 && i + 1 < argc) { max_train_mb = atoi(argv[++i]); }
+            else if (strcmp(argv[i], "--max-seq") == 0 && i + 1 < argc) {
+                max_seq = atoi(argv[++i]);
+                if (max_seq < 128) max_seq = 128;
+                if (max_seq > 2048) max_seq = 2048;
+            }
             else if (strcmp(argv[i], "--resume") == 0 && i + 1 < argc) { resume_path = argv[++i]; }
             else if (strcmp(argv[i], "--init-from") == 0 && i + 1 < argc) { init_path = argv[++i]; }
             else if (strcmp(argv[i], "--profile") == 0) { profile_gpu = 1; }
@@ -647,7 +877,7 @@ int main(int argc, char** argv) {
         cfg.n_kv_heads = is_13m ? 2 : 1;
         cfg.head_dim   = 32;
         cfg.d_ff       = is_13m ? 960 : 480;
-        cfg.max_seq_len = 256;
+        cfg.max_seq_len = max_seq;
         cfg.rope_theta = 10000.0f;
         cfg.rms_eps    = 1e-5f;
         cfg.quant_type = SIL_QUANT_FP32;
@@ -723,6 +953,11 @@ int main(int argc, char** argv) {
         return cmd_bench(argv[2], argc >= 4 ? argv[3] : NULL);
     }
 
+    if (strcmp(argv[1], "--bench-power") == 0 && argc >= 3) {
+        double sec = (argc >= 4) ? atof(argv[3]) : 2.0;
+        return cmd_bench_power(argv[2], sec);
+    }
+
     if ((strcmp(argv[1], "--generate") == 0 || strcmp(argv[1], "--chat") == 0) && argc >= 4) {
         int is_chat = (strcmp(argv[1], "--chat") == 0);
         SilModel* m = sil_model_load(argv[2]);
@@ -736,6 +971,9 @@ int main(int argc, char** argv) {
         float top_p = 0.9f;
         float rep_pen = -1.0f;
         int fast_int8 = 0;
+        SilKvType kv_type = SIL_KV_FP32;
+        int ctx_override = 0;
+        uint32_t custom_seed = 0;
         for (int i = 4; i < argc; i++) {
             if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) backend = argv[++i];
             else if (strcmp(argv[i], "--draft") == 0 && i + 1 < argc) draft = argv[++i];
@@ -745,14 +983,18 @@ int main(int argc, char** argv) {
             else if (strcmp(argv[i], "--top-p") == 0 && i + 1 < argc) top_p = (float)atof(argv[++i]);
             else if (strcmp(argv[i], "--rep-pen") == 0 && i + 1 < argc) rep_pen = (float)atof(argv[++i]);
             else if (strcmp(argv[i], "--fast-int8") == 0) fast_int8 = 1;
+            else if (strcmp(argv[i], "--kv") == 0 && i + 1 < argc) kv_type = parse_kv_type(argv[++i]);
+            else if (strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) ctx_override = atoi(argv[++i]);
+            else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) custom_seed = (uint32_t)strtoul(argv[++i], NULL, 10);
         }
+        if (ctx_override >= 32 && ctx_override <= 4096) m->cfg.max_seq_len = ctx_override;
         if (rep_pen < 0.0f) rep_pen = (temp > 1e-5f) ? 1.15f : 1.0f;
         if (!is_chat) {
-            run_generate(m, bpe, backend, draft, prompt, tokens, temp, top_p, rep_pen, fast_int8);
+            run_generate(m, bpe, backend, draft, prompt, tokens, temp, top_p, rep_pen, fast_int8, kv_type, custom_seed);
         } else {
             char line[512];
-            printf("Shale Interactive REPL (temp=%.2f, top-p=%.2f, rep-pen=%.2f | empty line to quit):\n",
-                   temp, top_p, rep_pen);
+            printf("Shale Interactive REPL (temp=%.2f, top-p=%.2f, rep-pen=%.2f, kv=%s, ctx=%d | empty line to quit):\n",
+                   temp, top_p, rep_pen, sil_kv_name(kv_type), m->cfg.max_seq_len);
             for (;;) {
                 printf("\nPrompt> ");
                 fflush(stdout);
@@ -760,7 +1002,7 @@ int main(int argc, char** argv) {
                 size_t l = strlen(line);
                 while (l > 0 && (line[l-1] == '\n' || line[l-1] == '\r')) line[--l] = '\0';
                 if (l == 0) break;
-                run_generate(m, bpe, backend, draft, line, tokens, temp, top_p, rep_pen, fast_int8);
+                run_generate(m, bpe, backend, draft, line, tokens, temp, top_p, rep_pen, fast_int8, kv_type, custom_seed);
             }
         }
         bpe_free(bpe);

@@ -8,9 +8,9 @@
 #include <string.h>
 
 /* ---- Portable ISO C99 Scalar Wrapper ---- */
-static void* wrap_scalar_create(const SilModel* m, int num_threads, int fast_int8, const char* kernel_dir) {
+static void* wrap_scalar_create(const SilModel* m, int num_threads, int fast_int8, SilKvType kv_type, const char* kernel_dir) {
     (void)kernel_dir;
-    return cpu_scalar_create(m, num_threads, fast_int8);
+    return cpu_scalar_create_kv(m, num_threads, fast_int8, kv_type);
 }
 static void wrap_scalar_free(void* ctx) { cpu_scalar_free((SilScalarState*)ctx); }
 static void wrap_scalar_reset(void* ctx) { cpu_scalar_reset_kv((SilScalarState*)ctx); }
@@ -23,13 +23,13 @@ static double wrap_scalar_sparsity(const void* ctx) {
 
 #if SIL_HAVE_X86_AVX1
 /* ---- Native x86 AVX1 + SSSE3 INT8 Wrappers ---- */
-static void* wrap_cpu_avx_create(const SilModel* m, int num_threads, int fast_int8, const char* kernel_dir) {
+static void* wrap_cpu_avx_create(const SilModel* m, int num_threads, int fast_int8, SilKvType kv_type, const char* kernel_dir) {
     (void)kernel_dir;
-    return cpu_state_create_ex(m, num_threads, fast_int8);
+    return cpu_state_create_opts(m, num_threads, fast_int8, kv_type);
 }
-static void* wrap_cpu_int8_create(const SilModel* m, int num_threads, int fast_int8, const char* kernel_dir) {
+static void* wrap_cpu_int8_create(const SilModel* m, int num_threads, int fast_int8, SilKvType kv_type, const char* kernel_dir) {
     (void)fast_int8; (void)kernel_dir;
-    return cpu_state_create_ex(m, num_threads, 1);
+    return cpu_state_create_opts(m, num_threads, 1, kv_type);
 }
 static void wrap_cpu_free(void* ctx) { cpu_state_free((SilCpuState*)ctx); }
 static void wrap_cpu_reset(void* ctx) { cpu_state_reset_kv((SilCpuState*)ctx); }
@@ -43,26 +43,30 @@ static double wrap_cpu_sparsity(const void* ctx) {
 
 #if SIL_HAVE_OPENCL
 /* ---- OpenCL + Inline PTX GPU Wrappers ---- */
-static void* wrap_gt740m_create(const SilModel* m, int num_threads, int fast_int8, const char* kernel_dir) {
+static void* wrap_gt740m_create(const SilModel* m, int num_threads, int fast_int8, SilKvType kv_type, const char* kernel_dir) {
     (void)num_threads; (void)fast_int8;
+    if (kv_type != SIL_KV_FP32) fprintf(stderr, "[BACKEND] Note: GPU backends use FP32 KV cache (--kv %s applies to CPU/scalar).\n", sil_kv_name(kv_type));
     SilGpuState* g = gpu_state_create(m, SIL_BACKEND_GT740M, kernel_dir);
     if (g) gpu_warmup(g);
     return g;
 }
-static void* wrap_mega_create(const SilModel* m, int num_threads, int fast_int8, const char* kernel_dir) {
+static void* wrap_mega_create(const SilModel* m, int num_threads, int fast_int8, SilKvType kv_type, const char* kernel_dir) {
     (void)num_threads; (void)fast_int8;
+    if (kv_type != SIL_KV_FP32) fprintf(stderr, "[BACKEND] Note: GPU backends use FP32 KV cache (--kv %s applies to CPU/scalar).\n", sil_kv_name(kv_type));
     SilGpuState* g = gpu_state_create(m, SIL_BACKEND_GT740M_MEGA, kernel_dir);
     if (g) gpu_warmup(g);
     return g;
 }
-static void* wrap_hd4000_mega_create(const SilModel* m, int num_threads, int fast_int8, const char* kernel_dir) {
+static void* wrap_hd4000_mega_create(const SilModel* m, int num_threads, int fast_int8, SilKvType kv_type, const char* kernel_dir) {
     (void)num_threads; (void)fast_int8;
+    if (kv_type != SIL_KV_FP32) fprintf(stderr, "[BACKEND] Note: GPU backends use FP32 KV cache (--kv %s applies to CPU/scalar).\n", sil_kv_name(kv_type));
     SilGpuState* g = gpu_state_create(m, SIL_BACKEND_HD4000_MEGA, kernel_dir);
     if (g) gpu_warmup(g);
     return g;
 }
-static void* wrap_hd4000_create(const SilModel* m, int num_threads, int fast_int8, const char* kernel_dir) {
+static void* wrap_hd4000_create(const SilModel* m, int num_threads, int fast_int8, SilKvType kv_type, const char* kernel_dir) {
     (void)num_threads; (void)fast_int8;
+    if (kv_type != SIL_KV_FP32) fprintf(stderr, "[BACKEND] Note: GPU backends use FP32 KV cache (--kv %s applies to CPU/scalar).\n", sil_kv_name(kv_type));
     SilGpuState* g = gpu_state_create(m, SIL_BACKEND_HD4000_MEGA, kernel_dir);
     if (!g) g = gpu_state_create(m, SIL_BACKEND_HD4000, kernel_dir);
     if (g) gpu_warmup(g);
@@ -112,7 +116,7 @@ static const SilBackendOps* find_backend(const char* name) {
     return NULL;
 }
 
-SilEngine* sil_engine_create(const SilModel* m, const char* backend_name, int num_threads, int fast_int8, const char* kernel_dir) {
+SilEngine* sil_engine_create_ex(const SilModel* m, const char* backend_name, int num_threads, int fast_int8, SilKvType kv_type, const char* kernel_dir) {
     const SilBackendOps* ops = find_backend(backend_name);
     if (!ops) {
         if (!backend_name || strcmp(backend_name, "mega") == 0) {
@@ -123,13 +127,17 @@ SilEngine* sil_engine_create(const SilModel* m, const char* backend_name, int nu
             return NULL;
         }
     }
-    void* ctx = ops->create(m, num_threads, fast_int8, kernel_dir);
+    void* ctx = ops->create(m, num_threads, fast_int8, kv_type, kernel_dir);
     if (!ctx) return NULL;
     SilEngine* e = (SilEngine*)calloc(1, sizeof(SilEngine));
     if (!e) { ops->free(ctx); return NULL; }
     e->ops = ops;
     e->ctx = ctx;
     return e;
+}
+
+SilEngine* sil_engine_create(const SilModel* m, const char* backend_name, int num_threads, int fast_int8, const char* kernel_dir) {
+    return sil_engine_create_ex(m, backend_name, num_threads, fast_int8, SIL_KV_FP32, kernel_dir);
 }
 
 void sil_engine_free(SilEngine* e) {

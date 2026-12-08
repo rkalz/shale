@@ -467,11 +467,32 @@ size_t sil_model_active_bytes(const SilModel* m) {
     return b;
 }
 
+size_t sil_kv_cache_bytes(const SilConfig* c, SilKvType kv_type) {
+    if (!c) return 0;
+    size_t kv_dim = (size_t)c->n_kv_heads * (size_t)c->head_dim;
+    size_t slots = (size_t)c->n_layers * (size_t)c->max_seq_len;
+    if (kv_type == SIL_KV_FP16) {
+        return 2u * slots * kv_dim * sizeof(uint16_t);
+    } else if (kv_type == SIL_KV_INT8) {
+        return 2u * slots * (kv_dim * sizeof(int8_t) + (size_t)c->n_kv_heads * sizeof(float));
+    }
+    return 2u * slots * kv_dim * sizeof(float);
+}
+
 const char* sil_quant_name(int32_t q) {
     switch (q) {
         case SIL_QUANT_FP32: return "FP32";
         case SIL_QUANT_Q4_0: return "Q4_0";
         case SIL_QUANT_T158: return "T158-TMAC";
         default: return "UNKNOWN";
+    }
+}
+
+const char* sil_kv_name(SilKvType kv_type) {
+    switch (kv_type) {
+        case SIL_KV_FP32: return "fp32";
+        case SIL_KV_FP16: return "fp16";
+        case SIL_KV_INT8: return "int8";
+        default: return "unknown";
     }
 }
