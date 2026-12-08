@@ -13,11 +13,20 @@ typedef struct {
     int32_t seq_len;        /* e.g. 128 */
     int32_t steps;          /* training steps */
     float   lr;             /* peak learning rate, e.g. 1e-3f */
-    float   min_lr;         /* cosine decay floor, e.g. 1e-4f */
+    float   min_lr;         /* decay floor, e.g. 1e-4f */
     float   weight_decay;   /* e.g. 0.01f */
     float   grad_clip;      /* e.g. 1.0f */
     int     qat_t158;       /* 1 = BitNet b1.58 STE QAT */
+    int     lr_sched;       /* 0 = cosine, 1 = WSD (warmup-stable-decay) */
+    int     ckpt_every;     /* save .silckpt every N steps (0 = final only if out_prefix != NULL) */
+    int     eval_every;     /* run intermediate CPU eval every N steps (0 = off) */
+    int     profile_gpu;    /* 1 = OpenCL event profile on 1 warm step */
     uint32_t seed;
+    const char*   out_prefix;
+    const char*   resume_path;
+    const char*   init_path;
+    const char*   corpus_path;
+    const SilBpe* bpe;
 } SilTrainOpts;
 
 /* Benchmarks Kepler 64x64 SGEMM and runs a 1-batch overfit gradient check. Returns 0 on pass. */

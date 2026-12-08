@@ -148,7 +148,13 @@ static void bench_one_model(const SilModel* m, const char* label, int n_tokens) 
         double dt = wall_sec() - t0;
         double tps = (double)n_tokens / dt;
         double gbps = tps * active_gb;
-        printf("  %-32s | %7.2f tok/s | %6.2f ms/tok | %5.2f GB/s\n", tlabels[ti], tps, 1000.0 / tps, gbps);
+        double sp = cpu_get_ffn_sparsity(cpu);
+        if (ti == 0) {
+            printf("  %-32s | %7.2f tok/s | %6.2f ms/tok | %5.2f GB/s | FFN_sparsity=%.1f%%\n",
+                   tlabels[ti], tps, 1000.0 / tps, gbps, sp);
+        } else {
+            printf("  %-32s | %7.2f tok/s | %6.2f ms/tok | %5.2f GB/s\n", tlabels[ti], tps, 1000.0 / tps, gbps);
+        }
         cpu_state_free(cpu);
     }
 
@@ -349,6 +355,8 @@ int main(int argc, char** argv) {
                "  --train-bpe <corpus> <out_bpe> [vocab=4096] [max_mb=4]\n"
                "  --train-check\n"
                "  --train <corpus> <bpe> <out_prefix> [--size 2m|13m] [--steps N] [--qat]\n"
+               "          [--lr-sched wsd|cosine] [--ckpt-every N] [--eval-every N]\n"
+               "          [--resume file.silckpt] [--init-from file_fp32.sil] [--max-train-mb N] [--profile]\n"
                "  --quantize <in_fp32.sil> <out.sil> <q4|t158>\n"
                "  --verify <model.sil> [draft.sil]\n"
                "  --eval <model.sil> <bpe> <corpus>\n"
@@ -379,16 +387,36 @@ int main(int argc, char** argv) {
         int is_13m = 1;
         int steps = 350;
         int qat = 0;
+        int lr_sched = 1; /* default WSD */
+        int ckpt_every = 100;
+        int eval_every = 100;
+        int max_train_mb = 12;
+        int profile_gpu = 0;
+        const char* resume_path = NULL;
+        const char* init_path = NULL;
         for (int i = 5; i < argc; i++) {
             if (strcmp(argv[i], "--size") == 0 && i + 1 < argc) { is_13m = (strcmp(argv[++i], "13m") == 0); }
             else if (strcmp(argv[i], "--steps") == 0 && i + 1 < argc) { steps = atoi(argv[++i]); }
             else if (strcmp(argv[i], "--qat") == 0) { qat = 1; }
+            else if (strcmp(argv[i], "--ckpt-every") == 0 && i + 1 < argc) { ckpt_every = atoi(argv[++i]); }
+            else if (strcmp(argv[i], "--eval-every") == 0 && i + 1 < argc) { eval_every = atoi(argv[++i]); }
+            else if (strcmp(argv[i], "--max-train-mb") == 0 && i + 1 < argc) { max_train_mb = atoi(argv[++i]); }
+            else if (strcmp(argv[i], "--resume") == 0 && i + 1 < argc) { resume_path = argv[++i]; }
+            else if (strcmp(argv[i], "--init-from") == 0 && i + 1 < argc) { init_path = argv[++i]; }
+            else if (strcmp(argv[i], "--profile") == 0) { profile_gpu = 1; }
+            else if (strcmp(argv[i], "--lr-sched") == 0 && i + 1 < argc) {
+                const char* ls = argv[++i];
+                lr_sched = (strcmp(ls, "cosine") == 0) ? 0 : 1;
+            }
+        }
+        if (max_train_mb > 15) {
+            printf("[WARN] --max-train-mb=%d overlaps held-out eval offset at 15 MB!\n", max_train_mb);
         }
         SilBpe* bpe = bpe_load(bpe_path);
         if (!bpe) { fprintf(stderr, "Cannot load BPE %s\n", bpe_path); return 1; }
         size_t n_toks = 0;
-        int32_t* toks = bpe_encode_file(bpe, corpus, 12u * 1024u * 1024u, &n_toks);
-        printf("[DATA] Encoded %zu tokens from %s\n", n_toks, corpus);
+        int32_t* toks = bpe_encode_file(bpe, corpus, (size_t)max_train_mb * 1024u * 1024u, &n_toks);
+        printf("[DATA] Encoded %zu tokens from %s (%d MB cap)\n", n_toks, corpus, max_train_mb);
 
         SilConfig cfg = {0};
         cfg.vocab_size = bpe->vocab_size;
@@ -405,7 +433,7 @@ int main(int argc, char** argv) {
         cfg.tied_embeddings = 1;
 
         SilTrainOpts opts = {0};
-        opts.batch_size   = is_13m ? 8 : 8;
+        opts.batch_size   = 8;
         opts.seq_len      = 128;
         opts.steps        = steps;
         opts.lr           = is_13m ? 8e-4f : 1.5e-3f;
@@ -413,7 +441,16 @@ int main(int argc, char** argv) {
         opts.weight_decay = 0.01f;
         opts.grad_clip    = 1.0f;
         opts.qat_t158     = qat;
+        opts.lr_sched     = lr_sched;
+        opts.ckpt_every   = ckpt_every;
+        opts.eval_every   = eval_every;
+        opts.profile_gpu  = profile_gpu;
         opts.seed         = is_13m ? 2026u : 1337u;
+        opts.out_prefix   = prefix;
+        opts.resume_path  = resume_path;
+        opts.init_path    = init_path;
+        opts.corpus_path  = corpus;
+        opts.bpe          = bpe;
 
         SilModel* fp32 = train_model_gt740m(&cfg, toks, n_toks, &opts, "kernels");
         free(toks);

@@ -18,8 +18,9 @@ void         cpu_state_reset_kv(SilCpuState* st);
 int32_t cpu_forward_token(SilCpuState* st, int32_t token, int32_t pos, float* out_logits);
 
 /* Exposed LUT builder & GEMV for benchmarking / diagnostics */
-void cpu_build_t158_lut(const float* x, int32_t cols, float* lut_out);
-void cpu_gemv(SilCpuState* st, const SilMatrix* w, const float* x, float* y);
+void   cpu_build_t158_lut(const float* x, int32_t cols, float* lut_out);
+void   cpu_gemv(SilCpuState* st, const SilMatrix* w, const float* x, float* y);
+double cpu_get_ffn_sparsity(const SilCpuState* st);
 
 #ifdef __cplusplus
 }

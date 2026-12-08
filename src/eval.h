@@ -8,9 +8,23 @@
 extern "C" {
 #endif
 
+typedef struct {
+    double val_loss;
+    double ppl;
+    double top1_pct;
+    double top5_pct;
+    int    blimp_ok;
+    int    blimp_total;
+    int    cloze_ok;
+    int    cloze_total;
+} SilEvalResult;
+
 /* Runs small-LLM quality benchmarks (Held-out Val Loss/PPL/Top-1/Top-5,
  * 24-pair BLiMP Grammar, and 24-item StoryCloze Commonsense) on GT 740M. */
 int eval_run_suite(const char* model_path, const char* bpe_path, const char* corpus_path);
+
+/* In-memory CPU AVX1 version for intermediate validation during GPU training (zero VRAM impact). */
+int eval_model_cpu(const SilModel* m, const SilBpe* bpe, const char* corpus_path, SilEvalResult* out);
 
 #ifdef __cplusplus
 }

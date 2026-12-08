@@ -164,33 +164,18 @@ __kernel void gemv_fp32_sm35(__global const float* W, __global const float* x, _
     }
 }
 
-/* Q4_0 Split-SoA GEMV: Shared-Mem x[2048] + Bias-Folded sx_bias[64] */
+/* Q4_0 Split-SoA GEMV: Zero-Barrier Direct Reads, ldg_u4 (32 rows/WG = 8 threads/row) */
 __kernel void gemv_q4_0_sm35(__global const uint4* qs, __global const ushort* scales,
                              __global const float* x, __global float* y,
                              int rows, int cols, int pcols, int add_res) {
-    __local float sx[2048];
-    __local float sx_bias[64];
     int lid = get_local_id(0);
-    int lsz = get_local_size(0);
     int wg  = get_group_id(0);
-    int nb = pcols >> 5;
-
-    for (int c = lid; c < pcols; c += lsz) sx[c] = (c < cols) ? x[c] : 0.0f;
-    barrier(CLK_LOCAL_MEM_FENCE);
-    for (int b = lid; b < nb; b += lsz) {
-        float bs = 0.0f;
-        int bb = b << 5;
-        #pragma unroll
-        for (int i = 0; i < 32; i++) bs += sx[bb + i];
-        sx_bias[b] = -8.0f * bs;
-    }
-    barrier(CLK_LOCAL_MEM_FENCE);
-
     int sub_id = lid >> 3;
     int sub_lane = lid & 7;
-    int row = wg * (lsz >> 3) + sub_id;
+    int row = wg * (get_local_size(0) >> 3) + sub_id;
     if (row >= rows) return;
 
+    int nb = pcols >> 5;
     const __global uint4* qrow = qs + (size_t)row * nb;
     const __global ushort* srow = scales + (size_t)row * nb;
 
@@ -198,21 +183,23 @@ __kernel void gemv_q4_0_sm35(__global const uint4* qs, __global const ushort* sc
     for (int b = sub_lane; b < nb; b += 8) {
         uint4 v = ldg_u4(qrow + b);
         float d = fp16_to_f32(srow[b]);
-        float bsum = sx_bias[b];
+        float bsum = 0.0f;
         int xbase = b << 5;
         uint words[4] = { v.x, v.y, v.z, v.w };
         #pragma unroll
         for (int k = 0; k < 4; k++) {
             uint w = words[k];
             int xb = xbase + (k << 3);
-            bsum = ptx_fma((float)((w >> 0)  & 0xFu), sx[xb + 0], bsum);
-            bsum = ptx_fma((float)((w >> 4)  & 0xFu), sx[xb + 1], bsum);
-            bsum = ptx_fma((float)((w >> 8)  & 0xFu), sx[xb + 2], bsum);
-            bsum = ptx_fma((float)((w >> 12) & 0xFu), sx[xb + 3], bsum);
-            bsum = ptx_fma((float)((w >> 16) & 0xFu), sx[xb + 4], bsum);
-            bsum = ptx_fma((float)((w >> 20) & 0xFu), sx[xb + 5], bsum);
-            bsum = ptx_fma((float)((w >> 24) & 0xFu), sx[xb + 6], bsum);
-            bsum = ptx_fma((float)((w >> 28) & 0xFu), sx[xb + 7], bsum);
+            float4 xv0 = ldg_f4((const __global float4*)(x + xb));
+            float4 xv1 = ldg_f4((const __global float4*)(x + xb + 4));
+            bsum = ptx_fma((float)((int)((w >> 0)  & 0xFu) - 8), xv0.x, bsum);
+            bsum = ptx_fma((float)((int)((w >> 4)  & 0xFu) - 8), xv0.y, bsum);
+            bsum = ptx_fma((float)((int)((w >> 8)  & 0xFu) - 8), xv0.z, bsum);
+            bsum = ptx_fma((float)((int)((w >> 12) & 0xFu) - 8), xv0.w, bsum);
+            bsum = ptx_fma((float)((int)((w >> 16) & 0xFu) - 8), xv1.x, bsum);
+            bsum = ptx_fma((float)((int)((w >> 20) & 0xFu) - 8), xv1.y, bsum);
+            bsum = ptx_fma((float)((int)((w >> 24) & 0xFu) - 8), xv1.z, bsum);
+            bsum = ptx_fma((float)((int)((w >> 28) & 0xFu) - 8), xv1.w, bsum);
         }
         acc = ptx_fma(bsum, d, acc);
     }
@@ -903,6 +890,209 @@ inline void mega_gemv_fp32(__global const float* W, __global const float* x, __g
     }
 }
 
+/* PowerInfer/TurboSparse Exact Gate-Driven ReLU^2 FFN Fusion + W3 Zero-Skipping */
+inline void mega_ffn_gate_up_t158(__local float* sx, __local float* warp_tmp,
+                                  __global const uchar* qs1, __global const ushort* scales1,
+                                  __global const uchar* qs3, __global const ushort* scales3,
+                                  __global const float* x, __global float* y,
+                                  int rows, int cols, int pcols, int wg, int lid) {
+    int wid = lid >> 5;
+    int lane = lid & 31;
+    float psum = 0.0f;
+    for (int c = lid; c < pcols; c += 1024) {
+        float v = (c < cols) ? x[c] : 0.0f;
+        sx[c] = v;
+        psum += v;
+    }
+    psum = warp_reduce_sum(psum);
+    if (lane == 0) warp_tmp[wid] = psum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (wid == 0) {
+        float v = warp_tmp[lane];
+        v = warp_reduce_sum(v);
+        if (lane == 0) warp_tmp[0] = v;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float x_sum = warp_tmp[0];
+
+    int sub_id = lid >> 2;
+    int sub_lane = lid & 3;
+    int base_lane = lane & ~3;
+    int ntiles = pcols / 80;
+    int row_qbytes = pcols / 5;
+    int rows_per_step = 512;
+
+    for (int rbase = 0; rbase < rows; rbase += rows_per_step) {
+        int row = rbase + wg * 256 + sub_id;
+        if (row < rows) {
+            const __global uint4* qrow1 = (const __global uint4*)(qs1 + (size_t)row * row_qbytes);
+            float acc1 = 0.0f;
+            for (int t = sub_lane; t < ntiles; t += 4) {
+                uint4 v = ldg_u4(qrow1 + t);
+                int base = t * 80;
+                uint words[4] = { v.x, v.y, v.z, v.w };
+                #pragma unroll
+                for (int wi = 0; wi < 4; wi++) {
+                    uint w = words[wi];
+                    int gbase = base + wi * 20;
+                    #pragma unroll
+                    for (int bi = 0; bi < 4; bi++) {
+                        uint c = T158_TRITS[(w >> (bi * 8)) & 0xFFu];
+                        int xb = gbase + bi * 5;
+                        acc1 = ptx_fma((float)((c >> 0) & 3u), sx[xb + 0], acc1);
+                        acc1 = ptx_fma((float)((c >> 2) & 3u), sx[xb + 1], acc1);
+                        acc1 = ptx_fma((float)((c >> 4) & 3u), sx[xb + 2], acc1);
+                        acc1 = ptx_fma((float)((c >> 6) & 3u), sx[xb + 3], acc1);
+                        acc1 = ptx_fma((float)((c >> 8) & 3u), sx[xb + 4], acc1);
+                    }
+                }
+            }
+            acc1 = warp4_reduce_sum(acc1);
+            float g = (sub_lane == 0) ? ((acc1 - x_sum) * fp16_to_f32(scales1[row])) : 0.0f;
+            float g_b;
+            asm volatile("shfl.idx.b32 %0, %1, %2, 31;" : "=f"(g_b) : "f"(g), "r"(base_lane));
+            if (g_b <= 0.0f) {
+                if (sub_lane == 0) y[row] = 0.0f;
+            } else {
+                const __global uint4* qrow3 = (const __global uint4*)(qs3 + (size_t)row * row_qbytes);
+                float acc3 = 0.0f;
+                for (int t = sub_lane; t < ntiles; t += 4) {
+                    uint4 v = ldg_u4(qrow3 + t);
+                    int base = t * 80;
+                    uint words[4] = { v.x, v.y, v.z, v.w };
+                    #pragma unroll
+                    for (int wi = 0; wi < 4; wi++) {
+                        uint w = words[wi];
+                        int gbase = base + wi * 20;
+                        #pragma unroll
+                        for (int bi = 0; bi < 4; bi++) {
+                            uint c = T158_TRITS[(w >> (bi * 8)) & 0xFFu];
+                            int xb = gbase + bi * 5;
+                            acc3 = ptx_fma((float)((c >> 0) & 3u), sx[xb + 0], acc3);
+                            acc3 = ptx_fma((float)((c >> 2) & 3u), sx[xb + 1], acc3);
+                            acc3 = ptx_fma((float)((c >> 4) & 3u), sx[xb + 2], acc3);
+                            acc3 = ptx_fma((float)((c >> 6) & 3u), sx[xb + 3], acc3);
+                            acc3 = ptx_fma((float)((c >> 8) & 3u), sx[xb + 4], acc3);
+                        }
+                    }
+                }
+                acc3 = warp4_reduce_sum(acc3);
+                if (sub_lane == 0) {
+                    float u = (acc3 - x_sum) * fp16_to_f32(scales3[row]);
+                    y[row] = (g_b * g_b) * u;
+                }
+            }
+        }
+    }
+}
+
+inline void mega_ffn_gate_up_q4(__local float* sx, __local float* sx_bias,
+                                __global const uint4* qs1, __global const ushort* scales1,
+                                __global const uint4* qs3, __global const ushort* scales3,
+                                __global const float* x, __global float* y,
+                                int rows, int cols, int pcols, int lid, int gid) {
+    int nb = pcols >> 5;
+    for (int c = lid; c < pcols; c += 1024) sx[c] = (c < cols) ? x[c] : 0.0f;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int b = lid; b < nb; b += 1024) {
+        float bs = 0.0f;
+        int bb = b << 5;
+        #pragma unroll
+        for (int i = 0; i < 32; i++) bs += sx[bb + i];
+        sx_bias[b] = -8.0f * bs;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    int sub_id = gid >> 3;
+    int sub_lane = gid & 7;
+    int base_lane = (lid & 31) & ~7;
+    int total_rows_step = 256;
+
+    for (int row = sub_id; row < rows; row += total_rows_step) {
+        const __global uint4* qrow1 = qs1 + (size_t)row * nb;
+        const __global ushort* srow1 = scales1 + (size_t)row * nb;
+        float acc1 = 0.0f;
+        for (int b = sub_lane; b < nb; b += 8) {
+            uint4 v = ldg_u4(qrow1 + b);
+            float d = fp16_to_f32(srow1[b]);
+            float bsum = sx_bias[b];
+            int xbase = b << 5;
+            uint words[4] = { v.x, v.y, v.z, v.w };
+            #pragma unroll
+            for (int k = 0; k < 4; k++) {
+                uint w = words[k];
+                int xb = xbase + (k << 3);
+                bsum = ptx_fma((float)((w >> 0)  & 0xFu), sx[xb + 0], bsum);
+                bsum = ptx_fma((float)((w >> 4)  & 0xFu), sx[xb + 1], bsum);
+                bsum = ptx_fma((float)((w >> 8)  & 0xFu), sx[xb + 2], bsum);
+                bsum = ptx_fma((float)((w >> 12) & 0xFu), sx[xb + 3], bsum);
+                bsum = ptx_fma((float)((w >> 16) & 0xFu), sx[xb + 4], bsum);
+                bsum = ptx_fma((float)((w >> 20) & 0xFu), sx[xb + 5], bsum);
+                bsum = ptx_fma((float)((w >> 24) & 0xFu), sx[xb + 6], bsum);
+                bsum = ptx_fma((float)((w >> 28) & 0xFu), sx[xb + 7], bsum);
+            }
+            acc1 = ptx_fma(bsum, d, acc1);
+        }
+        acc1 = warp8_reduce_sum(acc1);
+        float g_b;
+        asm volatile("shfl.idx.b32 %0, %1, %2, 31;" : "=f"(g_b) : "f"(acc1), "r"(base_lane));
+        if (g_b <= 0.0f) {
+            if (sub_lane == 0) y[row] = 0.0f;
+        } else {
+            const __global uint4* qrow3 = qs3 + (size_t)row * nb;
+            const __global ushort* srow3 = scales3 + (size_t)row * nb;
+            float acc3 = 0.0f;
+            for (int b = sub_lane; b < nb; b += 8) {
+                uint4 v = ldg_u4(qrow3 + b);
+                float d = fp16_to_f32(srow3[b]);
+                float bsum = sx_bias[b];
+                int xbase = b << 5;
+                uint words[4] = { v.x, v.y, v.z, v.w };
+                #pragma unroll
+                for (int k = 0; k < 4; k++) {
+                    uint w = words[k];
+                    int xb = xbase + (k << 3);
+                    bsum = ptx_fma((float)((w >> 0)  & 0xFu), sx[xb + 0], bsum);
+                    bsum = ptx_fma((float)((w >> 4)  & 0xFu), sx[xb + 1], bsum);
+                    bsum = ptx_fma((float)((w >> 8)  & 0xFu), sx[xb + 2], bsum);
+                    bsum = ptx_fma((float)((w >> 12) & 0xFu), sx[xb + 3], bsum);
+                    bsum = ptx_fma((float)((w >> 16) & 0xFu), sx[xb + 4], bsum);
+                    bsum = ptx_fma((float)((w >> 20) & 0xFu), sx[xb + 5], bsum);
+                    bsum = ptx_fma((float)((w >> 24) & 0xFu), sx[xb + 6], bsum);
+                    bsum = ptx_fma((float)((w >> 28) & 0xFu), sx[xb + 7], bsum);
+                }
+                acc3 = ptx_fma(bsum, d, acc3);
+            }
+            acc3 = warp8_reduce_sum(acc3);
+            if (sub_lane == 0) y[row] = (g_b * g_b) * acc3;
+        }
+    }
+}
+
+inline void mega_ffn_gate_up_fp32(__global const float* W1, __global const float* W3,
+                                  __global const float* x, __global float* y,
+                                  int rows, int cols, int gid) {
+    int wid = gid >> 5;
+    int lane = gid & 31;
+    for (int row = wid; row < rows; row += 64) {
+        const __global float* w1row = W1 + (size_t)row * cols;
+        float acc1 = 0.0f;
+        for (int c = lane; c < cols; c += 32) acc1 = ptx_fma(w1row[c], x[c], acc1);
+        acc1 = warp_reduce_sum(acc1);
+        float g_b;
+        asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(g_b) : "f"(acc1));
+        if (g_b <= 0.0f) {
+            if (lane == 0) y[row] = 0.0f;
+        } else {
+            const __global float* w3row = W3 + (size_t)row * cols;
+            float acc3 = 0.0f;
+            for (int c = lane; c < cols; c += 32) acc3 = ptx_fma(w3row[c], x[c], acc3);
+            acc3 = warp_reduce_sum(acc3);
+            if (lane == 0) y[row] = (g_b * g_b) * acc3;
+        }
+    }
+}
+
 __kernel void gk208_megakernel(
     __global const float*  token_emb,
     __global const float*  all_norms,
@@ -1068,24 +1258,17 @@ __kernel void gk208_megakernel(
         if (wg == 0) mega_rmsnorm(smem, act_x, all_norms + M[1], act_xb, d_model, rms_eps, lid);
         global_sync(bar_cnt, bar_gen, lid, &local_gen);
 
-        /* W1, W3 */
+        /* Fused Sparse-Gated ReLU^2-GLU (W1 + exact gate-driven W3 zero-skipping) */
         if (quant_type == 2) {
-            mega_gemv_t158(sx, smem, all_qs + M[6], all_scales + M[13], act_xb, act_hb,  d_ff, d_model, p_d, 0, wg, lid);
-            mega_gemv_t158(sx, smem, all_qs + M[7], all_scales + M[14], act_xb, act_hb2, d_ff, d_model, p_d, 0, wg, lid);
+            mega_ffn_gate_up_t158(sx, smem, all_qs + M[6], all_scales + M[13], all_qs + M[7], all_scales + M[14],
+                                  act_xb, act_hb, d_ff, d_model, p_d, wg, lid);
         } else if (quant_type == 1) {
-            mega_gemv_q4(sx, smem, (const __global uint4*)(all_qs + M[6]), all_scales + M[13], act_xb, act_hb,  d_ff, d_model, p_d, 0, lid, gid);
-            mega_gemv_q4(sx, smem, (const __global uint4*)(all_qs + M[7]), all_scales + M[14], act_xb, act_hb2, d_ff, d_model, p_d, 0, lid, gid);
+            mega_ffn_gate_up_q4(sx, smem, (const __global uint4*)(all_qs + M[6]), all_scales + M[13],
+                                (const __global uint4*)(all_qs + M[7]), all_scales + M[14],
+                                act_xb, act_hb, d_ff, d_model, p_d, lid, gid);
         } else {
-            mega_gemv_fp32((const __global float*)(all_qs + M[6]), act_xb, act_hb,  d_ff, d_model, 0, gid);
-            mega_gemv_fp32((const __global float*)(all_qs + M[7]), act_xb, act_hb2, d_ff, d_model, 0, gid);
-        }
-        global_sync(bar_cnt, bar_gen, lid, &local_gen);
-
-        /* ReLU^2-GLU */
-        for (int i = gid; i < d_ff; i += 2048) {
-            float g = act_hb[i];
-            float r = fmax(g, 0.0f);
-            act_hb[i] = (r * r) * act_hb2[i];
+            mega_ffn_gate_up_fp32((const __global float*)(all_qs + M[6]), (const __global float*)(all_qs + M[7]),
+                                  act_xb, act_hb, d_ff, d_model, gid);
         }
         global_sync(bar_cnt, bar_gen, lid, &local_gen);
 

@@ -1,5 +1,6 @@
 #include "eval.h"
 #include "gpu_engine.h"
+#include "cpu_avx1.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,6 +33,22 @@ static double score_sequence_logprob(SilGpuState* gpu, const SilBpe* bpe, const 
     double lp = 0.0;
     for (int32_t t = 0; t < total - 1; t++) {
         gpu_forward_token(gpu, toks[t], t, logits);
+        lp += compute_logprob_and_ranks(logits, V, toks[t + 1], NULL, NULL);
+    }
+    return lp;
+}
+
+static double score_sequence_logprob_cpu(SilCpuState* cpu, const SilBpe* bpe, const char* text, float* logits, int32_t V) {
+    int32_t toks[256];
+    toks[0] = BPE_EOS_ID;
+    int32_t n = bpe_encode(bpe, text, strlen(text), toks + 1, 250);
+    int32_t total = 1 + n;
+    if (total < 2) return 0.0;
+
+    cpu_state_reset_kv(cpu);
+    double lp = 0.0;
+    for (int32_t t = 0; t < total - 1; t++) {
+        cpu_forward_token(cpu, toks[t], t, logits);
         lp += compute_logprob_and_ranks(logits, V, toks[t + 1], NULL, NULL);
     }
     return lp;
@@ -190,5 +207,91 @@ int eval_run_suite(const char* model_path, const char* bpe_path, const char* cor
     gpu_state_free(gpu);
     bpe_free(bpe);
     sil_model_free(m);
+    return 0;
+}
+
+int eval_model_cpu(const SilModel* m, const SilBpe* bpe, const char* corpus_path, SilEvalResult* out) {
+    if (!m || !bpe || !corpus_path || !out) return 1;
+    memset(out, 0, sizeof(*out));
+    out->blimp_total = 24;
+    out->cloze_total = 24;
+
+    SilCpuState* cpu = cpu_state_create(m, 4);
+    if (!cpu) return 1;
+
+    int32_t V = m->cfg.vocab_size;
+    float* logits = (float*)malloc((size_t)V * sizeof(float));
+
+    /* 1. Held-out validation perplexity from unseen tail of corpus (offset 15 MB) */
+    FILE* f = fopen(corpus_path, "rb");
+    double val_loss = 0.0, ppl = 0.0;
+    int val_toks = 0, top1_hits = 0, top5_hits = 0;
+    if (f) {
+        fseek(f, 0, SEEK_END);
+        long fsz = ftell(f);
+        long seek_off = (fsz > 16L * 1024L * 1024L) ? (15L * 1024L * 1024L) : (fsz / 2L);
+        fseek(f, seek_off, SEEK_SET);
+        size_t chunk_bytes = 64u * 1024u;
+        char* buf = (char*)malloc(chunk_bytes + 1);
+        size_t nr = fread(buf, 1, chunk_bytes, f);
+        buf[nr] = '\0';
+        fclose(f);
+
+        int32_t* enc = (int32_t*)malloc((nr + 16) * sizeof(int32_t));
+        int32_t n_enc = bpe_encode(bpe, buf, nr, enc, (int32_t)(nr + 16));
+        free(buf);
+
+        int win_len = 128;
+        int max_eval = 2048;
+        if (n_enc < max_eval) max_eval = n_enc;
+
+        double sum_nll = 0.0;
+        for (int start = 0; start + win_len <= max_eval; start += win_len) {
+            cpu_state_reset_kv(cpu);
+            for (int t = 0; t < win_len - 1; t++) {
+                cpu_forward_token(cpu, enc[start + t], t, logits);
+                int t1 = 0, t5 = 0;
+                float lp = compute_logprob_and_ranks(logits, V, enc[start + t + 1], &t1, &t5);
+                sum_nll -= (double)lp;
+                top1_hits += t1;
+                top5_hits += t5;
+                val_toks++;
+            }
+        }
+        free(enc);
+        if (val_toks > 0) {
+            val_loss = sum_nll / (double)val_toks;
+            ppl = exp(val_loss);
+        }
+    }
+
+    /* 2. BLiMP Grammar Minimal Pairs */
+    int blimp_ok = 0;
+    for (int i = 0; i < 24; i++) {
+        double lg = score_sequence_logprob_cpu(cpu, bpe, BLIMP_PAIRS[i].good, logits, V);
+        double lb = score_sequence_logprob_cpu(cpu, bpe, BLIMP_PAIRS[i].bad,  logits, V);
+        if (lg > lb) blimp_ok++;
+    }
+
+    /* 3. StoryCloze Commonsense Completion */
+    int cloze_ok = 0;
+    char buf_g[256], buf_b[256];
+    for (int i = 0; i < 24; i++) {
+        snprintf(buf_g, sizeof(buf_g), "%s%s", CLOZE_ITEMS[i].ctx, CLOZE_ITEMS[i].good);
+        snprintf(buf_b, sizeof(buf_b), "%s%s", CLOZE_ITEMS[i].ctx, CLOZE_ITEMS[i].bad);
+        double lg = score_sequence_logprob_cpu(cpu, bpe, buf_g, logits, V);
+        double lb = score_sequence_logprob_cpu(cpu, bpe, buf_b, logits, V);
+        if (lg > lb) cloze_ok++;
+    }
+
+    out->val_loss = val_loss;
+    out->ppl      = ppl;
+    out->top1_pct = val_toks ? (100.0 * top1_hits / val_toks) : 0.0;
+    out->top5_pct = val_toks ? (100.0 * top5_hits / val_toks) : 0.0;
+    out->blimp_ok = blimp_ok;
+    out->cloze_ok = cloze_ok;
+
+    free(logits);
+    cpu_state_free(cpu);
     return 0;
 }
