@@ -25,6 +25,8 @@ int32_t gpu_forward_token(SilGpuState* st, int32_t token, int32_t pos, float* ou
 
 /* Batched K-token forward pass (1 <= K <= 8) on GT 740M for speculative verification / prefill.
  * out_logits_batch must hold [K * vocab_size] floats. */
+int     gpu_forward_batch_submit(SilGpuState* st, const int32_t* tokens, int K, int32_t start_pos, float* out_logits_batch);
+int     gpu_forward_batch_wait(SilGpuState* st);
 int     gpu_forward_batch(SilGpuState* st, const int32_t* tokens, int K, int32_t start_pos, float* out_logits_batch);
 
 const char* gpu_device_name(const SilGpuState* st);

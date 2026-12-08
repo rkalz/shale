@@ -167,9 +167,9 @@ static int cmd_verify(const char* model_path, const char* draft_path) {
                 for (int i = 0; i < n_gen && i < N_TEST - 3; i++) {
                     if (spec_out[i] != ref_toks[3 + i]) match = 0;
                 }
-                printf("  [%s] Speculative CPU+GT740M    | gen=%d | accepted=%d/%d | greedy_match=%s\n",
+                printf("  [%s] Speculative CPU+GT740M    | gen=%d | accepted=%d/%d | ssd=%d/%d | greedy_match=%s\n",
                        match ? "PASS" : "FAIL", n_gen, se->total_accepted, se->total_drafted,
-                       match ? "100% EXACT" : "MISMATCH");
+                       se->ssd_hits, se->ssd_attempts, match ? "100% EXACT" : "MISMATCH");
                 if (!match) failures++;
                 spec_engine_free(se);
             }
@@ -261,8 +261,14 @@ static int cmd_bench(const char* model_path, const char* draft_path) {
                     spec_generate(se, prompt, 4, 80, out_toks);
                     double tps = (double)se->total_generated / se->elapsed_sec;
                     double acc = se->total_drafted > 0 ? (100.0 * se->total_accepted / se->total_drafted) : 0.0;
-                    printf("  %-38s | %7.2f tok/s | accept=%4.1f%% (%d/%d)\n",
-                           sname[i], tps, acc, se->total_accepted, se->total_drafted);
+                    if (se->ssd_attempts > 0) {
+                        printf("  %-38s | %7.2f tok/s | accept=%4.1f%% (%d/%d) | ssd=%d/%d\n",
+                               sname[i], tps, acc, se->total_accepted, se->total_drafted,
+                               se->ssd_hits, se->ssd_attempts);
+                    } else {
+                        printf("  %-38s | %7.2f tok/s | accept=%4.1f%% (%d/%d)\n",
+                               sname[i], tps, acc, se->total_accepted, se->total_drafted);
+                    }
                     spec_engine_free(se);
                 }
                 sil_model_free(draft);
@@ -287,8 +293,14 @@ static int cmd_bench(const char* model_path, const char* draft_path) {
                     spec_generate(se, prompt, 4, 80, out_toks);
                     double tps = (double)se->total_generated / se->elapsed_sec;
                     double acc = se->total_drafted > 0 ? (100.0 * se->total_accepted / se->total_drafted) : 0.0;
-                    printf("  %-38s | %7.2f tok/s | accept=%4.1f%% (%d/%d)\n",
-                           sname[i], tps, acc, se->total_accepted, se->total_drafted);
+                    if (se->ssd_attempts > 0) {
+                        printf("  %-38s | %7.2f tok/s | accept=%4.1f%% (%d/%d) | ssd=%d/%d\n",
+                               sname[i], tps, acc, se->total_accepted, se->total_drafted,
+                               se->ssd_hits, se->ssd_attempts);
+                    } else {
+                        printf("  %-38s | %7.2f tok/s | accept=%4.1f%% (%d/%d)\n",
+                               sname[i], tps, acc, se->total_accepted, se->total_drafted);
+                    }
                     spec_engine_free(se);
                 }
                 sil_model_free(draft);

@@ -71,6 +71,8 @@ int spec_generate(SpecEngine* se, const int32_t* prompt_toks, int prompt_len,
     se->total_drafted = 0;
     se->total_accepted = 0;
     se->total_generated = 0;
+    se->ssd_attempts = 0;
+    se->ssd_hits = 0;
 
     int32_t max_seq = tc->max_seq_len;
     if (se->draft_model->cfg.max_seq_len < max_seq) max_seq = se->draft_model->cfg.max_seq_len;
@@ -89,6 +91,8 @@ int spec_generate(SpecEngine* se, const int32_t* prompt_toks, int prompt_len,
     int32_t pos = prompt_len - 1;
     int32_t cur_tok = prompt_toks[pos];
     int gen = 0;
+    int have_ssd = 0;
+    int32_t ssd_draft[8];
 
     while (gen < max_new_tokens && pos < max_seq - 1) {
         int rem_seq = max_seq - 1 - pos;
@@ -108,17 +112,41 @@ int spec_generate(SpecEngine* se, const int32_t* prompt_toks, int prompt_len,
         int32_t verify_in[8];
         int32_t draft_toks[8];
         verify_in[0] = cur_tok;
-        int32_t d_in = cur_tok;
-        for (int j = 0; j < k; j++) {
-            int32_t pred = draft_step(se, d_in, pos + j);
-            draft_toks[j] = pred;
-            verify_in[j + 1] = pred;
-            d_in = pred;
+        if (have_ssd) {
+            for (int j = 0; j < k; j++) {
+                draft_toks[j] = ssd_draft[j];
+                verify_in[j + 1] = ssd_draft[j];
+            }
+            have_ssd = 0;
+        } else {
+            int32_t d_in = cur_tok;
+            for (int j = 0; j < k; j++) {
+                int32_t pred = draft_step(se, d_in, pos + j);
+                draft_toks[j] = pred;
+                verify_in[j + 1] = pred;
+                d_in = pred;
+            }
         }
         se->total_drafted += k;
 
-        /* Verify all k+1 positions in ONE batched GT 740M pass */
-        gpu_forward_batch(se->target_gpu, verify_in, k + 1, pos, se->logits_buf);
+        /* Submit batched verification asynchronously, then overlap next draft on CPU (SSD / Saguaro) */
+        gpu_forward_batch_submit(se->target_gpu, verify_in, k + 1, pos, se->logits_buf);
+
+        int can_ssd = (se->draft_dev == SPEC_DRAFT_CPU_AVX1 && k == se->draft_k &&
+                       (pos + 2 * k + 1) < max_seq && (gen + k + 1) < max_new_tokens);
+        int32_t pred_bonus = 0;
+        if (can_ssd) {
+            se->ssd_attempts++;
+            pred_bonus = draft_step(se, draft_toks[k - 1], pos + k);
+            int32_t d_next = pred_bonus;
+            for (int j = 0; j < k; j++) {
+                int32_t p = draft_step(se, d_next, pos + k + 1 + j);
+                ssd_draft[j] = p;
+                d_next = p;
+            }
+        }
+
+        gpu_forward_batch_wait(se->target_gpu);
 
         int all_accepted = 1;
         for (int j = 0; j < k; j++) {
@@ -140,8 +168,16 @@ int spec_generate(SpecEngine* se, const int32_t* prompt_toks, int prompt_len,
             /* Bonus token from position pos! */
             int32_t bonus = argmax_f32(se->logits_buf + (size_t)k * tc->vocab_size, tc->vocab_size);
             out_tokens[gen++] = bonus;
-            /* Sync draft KV at `pos` with draft_toks[k-1] before advancing */
-            draft_step(se, draft_toks[k - 1], pos);
+            if (can_ssd) {
+                /* Draft KV at `pos` already holds draft_toks[k - 1] from overlapped SSD lookahead */
+                if (bonus == pred_bonus) {
+                    have_ssd = 1;
+                    se->ssd_hits++;
+                }
+            } else {
+                /* Sync draft KV at `pos` with draft_toks[k-1] before advancing */
+                draft_step(se, draft_toks[k - 1], pos);
+            }
             cur_tok = bonus;
             pos++;
         }
