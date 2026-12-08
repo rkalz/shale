@@ -207,6 +207,10 @@ SilGpuState* gpu_state_create_kv(const SilModel* m, SilGpuBackend backend, SilKv
     st->d_logits  = make_rw_buf(st->ctx, (size_t)batch_cap * c->vocab_size * sizeof(float), zc);
     st->d_out_tok = make_rw_buf(st->ctx, 256u * sizeof(int32_t), zc);
     st->d_batch_toks = make_rw_buf(st->ctx, sizeof(int32_t) * GPU_MAX_BATCH, 0);
+    if (!st->d_token_emb || !st->d_x || !st->d_k_cache || !st->d_v_cache || !st->d_logits || !st->d_out_tok) {
+        gpu_state_free(st);
+        return NULL;
+    }
 
     if (is_mega) {
         /* Pack all weights into contiguous 128-byte aligned buffers for single-launch megakernel */
@@ -280,6 +284,10 @@ SilGpuState* gpu_state_create_kv(const SilModel* m, SilGpuBackend backend, SilKv
         st->d_bar_gen = g_ocl.clCreateBuffer(st->ctx, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, sizeof(int), &zero, &err);
 
         free(h_norms); free(h_qs); free(h_sc); free(h_meta);
+        if (!st->d_all_norms || !st->d_all_qs || !st->d_all_scales || !st->d_layer_meta) {
+            gpu_state_free(st);
+            return NULL;
+        }
 
         const char* qname = (c->quant_type == SIL_QUANT_T158) ? "t158" :
                             (c->quant_type == SIL_QUANT_Q4_0) ? "q4" : "fp32";

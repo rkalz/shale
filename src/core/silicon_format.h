@@ -94,6 +94,7 @@ SilModel* sil_model_create(const SilConfig* cfg);
 void      sil_model_free(SilModel* m);
 SilModel* sil_model_quantize(const SilModel* fp32_model, int32_t target_quant);
 SilModel* sil_model_create_synthetic(const SilConfig* cfg, uint32_t seed);
+SilModel* sil_model_create_synthetic_direct(const SilConfig* cfg, uint32_t seed);
 
 /* Disk I/O */
 int       sil_model_save(const SilModel* m, const char* path);

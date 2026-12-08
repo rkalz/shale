@@ -202,7 +202,24 @@ Wave 17 unlocked **`1,226.83 tok/s`** (`0.82 ms/tok`) on `13M T158` (`GT 740M Bu
 
 ---
 
-## 8. Hardware Benchmarking & Profiling Citations
+## 8. Wave 18: Industry Small-LLM Shape Benchmarks (`--bench-shapes`, `135M` to `1.1B`)
+
+Direct low-RAM synthetic benchmarks (`sil_model_create_synthetic_direct()`, `ctx = 128`) measuring hardware memory/compute throughput across four modern small-LLM architectures (with `SmolLM2-135M` cross-backend parity verified `EXACT` on GT 740M `0.000005`, HD 4000 `0.000007`, CPU INT8 `0.354644`):
+
+| Shape & Quant | Total RAM (`Active/tok`) | `CPU AVX1` (`4T`) | `CPU SSSE3 INT8` (`1T` / `2T` / `4T`) | `HD 4000` (`SLM` / `Burst`) | `GT 740M` (`Fused` / `Mega` / `Burst`) | Peak Hardware Note |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`SmolLM2-135M` `T158`** | `142.30 MB` (`28.68 MB`) | `68.50` | `137.17` / `203.79` / **`212.09`** | `22.94` / **`51.26`** | `93.70` / `158.52` / **`167.79`** | `CPU INT8 4T`: `4.72 ms/tok` |
+| **`SmolLM2-135M` `Q4_0`** | `185.90 MB` (`72.28 MB`) | `43.55` | — | `17.80` / `25.20` | **`94.71`** / `80.90` / `85.64` | `740M Fused`: `7.18 GB/s` (`55.9%` BW) |
+| **`SmolLM2-360M` `T158`** | `259.86 MB` (`69.86 MB`) | `28.51` | `67.30` / `104.17` / **`109.60`** | `15.81` (`SLM`) | `41.28` / `88.68` / **`94.13`** | `CPU INT8 4T`: `8.03 GB/s` |
+| **`SmolLM2-360M` `Q4_0`** | `384.30 MB` (`194.30 MB`) | `16.52` | — | — | **`51.81`** (`Fused`) | `10.56 GB/s` (`82.3%` HW BW) |
+| **`Qwen2.5-0.5B` `T158`** | `622.94 MB` (`100.63 MB`) | `21.48` | `43.71` / `79.60` / **`83.18`** | *SKIP (`544.5 MB` emb > `512 MB`)* | `30.64` / `69.77` / **`71.98`** | `CPU INT8 4T`: `8.78 GB/s` |
+| **`Qwen2.5-0.5B` `Q4_0`** | `787.46 MB` (`265.15 MB`) | `11.22` | — | — | **`37.18`** (`Fused`) | `10.34 GB/s` (`80.6%` HW BW) |
+| **`TinyLlama-1.1B` `T158`** | `456.71 MB` (`201.21 MB`) | `10.04` | `26.44` / `41.57` / **`47.88`** | `6.90` (`SLM`) | `17.59` / `28.75` / **`28.93`** | **`1.1B` @ `47.88 tok/s`** (`10.10 GB/s`) |
+| **`TinyLlama-1.1B` `Q4_0`** | `810.77 MB` (`555.27 MB`) | `5.72` | — | — | **`21.96`** (`Fused`) | **`12.78 GB/s = 99.6%` HW BW Roof!** |
+
+---
+
+## 9. Hardware Benchmarking & Profiling Citations
 
 | Metric / Methodology | Reference & Source | How Shale Applies It (`src/cli/main.c`, `src/train/train.c`) |
 | :--- | :--- | :--- |

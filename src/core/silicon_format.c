@@ -308,6 +308,57 @@ SilModel* sil_model_create_synthetic(const SilConfig* cfg, uint32_t seed) {
     return qm;
 }
 
+static uint32_t xs32(uint32_t* s) {
+    uint32_t x = *s;
+    x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+    *s = x;
+    return x;
+}
+
+static void fill_direct_quant_mat(SilMatrix* mat, float scale_f32, uint32_t* rng) {
+    if (!mat || mat->quant_type == SIL_QUANT_FP32) return;
+    if (mat->quant_type == SIL_QUANT_T158) {
+        for (size_t i = 0; i < mat->q_bytes; i++) {
+            mat->qs[i] = (uint8_t)(xs32(rng) % 243u);
+        }
+        uint16_t hs = sil_fp32_to_fp16(scale_f32);
+        for (size_t i = 0; i < mat->s_count; i++) mat->scales[i] = hs;
+    } else if (mat->quant_type == SIL_QUANT_Q4_0) {
+        size_t i = 0;
+        for (; i + 3u < mat->q_bytes; i += 4u) {
+            uint32_t v = xs32(rng);
+            memcpy(mat->qs + i, &v, sizeof(uint32_t));
+        }
+        for (; i < mat->q_bytes; i++) mat->qs[i] = (uint8_t)(xs32(rng) & 0xFFu);
+        uint16_t hs = sil_fp32_to_fp16(scale_f32 / 7.0f);
+        for (size_t k = 0; k < mat->s_count; k++) mat->scales[k] = hs;
+    }
+}
+
+SilModel* sil_model_create_synthetic_direct(const SilConfig* cfg, uint32_t seed) {
+    if (!cfg || cfg->quant_type == SIL_QUANT_FP32) return sil_model_create_synthetic(cfg, seed);
+    SilModel* m = sil_model_create(cfg);
+    if (!m) return NULL;
+    uint32_t s = seed ? seed : 1337u;
+    fill_rand_f32(m->token_emb, (size_t)cfg->vocab_size * cfg->d_model, 0.04f, &s);
+    for (int32_t i = 0; i < cfg->d_model; i++) m->rms_final[i] = 1.0f;
+    fill_direct_quant_mat(&m->lm_head, 0.04f, &s);
+    float sc = 1.0f / sqrtf((float)cfg->d_model);
+    float w2_sc = 0.5f / sqrtf((float)cfg->d_ff);
+    for (int32_t l = 0; l < cfg->n_layers; l++) {
+        SilLayer* L = &m->layers[l];
+        for (int32_t i = 0; i < cfg->d_model; i++) { L->rms_att[i] = 1.0f; L->rms_ffn[i] = 1.0f; }
+        fill_direct_quant_mat(&L->wq, sc, &s);
+        fill_direct_quant_mat(&L->wk, sc, &s);
+        fill_direct_quant_mat(&L->wv, sc, &s);
+        fill_direct_quant_mat(&L->wo, sc * 0.5f, &s);
+        fill_direct_quant_mat(&L->w1, sc, &s);
+        fill_direct_quant_mat(&L->w3, sc, &s);
+        fill_direct_quant_mat(&L->w2, w2_sc, &s);
+    }
+    return m;
+}
+
 static void bswap_cfg(SilConfig* c) {
     sil_bswap32_array((uint32_t*)c, sizeof(SilConfig) / 4u);
 }

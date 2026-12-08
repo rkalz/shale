@@ -11,7 +11,7 @@
 Despite running on decade-old mobile DDR3 hardware (`12.83 GB/s` GPU bandwidth), Shale hits **`1,226.83 tok/s`** (`0.82 ms/tok`, **all-time record!**) on `13M T158` GT 740M Dual-SMX FlashDecoding `Mega Burst` (**`687.06 tok/s`** at `ctx=512` `KV-FP16` & **`381.84 tok/s`** at `ctx=1024`), **`1,224.86 tok/s`** (`2T`) / **`1,141.07 tok/s` `K=4` prefill** on `CPU SSSE3 INT8` (`--fast-int8`), **`389.55 tok/s`** (`172.40 tok/s` `ctx=512`, `400.52 tok/s` prefill, native `KV-INT8`, **`2.2%` CPU `dGPU=NO`** telemetry) on **Intel HD 4000 `1-WG` Tiled FlashAttention**, **`609.62 tok/s`** (`GT 740M`) / **`605.88 tok/s`** (`CPU INT8`) / **`234.16 tok/s`** (`HD 4000`) on **`Shale-25M`** (`13.39 MB` T158), **`447.87 tok/s`** on `110M T158` `CPU SSSE3 INT8` (`349.17` `740M Burst`, `110.99` `HD 4000 Burst`), **`322.63 tok/s`** heterogeneous speculative decoding (`63.3%` accept), **`1,625 tok/s`** on-silicon `13M` BitNet QAT training (`211.9 GFLOP/s` Kepler SGEMM, `68.94 ms` tiled Attention), **`PPL = 9.34`** (**`9.35` CPU INT8**, `ValLoss = 2.2347`) on **`Shale-13M-15K`** (`PPL = 12.31, BLiMP = 21/24` on multi-turn **`Shale-13M-SFT5K`**), and **`PPL = 15.11`** on **`Shale-2M-8K-Muon`** — built atop a **platform-modular `src/` tree** with CPU & GPU **KV quantization** (`--kv fp16|int8`, `--ctx 4096`), `sil_engine_prefill`, persistent multi-turn **`--chat`**, `--bench-power`, self-contained **`--self-test`**, and a **green 4-job GitHub Actions CI** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
 
 > New to the repo? Start with [`AGENTS.md`](AGENTS.md) for reading order and contributor guidelines.
-> For model layers and tensor shapes see [`docs/MODEL-ARCHITECTURE.md`](docs/MODEL-ARCHITECTURE.md), for wave-by-wave hardware speed & kernel profiling across Waves 1–17 see [`HARDWARE-BENCHMARKS.md`](HARDWARE-BENCHMARKS.md), and for held-out perplexity, BLiMP, and StoryCloze quality results see [`MODEL-QUALITY.md`](MODEL-QUALITY.md).
+> For model layers and tensor shapes see [`docs/MODEL-ARCHITECTURE.md`](docs/MODEL-ARCHITECTURE.md), for wave-by-wave hardware speed & kernel profiling across Waves 1–18 (including **`TinyLlama-1.1B` @ `47.88 tok/s`**, **`Qwen2.5-0.5B` @ `83.18 tok/s`**, and **`SmolLM2-135M` @ `212.09 tok/s`** via `--bench-shapes`) see [`HARDWARE-BENCHMARKS.md`](HARDWARE-BENCHMARKS.md), and for held-out perplexity, BLiMP, and StoryCloze quality results see [`MODEL-QUALITY.md`](MODEL-QUALITY.md).
 > For the byte-level `.sil`, `.silckpt`, and `.silbpe` binary specification, see [`docs/SIL-FORMAT.md`](docs/SIL-FORMAT.md), for cross-architecture porting notes see [`docs/PORTING-PLAYBOOK.md`](docs/PORTING-PLAYBOOK.md), for rejected/reverted experiments see [`docs/DEAD-ENDS.md`](docs/DEAD-ENDS.md), and for papers, vendor docs & public write-ups see [`docs/REFERENCES.md`](docs/REFERENCES.md).
 
 ## Latest Model Layout & Current Snapshot
@@ -32,6 +32,7 @@ flowchart TD
 | **`13M T158` CPU `SSSE3` INT8 (`2T` / `4T` / `Prefill` / `1T`)** | **`1,224.86 tok/s`** (`0.82 ms`) / **`1,216.89`** / **`1,141.07 tok/s`** (`K=4` `2T`) / **`899.40`** (`--fast-int8`, **`13M-15K PPL=9.35`**) |
 | **`13M T158` Intel HD 4000 (`1-WG Burst` / `Mega` / `Prefill`)** | **`389.55 tok/s`** (`172.40` `ctx=512 FP32`, `133.72` `KV-FP16`, `109.60` `KV-INT8`) / **`302.98`** / **`400.52 tok/s`** (`128`-tok) |
 | **`Shale-25M T158` (`13.39 MB`, `d=448, L=12`)** | **`609.62 tok/s`** (`GT 740M Burst`, **`518.62`** `Mega`) / **`605.88`** (`CPU INT8 4T`) / **`234.16`** (`HD 4000 Burst`) |
+| **Industry Shapes (`--bench-shapes`, `T158` / `Q4_0`)** | **`SmolLM2-135M`: `212.09`** (`167.79` 740M) \| **`Qwen2.5-0.5B`: `83.18`** (`71.98` 740M) \| **`TinyLlama-1.1B`: `47.88 tok/s`** (`99.6%` BW on `Q4_0`) |
 | **`13M T158` CPU AVX1 Exact (`4T` / `2T` / `1T`)** | **`717.43 tok/s`** / **`622.78 tok/s`** / **`473.26 tok/s`** *(Wave 13)* (`78.1%–79.6%` FFN sparsity, gated `W2^T`) |
 | **`13M Q4_0` GT 740M (`Mega Burst` / `1-Step` / `Fused`)** | **`509.20 tok/s`** (`1.96 ms/tok`) / **`453.94 tok/s`** / **`391.48 tok/s`** |
 | **`13M FP32` (`GT 740M Megakernel` / `HD 4000 1-WG Mega`)** | **`211.79 tok/s`** (`85.8%` HW BW) / **`100% EXACT`** (`max_err=0.000080`; `84.61` SLM) |
@@ -78,9 +79,10 @@ Common commands:
 # 2. Verify CPU AVX1, Portable C99 Scalar, INT8, F16C/INT8 KV, HD 4000 1-WG Mega, GT 740M, & Speculative parity
 .\build\shale.exe --verify models\shale_13m_15k_best_t158.sil models\shale_2m_8k_muon_best_t158.sil
 
-# 3. Benchmark throughput (`--bench`) or CPU/battery efficiency (`--bench-power`)
+# 3. Benchmark throughput (`--bench`), efficiency (`--bench-power`), or industry 135M-1.1B shapes (`--bench-shapes`)
 .\build\shale.exe --bench models\shale_13m_15k_best_t158.sil models\shale_2m_8k_muon_best_t158.sil
 .\build\shale.exe --bench-power models\shale_13m_15k_best_t158.sil 2
+.\build\shale.exe --bench-shapes
 
 # 4. Pretrain / resume / SFT with checkpoints, WSD/Cosine LR, --sft prompt masking, and decoupled --eval-corpus
 .\build\shale.exe --train data\tinystories_train_60m.txt models\tokenizer.silbpe models\shale_13m_15k --size 13m --steps 9000 --qat --lr-sched wsd --lr 2.5e-4 --min-lr 2e-5 --max-train-mb 60 --eval-corpus data\corpus.txt --resume models\shale_13m_12k.silckpt --ckpt-every 1000 --eval-every 500
@@ -134,6 +136,7 @@ Common commands:
   - [20 — Wave-15 `HD 4000` `1-WG` Megakernel (`380 tok/s`), `KV-FP16/INT8`, `--bench-power`, `13M-15K` (`PPL = 9.34`), `--sft`, & CI](docs/20-wave15-hd4000-mega-kv-power-sft-and-ci.md) — **3.68x** `HD 4000` unlock (**`380–384 tok/s`** `13M` / **`109.77`** `110M` at **`2.2%` CPU**, `dGPU=NO`), `F16C`/`SSE4.1` KV quant, `Shale-13M-15K` (**`PPL = 9.34`**), prompt-masked `--sft` + `--chat-fmt`, and self-contained `--self-test` CI
   - [21 — Wave-16 GPU `KV-FP16`, `128`-Tok Prefill (`934 tok/s`), Multi-Turn `--chat`, `13M-SFT5K`, & `Shale-25M`](docs/21-wave16-gpu-kv-fp16-prefill-chat-and-25m.md) — Live green CI (`14ebc85`), GPU `KV-FP16` (`316.65` GT 740M vs `26.33` HD 4000 Gen7 scalar lowering), `934 tok/s` prefill, persistent `--chat` + `Shale-13M-SFT5K` (`PPL=12.31, BLiMP=21/24`), **`Shale-25M`** (`609.62` GT 740M / `602.98` CPU INT8 / `209.24` HD 4000), & `scripts/prune_models.ps1` (`2.14 GB` freed)
   - [22 — Wave-17 Dual-SMX FlashDecoding (`1,226.83 tok/s`), HD 4000 Tiled FlashAttn & `KV-INT8`, & CPU `K=4` Prefill](docs/22-wave17-flashdecoding-hd4k-kv-int8-and-cpu-batch-prefill.md) — **All-time `13M T158` record (`1,226.83 tok/s` GT 740M)**, **`2.17x`** `ctx=512` (`687.06 tok/s`, `381.84` @ `ctx=1024`), **`5.08x`** HD 4000 `KV-FP16` recovery (`133.72 tok/s`) + native `KV-INT8` (`109.60`, `0.70 MB`), **`400.52 tok/s`** HD 4000 prefill, **`+40.3%`** CPU `SSSE3 INT8 K=4` prefill (`1,141.07 tok/s`), and **`+30.6%`** HD 4000 `Shale-25M` (`187.81` Mega / `234.16` Burst)
+  - [23 — Wave-18 Industry Small-LLM Shape Benchmarks (`SmolLM2-135M` to `TinyLlama-1.1B`)](docs/23-wave18-industry-llm-shape-benchmarks.md) — Live `--bench-shapes` (`T158` & `Q4_0`) across `SmolLM2-135M` (`212.09 tok/s`), `SmolLM2-360M` (`109.60 tok/s`), `Qwen2.5-0.5B` (`83.18 tok/s`), & **`TinyLlama-1.1B`** (**`47.88 tok/s` CPU INT8 `T158`**, `28.93` 740M `T158`, `21.96` 740M `Q4_0` @ **`99.6%` HW BW**)
 
 ---
 
