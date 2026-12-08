@@ -88,7 +88,7 @@ xychart-beta
 | **Speculative `3-Way` (`CPU+HD4000+740M`)** | — | — | — | — | — | — | — | `175.39` (`51.5%`, `alt=1`) | Opt-in (`+31%` vs HD4K) |
 | **Speculative `HD 4000 + GT 740M`** | `33.77` | `91.50` | `86.69` | `113.13` | `113.36` | `116.37` | **`146.39`** (`63.3%` accept) | `139.52` (`52.9%` accept) | **4.33x** |
 
-*(Live PowerInfer/TurboSparse exact `ReLU^2` FFN zero-skipping activation sparsity measured in `--bench`: **`61.9%`** on `13M-v2 T158`, **`79.6%`** on `13M-3K T158`, **`79.5%`** on `13M-6K T158`, **`78.1%–78.5%`** on `13M-12K T158`, **`68.3%`** on `13M Q4_0`, **`69.1%`** on `13M FP32`, and **`50.2%–50.5%`** on `Stress-110M`.)*
+*(Live PowerInfer/TurboSparse exact `ReLU^2` FFN zero-skipping activation sparsity measured in `--bench`: **`61.9%`** on `13M-v2 T158`, **`79.6%`** on `13M-3K T158`, **`79.5%`** on `13M-6K T158`, **`78.1%–78.5%`** on `13M-12K T158`, **`68.3%`** on `13M Q4_0`, **`69.1%`** on `13M FP32`, and **`50.2%–50.5%`** on `Stress-110M`. For Wave 15 Intel HD Graphics 4000 `1-WG` megakernel (`380.32–384.17 tok/s` `13M`, `109.77 tok/s` `110M`) and `--bench-power` CPU-utilization telemetry, see [Section 5](#5-wave-15-hd-4000-1-wg-megakernel--bench-power-telemetry).)*
 
 ```mermaid
 xychart-beta
@@ -115,6 +115,7 @@ xychart-beta
 | **Wave 13 (`Shale-2M-6K` -> `Shale-13M-12K`)** | `50.0%` (`53/106` CPU) / `52.9%` (HD4000) | `4/26` | `270.50 tok/s` | `139.52 tok/s` |
 | **Wave 14 `2-Way` vs `3-Way` (`13M-12K` + `2M-6K`)** | `50.0%` / `51.5%` (`3-Way`, `alt=1`) | `4/26` / `4/25` | `280.59 tok/s` *(3-Way `175.39`)* | `133.56 tok/s` |
 | **Wave 14 (`Shale-2M-8K-Muon` -> `Shale-13M-12K`)** | `44.3% (51/115)` | `6/28` | `259.91 tok/s` *(3-Way `154.48`)* | `116.45 tok/s` |
+| **Wave 15 (`HD 4000 1-WG` + `2M-8K-Muon` -> `13M-12K`)** | `44.3%–48.3%` | `6/28` | *exact* | **`169.41–170.44 tok/s`** *(`+46.4%`, 3-Way **`179.46–183.35`**)* |
 
 ```mermaid
 xychart-beta
@@ -124,11 +125,37 @@ xychart-beta
     bar [157.9, 220.6, 231.4, 258.9, 322.6]
     bar [86.7, 113.1, 116.4, 124.7, 146.4]
 ```
-*Bars (left to right): **Bar 1** = `CPU + GT 740M`, **Bar 2** = `Intel HD 4000 + GT 740M` (all `100% EXACT`).*
+*Bars (left to right): **Bar 1** = `CPU + GT 740M`, **Bar 2** = `Intel HD 4000 + GT 740M` (all `100% EXACT`; Wave 15 later lifted `HD 4000 + GT 740M` to **`170.44 tok/s`** and `3-Way` to **`183.35 tok/s`** on `2M-8K-Muon`).*
 
 ---
 
-## 5. Hardware Benchmarking & Profiling Citations
+## 5. Wave 15 HD 4000 `1-WG` Megakernel & `--bench-power` Telemetry
+
+### A. Intel HD Graphics 4000 `1-WG` Persistent Megakernel (`--bench`)
+
+| Benchmark (`2M-8K-Muon` draft, `13M-12K` & `110M` targets) | Wave 14 `SLM` | Wave 15 `SLM` (`9.22 KB`) | **`1-WG Megakernel`** | **`1-WG Mega Burst`** | Speedup vs Wave 14 |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`13M T158` (`Intel HD 4000`)** | `103.28 tok/s` | `162.63–175.19` | **`254.71–261.00`** (`5.4%–5.6%` BW) | **`380.32–384.17 tok/s`** (`8.1%` BW) | **3.68x** *(26.5x vs W1)* |
+| **`Stress-110M T158` (`Intel HD 4000`)** | `41.19 tok/s` | `41.19–47.49` | **`79.11–86.34`** | **`108.67–109.77 tok/s`** (`12.4%` BW) | **2.66x** |
+| **`Stress-110M Q4_0` (`Intel HD 4000`)** | `33.52 tok/s` | `33.52–33.76` | **`40.45–40.49`** | **`41.68–41.72 tok/s`** (`13.3%` BW) | **1.24x** |
+| **`13M FP32` (`Intel HD 4000`)** | `84.61 tok/s` | `84.61` | **`100% EXACT`** (`max_err=0.000080`) | **`100% EXACT`** | Verified exact |
+
+### B. Power & CPU-Utilization Efficiency (`--bench-power models\shale_13m_12k_best_t158.sil 2`)
+
+Measured under `Host Power State: AC Online` via `sil_process_cpu_sec()`:
+
+| Backend (`Shale-13M T158`, `2s` Sustained) | `tok/s` | `ms/tok` | `CPU_util` | `tok / CPU-s` | `dGPU` Awake? | KV Cache RAM (`ctx=1024`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`CPU AVX1` (`1T` / `2T` / `4T`)** | `343.88` / `405.92` / `434.23` | `2.91` / `2.46` / `2.30` | `100.0%` / `199.2%` / `395.1%` | `343.9` / `203.7` / `109.9` | **NO** | `FP32 = 5.00 MB` |
+| **`CPU SSSE3 INT8` (`1T` / `2T` / `4T`)** | `509.45` / **`589.33`** / `564.48` | `1.96` / `1.70` / `1.77` | `96.0%` / `198.2%` / `397.6%` | `530.7` / `297.4` / `142.0` | **NO** | `FP32 = 5.00 MB` |
+| **`CPU INT8` (`2T`, `KV-FP16` / `KV-INT8`, `ctx=512`)** | `400.69` / `386.31` | `2.50` / `2.59` | `195.9%` / `198.3%` | `204.5` / `194.8` | **NO** | **`2.50 MB (2.0x)` / `1.41 MB (3.6x)`** at `ctx=1024` |
+| **`Intel HD 4000` (`1-WG Mega`)** | `166.92` | `5.99` | **`7.0%`** | **`2,375.1`** | **NO** | Zero-copy UMA (`dGPU` asleep) |
+| **`Intel HD 4000` (`1-WG Burst`)** | **`384.17`** | **`2.60`** | **`2.2%`** | **`17,749.3`** | **NO** | **Peak CPU efficiency (`dGPU=NO`)** |
+| **`GT 740M` (`2-SMX Mega` / `Burst`)** | `581.94` / **`1,073.94`** | `1.72` / **`0.93`** | `94.5%` / `98.7%` | `615.7` / `1,088.6` | YES | Dedicated DDR3 VRAM |
+
+---
+
+## 6. Hardware Benchmarking & Profiling Citations
 
 | Metric / Methodology | Reference & Source | How Shale Applies It (`src/cli/main.c`, `src/train/train.c`) |
 | :--- | :--- | :--- |

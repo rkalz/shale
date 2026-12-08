@@ -35,10 +35,11 @@ All Shale presets use a **`4096`-vocab byte-level BPE** tokenizer (except the sy
 
 | Preset | CLI / Location | `vocab_size` (`V`) | `d_model` (`d`) | `n_layers` (`L`) | `n_heads / n_kv` (`H / H_kv`) | `head_dim` (`hd`) | `d_ff` | `max_seq_len` | Total Params | `T158` Active Bytes / Tok |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`Train-Check Toy`** | [`src/train.c`](../src/train.c) | `64` | `80` | `2` | `5 / 1` | `16` | `160` | `32` | `~0.14M` | `—` *(FP32 sanity)* |
+| **`Train-Check Toy`** | [`src/train/train.c`](../src/train/train.c) | `64` | `80` | `2` | `5 / 1` | `16` | `160` | `32` | `~0.14M` | `—` *(FP32 sanity)* |
 | **`Shale-2M`** | `--size 2m` | `4096` | `160` | `4` | `5 / 1` | `32` | `480` | `256` | `~2.0M` | `~0.5 MB/tok` (`T158`) |
-| **`Shale-13M`** | `--size 13m` | `4096` | `320` | `10` | `10 / 2` | `32` | `960` | `256` | `~13.0M` | `2.57 MB/tok` (`T158`) |
-| **`Stress-110M`** | `--bench` ([`src/main.c`](../src/main.c)) | `4096` | `720` | `12` | `15 / 3` | `48` | `2000` | `128` | `109.9M` | `13.53 MB/tok` (`T158`) |
+| **`Shale-13M`** | `--size 13m` | `4096` | `320` | `10` | `10 / 2` | `32` | `960` | `256` *(to `4096` `--ctx`)* | `~13.0M` | `2.57 MB/tok` (`T158`) |
+| **`Shale-25M`** | `--size 25m` | `4096` | `448` | `12` | `14 / 2` | `32` | `1280` | `256` *(to `4096` `--ctx`)* | `~25M` | `~4.8 MB/tok` (`T158`) |
+| **`Stress-110M`** | `--bench` ([`src/cli/main.c`](../src/cli/main.c)) | `4096` | `720` | `12` | `15 / 3` | `48` | `2000` | `128` | `109.9M` | `13.53 MB/tok` (`T158`) |
 
 *(Note: `Shale-13M` `q_bytes` in `T158` fits easily inside 8 MB on disk and leaves ample room for KV cache and batched training buffers inside the GT 740M's 2 GB VRAM.)*
 
@@ -64,7 +65,7 @@ All Shale presets use a **`4096`-vocab byte-level BPE** tokenizer (except the sy
   - `Wo`: `[d_model, q_dim]`
 - **Rotate-Half `RoPE`**: Pairs channels `(i, i + hd/2)` for `i ∈ [0, hd/2)` with inverse frequency $\theta_i = 10000^{-2i/\text{hd}}$:
   $$q'_i = q_i \cos(p \theta_i) - q_{i+\text{hd}/2} \sin(p \theta_i), \qquad q'_{i+\text{hd}/2} = q_i \sin(p \theta_i) + q_{i+\text{hd}/2} \cos(p \theta_i)$$
-- **Tiled Causal Attention**: Scores $\frac{1}{\sqrt{\text{hd}}} q_h \cdot k_{h/\text{mul}}^T$ over cached positions $t \in [0, \text{pos}]$, softmax-normalized and weighted against $v_{h/\text{mul}}$ (using IO-aware 16-query / 16-key shared-memory tiles with online softmax during GPU training).
+- **Tiled Causal Attention & Runtime KV Compression (`--kv fp32|fp16|int8`, `--ctx N`)**: Scores $\frac{1}{\sqrt{\text{hd}}} q_h \cdot k_{h/\text{mul}}^T$ over cached positions $t \in [0, \text{pos}]$, softmax-normalized and weighted against $v_{h/\text{mul}}$ (using IO-aware 16-query / 16-key shared-memory tiles with online softmax during GPU training, and online softmax inside Intel HD 4000's `1-WG` megakernel for unlimited `--ctx` up to `4096`). Inference supports `SilKvType`: `FP32` (`1.0x`), hardware `F16C` `FP16` (`2.0x` KV RAM savings), and per-head/pos symmetric `INT8` (`SSE4.1` dequant, `3.6x` savings).
 - **Sources**: Ainslie et al. (2023), *GQA* ([`arXiv:2305.13245`](https://arxiv.org/abs/2305.13245)); Su et al. (2021), *RoFormer* ([`arXiv:2104.09864`](https://arxiv.org/abs/2104.09864)) & EleutherAI Blog ([*"Rotary Embeddings: A Relative Revolution"*](https://blog.eleuther.ai/rotary-embeddings/)); Dao et al. (2022), *FlashAttention* ([`arXiv:2205.14135`](https://arxiv.org/abs/2205.14135)) ([`REFERENCES.md §3`](REFERENCES.md#3-transformer-architecture--io-aware-tiled-attention)).
 
 ### D. Optional BitNet `SubLN` (`--subln`) & Wave 13 Opt-In Architecture Flags (`arch_flags`)
@@ -132,3 +133,4 @@ For chronological design decisions, ablation numbers, and how each layer or runt
 | [`17-wave12-shale-13m-6k-scaling.md`](17-wave12-shale-13m-6k-scaling.md) | `--eval-corpus`, `--lr`/`--min-lr` CLI controls, and `60 MB` slice `Shale-13M-6K` QAT scaling (`PPL = 12.22`). |
 | [`18-wave13-ablations-cpu-int8-and-13m-12k.md`](18-wave13-ablations-cpu-int8-and-13m-12k.md) | Hybrid `bias = 63` `SSSE3 INT8` microkernel, opt-in `arch_flags` (`--qknorm`/`--vres`/`--softcap`), `2,000`-step `Muon` crossover (`PPL = 21.03`), `Shale-2M-6K` (`PPL = 15.29`), and `Shale-13M-12K` (**`PPL = 9.71`**, `9.70` INT8). |
 | [`19-wave14-platform-modularity-3way-and-muon-polish.md`](19-wave14-platform-modularity-3way-and-muon-polish.md) | Platform abstraction (`platform.h`, `cpu_scalar.c`, `backend.c`, `PORTABLE=1`), clean `src/` subdirectories, 3-way whole-silicon speculative decode (`175.39 tok/s`), `Shale-2M-8K-Muon` (**`PPL = 15.11`**), and `13M-14K-Muon` (`BLiMP = 22/24`). |
+| [`20-wave15-hd4000-mega-kv-power-sft-and-ci.md`](20-wave15-hd4000-mega-kv-power-sft-and-ci.md) | Intel `HD 4000` `9.22 KB` SLM + `1-WG` persistent megakernels (**`380–384 tok/s`** at **`2.2%` CPU**, **`dGPU=NO`**), `F16C`/`SSE4.1` `KV-FP16`/`KV-INT8` (`--ctx 4096`), `--size 25m`, prompt-masked `--sft` + `--chat-fmt`, `Shale-13M-15K` (**`PPL = 9.34`**), and self-contained `--self-test` CI. |

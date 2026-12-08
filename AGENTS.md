@@ -26,16 +26,16 @@ Start with the living overview files first, then dive into the chronological wav
 
 - **`src/`** — Modular pure-C runtime & trainer:
   - [`src/core/`](src/core/): [`platform.h`](src/core/platform.h) (OS/ISA/endianness/threading portability), [`silicon_format.h`](src/core/silicon_format.h) / [`silicon_format.c`](src/core/silicon_format.c) (`SilConfig`, `SilLayer`, `SilModel`, `T158` & `Q4_0` Split-SoA packing, `.sil` / `.silckpt` I/O), and [`bpe.c`](src/core/bpe.c) (`4096`-vocab byte-level BPE).
-  - [`src/backends/`](src/backends/): [`backend.h`](src/backends/backend.h) / [`backend.c`](src/backends/backend.c) (`SilBackendOps` engine registry & `--backends`), [`cpu/cpu_scalar.c`](src/backends/cpu/cpu_scalar.c) (zero-intrinsic ISO C99 reference engine), [`cpu/cpu_avx1.c`](src/backends/cpu/cpu_avx1.c) (`AVX1`, `F16C`, `16 KB` L1d blocked T-MAC, sparse `ReLU^2`, `SSSE3 pshufb` `--fast-int8` LUT), and [`opencl/gpu_engine.c`](src/backends/opencl/gpu_engine.c) / [`opencl/ocl_dyn.h`](src/backends/opencl/ocl_dyn.h) (dynamic OpenCL host engine for GT 740M `sm_35` & Intel HD 4000 `4 KB` zero-copy).
+  - [`src/backends/`](src/backends/): [`backend.h`](src/backends/backend.h) / [`backend.c`](src/backends/backend.c) (`SilBackendOps` engine registry & `--backends`), [`cpu/cpu_scalar.c`](src/backends/cpu/cpu_scalar.c) (zero-intrinsic ISO C99 reference engine with `KV-FP16`/`KV-INT8`), [`cpu/cpu_avx1.c`](src/backends/cpu/cpu_avx1.c) (`AVX1`, `F16C` `KV-FP16`, `SSE4.1` `KV-INT8`, `16 KB` L1d blocked T-MAC, sparse `ReLU^2`, `SSSE3 pshufb` `--fast-int8` LUT), and [`opencl/gpu_engine.c`](src/backends/opencl/gpu_engine.c) / [`opencl/ocl_dyn.h`](src/backends/opencl/ocl_dyn.h) (dynamic OpenCL host engine for GT 740M `sm_35` & Intel HD 4000 `1-WG` megakernel / `4 KB` zero-copy).
   - [`src/runtime/`](src/runtime/): [`speculative.h`](src/runtime/speculative.h) / [`speculative.c`](src/runtime/speculative.c) (2-way & 3-way heterogeneous speculative decoding + async `SSD` overlap).
   - [`src/eval/`](src/eval/): [`eval.h`](src/eval/eval.h) / [`eval.c`](src/eval/eval.c) (`--eval`: held-out `PPL`, `Top-1`/`Top-5`, `BLiMP`, `StoryCloze`).
-  - [`src/train/`](src/train/): [`train.h`](src/train/train.h) / [`train.c`](src/train/train.c) (GT 740M trainer: `BitNet` STE QAT, `WSD` LR schedule, `AdamW` / hybrid `Muon NS5`, `.silckpt` checkpointing, `--eval-corpus`).
-  - [`src/cli/`](src/cli/): [`main.c`](src/cli/main.c) (CLI driver for `--verify`, `--bench`, `--generate`, `--chat`, `--train`, `--eval`, `--backends`).
+  - [`src/train/`](src/train/): [`train.h`](src/train/train.h) / [`train.c`](src/train/train.c) (GT 740M trainer: `BitNet` STE QAT, prompt-masked `--sft`, `WSD` LR schedule, `AdamW` / hybrid `Muon NS5`, `.silckpt` checkpointing, `--eval-corpus`).
+  - [`src/cli/`](src/cli/): [`main.c`](src/cli/main.c) (CLI driver for `--backends`, `--self-test`, `--verify`, `--bench`, `--bench-power`, `--generate`, `--chat`, `--train`, `--eval`; presets `--size 2m|13m|25m`, `--kv`, `--ctx`, `--chat-fmt`).
 - **`kernels/`** — OpenCL kernels + inline Kepler PTX:
   - [`kernels/gk208_infer.cl`](kernels/gk208_infer.cl): GT 740M specialized persistent megakernels (`t158`, `q4`, `fp32`), `T2+T3` LUT, `Vec-LUT`, `argmax_batch_sm35`.
-  - [`kernels/gk208_train.cl`](kernels/gk208_train.cl): Double-buffered `SGEMM128`, tiled SLM `16`-query `attn_fwd` / `attn_bwd_dq` & coalesced `attn_bwd_dkv`, `float4` `AdamW` / `Muon`, `QAT` STE.
-  - [`kernels/hd4000_infer.cl`](kernels/hd4000_infer.cl): Intel HD 4000 `T2+T3` SLM zero-copy kernels.
-- **`scripts/build.ps1`** — Builds `build\shale.exe` cleanly with zero compiler warnings.
+  - [`kernels/gk208_train.cl`](kernels/gk208_train.cl): Double-buffered `SGEMM128`, tiled SLM `16`-query `attn_fwd` / `attn_bwd_dq` & coalesced `attn_bwd_dkv`, masked `cross_entropy_fwd_bwd` (`--sft`), `float4` `AdamW` / `Muon`, `QAT` STE.
+  - [`kernels/hd4000_infer.cl`](kernels/hd4000_infer.cl): Intel HD 4000 `1-WG` persistent SLM megakernels (`t158`, `q4`, `fp32`) + `9.22 KB` `T2+T3` SLM zero-copy kernels.
+- **`scripts/`** — [`scripts/build.ps1`](scripts/build.ps1) (native `w64devkit` zero-warning build) and [`scripts/github-actions-ci.yml`](scripts/github-actions-ci.yml) (4-job cross-platform CI matrix; copy to `.github/workflows/ci.yml` when pushing with `workflow` scope).
 - **Local-only directories (NEVER commit)**: `build/`, `models/*.sil*`, `models/*.csv`, and `data/` stay untracked locally to keep the Git history clean and lightweight.
 
 ---
@@ -66,11 +66,12 @@ Start with the living overview files first, then dive into the chronological wav
 
 ## 4. Build, Hardware Verification & Commit Checklist
 
-1. **Build cleanly (0 warnings)**:
+1. **Build cleanly (0 warnings)** & run self-contained checks (`make PORTABLE=1 WERROR=1` / `make test`):
    ```powershell
    powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1
+   .\build\shale.exe --self-test
    ```
-2. **Never run GPU commands concurrently**: On Windows WDDM with a single `Compute 0` GK208 queue, run `--train`, `--train-check`, `--verify`, `--bench`, and GPU `--eval` sequentially in a single shell call.
+2. **Never run GPU commands concurrently**: On Windows WDDM with a single `Compute 0` GK208 queue, run `--train`, `--train-check`, `--verify`, `--bench`, `--bench-power`, and GPU `--eval` sequentially in a single shell call.
 3. **Required verification gates before pushing code changes**:
    - **Trainer changes**: Run `.\build\shale.exe --train-check` and confirm `max_err = 0.000000` across `SGEMM`, `Attention`, and optimizer checks.
    - **Inference / kernel changes**: Run `.\build\shale.exe --verify <model_13m.sil> <model_2m.sil>` and confirm **`100% EXACT`** greedy token parity (`max_logit_err <= 0.000004` for FP32/Q4/T158 kernels, or `<= 0.05` & `< 0.1` PPL delta for INT8 approximate paths).
