@@ -1,0 +1,122 @@
+# Shale Hardware Performance Benchmarks
+
+> End-to-end measured throughput, bandwidth, and kernel profiling on 2013 Toshiba laptop silicon (**Intel Core i5-3337U** Ivy Bridge 2C/4T AVX1+F16C, **NVIDIA GeForce GT 740M** Kepler GK208 `sm_35` 64-bit DDR3 `12.83 GB/s`, and **Intel HD Graphics 4000** 16 EUs `12.59 GB/s` 4 KB zero-copy).
+> For model loss, perplexity, BLiMP, StoryCloze, and optimizer quality comparisons, see [`MODEL-QUALITY.md`](MODEL-QUALITY.md).
+
+Every single inference backend is verified against CPU AVX1 reference via `--verify` (`100% EXACT` greedy token parity, `max_logit_err <= 0.000004` across FP32/Q4/T158 kernels, and `12/12` `100% EXACT` with `max_logit_err <= 0.040361` for `--fast-int8`).
+
+---
+
+## 1. Training Throughput Over Time (GT 740M GK208)
+
+| Benchmark | Wave 1 | Wave 2 | Wave 3 | Wave 4 | Wave 5 | Waves 10–11 | Total Gain |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`13M` BitNet QAT (`B=8, S=128`)** | `542 tok/s` | `599 tok/s` | `890 tok/s` | `1,227 tok/s` | **`1,625 tok/s`** | `1,625 tok/s` (`--opt adamw`) | **3.00x** |
+| **`2M` BitNet QAT (`B=8, S=128`)** | — | — | `4,316 tok/s` | — | `6,919 tok/s` | **`7,763 tok/s`** (`AdamW`) / `6,620` (`3K`) / `4,929` (`Muon`) | **1.80x** vs W3 |
+| **Toy `--train-check` (`80` steps)** | `3,235 tok/s` | `8,865 tok/s` | `9,437 tok/s` | `10,379 tok/s` | `10,285 tok/s` | **`10,865 tok/s`** | **3.36x** |
+| **Kepler SGEMM (`512^3`, `max_err=0.000000`)** | `64x64` baseline | `131.1 GFLOP/s` (`128x64`) | `128.1 GFLOP/s` | **`211.8 GFLOP/s`** (`128x128`) | `211.3 GFLOP/s` | `210.9 GFLOP/s` (`+ Muon NS5 max_err=0.000000`) | **+65%** vs W3 |
+
+```mermaid
+xychart-beta
+    title "13M BitNet QAT Peak Training Throughput (tok/s)"
+    x-axis ["Wave 1", "Wave 2", "Wave 3", "Wave 4", "Wave 5"]
+    y-axis "Tokens / Sec" 0 --> 1800
+    bar [542, 599, 890, 1227, 1625]
+    line [542, 599, 890, 1227, 1625]
+```
+*Series: **Bar 1 / Line 1** = `13M` QAT training throughput (`tok/s`).*
+
+---
+
+## 2. `13M` GPU Kernel Profile Over Time (`--profile` Step 2, `B=8, S=128`)
+
+| Kernel Bucket | Wave 3 | Wave 4 | Wave 5 | Wave 3 -> 5 Speedup |
+| :--- | :---: | :---: | :---: | :---: |
+| **Step 2 Total GPU Kernel Sum** | `1,294.84 ms` | `852.46 ms` | **`587.15 ms`** | **2.21x** |
+| — `SGEMM_TN` (`bwd_dw`) | `367.86 ms (28.4%)` | `195.53 ms (22.9%)` | **`163.42 ms (27.8%)`** | **2.25x** |
+| — `SGEMM_NN` (`bwd_dx`) | `299.86 ms (23.2%)` | `157.02 ms (18.4%)` | **`131.43 ms (22.4%)`** | **2.28x** |
+| — `SGEMM_NT` (`fwd`) | `248.19 ms (19.2%)` | `138.53 ms (16.3%)` | **`125.92 ms (21.4%)`** | **1.97x** |
+| — **`Attention` Total (`fwd + dQ + dKV`)** | `253.71 ms (19.6%)` | `263.42 ms (30.9%)` | **`68.94 ms (11.7%)`** | **3.68x** (`3.82x` vs W4) |
+| &nbsp;&nbsp;&nbsp;• `Attn_Fwd` (`10 calls`) | — | — | `28.54 ms (4.9%)` | Zero-shuffle 16Q |
+| &nbsp;&nbsp;&nbsp;• `Attn_Bwd_dQ` (`10 calls`) | — | — | `29.52 ms (5.0%)` | Zero-shuffle 16Q |
+| &nbsp;&nbsp;&nbsp;• `Attn_Bwd_dKV` (`10 calls`) | — | — | **`10.88 ms (1.9%)`** | Coalesced 16-col tile |
+| — `Norm + RoPE + GLU + Emb` | `51.03 ms (3.9%)` | `48.16 ms (5.6%)` | `48.08 ms (8.2%)` | `float4` GLU |
+| — `GradNorm + AdamW` | `62.82 ms (4.9%)` | `38.45 ms (4.5%)` | **`38.24 ms (6.5%)`** | **1.64x** (`float4`) |
+| — `QAT_STE` + `CrossEntropy` | `11.38 ms (0.9%)` | `11.35 ms (1.3%)` | `11.13 ms (1.9%)` | `< 2%` |
+
+```mermaid
+xychart-beta
+    title "13M Step-2 GPU Kernel Time Breakdown (ms): Wave 3 vs Wave 4 vs Wave 5"
+    x-axis ["Total Step", "SGEMM (All 3)", "Attention (All)"]
+    y-axis "Milliseconds (lower is faster)" 0 --> 1400
+    bar [1294.8, 915.9, 253.7]
+    bar [852.5, 491.1, 263.4]
+    bar [587.2, 420.8, 68.9]
+```
+*Bars (left to right): **Bar 1** = Wave 3, **Bar 2** = Wave 4, **Bar 3** = Wave 5.*
+
+---
+
+## 3. Inference Throughput Over Time (`--bench`, `tok/s`)
+
+| Model & Backend | Wave 1 | Waves 2–5 | Wave 6 | Wave 7 | Wave 8 (Burst / Sparse) | Wave 9 (`SSSE3 INT8`) | Wave 11 (Aligned Spec) | Gain vs W1 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`13M T158` CPU `SSSE3 INT8` (`2T Pinned`)** | — | — | — | — | — | `1,059.53` | **`1,224.86`** (`0.82 ms`) | — |
+| **`13M T158` CPU `SSSE3 INT8` (`4T HT`)** | — | — | — | — | — | `1,160.60` | **`1,189.93`** (`0.84 ms`) | — |
+| **`13M T158` CPU `SSSE3 INT8` (`1T`)** | — | — | — | — | — | `749.32` | **`899.40`** (`1.11 ms`) | — |
+| **`13M T158` GT 740M `Mega Burst`** | — | — | — | — | `1,056.94` | **`1,060.42`** | `1,057.93` (`0.95 ms`) | **4.98x** vs W1 Mega |
+| **`13M T158` GT 740M `1-Step Megakernel`** | `212.92` | `269.36` | `707.39` | **`754.44`** | `729.12` | `719.60` | `732.02` (`15.4%` BW) | **3.54x** |
+| **`13M T158` CPU AVX1 Exact (`4T HT`)** | `197.19` | `553.58` | `618.69` | `617.50` | `625.86` (`711.71` peak) | `705.53` | **`717.43`** (`1.39 ms`) | **3.64x** |
+| **`13M T158` CPU AVX1 Exact (`2T Pinned`)** | — | `383.93` | `527.85` | `515.39` | `605.25` | `608.80` | **`622.78`** (`1.61 ms`) | **+62.2%** vs W5 |
+| **`13M T158` CPU AVX1 Exact (`1T`)** | `75.83` | `381.90` | `406.29` | `408.68` | **`458.25`** | `404.83` | `450.38` (`2.22 ms`) | **6.04x** |
+| **`13M T158` GT 740M Fused** | `185.41` | `242.31` | `273.32` | `264.41` (`345.18` peak) | `309.28` | `343.20` | **`405.75`** (`2.46 ms`) | **2.19x** |
+| **`13M T158` Intel HD 4000 SLM** | `14.35` | `77.46` | `101.99` | **`111.50`** | `103.35` | `105.86` | `110.59` (`9.04 ms`) | **7.77x** |
+| **`13M Q4_0` GT 740M `Mega Burst` / `1-Step`** | `309.12` | `380.50` | `380.50` | `453.94` | **`509.20`** *(Burst)* | — | *verified exact* | **1.65x** |
+| **`13M Q4_0` GT 740M Fused** | `362.59` | **`391.48`** | `391.48` | `326.34` | `357.80` | — | *verified exact* | **1.08x** |
+| **`13M FP32` GT 740M Megakernel** | `163.52` | **`211.79`** | `211.79` | *exact* | *exact (incl. Burst)* | *exact* | *verified exact* | **1.30x** |
+| **`13M FP32` Intel HD 4000 SLM** | — | **`84.61`** | `84.61` | *exact* | *exact* | *exact* | *verified exact* | **+12.7%** vs W3 `75.10` |
+| **`Stress-110M T158` CPU `SSSE3 INT8` (`4T HT`)** | — | — | — | — | — | **`409.85`** | `401.62` (`2.49 ms`) | — |
+| **`Stress-110M T158` CPU `SSSE3 INT8` (`2T` / `1T`)** | — | — | — | — | — | `348.69` / `249.78` | **`367.91`** / **`262.51`** | — |
+| **`Stress-110M T158` GT 740M `Mega Burst`** | — | — | — | — | `340.22` | **`352.25`** | `340.94` (`37.7%` BW) | **4.97x** vs W5 Mega |
+| **`Stress-110M T158` GT 740M `1-Step Megakernel`** | — | `70.85` | `278.19` | `287.11` | `297.83` | **`302.98`** | `287.65` (`31.8%` BW) | **4.28x** vs W5 |
+| **`Stress-110M T158` GT 740M Fused** | `61.04` | `73.88` | `177.56` | **`190.19`** | `183.19` | `178.26` | `178.96` (`5.59 ms`) | **3.12x** |
+| **`Stress-110M T158` CPU AVX1 (`4T HT`)** | `41.39` | `115.96` | `144.85` | **`157.72`** | `153.69` | `153.09` | `153.28` (`6.52 ms`) | **3.81x** |
+| **`Stress-110M T158` Intel HD 4000 SLM** | `3.08` | `36.48` | `39.39` | `50.23` | **`50.42`** | `40.53` | `45.53` (`21.97 ms`) | **16.37x** |
+| **`Stress-110M Q4_0` GT 740M Fused** | `148.68` | `178.55` | `179.39` | **`185.90`** | `184.46` | `174.60` | `181.44` (`56.6%` BW) | **1.25x** |
+| **`Stress-110M Q4_0` GT 740M `Mega Burst`** | — | — | `131.15` *(1-step)* | `136.03` *(1-step)* | **`152.16`** | `152.07` | `152.10` (`47.5%` BW) | **+16.0%** vs W6 |
+| **Speculative `CPU + GT 740M`** | — | `179.99` | `157.86` | `220.58` | `226.32` | `231.35` | **`322.63`** (`63.3%` accept) | **2.14x** vs W2 `150.70` |
+| **Speculative `HD 4000 + GT 740M`** | `33.77` | `91.50` | `86.69` | `113.13` | `113.36` | `116.37` | **`146.39`** (`63.3%` accept) | **4.33x** |
+
+*(Live PowerInfer/TurboSparse exact `ReLU^2` FFN zero-skipping activation sparsity measured in `--bench`: **`61.9%`** on `13M-v2 T158`, **`79.6%`** on 1-epoch `13M-3K T158`, **`68.3%`** on `13M Q4_0`, **`69.1%`** on `13M FP32`, and **`50.2%–50.5%`** on `Stress-110M`.)*
+
+```mermaid
+xychart-beta
+    title "Inference Speedup Across Key Backends (tok/s): Wave 1 vs Latest Peak"
+    x-axis ["13M CPU-INT8 2T", "13M 740M-Burst", "13M Q4 740M-Burst", "110M CPU-INT8 4T", "110M 740M-Burst", "Spec CPU+740M"]
+    y-axis "Tokens / Sec" 0 --> 1250
+    bar [197.2, 212.9, 309.1, 41.4, 70.9, 150.7]
+    bar [1224.9, 1060.4, 509.2, 409.9, 352.3, 322.6]
+```
+*Bars (left to right): **Bar 1** = Wave 1 (or initial baseline), **Bar 2** = Latest Peak (Waves 8–11).*
+
+---
+
+## 4. Heterogeneous Speculative Decoding Progression
+
+| Optimization Milestone | Acceptance Rate | `SSD` Lookahead Hits | `CPU + GT 740M` | `HD 4000 + GT 740M` |
+| :--- | :---: | :---: | :---: | :---: |
+| **Wave 6 Baseline** (`2M-v2` FP32 LUT) | `~44%` | — | `157.86 tok/s` | `86.69 tok/s` |
+| **Wave 7 (`Vec-LUT` + Async `SSD`)** | `44.0%` | `4/28` (`14.3%`) | `220.58 tok/s` (`225.66` peak) | `113.13 tok/s` |
+| **Wave 9 (`13M-3K` + `2M-v2`)** | `44.0% (51/116)` | `4/28` (`14.3%`) | `231.35 tok/s` | `116.37 tok/s` |
+| **Wave 11 Engine (`INT8` Draft + `argmax_batch_sm35`)** | `44.0% (51/116)` | `4/28` (`14.3%`) | `258.94 tok/s` | `124.69 tok/s` |
+| **Wave 11 Full (Aligned `Shale-2M-3K` Draft + Engine)** | **`63.3% (57/90)`** | **`10/22` (`45.5%`)** | **`322.63 tok/s`** | **`146.39 tok/s`** |
+
+```mermaid
+xychart-beta
+    title "Speculative Decoding Throughput on 13M T158 (tok/s): Wave 6 to Wave 11"
+    x-axis ["Wave 6", "Wave 7 (SSD)", "Wave 9", "W11 (Engine)", "W11 (Shale-2M-3K)"]
+    y-axis "Tokens / Sec" 0 --> 350
+    bar [157.9, 220.6, 231.4, 258.9, 322.6]
+    bar [86.7, 113.1, 116.4, 124.7, 146.4]
+```
+*Bars (left to right): **Bar 1** = `CPU + GT 740M`, **Bar 2** = `Intel HD 4000 + GT 740M` (all `100% EXACT`).*

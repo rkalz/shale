@@ -10,7 +10,7 @@
 
 Despite running on decade-old mobile DDR3 hardware (`12.83 GB/s` GPU bandwidth), Shale hits **`1,224.86 tok/s`** (`0.82 ms/tok`, `2T`) on `13M T158` `CPU SSSE3 INT8` (`--fast-int8`, `1,160.60–1,189.93` `4T`), **`1,060.42 tok/s`** (`0.94 ms/tok`) on `13M T158` GT 740M `Mega Burst`, **`409.85 tok/s`** on `110M T158` `CPU SSSE3 INT8`, **`322.63 tok/s`** heterogeneous speculative decoding (`63.3%` accept), and **`1,625 tok/s`** on-silicon `13M` BitNet QAT training (`211.8 GFLOP/s` Kepler SGEMM, `68.94 ms` tiled Attention).
 
-> For wave-by-wave progression, charts, and historical baselines across Waves 1–11, see [`BENCHMARKS.md`](BENCHMARKS.md).
+> For model layers and tensor shapes see [`docs/MODEL-ARCHITECTURE.md`](docs/MODEL-ARCHITECTURE.md), for wave-by-wave hardware speed & kernel profiling across Waves 1–11 see [`HARDWARE-BENCHMARKS.md`](HARDWARE-BENCHMARKS.md), and for held-out perplexity, BLiMP, and StoryCloze quality results see [`MODEL-QUALITY.md`](MODEL-QUALITY.md).
 > For the byte-level `.sil`, `.silckpt`, and `.silbpe` binary specification, see [`docs/SIL-FORMAT.md`](docs/SIL-FORMAT.md), for cross-architecture porting notes see [`docs/PORTING-PLAYBOOK.md`](docs/PORTING-PLAYBOOK.md), and for research papers & technical sources applied across Shale, see [`docs/REFERENCES.md`](docs/REFERENCES.md).
 
 ## Latest Model Layout & Current Snapshot
@@ -87,7 +87,9 @@ Common commands:
   - [Highlights & Applied Techniques](#highlights--applied-techniques)
   - [Build & Quick Start](#build--quick-start)
 - **Standalone Specifications, Benchmarks & Citations**
-  - [`BENCHMARKS.md`](BENCHMARKS.md) — Historical training, kernel-profile, inference, and quality benchmarks across Waves 1–11
+  - [`HARDWARE-BENCHMARKS.md`](HARDWARE-BENCHMARKS.md) — Historical training, kernel-profile, inference, and speculative speed benchmarks across Waves 1–11
+  - [`MODEL-QUALITY.md`](MODEL-QUALITY.md) — Held-out validation loss/perplexity, INT8 fidelity, optimizer A/B, BLiMP, and StoryCloze quality benchmarks
+  - [`docs/MODEL-ARCHITECTURE.md`](docs/MODEL-ARCHITECTURE.md) — Human-readable layer definitions, presets (`2M`, `13M`, `110M`), math, and code map
   - [`docs/SIL-FORMAT.md`](docs/SIL-FORMAT.md) — Binary `.sil`, `.silckpt`, and `.silbpe` file format specification
   - [`docs/PORTING-PLAYBOOK.md`](docs/PORTING-PLAYBOOK.md) — Hardware-first rules & porting matrix (`AVX2/VNNI`, `ARM64 NEON`, `Metal`, `RDNA`, `Intel Xe`, `RVV`)
   - [`docs/REFERENCES.md`](docs/REFERENCES.md) — Citations, papers, and technical sources mapped to Shale implementations
