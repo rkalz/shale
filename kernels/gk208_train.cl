@@ -1299,7 +1299,7 @@ __kernel void vec_add(__global float* a, __global const float* b, int n) {
 }
 
 __kernel void cross_entropy_fwd_bwd(__global float* logits, __global const int* targets,
-                                    __global float* losses, int N_tok, int V, float inv_N) {
+                                    __global float* losses, int N_tok, int V, float inv_N, float softcap) {
     /* 1 workgroup (256 threads) per token */
     int t = get_group_id(0);
     int lid = get_local_id(0);
@@ -1311,6 +1311,53 @@ __kernel void cross_entropy_fwd_bwd(__global float* logits, __global const int* 
 
     __global float* row = logits + (size_t)t * V;
     int tgt = targets[t];
+
+    if (softcap > 0.0f) {
+        float inv_cap = 1.0f / softcap;
+        float mx = -1e30f;
+        for (int i = lid; i < V; i += lsz) {
+            float sc = softcap * tanh(row[i] * inv_cap);
+            mx = fmax(mx, sc);
+        }
+        mx = warp_reduce_max(mx);
+        if (lane == 0) smem[wid] = mx;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (wid == 0) {
+            float v = (lane < (lsz >> 5)) ? smem[lane] : -1e30f;
+            v = warp_reduce_max(v);
+            if (lane == 0) smem[0] = v;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        mx = smem[0];
+
+        float se = 0.0f;
+        for (int i = lid; i < V; i += lsz) {
+            float sc = softcap * tanh(row[i] * inv_cap);
+            se += exp(sc - mx);
+        }
+        se = warp_reduce_sum(se);
+        if (lane == 0) smem[wid] = se;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (wid == 0) {
+            float v = (lane < (lsz >> 5)) ? smem[lane] : 0.0f;
+            v = warp_reduce_sum(v);
+            if (lane == 0) smem[0] = v;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float inv_se = 1.0f / smem[0];
+        if (lid == 0) {
+            float sc_tgt = softcap * tanh(row[tgt] * inv_cap);
+            losses[t] = (mx - sc_tgt) + log(fmax(smem[0], 1e-12f));
+        }
+        barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
+        for (int i = lid; i < V; i += lsz) {
+            float th = tanh(row[i] * inv_cap);
+            float p = exp(softcap * th - mx) * inv_se;
+            if (i == tgt) p -= 1.0f;
+            row[i] = p * inv_N * (1.0f - th * th);
+        }
+        return;
+    }
 
     float mx = -1e30f;
     for (int i = lid; i < V; i += lsz) mx = fmax(mx, row[i]);
@@ -1509,4 +1556,64 @@ __kernel void muon_apply_update(__global float* W, __global const float* X,
                                 int n, float lr, float wd, float rms_scale) {
     int i = get_global_id(0);
     if (i < n) W[i] = W[i] * (1.0f - lr * wd) - (lr * rms_scale) * X[i];
+}
+
+/* =========================================================================
+ * Wave 13: modded-nanogpt Kernels (Parameter-Free QK-Norm & Value-Residual)
+ * ========================================================================= */
+
+__kernel void qknorm_fwd(__global float* X, __global float* inv_rms,
+                         int N_tok, int n_heads, int head_dim, float eps) {
+    int wg = get_group_id(0);
+    int lane = get_local_id(0);
+    if (wg >= N_tok * n_heads) return;
+    __global float* x = X + (size_t)wg * head_dim;
+    float ss = 0.0f;
+    for (int i = lane; i < head_dim; i += 32) {
+        float v = x[i];
+        ss = ptx_fma(v, v, ss);
+    }
+    ss = warp_reduce_sum(ss);
+    float bcast;
+    asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bcast) : "f"(ss));
+    float inv = rsqrt(bcast / (float)head_dim + eps);
+    if (lane == 0) inv_rms[wg] = inv;
+    for (int i = lane; i < head_dim; i += 32) {
+        x[i] *= inv;
+    }
+}
+
+__kernel void qknorm_bwd(__global float* dX, __global const float* Y, __global const float* inv_rms,
+                         int N_tok, int n_heads, int head_dim) {
+    int wg = get_group_id(0);
+    int lane = get_local_id(0);
+    if (wg >= N_tok * n_heads) return;
+    __global float* dx = dX + (size_t)wg * head_dim;
+    const __global float* y = Y + (size_t)wg * head_dim;
+    float inv = inv_rms[wg];
+    float dot = 0.0f;
+    for (int i = lane; i < head_dim; i += 32) {
+        dot = ptx_fma(dx[i], y[i], dot);
+    }
+    dot = warp_reduce_sum(dot);
+    float bcast;
+    asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bcast) : "f"(dot));
+    float c = bcast / (float)head_dim;
+    for (int i = lane; i < head_dim; i += 32) {
+        dx[i] = inv * (dx[i] - y[i] * c);
+    }
+}
+
+__kernel void vres_mix_fwd(__global float* v_l, __global const float* v_0, int n) {
+    int i = get_global_id(0);
+    if (i < n) v_l[i] = 0.5f * (v_l[i] + v_0[i]);
+}
+
+__kernel void vres_mix_bwd(__global float* dv_l, __global float* dv0_acc, int n) {
+    int i = get_global_id(0);
+    if (i < n) {
+        float g = 0.5f * dv_l[i];
+        dv_l[i] = g;
+        dv0_acc[i] += g;
+    }
 }

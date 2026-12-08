@@ -57,8 +57,8 @@ struct SilGpuState {
     void*  zero_tok_ptr;
 
     /* Kernels */
-    cl_kernel k_embed, k_rmsnorm, k_gemv, k_ffn_gate_up, k_rope_kv, k_attn, k_swiglu, k_argmax;
-    cl_kernel k_embed_batch, k_rmsnorm_batch, k_gemm_batch, k_rope_kv_batch, k_attn_batch, k_swiglu_batch, k_argmax_batch;
+    cl_kernel k_embed, k_rmsnorm, k_gemv, k_ffn_gate_up, k_rope_kv, k_qknorm_vres, k_attn, k_swiglu, k_softcap, k_argmax;
+    cl_kernel k_embed_batch, k_rmsnorm_batch, k_gemm_batch, k_rope_kv_batch, k_qknorm_vres_batch, k_attn_batch, k_swiglu_batch, k_argmax_batch;
     cl_kernel k_mega;
 };
 
@@ -300,19 +300,22 @@ SilGpuState* gpu_state_create(const SilModel* m, SilGpuBackend backend, const ch
         snprintf(kname, sizeof(kname), "gemv_%s_%s", qname, suf); st->k_gemv = g_ocl.clCreateKernel(st->prog, kname, &err);
         snprintf(kname, sizeof(kname), "ffn_gate_up_%s_%s", qname, suf); st->k_ffn_gate_up = g_ocl.clCreateKernel(st->prog, kname, &err);
         snprintf(kname, sizeof(kname), "rope_kv_write_%s", suf); st->k_rope_kv = g_ocl.clCreateKernel(st->prog, kname, &err);
-        snprintf(kname, sizeof(kname), "gqa_attn_%s", suf);  st->k_attn = g_ocl.clCreateKernel(st->prog, kname, &err);
-        snprintf(kname, sizeof(kname), "swiglu_%s", suf);    st->k_swiglu = g_ocl.clCreateKernel(st->prog, kname, &err);
-        snprintf(kname, sizeof(kname), "argmax_%s", suf);    st->k_argmax = g_ocl.clCreateKernel(st->prog, kname, &err);
+        snprintf(kname, sizeof(kname), "qknorm_vres_%s", suf);   st->k_qknorm_vres = g_ocl.clCreateKernel(st->prog, kname, &err);
+        snprintf(kname, sizeof(kname), "gqa_attn_%s", suf);      st->k_attn = g_ocl.clCreateKernel(st->prog, kname, &err);
+        snprintf(kname, sizeof(kname), "swiglu_%s", suf);        st->k_swiglu = g_ocl.clCreateKernel(st->prog, kname, &err);
+        snprintf(kname, sizeof(kname), "softcap_logits_%s", suf);st->k_softcap = g_ocl.clCreateKernel(st->prog, kname, &err);
+        snprintf(kname, sizeof(kname), "argmax_%s", suf);        st->k_argmax = g_ocl.clCreateKernel(st->prog, kname, &err);
 
         if (backend == SIL_BACKEND_GT740M) {
             st->k_embed_batch   = g_ocl.clCreateKernel(st->prog, "embed_batch_sm35", &err);
             st->k_rmsnorm_batch = g_ocl.clCreateKernel(st->prog, "rmsnorm_batch_sm35", &err);
             snprintf(kname, sizeof(kname), "gemm_batch_%s_sm35", qname);
             st->k_gemm_batch    = g_ocl.clCreateKernel(st->prog, kname, &err);
-            st->k_rope_kv_batch = g_ocl.clCreateKernel(st->prog, "rope_kv_batch_sm35", &err);
-            st->k_attn_batch    = g_ocl.clCreateKernel(st->prog, "gqa_attn_batch_sm35", &err);
-            st->k_swiglu_batch  = g_ocl.clCreateKernel(st->prog, "swiglu_batch_sm35", &err);
-            st->k_argmax_batch  = g_ocl.clCreateKernel(st->prog, "argmax_batch_sm35", &err);
+            st->k_rope_kv_batch     = g_ocl.clCreateKernel(st->prog, "rope_kv_batch_sm35", &err);
+            st->k_qknorm_vres_batch = g_ocl.clCreateKernel(st->prog, "qknorm_vres_batch_sm35", &err);
+            st->k_attn_batch        = g_ocl.clCreateKernel(st->prog, "gqa_attn_batch_sm35", &err);
+            st->k_swiglu_batch      = g_ocl.clCreateKernel(st->prog, "swiglu_batch_sm35", &err);
+            st->k_argmax_batch      = g_ocl.clCreateKernel(st->prog, "argmax_batch_sm35", &err);
         }
     }
 
@@ -326,13 +329,16 @@ void gpu_state_free(SilGpuState* st) {
     if (st->k_gemv) g_ocl.clReleaseKernel(st->k_gemv);
     if (st->k_ffn_gate_up) g_ocl.clReleaseKernel(st->k_ffn_gate_up);
     if (st->k_rope_kv) g_ocl.clReleaseKernel(st->k_rope_kv);
+    if (st->k_qknorm_vres) g_ocl.clReleaseKernel(st->k_qknorm_vres);
     if (st->k_attn) g_ocl.clReleaseKernel(st->k_attn);
     if (st->k_swiglu) g_ocl.clReleaseKernel(st->k_swiglu);
+    if (st->k_softcap) g_ocl.clReleaseKernel(st->k_softcap);
     if (st->k_argmax) g_ocl.clReleaseKernel(st->k_argmax);
     if (st->k_embed_batch) g_ocl.clReleaseKernel(st->k_embed_batch);
     if (st->k_rmsnorm_batch) g_ocl.clReleaseKernel(st->k_rmsnorm_batch);
     if (st->k_gemm_batch) g_ocl.clReleaseKernel(st->k_gemm_batch);
     if (st->k_rope_kv_batch) g_ocl.clReleaseKernel(st->k_rope_kv_batch);
+    if (st->k_qknorm_vres_batch) g_ocl.clReleaseKernel(st->k_qknorm_vres_batch);
     if (st->k_attn_batch) g_ocl.clReleaseKernel(st->k_attn_batch);
     if (st->k_swiglu_batch) g_ocl.clReleaseKernel(st->k_swiglu_batch);
     if (st->k_argmax_batch) g_ocl.clReleaseKernel(st->k_argmax_batch);
@@ -483,7 +489,8 @@ int gpu_forward_tokens_mega(SilGpuState* st, int32_t start_tok, int32_t start_po
     g_ocl.clSetKernelArg(k, a++, sizeof(cl_mem), &st->d_out_tok);
     g_ocl.clSetKernelArg(k, a++, sizeof(int), &start_tok);
     g_ocl.clSetKernelArg(k, a++, sizeof(int), &start_pos);
-    g_ocl.clSetKernelArg(k, a++, sizeof(int), &c->quant_type);
+    int af = (int)c->arch_flags;
+    g_ocl.clSetKernelArg(k, a++, sizeof(int), &af);
     g_ocl.clSetKernelArg(k, a++, sizeof(int), &c->vocab_size);
     g_ocl.clSetKernelArg(k, a++, sizeof(int), &c->d_model);
     g_ocl.clSetKernelArg(k, a++, sizeof(int), &c->n_layers);
@@ -567,6 +574,27 @@ int32_t gpu_forward_token(SilGpuState* st, int32_t token, int32_t pos, float* ou
         size_t g_rk = ((size_t)(c->n_heads * half_hd + 63) / 64) * 64;
         g_ocl.clEnqueueNDRangeKernel(st->queue, st->k_rope_kv, 1, NULL, &g_rk, &l_rk, 0, NULL, NULL);
 
+        if (c->arch_flags & (SIL_FLAG_QKNORM | SIL_FLAG_VRES)) {
+            int af = (int)c->arch_flags;
+            int qa = 0;
+            g_ocl.clSetKernelArg(st->k_qknorm_vres, qa++, sizeof(cl_mem), &st->d_q);
+            g_ocl.clSetKernelArg(st->k_qknorm_vres, qa++, sizeof(cl_mem), &st->d_k);
+            g_ocl.clSetKernelArg(st->k_qknorm_vres, qa++, sizeof(cl_mem), &st->d_k_cache);
+            g_ocl.clSetKernelArg(st->k_qknorm_vres, qa++, sizeof(cl_mem), &st->d_v_cache);
+            g_ocl.clSetKernelArg(st->k_qknorm_vres, qa++, sizeof(cl_mem), &st->d_v);
+            g_ocl.clSetKernelArg(st->k_qknorm_vres, qa++, sizeof(int), &pos);
+            g_ocl.clSetKernelArg(st->k_qknorm_vres, qa++, sizeof(int), &c->n_heads);
+            g_ocl.clSetKernelArg(st->k_qknorm_vres, qa++, sizeof(int), &c->n_kv_heads);
+            g_ocl.clSetKernelArg(st->k_qknorm_vres, qa++, sizeof(int), &c->head_dim);
+            g_ocl.clSetKernelArg(st->k_qknorm_vres, qa++, sizeof(int), &layer_kv_off);
+            g_ocl.clSetKernelArg(st->k_qknorm_vres, qa++, sizeof(int), &l);
+            g_ocl.clSetKernelArg(st->k_qknorm_vres, qa++, sizeof(int), &af);
+            g_ocl.clSetKernelArg(st->k_qknorm_vres, qa++, sizeof(float), &c->rms_eps);
+            size_t l_qv = (st->backend == SIL_BACKEND_HD4000) ? 64 : 32;
+            size_t g_qv = (size_t)c->n_heads * l_qv;
+            g_ocl.clEnqueueNDRangeKernel(st->queue, st->k_qknorm_vres, 1, NULL, &g_qv, &l_qv, 0, NULL, NULL);
+        }
+
         /* GQA Attention */
         a = 0;
         g_ocl.clSetKernelArg(st->k_attn, a++, sizeof(cl_mem), &st->d_q);
@@ -625,6 +653,15 @@ int32_t gpu_forward_token(SilGpuState* st, int32_t token, int32_t pos, float* ou
     g_ocl.clEnqueueNDRangeKernel(st->queue, st->k_rmsnorm, 1, NULL, &lws_norm, &lws_norm, 0, NULL, NULL);
 
     enqueue_gemv(st, &st->d_lm_head, st->d_xb, st->d_logits, 0);
+
+    if (c->arch_flags & SIL_FLAG_SOFTCAP) {
+        float sc_val = SIL_SOFTCAP_VAL;
+        g_ocl.clSetKernelArg(st->k_softcap, 0, sizeof(cl_mem), &st->d_logits);
+        g_ocl.clSetKernelArg(st->k_softcap, 1, sizeof(int), &c->vocab_size);
+        g_ocl.clSetKernelArg(st->k_softcap, 2, sizeof(float), &sc_val);
+        size_t l_sc = 256, g_sc = ((size_t)(c->vocab_size + 255) / 256) * 256;
+        g_ocl.clEnqueueNDRangeKernel(st->queue, st->k_softcap, 1, NULL, &g_sc, &l_sc, 0, NULL, NULL);
+    }
 
     g_ocl.clSetKernelArg(st->k_argmax, 0, sizeof(cl_mem), &st->d_logits);
     g_ocl.clSetKernelArg(st->k_argmax, 1, sizeof(cl_mem), &st->d_out_tok);
@@ -724,6 +761,27 @@ static int gpu_forward_batch_core(SilGpuState* st, const int32_t* tokens, int K,
         size_t l_rk = 128, g_rk = (size_t)K * 128;
         g_ocl.clEnqueueNDRangeKernel(st->queue, st->k_rope_kv_batch, 1, NULL, &g_rk, &l_rk, 0, NULL, NULL);
 
+        if (c->arch_flags & (SIL_FLAG_QKNORM | SIL_FLAG_VRES)) {
+            int af = (int)c->arch_flags;
+            int qa = 0;
+            g_ocl.clSetKernelArg(st->k_qknorm_vres_batch, qa++, sizeof(cl_mem), &st->d_q);
+            g_ocl.clSetKernelArg(st->k_qknorm_vres_batch, qa++, sizeof(cl_mem), &st->d_k);
+            g_ocl.clSetKernelArg(st->k_qknorm_vres_batch, qa++, sizeof(cl_mem), &st->d_k_cache);
+            g_ocl.clSetKernelArg(st->k_qknorm_vres_batch, qa++, sizeof(cl_mem), &st->d_v_cache);
+            g_ocl.clSetKernelArg(st->k_qknorm_vres_batch, qa++, sizeof(cl_mem), &st->d_v);
+            g_ocl.clSetKernelArg(st->k_qknorm_vres_batch, qa++, sizeof(int), &start_pos);
+            g_ocl.clSetKernelArg(st->k_qknorm_vres_batch, qa++, sizeof(int), &K);
+            g_ocl.clSetKernelArg(st->k_qknorm_vres_batch, qa++, sizeof(int), &c->n_heads);
+            g_ocl.clSetKernelArg(st->k_qknorm_vres_batch, qa++, sizeof(int), &c->n_kv_heads);
+            g_ocl.clSetKernelArg(st->k_qknorm_vres_batch, qa++, sizeof(int), &c->head_dim);
+            g_ocl.clSetKernelArg(st->k_qknorm_vres_batch, qa++, sizeof(int), &layer_kv_off);
+            g_ocl.clSetKernelArg(st->k_qknorm_vres_batch, qa++, sizeof(int), &l);
+            g_ocl.clSetKernelArg(st->k_qknorm_vres_batch, qa++, sizeof(int), &af);
+            g_ocl.clSetKernelArg(st->k_qknorm_vres_batch, qa++, sizeof(float), &c->rms_eps);
+            size_t l_qb = 32, g_qb = (size_t)K * c->n_heads * 32;
+            g_ocl.clEnqueueNDRangeKernel(st->queue, st->k_qknorm_vres_batch, 1, NULL, &g_qb, &l_qb, 0, NULL, NULL);
+        }
+
         a = 0;
         g_ocl.clSetKernelArg(st->k_attn_batch, a++, sizeof(cl_mem), &st->d_q);
         g_ocl.clSetKernelArg(st->k_attn_batch, a++, sizeof(cl_mem), &st->d_k_cache);
@@ -791,6 +849,15 @@ static int gpu_forward_batch_core(SilGpuState* st, const int32_t* tokens, int K,
     g_ocl.clEnqueueNDRangeKernel(st->queue, st->k_rmsnorm_batch, 1, NULL, &g_norm, &l_norm, 0, NULL, NULL);
 
     enqueue_gemm_batch(st, &st->d_lm_head, st->d_xb, st->d_logits, K, d, c->vocab_size, 0);
+    if (c->arch_flags & SIL_FLAG_SOFTCAP) {
+        int total_l = K * c->vocab_size;
+        float sc_val = SIL_SOFTCAP_VAL;
+        g_ocl.clSetKernelArg(st->k_softcap, 0, sizeof(cl_mem), &st->d_logits);
+        g_ocl.clSetKernelArg(st->k_softcap, 1, sizeof(int), &total_l);
+        g_ocl.clSetKernelArg(st->k_softcap, 2, sizeof(float), &sc_val);
+        size_t l_sc = 256, g_sc = ((size_t)(total_l + 255) / 256) * 256;
+        g_ocl.clEnqueueNDRangeKernel(st->queue, st->k_softcap, 1, NULL, &g_sc, &l_sc, 0, NULL, NULL);
+    }
     return 0;
 }
 

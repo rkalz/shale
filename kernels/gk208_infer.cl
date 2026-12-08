@@ -887,6 +887,8 @@ __kernel void rope_kv_batch_sm35(__global float* q_batch, __global float* k_batc
         float k0 = k[idx], k1 = k[idx + half_hd];
         float rk0 = k0 * c - k1 * s;
         float rk1 = k0 * s + k1 * c;
+        k[idx]           = rk0;
+        k[idx + half_hd] = rk1;
         int dst = layer_kv_off + pos * kv_dim + idx;
         k_cache[dst]           = rk0;
         k_cache[dst + half_hd] = rk1;
@@ -1562,7 +1564,7 @@ inline void mega_rope_attn_slm(__local float* ah_pool,
                                __global float* k_cache, __global float* v_cache, __global float* act_xb2,
                                __global const float* rope_cos, __global const float* rope_sin,
                                int pos, int n_heads, int n_kv_heads, int head_dim, int max_seq,
-                               int layer_kv_off, float inv_sqrt_hd, int lid) {
+                               int layer_kv_off, float inv_sqrt_hd, int arch_flags, int layer_idx, float rms_eps, int lid) {
     int kv_dim  = n_kv_heads * head_dim;
     int kv_mul  = n_heads / n_kv_heads;
     int half_hd = head_dim >> 1;
@@ -1589,10 +1591,44 @@ inline void mega_rope_attn_slm(__local float* ah_pool,
         int dst = layer_kv_off + pos * kv_dim + idx;
         k_cache[dst]           = rk0;
         k_cache[dst + half_hd] = rk1;
-        v_cache[dst]           = act_v[idx];
-        v_cache[dst + half_hd] = act_v[idx + half_hd];
+        float v0 = act_v[idx], v1 = act_v[idx + half_hd];
+        if ((arch_flags & 2) && layer_idx > 0) {
+            int dst0 = pos * kv_dim + idx;
+            v0 = 0.5f * (v0 + v_cache[dst0]);
+            v1 = 0.5f * (v1 + v_cache[dst0 + half_hd]);
+        }
+        v_cache[dst]           = v0;
+        v_cache[dst + half_hd] = v1;
     }
     barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
+
+    if (arch_flags & 1) {
+        int qk_warp = lid >> 5;
+        int qk_lane = lid & 31;
+        if (qk_warp < n_heads) {
+            __global float* qh = act_q + qk_warp * head_dim;
+            float q0 = (qk_lane < head_dim) ? qh[qk_lane] : 0.0f;
+            float q1 = (qk_lane + 32 < head_dim) ? qh[qk_lane + 32] : 0.0f;
+            float ssq = warp_reduce_sum(q0 * q0 + q1 * q1);
+            float bssq;
+            asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bssq) : "f"(ssq));
+            float iq = rsqrt(bssq / (float)head_dim + rms_eps);
+            if (qk_lane < head_dim)      qh[qk_lane]      = q0 * iq;
+            if (qk_lane + 32 < head_dim) qh[qk_lane + 32] = q1 * iq;
+        }
+        if (qk_warp < n_kv_heads) {
+            __global float* kc = k_cache + layer_kv_off + pos * kv_dim + qk_warp * head_dim;
+            float k0 = (qk_lane < head_dim) ? kc[qk_lane] : 0.0f;
+            float k1 = (qk_lane + 32 < head_dim) ? kc[qk_lane + 32] : 0.0f;
+            float ssk = warp_reduce_sum(k0 * k0 + k1 * k1);
+            float bssk;
+            asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bssk) : "f"(ssk));
+            float ik = rsqrt(bssk / (float)head_dim + rms_eps);
+            if (qk_lane < head_dim)      kc[qk_lane]      = k0 * ik;
+            if (qk_lane + 32 < head_dim) kc[qk_lane + 32] = k1 * ik;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
+    }
 
     int warp_id = lid >> 5;
     int lane = lid & 31;
@@ -1646,7 +1682,7 @@ inline void mega_rope_attn_global(__global float* act_q, __global const float* a
                                   __global float* k_cache, __global float* v_cache, __global float* act_xb2,
                                   __global float* att_scratch, __global const float* rope_cos, __global const float* rope_sin,
                                   int pos, int n_heads, int n_kv_heads, int head_dim, int max_seq,
-                                  int layer_kv_off, float inv_sqrt_hd, int gid, int lid,
+                                  int layer_kv_off, float inv_sqrt_hd, int arch_flags, int layer_idx, float rms_eps, int gid, int lid,
                                   __global volatile int* bar_cnt, __global volatile int* bar_gen, int* local_gen) {
     int kv_dim  = n_kv_heads * head_dim;
     int kv_mul  = n_heads / n_kv_heads;
@@ -1673,10 +1709,44 @@ inline void mega_rope_attn_global(__global float* act_q, __global const float* a
         int dst = layer_kv_off + pos * kv_dim + idx;
         k_cache[dst]           = rk0;
         k_cache[dst + half_hd] = rk1;
-        v_cache[dst]           = act_v[idx];
-        v_cache[dst + half_hd] = act_v[idx + half_hd];
+        float v0 = act_v[idx], v1 = act_v[idx + half_hd];
+        if ((arch_flags & 2) && layer_idx > 0) {
+            int dst0 = pos * kv_dim + idx;
+            v0 = 0.5f * (v0 + v_cache[dst0]);
+            v1 = 0.5f * (v1 + v_cache[dst0 + half_hd]);
+        }
+        v_cache[dst]           = v0;
+        v_cache[dst + half_hd] = v1;
     }
     global_sync(bar_cnt, bar_gen, lid, local_gen);
+
+    if (arch_flags & 1) {
+        int qk_warp = gid >> 5;
+        int qk_lane = gid & 31;
+        if (qk_warp < n_heads) {
+            __global float* qh = act_q + qk_warp * head_dim;
+            float q0 = (qk_lane < head_dim) ? qh[qk_lane] : 0.0f;
+            float q1 = (qk_lane + 32 < head_dim) ? qh[qk_lane + 32] : 0.0f;
+            float ssq = warp_reduce_sum(q0 * q0 + q1 * q1);
+            float bssq;
+            asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bssq) : "f"(ssq));
+            float iq = rsqrt(bssq / (float)head_dim + rms_eps);
+            if (qk_lane < head_dim)      qh[qk_lane]      = q0 * iq;
+            if (qk_lane + 32 < head_dim) qh[qk_lane + 32] = q1 * iq;
+        }
+        if (qk_warp < n_kv_heads) {
+            __global float* kc = k_cache + layer_kv_off + pos * kv_dim + qk_warp * head_dim;
+            float k0 = (qk_lane < head_dim) ? kc[qk_lane] : 0.0f;
+            float k1 = (qk_lane + 32 < head_dim) ? kc[qk_lane + 32] : 0.0f;
+            float ssk = warp_reduce_sum(k0 * k0 + k1 * k1);
+            float bssk;
+            asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bssk) : "f"(ssk));
+            float ik = rsqrt(bssk / (float)head_dim + rms_eps);
+            if (qk_lane < head_dim)      kc[qk_lane]      = k0 * ik;
+            if (qk_lane + 32 < head_dim) kc[qk_lane + 32] = k1 * ik;
+        }
+        global_sync(bar_cnt, bar_gen, lid, local_gen);
+    }
 
     int warp_id = gid >> 5;
     int lane = gid & 31;
@@ -1783,7 +1853,7 @@ __kernel void gk208_megakernel_t158(
     __global volatile int* bar_cnt,
     __global volatile int* bar_gen,
     __global volatile int* out_tok,
-    int token, int pos, int quant_type,
+    int token, int pos, int arch_flags,
     int vocab_size, int d_model, int n_layers, int n_heads, int n_kv_heads, int head_dim, int d_ff, int max_seq,
     float rms_eps, int lm_qoff_bytes, int lm_soff, int rms_final_off, int n_steps)
 {
@@ -1795,7 +1865,7 @@ __kernel void gk208_megakernel_t158(
     int wg  = get_group_id(0);
     int gid = get_global_id(0);
     int local_gen = atom_add((__global int*)bar_gen, 0);
-    (void)quant_type; (void)act_hb2;
+    (void)act_hb2;
 
     int q_dim   = n_heads * head_dim;
     int kv_dim  = n_kv_heads * head_dim;
@@ -1833,13 +1903,13 @@ __kernel void gk208_megakernel_t158(
                 if (wg == 0) {
                     mega_rope_attn_slm(lut3, act_q, act_k, act_v, k_cache, v_cache, act_xb2,
                                        rope_cos, rope_sin, cur_pos, n_heads, n_kv_heads, head_dim, max_seq,
-                                       layer_kv_off, inv_sqrt_hd, lid);
+                                       layer_kv_off, inv_sqrt_hd, arch_flags, l, rms_eps, lid);
                 }
                 global_sync(bar_cnt, bar_gen, lid, &local_gen);
             } else {
                 mega_rope_attn_global(act_q, act_k, act_v, k_cache, v_cache, act_xb2, att_scratch,
                                       rope_cos, rope_sin, cur_pos, n_heads, n_kv_heads, head_dim, max_seq,
-                                      layer_kv_off, inv_sqrt_hd, gid, lid, bar_cnt, bar_gen, &local_gen);
+                                      layer_kv_off, inv_sqrt_hd, arch_flags, l, rms_eps, gid, lid, bar_cnt, bar_gen, &local_gen);
             }
 
             if (M[16] >= 0) {
@@ -1879,6 +1949,10 @@ __kernel void gk208_megakernel_t158(
         }
         global_sync(bar_cnt, bar_gen, lid, &local_gen);
 
+        if (arch_flags & 4) {
+            for (int i = gid; i < vocab_size; i += 2048) logits[i] = 30.0f * tanh(logits[i] / 30.0f);
+            global_sync(bar_cnt, bar_gen, lid, &local_gen);
+        }
         if (wg == 0) mega_argmax_wg0(smem, logits, out_tok + step, vocab_size, lid);
         if (step + 1 < n_steps) {
             global_sync(bar_cnt, bar_gen, lid, &local_gen);
@@ -1911,7 +1985,7 @@ __kernel void gk208_megakernel_q4(
     __global volatile int* bar_cnt,
     __global volatile int* bar_gen,
     __global volatile int* out_tok,
-    int token, int pos, int quant_type,
+    int token, int pos, int arch_flags,
     int vocab_size, int d_model, int n_layers, int n_heads, int n_kv_heads, int head_dim, int d_ff, int max_seq,
     float rms_eps, int lm_qoff_bytes, int lm_soff, int rms_final_off, int n_steps)
 {
@@ -1921,7 +1995,7 @@ __kernel void gk208_megakernel_q4(
     int wg  = get_group_id(0);
     int gid = get_global_id(0);
     int local_gen = atom_add((__global int*)bar_gen, 0);
-    (void)quant_type; (void)act_hb2;
+    (void)act_hb2;
 
     int q_dim   = n_heads * head_dim;
     int kv_dim  = n_kv_heads * head_dim;
@@ -1959,13 +2033,13 @@ __kernel void gk208_megakernel_q4(
                 if (wg == 0) {
                     mega_rope_attn_slm(sx, act_q, act_k, act_v, k_cache, v_cache, act_xb2,
                                        rope_cos, rope_sin, cur_pos, n_heads, n_kv_heads, head_dim, max_seq,
-                                       layer_kv_off, inv_sqrt_hd, lid);
+                                       layer_kv_off, inv_sqrt_hd, arch_flags, l, rms_eps, lid);
                 }
                 global_sync(bar_cnt, bar_gen, lid, &local_gen);
             } else {
                 mega_rope_attn_global(act_q, act_k, act_v, k_cache, v_cache, act_xb2, att_scratch,
                                       rope_cos, rope_sin, cur_pos, n_heads, n_kv_heads, head_dim, max_seq,
-                                      layer_kv_off, inv_sqrt_hd, gid, lid, bar_cnt, bar_gen, &local_gen);
+                                      layer_kv_off, inv_sqrt_hd, arch_flags, l, rms_eps, gid, lid, bar_cnt, bar_gen, &local_gen);
             }
 
             if (M[16] >= 0) {
@@ -2007,6 +2081,10 @@ __kernel void gk208_megakernel_q4(
         }
         global_sync(bar_cnt, bar_gen, lid, &local_gen);
 
+        if (arch_flags & 4) {
+            for (int i = gid; i < vocab_size; i += 2048) logits[i] = 30.0f * tanh(logits[i] / 30.0f);
+            global_sync(bar_cnt, bar_gen, lid, &local_gen);
+        }
         if (wg == 0) mega_argmax_wg0(smem, logits, out_tok + step, vocab_size, lid);
         if (step + 1 < n_steps) {
             global_sync(bar_cnt, bar_gen, lid, &local_gen);
@@ -2039,7 +2117,7 @@ __kernel void gk208_megakernel_fp32(
     __global volatile int* bar_cnt,
     __global volatile int* bar_gen,
     __global volatile int* out_tok,
-    int token, int pos, int quant_type,
+    int token, int pos, int arch_flags,
     int vocab_size, int d_model, int n_layers, int n_heads, int n_kv_heads, int head_dim, int d_ff, int max_seq,
     float rms_eps, int lm_qoff_bytes, int lm_soff, int rms_final_off, int n_steps)
 {
@@ -2049,7 +2127,7 @@ __kernel void gk208_megakernel_fp32(
     int wg  = get_group_id(0);
     int gid = get_global_id(0);
     int local_gen = atom_add((__global int*)bar_gen, 0);
-    (void)all_scales; (void)quant_type; (void)act_hb2; (void)lm_soff;
+    (void)all_scales; (void)act_hb2; (void)lm_soff;
 
     int q_dim   = n_heads * head_dim;
     int kv_dim  = n_kv_heads * head_dim;
@@ -2078,13 +2156,13 @@ __kernel void gk208_megakernel_fp32(
                 if (wg == 0) {
                     mega_rope_attn_slm(s_att, act_q, act_k, act_v, k_cache, v_cache, act_xb2,
                                        rope_cos, rope_sin, cur_pos, n_heads, n_kv_heads, head_dim, max_seq,
-                                       layer_kv_off, inv_sqrt_hd, lid);
+                                       layer_kv_off, inv_sqrt_hd, arch_flags, l, rms_eps, lid);
                 }
                 global_sync(bar_cnt, bar_gen, lid, &local_gen);
             } else {
                 mega_rope_attn_global(act_q, act_k, act_v, k_cache, v_cache, act_xb2, att_scratch,
                                       rope_cos, rope_sin, cur_pos, n_heads, n_kv_heads, head_dim, max_seq,
-                                      layer_kv_off, inv_sqrt_hd, gid, lid, bar_cnt, bar_gen, &local_gen);
+                                      layer_kv_off, inv_sqrt_hd, arch_flags, l, rms_eps, gid, lid, bar_cnt, bar_gen, &local_gen);
             }
 
             if (M[16] >= 0) {
@@ -2115,12 +2193,118 @@ __kernel void gk208_megakernel_fp32(
         mega_gemv_fp32((const __global float*)(all_qs + lm_qoff_bytes), act_xb, logits, vocab_size, d_model, 0, gid);
         global_sync(bar_cnt, bar_gen, lid, &local_gen);
 
+        if (arch_flags & 4) {
+            for (int i = gid; i < vocab_size; i += 2048) logits[i] = 30.0f * tanh(logits[i] / 30.0f);
+            global_sync(bar_cnt, bar_gen, lid, &local_gen);
+        }
         if (wg == 0) mega_argmax_wg0(smem, logits, out_tok + step, vocab_size, lid);
         if (step + 1 < n_steps) {
             global_sync(bar_cnt, bar_gen, lid, &local_gen);
             cur_tok = out_tok[step];
         }
     }
+}
+
+__kernel void qknorm_vres_sm35(__global float* q, __global float* k, __global float* k_cache, __global float* v_cache,
+                               __global const float* v, int pos, int n_heads, int n_kv_heads, int head_dim,
+                               int layer_kv_off, int layer_idx, int arch_flags, float eps) {
+    int h = get_group_id(0);
+    int lane = get_local_id(0);
+    if (h >= n_heads) return;
+    int kv_dim = n_kv_heads * head_dim;
+    if (arch_flags & 1) {
+        __global float* qh = q + h * head_dim;
+        float ssq = 0.0f;
+        for (int i = lane; i < head_dim; i += 32) {
+            float x = qh[i];
+            ssq += x * x;
+        }
+        ssq = warp_reduce_sum(ssq);
+        float bssq;
+        asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bssq) : "f"(ssq));
+        float iq = rsqrt(bssq / (float)head_dim + eps);
+        for (int i = lane; i < head_dim; i += 32) qh[i] *= iq;
+
+        if (h < n_kv_heads) {
+            __global float* kh = k + h * head_dim;
+            __global float* kc = k_cache + layer_kv_off + pos * kv_dim + h * head_dim;
+            float ssk = 0.0f;
+            for (int i = lane; i < head_dim; i += 32) {
+                float x = kh[i];
+                ssk += x * x;
+            }
+            ssk = warp_reduce_sum(ssk);
+            float bssk;
+            asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bssk) : "f"(ssk));
+            float ik = rsqrt(bssk / (float)head_dim + eps);
+            for (int i = lane; i < head_dim; i += 32) {
+                float nv = kh[i] * ik;
+                kh[i] = nv;
+                kc[i] = nv;
+            }
+        }
+    }
+    if ((arch_flags & 2) && layer_idx > 0 && h < n_kv_heads) {
+        const __global float* vh = v + h * head_dim;
+        __global float* vc = v_cache + layer_kv_off + pos * kv_dim + h * head_dim;
+        const __global float* vc0 = v_cache + pos * kv_dim + h * head_dim;
+        for (int i = lane; i < head_dim; i += 32) vc[i] = 0.5f * (vh[i] + vc0[i]);
+    }
+}
+
+__kernel void qknorm_vres_batch_sm35(__global float* q, __global float* k, __global float* k_cache, __global float* v_cache,
+                                     __global const float* v, int start_pos, int K, int n_heads, int n_kv_heads, int head_dim,
+                                     int layer_kv_off, int layer_idx, int arch_flags, float eps) {
+    int gid = get_group_id(0);
+    int tok = gid / n_heads;
+    int h = gid - tok * n_heads;
+    int lane = get_local_id(0);
+    if (tok >= K) return;
+    int pos = start_pos + tok;
+    int kv_dim = n_kv_heads * head_dim;
+    if (arch_flags & 1) {
+        __global float* qh = q + (size_t)tok * n_heads * head_dim + h * head_dim;
+        float ssq = 0.0f;
+        for (int i = lane; i < head_dim; i += 32) {
+            float x = qh[i];
+            ssq += x * x;
+        }
+        ssq = warp_reduce_sum(ssq);
+        float bssq;
+        asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bssq) : "f"(ssq));
+        float iq = rsqrt(bssq / (float)head_dim + eps);
+        for (int i = lane; i < head_dim; i += 32) qh[i] *= iq;
+
+        if (h < n_kv_heads) {
+            __global float* kh = k + (size_t)tok * kv_dim + h * head_dim;
+            __global float* kc = k_cache + layer_kv_off + pos * kv_dim + h * head_dim;
+            float ssk = 0.0f;
+            for (int i = lane; i < head_dim; i += 32) {
+                float x = kh[i];
+                ssk += x * x;
+            }
+            ssk = warp_reduce_sum(ssk);
+            float bssk;
+            asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bssk) : "f"(ssk));
+            float ik = rsqrt(bssk / (float)head_dim + eps);
+            for (int i = lane; i < head_dim; i += 32) {
+                float nv = kh[i] * ik;
+                kh[i] = nv;
+                kc[i] = nv;
+            }
+        }
+    }
+    if ((arch_flags & 2) && layer_idx > 0 && h < n_kv_heads) {
+        const __global float* vh = v + (size_t)tok * kv_dim + h * head_dim;
+        __global float* vc = v_cache + layer_kv_off + pos * kv_dim + h * head_dim;
+        const __global float* vc0 = v_cache + pos * kv_dim + h * head_dim;
+        for (int i = lane; i < head_dim; i += 32) vc[i] = 0.5f * (vh[i] + vc0[i]);
+    }
+}
+
+__kernel void softcap_logits_sm35(__global float* logits, int total, float cap) {
+    int i = get_global_id(0);
+    if (i < total) logits[i] = cap * tanh(logits[i] / cap);
 }
 
 __kernel void argmax_batch_sm35(__global const float* logits, __global int* out_toks, int K, int vocab_size) {

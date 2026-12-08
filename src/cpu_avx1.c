@@ -961,10 +961,10 @@ static void gemv_w2_sparse_col_t158_worker(void* vctx, int tid, int nthreads) {
  * Wave 9: SSSE3 pshufb In-Register 16-Way INT8 LUT Path (--fast-int8)
  * ========================================================================= */
 
-static inline uint8_t quant_u8_bias127(float v) {
-    int iv = (int)(v + 127.5f);
+static inline uint8_t quant_u8_bias63(float v) {
+    int iv = (int)(v + 63.5f);
     if (iv < 0) iv = 0;
-    else if (iv > 254) iv = 254;
+    else if (iv > 126) iv = 126;
     return (uint8_t)iv;
 }
 
@@ -984,25 +984,25 @@ static void build_t158_int8_lut(const float* x, int32_t cols, uint8_t* lut_u8, f
         uint8_t* blk_dst = lut_u8 + (size_t)blk * 640u;
         if (max_pair < 1e-12f) {
             act_scales[blk] = 0.0f;
-            memset(blk_dst, 127, 640u);
+            memset(blk_dst, 63, 640u);
             continue;
         }
-        float inv_s = 127.0f / max_pair;
-        act_scales[blk] = max_pair / 127.0f;
+        float inv_s = 63.0f / max_pair;
+        act_scales[blk] = max_pair / 63.0f;
         for (int32_t p = 0; p < 40; p++) {
             int32_t c0 = bstart + 2 * p;
             float qa = ((c0 + 0 < cols) ? x[c0 + 0] : 0.0f) * inv_s;
             float qb = ((c0 + 1 < cols) ? x[c0 + 1] : 0.0f) * inv_s;
             uint8_t* d = blk_dst + (size_t)p * 16u;
-            d[0] = quant_u8_bias127(-qa - qb);
-            d[1] = quant_u8_bias127(-qb);
-            d[2] = quant_u8_bias127( qa - qb);
-            d[3] = quant_u8_bias127(-qa);
-            d[4] = 127;
-            d[5] = quant_u8_bias127( qa);
-            d[6] = quant_u8_bias127(-qa + qb);
-            d[7] = quant_u8_bias127( qb);
-            d[8] = quant_u8_bias127( qa + qb);
+            d[0] = quant_u8_bias63(-qa - qb);
+            d[1] = quant_u8_bias63(-qb);
+            d[2] = quant_u8_bias63( qa - qb);
+            d[3] = quant_u8_bias63(-qa);
+            d[4] = 63;
+            d[5] = quant_u8_bias63( qa);
+            d[6] = quant_u8_bias63(-qa + qb);
+            d[7] = quant_u8_bias63( qb);
+            d[8] = quant_u8_bias63( qa + qb);
             d[9] = 0; d[10] = 0; d[11] = 0; d[12] = 0; d[13] = 0; d[14] = 0; d[15] = 0;
         }
     }
@@ -1017,13 +1017,95 @@ typedef struct {
     float*                y;
 } CpuInt8GemvCtx;
 
+static inline void eval_t158_int8_4blocks(
+    const SilT158Int8Mat* pm, const uint8_t* lut_u8, const float* act_scales,
+    int32_t rb_a, int32_t rb_b, int32_t rb_c, int32_t rb_d,
+    __m128 out_a[4], __m128 out_b[4], __m128 out_c[4], __m128 out_d[4])
+{
+    const __m128i mask0f   = _mm_set1_epi8(0x0F);
+    const __m128i ones     = _mm_set1_epi8(1);
+    const __m128i bias2520 = _mm_set1_epi16(2520);
+
+    float fa[16] = {0};
+    float fb[16] = {0};
+    float fc[16] = {0};
+    float fd[16] = {0};
+
+    int32_t n_blocks = pm->n_blocks;
+    int32_t n_quads  = pm->n_quads;
+    const uint8_t* base_a = pm->qs + (size_t)rb_a * n_quads * 16u;
+    const uint8_t* base_b = pm->qs + (size_t)rb_b * n_quads * 16u;
+    const uint8_t* base_c = pm->qs + (size_t)rb_c * n_quads * 16u;
+    const uint8_t* base_d = pm->qs + (size_t)rb_d * n_quads * 16u;
+
+    for (int32_t blk = 0; blk < n_blocks; blk++) {
+        float sc = act_scales[blk];
+        if (sc == 0.0f) continue;
+        const uint8_t* lp  = lut_u8 + (size_t)blk * 640u;
+        const uint8_t* wp0 = base_a + (size_t)blk * 20u * 16u;
+        const uint8_t* wp1 = base_b + (size_t)blk * 20u * 16u;
+        const uint8_t* wp2 = base_c + (size_t)blk * 20u * 16u;
+        const uint8_t* wp3 = base_d + (size_t)blk * 20u * 16u;
+
+        __m128i a0_lo = _mm_setzero_si128(), a0_hi = _mm_setzero_si128();
+        __m128i a1_lo = _mm_setzero_si128(), a1_hi = _mm_setzero_si128();
+        __m128i a2_lo = _mm_setzero_si128(), a2_hi = _mm_setzero_si128();
+        __m128i a3_lo = _mm_setzero_si128(), a3_hi = _mm_setzero_si128();
+
+        for (int32_t q = 0; q < 20; q += 2) {
+            __m128i lut0 = _mm_load_si128((const __m128i*)(lp + (q + 0) * 32));
+            __m128i lut1 = _mm_load_si128((const __m128i*)(lp + (q + 0) * 32 + 16));
+            __m128i lut2 = _mm_load_si128((const __m128i*)(lp + (q + 1) * 32));
+            __m128i lut3 = _mm_load_si128((const __m128i*)(lp + (q + 1) * 32 + 16));
+
+            #define STEP_2Q_B63(wp, alo, ahi) do { \
+                __m128i w0 = _mm_load_si128((const __m128i*)((wp) + (q + 0) * 16)); \
+                __m128i s0 = _mm_add_epi8(_mm_shuffle_epi8(lut0, _mm_and_si128(w0, mask0f)), \
+                                          _mm_shuffle_epi8(lut1, _mm_and_si128(_mm_srli_epi16(w0, 4), mask0f))); \
+                __m128i w1 = _mm_load_si128((const __m128i*)((wp) + (q + 1) * 16)); \
+                __m128i s1 = _mm_add_epi8(_mm_shuffle_epi8(lut2, _mm_and_si128(w1, mask0f)), \
+                                          _mm_shuffle_epi8(lut3, _mm_and_si128(_mm_srli_epi16(w1, 4), mask0f))); \
+                (alo) = _mm_add_epi16((alo), _mm_maddubs_epi16(_mm_unpacklo_epi8(s0, s1), ones)); \
+                (ahi) = _mm_add_epi16((ahi), _mm_maddubs_epi16(_mm_unpackhi_epi8(s0, s1), ones)); \
+            } while (0)
+            STEP_2Q_B63(wp0, a0_lo, a0_hi);
+            STEP_2Q_B63(wp1, a1_lo, a1_hi);
+            STEP_2Q_B63(wp2, a2_lo, a2_hi);
+            STEP_2Q_B63(wp3, a3_lo, a3_hi);
+            #undef STEP_2Q_B63
+        }
+
+        __m128 vsc = _mm_set1_ps(sc);
+        #define ACC4_OUT(alo, ahi, dst_arr) do { \
+            __m128i _l = _mm_sub_epi16((alo), bias2520); \
+            __m128i _h = _mm_sub_epi16((ahi), bias2520); \
+            _mm_storeu_ps((dst_arr) + 0,  _mm_add_ps(_mm_loadu_ps((dst_arr) + 0),  _mm_mul_ps(_mm_cvtepi32_ps(_mm_cvtepi16_epi32(_l)), vsc))); \
+            _mm_storeu_ps((dst_arr) + 4,  _mm_add_ps(_mm_loadu_ps((dst_arr) + 4),  _mm_mul_ps(_mm_cvtepi32_ps(_mm_cvtepi16_epi32(_mm_srli_si128(_l, 8))), vsc))); \
+            _mm_storeu_ps((dst_arr) + 8,  _mm_add_ps(_mm_loadu_ps((dst_arr) + 8),  _mm_mul_ps(_mm_cvtepi32_ps(_mm_cvtepi16_epi32(_h)), vsc))); \
+            _mm_storeu_ps((dst_arr) + 12, _mm_add_ps(_mm_loadu_ps((dst_arr) + 12), _mm_mul_ps(_mm_cvtepi32_ps(_mm_cvtepi16_epi32(_mm_srli_si128(_h, 8))), vsc))); \
+        } while (0)
+        ACC4_OUT(a0_lo, a0_hi, fa);
+        ACC4_OUT(a1_lo, a1_hi, fb);
+        ACC4_OUT(a2_lo, a2_hi, fc);
+        ACC4_OUT(a3_lo, a3_hi, fd);
+        #undef ACC4_OUT
+    }
+
+    for (int i = 0; i < 4; i++) {
+        out_a[i] = _mm_loadu_ps(fa + i * 4);
+        out_b[i] = _mm_loadu_ps(fb + i * 4);
+        out_c[i] = _mm_loadu_ps(fc + i * 4);
+        out_d[i] = _mm_loadu_ps(fd + i * 4);
+    }
+}
+
 static inline void eval_t158_int8_2blocks(
     const SilT158Int8Mat* pm, const uint8_t* lut_u8, const float* act_scales,
     int32_t rb_a, int32_t rb_b, __m128 out_a[4], __m128 out_b[4])
 {
     const __m128i mask0f   = _mm_set1_epi8(0x0F);
     const __m128i ones     = _mm_set1_epi8(1);
-    const __m128i bias5080 = _mm_set1_epi16(5080);
+    const __m128i bias2520 = _mm_set1_epi16(2520);
 
     __m128 f0_0 = _mm_setzero_ps(), f0_1 = _mm_setzero_ps(), f0_2 = _mm_setzero_ps(), f0_3 = _mm_setzero_ps();
     __m128 f1_0 = _mm_setzero_ps(), f1_1 = _mm_setzero_ps(), f1_2 = _mm_setzero_ps(), f1_3 = _mm_setzero_ps();
@@ -1043,31 +1125,35 @@ static inline void eval_t158_int8_2blocks(
         __m128i a0_lo = _mm_setzero_si128(), a0_hi = _mm_setzero_si128();
         __m128i a1_lo = _mm_setzero_si128(), a1_hi = _mm_setzero_si128();
 
-        for (int32_t q = 0; q < 20; q++) {
-            __m128i lut0 = _mm_load_si128((const __m128i*)(lp + q * 32));
-            __m128i lut1 = _mm_load_si128((const __m128i*)(lp + q * 32 + 16));
+        for (int32_t q = 0; q < 20; q += 2) {
+            __m128i lut0 = _mm_load_si128((const __m128i*)(lp + (q + 0) * 32));
+            __m128i lut1 = _mm_load_si128((const __m128i*)(lp + (q + 0) * 32 + 16));
+            __m128i lut2 = _mm_load_si128((const __m128i*)(lp + (q + 1) * 32));
+            __m128i lut3 = _mm_load_si128((const __m128i*)(lp + (q + 1) * 32 + 16));
 
-            __m128i w0  = _mm_load_si128((const __m128i*)(wp0 + q * 16));
-            __m128i lo0 = _mm_and_si128(w0, mask0f);
-            __m128i hi0 = _mm_and_si128(_mm_srli_epi16(w0, 4), mask0f);
-            __m128i p00 = _mm_shuffle_epi8(lut0, lo0);
-            __m128i p01 = _mm_shuffle_epi8(lut1, hi0);
-            a0_lo = _mm_add_epi16(a0_lo, _mm_maddubs_epi16(_mm_unpacklo_epi8(p00, p01), ones));
-            a0_hi = _mm_add_epi16(a0_hi, _mm_maddubs_epi16(_mm_unpackhi_epi8(p00, p01), ones));
+            __m128i w0 = _mm_load_si128((const __m128i*)(wp0 + (q + 0) * 16));
+            __m128i s0 = _mm_add_epi8(_mm_shuffle_epi8(lut0, _mm_and_si128(w0, mask0f)),
+                                      _mm_shuffle_epi8(lut1, _mm_and_si128(_mm_srli_epi16(w0, 4), mask0f)));
+            __m128i w1 = _mm_load_si128((const __m128i*)(wp0 + (q + 1) * 16));
+            __m128i s1 = _mm_add_epi8(_mm_shuffle_epi8(lut2, _mm_and_si128(w1, mask0f)),
+                                      _mm_shuffle_epi8(lut3, _mm_and_si128(_mm_srli_epi16(w1, 4), mask0f)));
+            a0_lo = _mm_add_epi16(a0_lo, _mm_maddubs_epi16(_mm_unpacklo_epi8(s0, s1), ones));
+            a0_hi = _mm_add_epi16(a0_hi, _mm_maddubs_epi16(_mm_unpackhi_epi8(s0, s1), ones));
 
-            __m128i w1  = _mm_load_si128((const __m128i*)(wp1 + q * 16));
-            __m128i lo1 = _mm_and_si128(w1, mask0f);
-            __m128i hi1 = _mm_and_si128(_mm_srli_epi16(w1, 4), mask0f);
-            __m128i p10 = _mm_shuffle_epi8(lut0, lo1);
-            __m128i p11 = _mm_shuffle_epi8(lut1, hi1);
-            a1_lo = _mm_add_epi16(a1_lo, _mm_maddubs_epi16(_mm_unpacklo_epi8(p10, p11), ones));
-            a1_hi = _mm_add_epi16(a1_hi, _mm_maddubs_epi16(_mm_unpackhi_epi8(p10, p11), ones));
+            __m128i u0 = _mm_load_si128((const __m128i*)(wp1 + (q + 0) * 16));
+            __m128i r0 = _mm_add_epi8(_mm_shuffle_epi8(lut0, _mm_and_si128(u0, mask0f)),
+                                      _mm_shuffle_epi8(lut1, _mm_and_si128(_mm_srli_epi16(u0, 4), mask0f)));
+            __m128i u1 = _mm_load_si128((const __m128i*)(wp1 + (q + 1) * 16));
+            __m128i r1 = _mm_add_epi8(_mm_shuffle_epi8(lut2, _mm_and_si128(u1, mask0f)),
+                                      _mm_shuffle_epi8(lut3, _mm_and_si128(_mm_srli_epi16(u1, 4), mask0f)));
+            a1_lo = _mm_add_epi16(a1_lo, _mm_maddubs_epi16(_mm_unpacklo_epi8(r0, r1), ones));
+            a1_hi = _mm_add_epi16(a1_hi, _mm_maddubs_epi16(_mm_unpackhi_epi8(r0, r1), ones));
         }
 
-        a0_lo = _mm_sub_epi16(a0_lo, bias5080);
-        a0_hi = _mm_sub_epi16(a0_hi, bias5080);
-        a1_lo = _mm_sub_epi16(a1_lo, bias5080);
-        a1_hi = _mm_sub_epi16(a1_hi, bias5080);
+        a0_lo = _mm_sub_epi16(a0_lo, bias2520);
+        a0_hi = _mm_sub_epi16(a0_hi, bias2520);
+        a1_lo = _mm_sub_epi16(a1_lo, bias2520);
+        a1_hi = _mm_sub_epi16(a1_hi, bias2520);
 
         __m128 vsc = _mm_set1_ps(sc);
         f0_0 = _mm_add_ps(f0_0, _mm_mul_ps(_mm_cvtepi32_ps(_mm_cvtepi16_epi32(a0_lo)), vsc));
@@ -1091,7 +1177,7 @@ static inline void eval_t158_int8_1block(
 {
     const __m128i mask0f   = _mm_set1_epi8(0x0F);
     const __m128i ones     = _mm_set1_epi8(1);
-    const __m128i bias5080 = _mm_set1_epi16(5080);
+    const __m128i bias2520 = _mm_set1_epi16(2520);
 
     __m128 f0 = _mm_setzero_ps(), f1 = _mm_setzero_ps(), f2 = _mm_setzero_ps(), f3 = _mm_setzero_ps();
     int32_t n_blocks = pm->n_blocks;
@@ -1105,20 +1191,23 @@ static inline void eval_t158_int8_1block(
         const uint8_t* wp = base + (size_t)blk * 20u * 16u;
 
         __m128i a_lo = _mm_setzero_si128(), a_hi = _mm_setzero_si128();
-        for (int32_t q = 0; q < 20; q++) {
-            __m128i lut0 = _mm_load_si128((const __m128i*)(lp + q * 32));
-            __m128i lut1 = _mm_load_si128((const __m128i*)(lp + q * 32 + 16));
-            __m128i w0   = _mm_load_si128((const __m128i*)(wp + q * 16));
-            __m128i lo0  = _mm_and_si128(w0, mask0f);
-            __m128i hi0  = _mm_and_si128(_mm_srli_epi16(w0, 4), mask0f);
-            __m128i p00  = _mm_shuffle_epi8(lut0, lo0);
-            __m128i p01  = _mm_shuffle_epi8(lut1, hi0);
-            a_lo = _mm_add_epi16(a_lo, _mm_maddubs_epi16(_mm_unpacklo_epi8(p00, p01), ones));
-            a_hi = _mm_add_epi16(a_hi, _mm_maddubs_epi16(_mm_unpackhi_epi8(p00, p01), ones));
+        for (int32_t q = 0; q < 20; q += 2) {
+            __m128i lut0 = _mm_load_si128((const __m128i*)(lp + (q + 0) * 32));
+            __m128i lut1 = _mm_load_si128((const __m128i*)(lp + (q + 0) * 32 + 16));
+            __m128i lut2 = _mm_load_si128((const __m128i*)(lp + (q + 1) * 32));
+            __m128i lut3 = _mm_load_si128((const __m128i*)(lp + (q + 1) * 32 + 16));
+            __m128i w0 = _mm_load_si128((const __m128i*)(wp + (q + 0) * 16));
+            __m128i s0 = _mm_add_epi8(_mm_shuffle_epi8(lut0, _mm_and_si128(w0, mask0f)),
+                                      _mm_shuffle_epi8(lut1, _mm_and_si128(_mm_srli_epi16(w0, 4), mask0f)));
+            __m128i w1 = _mm_load_si128((const __m128i*)(wp + (q + 1) * 16));
+            __m128i s1 = _mm_add_epi8(_mm_shuffle_epi8(lut2, _mm_and_si128(w1, mask0f)),
+                                      _mm_shuffle_epi8(lut3, _mm_and_si128(_mm_srli_epi16(w1, 4), mask0f)));
+            a_lo = _mm_add_epi16(a_lo, _mm_maddubs_epi16(_mm_unpacklo_epi8(s0, s1), ones));
+            a_hi = _mm_add_epi16(a_hi, _mm_maddubs_epi16(_mm_unpackhi_epi8(s0, s1), ones));
         }
 
-        a_lo = _mm_sub_epi16(a_lo, bias5080);
-        a_hi = _mm_sub_epi16(a_hi, bias5080);
+        a_lo = _mm_sub_epi16(a_lo, bias2520);
+        a_hi = _mm_sub_epi16(a_hi, bias2520);
 
         __m128 vsc = _mm_set1_ps(sc);
         f0 = _mm_add_ps(f0, _mm_mul_ps(_mm_cvtepi32_ps(_mm_cvtepi16_epi32(a_lo)), vsc));
@@ -1165,6 +1254,16 @@ static void gemv_t158_int8_worker(void* vctx, int tid, int nthreads) {
     int32_t rb1 = (pm->n_rb * (tid + 1)) / nthreads;
 
     int32_t rb = rb0;
+    if (pm->n_blocks >= 9) {
+        for (; rb + 3 < rb1; rb += 4) {
+            __m128 oa[4], ob[4], oc[4], od[4];
+            eval_t158_int8_4blocks(pm, ctx->lut_u8, ctx->act_scales, rb, rb + 1, rb + 2, rb + 3, oa, ob, oc, od);
+            store_t158_int8_block(oa, ctx->scales, (rb + 0) * 16, pm->rows, NULL, ctx->y);
+            store_t158_int8_block(ob, ctx->scales, (rb + 1) * 16, pm->rows, NULL, ctx->y);
+            store_t158_int8_block(oc, ctx->scales, (rb + 2) * 16, pm->rows, NULL, ctx->y);
+            store_t158_int8_block(od, ctx->scales, (rb + 3) * 16, pm->rows, NULL, ctx->y);
+        }
+    }
     for (; rb + 1 < rb1; rb += 2) {
         __m128 oa[4], ob[4];
         eval_t158_int8_2blocks(pm, ctx->lut_u8, ctx->act_scales, rb, rb + 1, oa, ob);
@@ -1205,6 +1304,17 @@ static void gemv_t158_int8_sparse_glu_worker(void* vctx, int tid, int nthreads) 
             if (na < 32) continue;
         }
         int32_t i = 0;
+        if (pm->n_blocks >= 9) {
+            for (; i + 3 < na; i += 4) {
+                __m128 oa[4], ob[4], oc[4], od[4];
+                eval_t158_int8_4blocks(pm, ctx->lut_u8, ctx->act_scales,
+                                       act_rb[i], act_rb[i + 1], act_rb[i + 2], act_rb[i + 3], oa, ob, oc, od);
+                store_t158_int8_block(oa, ctx->scales, act_rb[i + 0] * 16, rows, gate, y);
+                store_t158_int8_block(ob, ctx->scales, act_rb[i + 1] * 16, rows, gate, y);
+                store_t158_int8_block(oc, ctx->scales, act_rb[i + 2] * 16, rows, gate, y);
+                store_t158_int8_block(od, ctx->scales, act_rb[i + 3] * 16, rows, gate, y);
+            }
+        }
         for (; i + 1 < na; i += 2) {
             __m128 oa[4], ob[4];
             eval_t158_int8_2blocks(pm, ctx->lut_u8, ctx->act_scales, act_rb[i], act_rb[i + 1], oa, ob);
@@ -1277,6 +1387,28 @@ int32_t cpu_forward_token(SilCpuState* st, int32_t token, int32_t pos, float* ou
                 float k0 = kh[i], k1 = kh[i + half_hd];
                 kh[i]           = k0 * rcos[i] - k1 * rsin[i];
                 kh[i + half_hd] = k0 * rsin[i] + k1 * rcos[i];
+            }
+        }
+        if (c->arch_flags & SIL_FLAG_QKNORM) {
+            for (int32_t h = 0; h < c->n_heads; h++) {
+                float* qh = st->q + h * c->head_dim;
+                float ss = 0.0f;
+                for (int32_t i = 0; i < c->head_dim; i++) ss += qh[i] * qh[i];
+                float inv = 1.0f / sqrtf(ss / (float)c->head_dim + c->rms_eps);
+                for (int32_t i = 0; i < c->head_dim; i++) qh[i] *= inv;
+            }
+            for (int32_t h = 0; h < c->n_kv_heads; h++) {
+                float* kh = st->k + h * c->head_dim;
+                float ss = 0.0f;
+                for (int32_t i = 0; i < c->head_dim; i++) ss += kh[i] * kh[i];
+                float inv = 1.0f / sqrtf(ss / (float)c->head_dim + c->rms_eps);
+                for (int32_t i = 0; i < c->head_dim; i++) kh[i] *= inv;
+            }
+        }
+        if ((c->arch_flags & SIL_FLAG_VRES) && l > 0) {
+            const float* v0 = st->v_cache + (size_t)pos * kv_dim;
+            for (int32_t i = 0; i < kv_dim; i++) {
+                st->v[i] = 0.5f * (st->v[i] + v0[i]);
             }
         }
 
@@ -1406,6 +1538,11 @@ int32_t cpu_forward_token(SilCpuState* st, int32_t token, int32_t pos, float* ou
         cpu_parallel_for(st, gemv_t158_int8_worker, &clm);
     } else {
         cpu_gemv(st, &m->lm_head, st->xb, st->logits);
+    }
+    if (c->arch_flags & SIL_FLAG_SOFTCAP) {
+        for (int32_t i = 0; i < c->vocab_size; i++) {
+            st->logits[i] = SIL_SOFTCAP_VAL * tanhf(st->logits[i] / SIL_SOFTCAP_VAL);
+        }
     }
     if (out_logits) memcpy(out_logits, st->logits, (size_t)c->vocab_size * sizeof(float));
 

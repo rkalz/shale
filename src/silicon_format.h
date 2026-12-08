@@ -33,8 +33,13 @@ typedef struct {
     int32_t  quant_type;
     int32_t  tied_embeddings;
     int32_t  use_subln;
-    int32_t  reserved[1];
+    uint32_t arch_flags;  /* bitmask: SIL_FLAG_QKNORM | SIL_FLAG_VRES | SIL_FLAG_SOFTCAP */
 } SilConfig;
+
+#define SIL_FLAG_QKNORM  (1u << 0) /* Parameter-free per-head RMSNorm on Q, K after RoPE */
+#define SIL_FLAG_VRES    (1u << 1) /* Value-Residual skip: V_l = 0.5*(V_l + V_0) for l >= 1 */
+#define SIL_FLAG_SOFTCAP (1u << 2) /* Logit soft-capping: 30.0f * tanh(logits / 30.0f) */
+#define SIL_SOFTCAP_VAL  30.0f
 
 /* 16-byte aligned Split-SoA quantized matrix */
 typedef struct {

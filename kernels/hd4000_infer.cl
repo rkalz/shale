@@ -556,6 +556,8 @@ __kernel void rope_kv_write_hd4000(__global float* q, __global float* k, __globa
         float k0 = k[idx], k1 = k[idx + half_hd];
         float rk0 = k0 * c - k1 * s;
         float rk1 = k0 * s + k1 * c;
+        k[idx]           = rk0;
+        k[idx + half_hd] = rk1;
         int dst = layer_kv_off + pos * kv_dim + idx;
         k_cache[dst]           = rk0;
         k_cache[dst + half_hd] = rk1;
@@ -663,4 +665,64 @@ __kernel void argmax_hd4000(__global const float* logits, __global int* out_tok,
         barrier(CLK_LOCAL_MEM_FENCE);
     }
     if (lid == 0) out_tok[0] = sidx[0];
+}
+
+__kernel void qknorm_vres_hd4000(__global float* q, __global float* k, __global float* k_cache, __global float* v_cache,
+                                 __global const float* v, int pos, int n_heads, int n_kv_heads, int head_dim,
+                                 int layer_kv_off, int layer_idx, int arch_flags, float eps) {
+    __local float sdata[64];
+    int h = get_group_id(0);
+    int lid = get_local_id(0);
+    if (h >= n_heads) return;
+    int kv_dim = n_kv_heads * head_dim;
+    if (arch_flags & 1) {
+        __global float* qh = q + h * head_dim;
+        float x = (lid < head_dim) ? qh[lid] : 0.0f;
+        sdata[lid] = x * x;
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (lid < 32) sdata[lid] += sdata[lid + 32];
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (lid < 16) sdata[lid] += sdata[lid + 16];
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (lid < 8)  sdata[lid] += sdata[lid + 8];
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (lid < 4)  sdata[lid] += sdata[lid + 4];
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (lid < 2)  sdata[lid] += sdata[lid + 2];
+        barrier(CLK_LOCAL_MEM_FENCE);
+        float iq = native_rsqrt((sdata[0] + sdata[1]) / (float)head_dim + eps);
+        barrier(CLK_LOCAL_MEM_FENCE);
+        if (lid < head_dim) qh[lid] = x * iq;
+        if (h < n_kv_heads) {
+            __global float* kh = k + h * head_dim;
+            __global float* kc = k_cache + layer_kv_off + pos * kv_dim + h * head_dim;
+            float kv = (lid < head_dim) ? kh[lid] : 0.0f;
+            sdata[lid] = kv * kv;
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (lid < 32) sdata[lid] += sdata[lid + 32];
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (lid < 16) sdata[lid] += sdata[lid + 16];
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (lid < 8)  sdata[lid] += sdata[lid + 8];
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (lid < 4)  sdata[lid] += sdata[lid + 4];
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (lid < 2)  sdata[lid] += sdata[lid + 2];
+            barrier(CLK_LOCAL_MEM_FENCE);
+            float ik = native_rsqrt((sdata[0] + sdata[1]) / (float)head_dim + eps);
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (lid < head_dim) { float nv = kv * ik; kh[lid] = nv; kc[lid] = nv; }
+        }
+    }
+    if ((arch_flags & 2) && layer_idx > 0 && h < n_kv_heads) {
+        const __global float* vh = v + h * head_dim;
+        __global float* vc = v_cache + layer_kv_off + pos * kv_dim + h * head_dim;
+        const __global float* vc0 = v_cache + pos * kv_dim + h * head_dim;
+        if (lid < head_dim) vc[lid] = 0.5f * (vh[lid] + vc0[lid]);
+    }
+}
+
+__kernel void softcap_logits_hd4000(__global float* logits, int total, float cap) {
+    int i = get_global_id(0);
+    if (i < total) logits[i] = cap * tanh(logits[i] / cap);
 }

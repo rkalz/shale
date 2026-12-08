@@ -76,5 +76,6 @@ Start with the living overview files first, then dive into the chronological wav
    - **Inference / kernel changes**: Run `.\build\shale.exe --verify <model_13m.sil> <model_2m.sil>` and confirm **`100% EXACT`** greedy token parity (`max_logit_err <= 0.000004` for FP32/Q4/T158 kernels, or `<= 0.05` & `< 0.1` PPL delta for INT8 approximate paths).
    - **Quality / data changes**: Run `.\build\shale.exe --eval <model.sil> models\tokenizer.silbpe data\corpus.txt` (held-out validation slice) and record `ValLoss`, `PPL`, `BLiMP`, and `StoryCloze`.
    - **Performance changes**: Run `.\build\shale.exe --bench <model_13m.sil> <model_2m.sil>` to capture `tok/s`, `% HW BW`, and live FFN sparsity.
-4. **Clean Git commits**:
-   - Run `git status -s` before staging and commit only source (`src/`, `kernels/`), `scripts/`, and Markdown documentation (`*.md`, `docs/*.md`).
+4. **Clean Git commits & attribution**:
+   - Run `git status -s` before staging and commit only source (`src/`, `kernels/`), `scripts/`, `LICENSE`, and Markdown documentation (`*.md`, `docs/*.md`).
+   - Author commits under `Rofael Aleezada <me@rofael.com>` (`git config user.name` / `user.email`) and co-sign agent/model contributions with `Co-authored-by: Google Antigravity <antigravity@google.com>`.

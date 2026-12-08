@@ -495,9 +495,10 @@ int main(int argc, char** argv) {
                "  --train-bpe <corpus> <out_bpe> [vocab=4096] [max_mb=4]\n"
                "  --train-check\n"
                "  --train <corpus> <bpe> <out_prefix> [--size 2m|13m] [--steps N] [--qat] [--subln]\n"
-               "          [--opt adamw|muon] [--lr-sched wsd|cosine] [--lr F] [--min-lr F]\n"
-               "          [--ckpt-every N] [--eval-every N] [--eval-corpus path]\n"
-               "          [--resume file.silckpt] [--init-from file_fp32.sil] [--max-train-mb N] [--profile]\n"
+               "          [--opt adamw|muon] [--qknorm] [--vres] [--softcap] [--seed U]\n"
+               "          [--lr-sched wsd|cosine] [--lr F] [--min-lr F] [--ckpt-every N] [--eval-every N]\n"
+               "          [--eval-corpus path] [--resume file.silckpt] [--init-from file_fp32.sil]\n"
+               "          [--max-train-mb N] [--profile]\n"
                "  --quantize <in_fp32.sil> <out.sil> <q4|t158>\n"
                "  --verify <model.sil> [draft.sil]\n"
                "  --eval <model.sil> <bpe> <corpus> [--fast-int8]\n"
@@ -531,6 +532,8 @@ int main(int argc, char** argv) {
         int qat = 0;
         int use_muon = 0;
         int use_subln = 0;
+        uint32_t arch_flags = 0;
+        uint32_t custom_seed = 0;
         int lr_sched = 1; /* default WSD */
         int ckpt_every = 100;
         int eval_every = 100;
@@ -546,6 +549,10 @@ int main(int argc, char** argv) {
             else if (strcmp(argv[i], "--steps") == 0 && i + 1 < argc) { steps = atoi(argv[++i]); }
             else if (strcmp(argv[i], "--qat") == 0) { qat = 1; }
             else if (strcmp(argv[i], "--subln") == 0) { use_subln = 1; }
+            else if (strcmp(argv[i], "--qknorm") == 0) { arch_flags |= SIL_FLAG_QKNORM; }
+            else if (strcmp(argv[i], "--vres") == 0) { arch_flags |= SIL_FLAG_VRES; }
+            else if (strcmp(argv[i], "--softcap") == 0) { arch_flags |= SIL_FLAG_SOFTCAP; }
+            else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) { custom_seed = (uint32_t)strtoul(argv[++i], NULL, 10); }
             else if (strcmp(argv[i], "--opt") == 0 && i + 1 < argc) {
                 use_muon = (strcmp(argv[++i], "muon") == 0) ? 1 : 0;
             }
@@ -586,6 +593,7 @@ int main(int argc, char** argv) {
         cfg.quant_type = SIL_QUANT_FP32;
         cfg.tied_embeddings = 1;
         cfg.use_subln = use_subln;
+        cfg.arch_flags = arch_flags;
 
         SilTrainOpts opts = {0};
         opts.batch_size   = 8;
@@ -601,7 +609,7 @@ int main(int argc, char** argv) {
         opts.ckpt_every   = ckpt_every;
         opts.eval_every   = eval_every;
         opts.profile_gpu  = profile_gpu;
-        opts.seed         = is_13m ? 2026u : 1337u;
+        opts.seed         = custom_seed ? custom_seed : (is_13m ? 2026u : 1337u);
         opts.out_prefix   = prefix;
         opts.resume_path  = resume_path;
         opts.init_path    = init_path;
