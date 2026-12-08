@@ -45,11 +45,11 @@ Lessons distilled from **Waves 1–13** pushing zero-dependency LLM training and
 
 | Hypothetical Target | Candidate SIMD ISA | Possible `pshufb` Analogue | Possible Horizontal Add | Memory / Endianness Consideration |
 | :--- | :--- | :--- | :--- | :--- |
-| **x86-64 Ivy Bridge *(Implemented Reference)*** | `SSSE3` + `AVX1` + `F16C` | `_mm_shuffle_epi8(lut, idx)` | `_mm_add_epi8(s0, s1)` -> `_mm_maddubs_epi16(pair, 1)` | Little-endian; shipped hybrid `n_blocks >= 9` kernel in [`src/cpu_avx1.c`](../src/cpu_avx1.c) |
+| **x86-64 Ivy Bridge *(Implemented Reference)*** | `SSSE3` + `AVX1` + `F16C` | `_mm_shuffle_epi8(lut, idx)` | `_mm_add_epi8(s0, s1)` -> `_mm_maddubs_epi16(pair, 1)` | Little-endian; shipped hybrid `n_blocks >= 9` kernel in [`src/backends/cpu/cpu_avx1.c`](../src/backends/cpu/cpu_avx1.c) |
 | **PowerPC G4 / G5 & Xbox 360 / Wii U** | `AltiVec` / `VMX` / `VMX128` | `vec_perm(lut, lut, idx)` | `vec_adds` -> `vec_sum4s` | **Big-endian**: a loader would likely byte-swap `SilConfig`, `FP32` floats, and `FP16` `scales[]` at load time, while 1-byte packed `qs[]` arrays are endian-neutral |
 | **PS3 Cell Broadband Engine (`SPU`)** | `Cell SPU` (`256 KB` LS) | `spu_shuffle(lut, lut, pattern)` | `spu_add` + `spu_sumb` | Could potentially stream `16`-row `qs` tiles into `256 KB` Local Store via double-buffered MFC DMA |
 | **Android / Mobile CPU-Only (`NDK`)** | `ARMv8-A NEON` | `vqtbl1q_u8(lut, idx)` (`vtbl2_u8` `ARMv7`) | `vaddq_u8` -> `vpaddlq_u8` -> `vpadalq_u16` | Might bypass broken/missing vendor OpenCL/Vulkan drivers cleanly |
-| **PS4 / Xbox One (`AMD Jaguar`)** | x86-64 `AVX1` + `SSSE3` + `F16C` | `_mm_shuffle_epi8(lut, idx)` | Same `16`-row `paddb` path | Little-endian `x86-64`; hardware ISA aligns directly with [`src/cpu_avx1.c`](../src/cpu_avx1.c) |
+| **PS4 / Xbox One (`AMD Jaguar`)** | x86-64 `AVX1` + `SSSE3` + `F16C` | `_mm_shuffle_epi8(lut, idx)` | Same `16`-row `paddb` path | Little-endian `x86-64`; hardware ISA aligns directly with [`src/backends/cpu/cpu_avx1.c`](../src/backends/cpu/cpu_avx1.c) |
 | **Nintendo Switch (`Tegra X1`)** | `ARMv8 Cortex-A57` (`NEON`) | `vqtbl1q_u8(lut, idx)` | `vaddq_u8` + `vpadalq_u8` | Might run CPU-only using `4` cores and `32` NEON registers |
 | **Nintendo Wii (`PowerPC 750CL`)** | Scalar `PPC` + Paired-Singles | L1-cached `uint8_t[16]` / `256`-entry LUT | `ps_add` paired-single accumulation | Big-endian; `2.57 MB` active weights fits numerically inside Wii's `24 MB` `MEM1` SRAM |
 | **Browser / Edge (`WebAssembly`)** | `WASM SIMD128` | `i8x16.swizzle(lut, idx)` | `i8x16.add` -> `i16x8.extadd_pairwise_u8x16` | Could potentially run multi-worker browser inference via `SharedArrayBuffer` |

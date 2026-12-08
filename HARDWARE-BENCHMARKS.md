@@ -127,7 +127,7 @@ xychart-beta
 
 ## 5. Hardware Benchmarking & Profiling Citations
 
-| Metric / Methodology | Reference & Source | How Shale Applies It (`src/main.c`, `src/train.c`) |
+| Metric / Methodology | Reference & Source | How Shale Applies It (`src/cli/main.c`, `src/train/train.c`) |
 | :--- | :--- | :--- |
 | **Roofline Bandwidth & `% HW BW`** (`active_bytes * tok/s`) | **Williams, Waterman & Patterson (2009)**, *"Roofline: An Insightful Visual Performance Model for Multicore Architectures"*, Communications of the ACM, [`doi:10.1145/1498765.1498785`](https://doi.org/10.1145/1498765.1498785) | Measures effective DDR3 bandwidth (`active_bytes * tok/s`) against hardware ceilings (`GT 740M = 12.83 GB/s`, `HD 4000 = 12.59 GB/s`). |
 | **OpenCL Hardware Event Profiling** (`--profile`, `clGetEventProfilingInfo`) | **Khronos Group**, [*OpenCL Registry & Specification*](https://registry.khronos.org/OpenCL/) | Nanosecond GPU command-queue timestamps (`CL_QUEUE_PROFILING_ENABLE`) attributing Step-2 training time across `SGEMM`, `Attention`, `GradNorm+AdamW`, `Norm+RoPE+GLU+Emb`, and `QAT+CE`. |

@@ -1,5 +1,5 @@
-#include "silicon_format.h"
-#include "platform.h"
+#include "core/silicon_format.h"
+#include "core/platform.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

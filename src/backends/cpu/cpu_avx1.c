@@ -1,6 +1,6 @@
-#include "cpu_avx1.h"
-#include "platform.h"
-#include "cpu_scalar.h"
+#include "backends/cpu/cpu_avx1.h"
+#include "core/platform.h"
+#include "backends/cpu/cpu_scalar.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>

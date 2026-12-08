@@ -24,13 +24,13 @@ Start with the living overview files first, then dive into the chronological wav
 
 ## 2. Codebase Layout & Local Artifacts
 
-- **`src/`** — Pure-C runtime & trainer:
-  - [`src/silicon_format.h`](src/silicon_format.h) / [`src/silicon_format.c`](src/silicon_format.c): `SilConfig`, `SilLayer`, `SilModel`, `T158` (`5 trits/byte`) & `Q4_0` Split-SoA packing, `.sil` / `.silckpt` I/O.
-  - [`src/cpu_avx1.c`](src/cpu_avx1.c): Native Win32 multi-threaded CPU inference (`AVX1`, `F16C`, `16 KB` L1d blocked T-MAC, sparse `ReLU^2` `W3` / `int8_t W2^T`, `SSSE3 pshufb` `--fast-int8` LUT).
-  - [`src/gpu_engine.c`](src/gpu_engine.c) / [`src/gpu_engine.h`](src/gpu_engine.h): Dynamic OpenCL host engine for GT 740M (`sm_35`) and Intel HD 4000 (`4 KB` zero-copy).
-  - [`src/speculative.c`](src/speculative.c): Heterogeneous speculative decoding + async `SSD` overlap.
-  - [`src/train.c`](src/train.c): GT 740M trainer (`BitNet` STE QAT, `WSD` LR schedule, `AdamW` / hybrid `Muon NS5`, `.silckpt` checkpointing, `--eval-corpus`).
-  - [`src/bpe.c`](src/bpe.c), [`src/eval.c`](src/eval.c), [`src/main.c`](src/main.c): `4096`-vocab byte-level BPE, `--eval` (`PPL`, `BLiMP`, `StoryCloze`), `--verify`, `--bench`, `--generate`, `--chat`.
+- **`src/`** — Modular pure-C runtime & trainer:
+  - [`src/core/`](src/core/): [`platform.h`](src/core/platform.h) (OS/ISA/endianness/threading portability), [`silicon_format.h`](src/core/silicon_format.h) / [`silicon_format.c`](src/core/silicon_format.c) (`SilConfig`, `SilLayer`, `SilModel`, `T158` & `Q4_0` Split-SoA packing, `.sil` / `.silckpt` I/O), and [`bpe.c`](src/core/bpe.c) (`4096`-vocab byte-level BPE).
+  - [`src/backends/`](src/backends/): [`backend.h`](src/backends/backend.h) / [`backend.c`](src/backends/backend.c) (`SilBackendOps` engine registry & `--backends`), [`cpu/cpu_scalar.c`](src/backends/cpu/cpu_scalar.c) (zero-intrinsic ISO C99 reference engine), [`cpu/cpu_avx1.c`](src/backends/cpu/cpu_avx1.c) (`AVX1`, `F16C`, `16 KB` L1d blocked T-MAC, sparse `ReLU^2`, `SSSE3 pshufb` `--fast-int8` LUT), and [`opencl/gpu_engine.c`](src/backends/opencl/gpu_engine.c) / [`opencl/ocl_dyn.h`](src/backends/opencl/ocl_dyn.h) (dynamic OpenCL host engine for GT 740M `sm_35` & Intel HD 4000 `4 KB` zero-copy).
+  - [`src/runtime/`](src/runtime/): [`speculative.h`](src/runtime/speculative.h) / [`speculative.c`](src/runtime/speculative.c) (2-way & 3-way heterogeneous speculative decoding + async `SSD` overlap).
+  - [`src/eval/`](src/eval/): [`eval.h`](src/eval/eval.h) / [`eval.c`](src/eval/eval.c) (`--eval`: held-out `PPL`, `Top-1`/`Top-5`, `BLiMP`, `StoryCloze`).
+  - [`src/train/`](src/train/): [`train.h`](src/train/train.h) / [`train.c`](src/train/train.c) (GT 740M trainer: `BitNet` STE QAT, `WSD` LR schedule, `AdamW` / hybrid `Muon NS5`, `.silckpt` checkpointing, `--eval-corpus`).
+  - [`src/cli/`](src/cli/): [`main.c`](src/cli/main.c) (CLI driver for `--verify`, `--bench`, `--generate`, `--chat`, `--train`, `--eval`, `--backends`).
 - **`kernels/`** — OpenCL kernels + inline Kepler PTX:
   - [`kernels/gk208_infer.cl`](kernels/gk208_infer.cl): GT 740M specialized persistent megakernels (`t158`, `q4`, `fp32`), `T2+T3` LUT, `Vec-LUT`, `argmax_batch_sm35`.
   - [`kernels/gk208_train.cl`](kernels/gk208_train.cl): Double-buffered `SGEMM128`, tiled SLM `16`-query `attn_fwd` / `attn_bwd_dq` & coalesced `attn_bwd_dkv`, `float4` `AdamW` / `Muon`, `QAT` STE.

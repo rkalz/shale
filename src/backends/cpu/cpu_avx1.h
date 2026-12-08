@@ -1,7 +1,7 @@
 #ifndef CPU_AVX1_H
 #define CPU_AVX1_H
 
-#include "silicon_format.h"
+#include "core/silicon_format.h"
 
 #ifdef __cplusplus
 extern "C" {

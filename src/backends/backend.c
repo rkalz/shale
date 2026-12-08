@@ -1,8 +1,8 @@
-#include "backend.h"
-#include "platform.h"
-#include "cpu_scalar.h"
-#include "cpu_avx1.h"
-#include "gpu_engine.h"
+#include "backends/backend.h"
+#include "core/platform.h"
+#include "backends/cpu/cpu_scalar.h"
+#include "backends/cpu/cpu_avx1.h"
+#include "backends/opencl/gpu_engine.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

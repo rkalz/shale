@@ -1,7 +1,7 @@
 #ifndef GPU_ENGINE_H
 #define GPU_ENGINE_H
 
-#include "silicon_format.h"
+#include "core/silicon_format.h"
 
 #ifdef __cplusplus
 extern "C" {

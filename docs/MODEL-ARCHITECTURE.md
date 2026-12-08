@@ -99,16 +99,19 @@ All Shale presets use a **`4096`-vocab byte-level BPE** tokenizer (except the sy
 
 | Component | Where It Lives |
 | :--- | :--- |
-| **Core Structs (`SilConfig`, `SilLayer`, `SilModel`)** | [`src/silicon_format.h`](../src/silicon_format.h) |
-| **Quantization, Model Alloc, `.sil` Save/Load** | [`src/silicon_format.c`](../src/silicon_format.c) |
-| **CLI Presets (`2m`, `13m`, `Stress-110M`)** | [`src/main.c`](../src/main.c) (`bench_one_model` & `cmd_train`) |
-| **CPU Forward Pass (`AVX1` + `SSSE3 INT8` LUT + `W2^T`)** | [`src/cpu_avx1.c`](../src/cpu_avx1.c) (`cpu_forward_token`) |
-| **GT 740M & HD 4000 OpenCL Inference Host** | [`src/gpu_engine.c`](../src/gpu_engine.c) |
+| **Platform Abstraction (`OS`, Endianness, Threads, Dynamic Libs)** | [`src/core/platform.h`](../src/core/platform.h) |
+| **Core Structs (`SilConfig`, `SilLayer`, `SilModel`)** | [`src/core/silicon_format.h`](../src/core/silicon_format.h) |
+| **Quantization, Model Alloc, Endian-Aware `.sil` Save/Load** | [`src/core/silicon_format.c`](../src/core/silicon_format.c) |
+| **Unified Execution Backend Registry (`SilBackendOps`, `--backends`)** | [`src/backends/backend.h`](../src/backends/backend.h), [`src/backends/backend.c`](../src/backends/backend.c) |
+| **Portable Zero-Intrinsic ISO C99 Scalar Engine** | [`src/backends/cpu/cpu_scalar.c`](../src/backends/cpu/cpu_scalar.c) |
+| **CPU Forward Pass (`AVX1` + `SSSE3 INT8` LUT + `W2^T`)** | [`src/backends/cpu/cpu_avx1.c`](../src/backends/cpu/cpu_avx1.c) (`cpu_forward_token`) |
+| **GT 740M & HD 4000 OpenCL Inference Host** | [`src/backends/opencl/gpu_engine.c`](../src/backends/opencl/gpu_engine.c) |
 | **GT 740M Specialized Megakernels, `T2+T3` LUT, `Vec-LUT`, `argmax_batch`** | [`kernels/gk208_infer.cl`](../kernels/gk208_infer.cl) |
 | **Intel HD 4000 SLM Zero-Copy Kernels** | [`kernels/hd4000_infer.cl`](../kernels/hd4000_infer.cl) |
-| **Heterogeneous Speculative Decoding (`SSD` + CPU/HD4000 Draft)** | [`src/speculative.c`](../src/speculative.c) |
-| **GT 740M Training Loop (`SGEMM128`, QAT STE, WSD, `AdamW` / `Muon`)** | [`src/train.c`](../src/train.c) & [`kernels/gk208_train.cl`](../kernels/gk208_train.cl) |
-| **Tokenizer (`4096` Byte-Level BPE)** & **Eval (`PPL`, `BLiMP`, `StoryCloze`)** | [`src/bpe.c`](../src/bpe.c), [`src/eval.c`](../src/eval.c) |
+| **Heterogeneous Speculative Decoding (`SSD` + 2-Way / 3-Way Draft)** | [`src/runtime/speculative.c`](../src/runtime/speculative.c) |
+| **GT 740M Training Loop (`SGEMM128`, QAT STE, WSD, `AdamW` / `Muon`)** | [`src/train/train.c`](../src/train/train.c) & [`kernels/gk208_train.cl`](../kernels/gk208_train.cl) |
+| **Tokenizer (`4096` Byte-Level BPE)** & **Eval (`PPL`, `BLiMP`, `StoryCloze`)** | [`src/core/bpe.c`](../src/core/bpe.c), [`src/eval/eval.c`](../src/eval/eval.c) |
+| **CLI Entry & Presets (`--verify`, `--bench`, `--generate`, `--chat`)** | [`src/cli/main.c`](../src/cli/main.c) (`bench_one_model` & `cmd_train`) |
 
 ---
 

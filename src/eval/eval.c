@@ -1,7 +1,7 @@
-#include "eval.h"
-#include "platform.h"
-#include "gpu_engine.h"
-#include "cpu_avx1.h"
+#include "eval/eval.h"
+#include "core/platform.h"
+#include "backends/opencl/gpu_engine.h"
+#include "backends/cpu/cpu_avx1.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>

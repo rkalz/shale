@@ -1,7 +1,7 @@
-#include "gpu_engine.h"
-#include "platform.h"
+#include "backends/opencl/gpu_engine.h"
+#include "core/platform.h"
 #if SIL_HAVE_OPENCL
-#include "ocl_dyn.h"
+#include "backends/opencl/ocl_dyn.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>

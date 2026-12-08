@@ -1,7 +1,7 @@
 #ifndef SIL_BACKEND_H
 #define SIL_BACKEND_H
 
-#include "silicon_format.h"
+#include "core/silicon_format.h"
 
 #ifdef __cplusplus
 extern "C" {

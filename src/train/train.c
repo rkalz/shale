@@ -1,8 +1,8 @@
-#include "train.h"
-#include "eval.h"
-#include "platform.h"
+#include "train/train.h"
+#include "eval/eval.h"
+#include "core/platform.h"
 #if SIL_HAVE_OPENCL
-#include "ocl_dyn.h"
+#include "backends/opencl/ocl_dyn.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>

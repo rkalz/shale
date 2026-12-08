@@ -1,9 +1,9 @@
 #ifndef SPECULATIVE_H
 #define SPECULATIVE_H
 
-#include "silicon_format.h"
-#include "cpu_avx1.h"
-#include "gpu_engine.h"
+#include "core/silicon_format.h"
+#include "backends/cpu/cpu_avx1.h"
+#include "backends/opencl/gpu_engine.h"
 
 #ifdef __cplusplus
 extern "C" {

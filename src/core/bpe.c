@@ -1,4 +1,4 @@
-#include "bpe.h"
+#include "core/bpe.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

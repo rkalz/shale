@@ -69,7 +69,7 @@ xychart-beta
 
 ## 5. Benchmark & Evaluation Citations
 
-| Benchmark / Metric | Reference & Source | What It Measures in Shale (`src/eval.c`) |
+| Benchmark / Metric | Reference & Source | What It Measures in Shale (`src/eval/eval.c`) |
 | :--- | :--- | :--- |
 | **`TinyStories` Corpus** (`TinyStoriesV2-GPT4-{train,valid}.txt`) | **Eldan & Li (2023)**, *"TinyStories: How Small Can Language Models Be and Still Speak Coherent English?"*, [`arXiv:2305.07759`](https://arxiv.org/abs/2305.07759); Dataset Card [`roneneldan/TinyStories`](https://huggingface.co/datasets/roneneldan/TinyStories) | Synthetic children's story training slices (`12 MB` / `60 MB`) and strictly disjoint `64 KB @ 15 MB` held-out validation split (`data/corpus.txt`). |
 | **Held-Out Perplexity & Cross-Entropy** (`ValLoss`, `PPL`, `Top-1 / Top-5`) | **Hugging Face Documentation**, [*Perplexity of Fixed-Length Models*](https://huggingface.co/docs/transformers/perplexity) | Exact next-token negative log-likelihood (`PPL = exp(ValLoss)`) and top-1/top-5 accuracy computed over the held-out validation slice. |

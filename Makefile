@@ -2,9 +2,11 @@ CC ?= gcc
 PORTABLE ?= 0
 SINGLE_THREAD ?= 0
 
-SRCS = src/silicon_format.c src/bpe.c src/cpu_scalar.c src/cpu_avx1.c \
-       src/backend.c src/gpu_engine.c src/speculative.c src/train.c \
-       src/eval.c src/main.c
+SRCS = src/core/silicon_format.c src/core/bpe.c \
+       src/backends/cpu/cpu_scalar.c src/backends/cpu/cpu_avx1.c \
+       src/backends/backend.c src/backends/opencl/gpu_engine.c \
+       src/runtime/speculative.c src/eval/eval.c \
+       src/train/train.c src/cli/main.c
 
 CFLAGS_COMMON = -O3 -Wall -Wextra -Isrc
 

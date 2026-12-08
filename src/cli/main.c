@@ -1,13 +1,13 @@
-#include "silicon_format.h"
-#include "platform.h"
-#include "bpe.h"
-#include "cpu_scalar.h"
-#include "cpu_avx1.h"
-#include "gpu_engine.h"
-#include "backend.h"
-#include "speculative.h"
-#include "train.h"
-#include "eval.h"
+#include "core/silicon_format.h"
+#include "core/platform.h"
+#include "core/bpe.h"
+#include "backends/cpu/cpu_scalar.h"
+#include "backends/cpu/cpu_avx1.h"
+#include "backends/opencl/gpu_engine.h"
+#include "backends/backend.h"
+#include "runtime/speculative.h"
+#include "train/train.h"
+#include "eval/eval.h"
 
 #include <math.h>
 #include <stdio.h>

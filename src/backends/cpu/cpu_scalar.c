@@ -1,4 +1,4 @@
-#include "cpu_scalar.h"
+#include "backends/cpu/cpu_scalar.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>

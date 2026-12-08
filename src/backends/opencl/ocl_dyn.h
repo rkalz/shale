@@ -1,7 +1,7 @@
 #ifndef OCL_DYN_H
 #define OCL_DYN_H
 
-#include "platform.h"
+#include "core/platform.h"
 
 #ifdef __cplusplus
 extern "C" {

@@ -1,8 +1,8 @@
 #ifndef EVAL_H
 #define EVAL_H
 
-#include "silicon_format.h"
-#include "bpe.h"
+#include "core/silicon_format.h"
+#include "core/bpe.h"
 
 #ifdef __cplusplus
 extern "C" {
