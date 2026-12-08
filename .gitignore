@@ -1,0 +1,10 @@
+build/
+toolchain/
+data/
+models/*.sil
+models/*.silckpt
+models/*.silckpt.tmp
+models/*.silbpe
+*.o
+*.exe
+*.tmp
