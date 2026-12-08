@@ -22,6 +22,8 @@
 | **Unaligned Draft + PCIe Logit Copy** | Speculative Decode | `220.58–231.35 tok/s` (`44.0%` accept) | `400`-step `2M-v2` (`PPL 48.89`) mismatch + `80 KB`/step logit PCIe readback | **Replaced** by `Shale-2M-3K` / `2M-6K` + `argmax_batch_sm35` (`322.63`) |
 | **Wave 13 `SSSE3 INT8` Port-5 Split (Exp A/A2/B/B2)** | CPU `--fast-int8` | Exp A: `110M` regressed `407.99 -> 392.76 tok/s`; Exp B (`4`-block `bias=63`): `110M 446.71` vs `13M 1138.32` | Port-5 even/odd split added `8` vs `6` uops; `4`-block hurts `13M` small rows, helps `110M` wide rows | **Reverted Exp A** -> **Hybrid (`n_blocks >= 9`)** (`110M 1T 289.98`, `4T 435.38`, `13M 2T 1112.93`) |
 | **Wave 13A `QKNorm` / `VRes` / `Softcap` Flags** | `Shale-2M` `1K` QAT | `--softcap 3.3929`, `--vres 3.3956`, `--qknorm 3.4078` vs `base 3.3892` | `--vres`/`--softcap` warm up faster at step `500` (`3.7788`/`3.7965`), slightly trail after `1K` WSD decay at `2M` scale | **Kept Opt-In** (`--qknorm`, `--vres`, `--softcap` flags in `arch_flags`) |
+| **Wave 14 3-Way Whole-Silicon Speculative** | `CPU+HD4000+740M` Decode | `175.39` (`2M-6K`) / `154.48 tok/s` (`2M-8K-Muon`) vs 2-way `280.59` / `259.91 tok/s` | Beats HD4000-only (`133.56`), catches `alt=1`, but HD 4000 sync latency & shared DDR3 stall 2-way CPU+740M speed | **Kept Opt-In** (`--backend spec_3way`; 2-way `spec_cpu` & `INT8` remain faster) |
+| **Wave 14 Cold-Restart `13M-14K-Muon` Polish** | `13M-12K -> 14K` QAT | `ValLoss 2.2881 / PPL 9.86` (`3,731.4s`) vs `13M-12K 2.2729 / PPL 9.71` | Boosted `BLiMP` (`20/24 -> 22/24`) & `2M-8K-Muon` set record (`2.7156`), but fresh optimizer states @ `3e-4` for `2K` lagged `13M-12K` `ValLoss` | **`13M-12K` Kept Flagship** (`2M-8K-Muon` promoted for `2M`) |
 
 ---
 
@@ -30,7 +32,7 @@
 ### 1. Intel OpenCL CPU Runtime vs. Native C + AVX1 ([`01-hardware-profile.md`](01-hardware-profile.md))
 - **Hypothesis**: Reuse one OpenCL host path across Intel CPU, Intel HD 4000, and NVIDIA GT 740M.
 - **Result**: Microbenchmarking Intel's OpenCL CPU runtime on the Core i5-3337U measured only **`1.88 GB/s`** memory bandwidth and **`0.1 GFLOP/s`** compute.
-- **Outcome**: Bypassed immediately in Wave 1 in favor of native Win32 threads + `AVX1` / `F16C` / `SSSE3` C intrinsics (`src/cpu_avx1.c`).
+- **Outcome**: Bypassed immediately in Wave 1 in favor of native Win32 threads + `AVX1` / `F16C` / `SSSE3` C intrinsics (`src/backends/cpu/cpu_avx1.c`).
 
 ### 2. Monolithic Multi-Quant Persistent Megakernel ([`12-wave7-2026-research.md`](12-wave7-2026-research.md))
 - **Hypothesis**: Combine `T158`, `Q4_0`, and `FP32` paths inside a single `gk208_megakernel` function to simplify host dispatch.
@@ -85,6 +87,12 @@
   - `ab_2m_vres`: `ValLoss 3.7788 -> 3.3956` (`PPL 29.83`, `Top1 35.73%`, `BLiMP 15/24`, `Cloze 20/24`)
   - `ab_2m_qknorm`: `ValLoss 3.7970 -> 3.4078` (`PPL 30.20`, `Top1 34.84%`, `BLiMP 16/24`, `Cloze 19/24`)
 - **Disposition**: While `--vres` (`3.7788`) and `--softcap` (`3.7965`) improved early step-`500` warmup over baseline (`3.8005`), none beat `ab_2m_base` after WSD cooldown at `2M` scale. Kept **opt-in** in `arch_flags` (`0x3C`) rather than enabled by default.
+
+### 12. Wave 14 `3-Way` Whole-Silicon Speculative & Cold-Restart `13M-14K-Muon` Polish ([`19-wave14-platform-modularity-3way-and-muon-polish.md`](19-wave14-platform-modularity-3way-and-muon-polish.md))
+- **3-Way Whole-Silicon Speculative (`CPU INT8 + Intel HD 4000 + GT 740M`, `--backend spec_3way`)**:
+  - **Measured Result**: Passed `9/9` `--verify` with **`100% EXACT`** greedy parity (`alt=1` secondary lookahead hit verified live) and reached **`175.39 tok/s`** (`51.5%` accept, `ssd=4/25 alt=1`) with `2M-6K` (`+31.3%` over HD 4000-only `133.56 tok/s`) and **`154.48 tok/s`** (`44.3%`) with `2M-8K-Muon`. However, synchronizing `HD 4000`'s secondary lookahead across shared DDR3 and WDDM locks slows 2-way `CPU INT8 + GT 740M` (`280.59 tok/s` / `259.91 tok/s`). Kept opt-in via `--backend spec_3way`.
+- **Cold-Restart `Muon NS5` Polish on `13M-12K` (`Shale-13M-14K-Muon`)**:
+  - **Measured Result**: While `2,000` steps of `--opt muon` polished `Shale-2M-6K -> 2M-8K-Muon` to a new `2M` record (**`ValLoss 2.7156 / PPL 15.11`**, `BLiMP 21/24`), cold-restarting `Shale-13M-12K` into `Muon NS5` (`--lr 3e-4 --min-lr 2e-5`, fresh optimizer buffers, `3,731.4s` @ `549 tok/s`) raised `BLiMP` (`20/24 -> 22/24`) yet finished at **`ValLoss 2.2881 / PPL 9.86`** (`2.2876 / 9.85` INT8) vs. `Shale-13M-12K`'s **`2.2729 / PPL 9.71`**. `Shale-13M-12K` therefore stays the flagship `13M` checkpoint.
 
 ---
 
