@@ -1,27 +1,30 @@
 #include "speculative.h"
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
+#include "platform.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-static double now_sec(void) {
-    LARGE_INTEGER f, c;
-    QueryPerformanceFrequency(&f);
-    QueryPerformanceCounter(&c);
-    return (double)c.QuadPart / (double)f.QuadPart;
-}
+static double now_sec(void) { return sil_now_sec(); }
 
 static int32_t draft_step(SpecEngine* se, int32_t tok, int32_t pos) {
+#if SIL_HAVE_OPENCL
     if (se->draft_dev == SPEC_DRAFT_CPU_AVX1) {
         return cpu_forward_token(se->draft_cpu, tok, pos, NULL);
     } else {
         return gpu_forward_token(se->draft_gpu, tok, pos, NULL);
     }
+#else
+    (void)se; (void)tok; (void)pos;
+    return -1;
+#endif
 }
 
 SpecEngine* spec_engine_create(const SilModel* target, const SilModel* draft,
                                SpecDraftDevice draft_dev, int draft_k, const char* kernel_dir) {
+#if !SIL_HAVE_OPENCL
+    (void)target; (void)draft; (void)draft_dev; (void)draft_k; (void)kernel_dir;
+    return NULL;
+#else
     if (draft_k < 1) draft_k = 1;
     if (draft_k > 7) draft_k = 7; /* batch = draft_k + 1 <= 8 */
     SpecEngine* se = (SpecEngine*)calloc(1, sizeof(SpecEngine));
@@ -41,6 +44,7 @@ SpecEngine* spec_engine_create(const SilModel* target, const SilModel* draft,
     }
     se->logits_buf = (float*)sil_alloc_aligned((size_t)8 * target->cfg.vocab_size * sizeof(float));
     return se;
+#endif
 }
 
 void spec_engine_free(SpecEngine* se) {

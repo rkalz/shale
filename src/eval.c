@@ -1,4 +1,5 @@
 #include "eval.h"
+#include "platform.h"
 #include "gpu_engine.h"
 #include "cpu_avx1.h"
 #include <math.h>
@@ -123,7 +124,7 @@ int eval_run_suite(const char* model_path, const char* bpe_path, const char* cor
     if (!gpu) {
         sil_model_free(m);
         bpe_free(bpe);
-        return 1;
+        return eval_run_suite_cpu(model_path, bpe_path, corpus_path, 0);
     }
     gpu_warmup(gpu);
 
@@ -313,7 +314,7 @@ int eval_run_suite_cpu(const char* model_path, const char* bpe_path, const char*
     int rc = eval_model_cpu_ex(m, bpe, corpus_path, fast_int8, &res);
     if (rc == 0) {
         printf("[EVAL] %-32s (%s) | ValLoss=%.4f | PPL=%7.2f | Top1=%5.1f%% | Top5=%5.1f%% | BLiMP=%2d/24 (%4.1f%%) | Cloze=%2d/24 (%4.1f%%)\n",
-               model_path, fast_int8 ? "CPU-INT8" : "CPU-AVX1",
+               model_path, fast_int8 ? "CPU-INT8" : (SIL_HAVE_X86_AVX1 ? "CPU-AVX1" : "CPU-SCALAR"),
                res.val_loss, res.ppl, res.top1_pct, res.top5_pct,
                res.blimp_ok, 100.0 * res.blimp_ok / 24.0,
                res.cloze_ok, 100.0 * res.cloze_ok / 24.0);

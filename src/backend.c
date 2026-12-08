@@ -1,0 +1,159 @@
+#include "backend.h"
+#include "platform.h"
+#include "cpu_scalar.h"
+#include "cpu_avx1.h"
+#include "gpu_engine.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ---- Portable ISO C99 Scalar Wrapper ---- */
+static void* wrap_scalar_create(const SilModel* m, int num_threads, int fast_int8, const char* kernel_dir) {
+    (void)kernel_dir;
+    return cpu_scalar_create(m, num_threads, fast_int8);
+}
+static void wrap_scalar_free(void* ctx) { cpu_scalar_free((SilScalarState*)ctx); }
+static void wrap_scalar_reset(void* ctx) { cpu_scalar_reset_kv((SilScalarState*)ctx); }
+static int32_t wrap_scalar_fwd(void* ctx, int32_t tok, int32_t pos, float* out) {
+    return cpu_scalar_forward_token((SilScalarState*)ctx, tok, pos, out);
+}
+static double wrap_scalar_sparsity(const void* ctx) {
+    return cpu_scalar_get_ffn_sparsity((const SilScalarState*)ctx);
+}
+
+#if SIL_HAVE_X86_AVX1
+/* ---- Native x86 AVX1 + SSSE3 INT8 Wrappers ---- */
+static void* wrap_cpu_avx_create(const SilModel* m, int num_threads, int fast_int8, const char* kernel_dir) {
+    (void)kernel_dir;
+    return cpu_state_create_ex(m, num_threads, fast_int8);
+}
+static void* wrap_cpu_int8_create(const SilModel* m, int num_threads, int fast_int8, const char* kernel_dir) {
+    (void)fast_int8; (void)kernel_dir;
+    return cpu_state_create_ex(m, num_threads, 1);
+}
+static void wrap_cpu_free(void* ctx) { cpu_state_free((SilCpuState*)ctx); }
+static void wrap_cpu_reset(void* ctx) { cpu_state_reset_kv((SilCpuState*)ctx); }
+static int32_t wrap_cpu_fwd(void* ctx, int32_t tok, int32_t pos, float* out) {
+    return cpu_forward_token((SilCpuState*)ctx, tok, pos, out);
+}
+static double wrap_cpu_sparsity(const void* ctx) {
+    return cpu_get_ffn_sparsity((const SilCpuState*)ctx);
+}
+#endif
+
+#if SIL_HAVE_OPENCL
+/* ---- OpenCL + Inline PTX GPU Wrappers ---- */
+static void* wrap_gt740m_create(const SilModel* m, int num_threads, int fast_int8, const char* kernel_dir) {
+    (void)num_threads; (void)fast_int8;
+    SilGpuState* g = gpu_state_create(m, SIL_BACKEND_GT740M, kernel_dir);
+    if (g) gpu_warmup(g);
+    return g;
+}
+static void* wrap_mega_create(const SilModel* m, int num_threads, int fast_int8, const char* kernel_dir) {
+    (void)num_threads; (void)fast_int8;
+    SilGpuState* g = gpu_state_create(m, SIL_BACKEND_GT740M_MEGA, kernel_dir);
+    if (g) gpu_warmup(g);
+    return g;
+}
+static void* wrap_hd4000_create(const SilModel* m, int num_threads, int fast_int8, const char* kernel_dir) {
+    (void)num_threads; (void)fast_int8;
+    SilGpuState* g = gpu_state_create(m, SIL_BACKEND_HD4000, kernel_dir);
+    if (g) gpu_warmup(g);
+    return g;
+}
+static void wrap_gpu_free(void* ctx) { gpu_state_free((SilGpuState*)ctx); }
+static void wrap_gpu_reset(void* ctx) { gpu_state_reset_kv((SilGpuState*)ctx); }
+static int32_t wrap_gpu_fwd(void* ctx, int32_t tok, int32_t pos, float* out) {
+    return gpu_forward_token((SilGpuState*)ctx, tok, pos, out);
+}
+static double wrap_gpu_sparsity(const void* ctx) { (void)ctx; return 0.0; }
+#endif
+
+static const SilBackendOps g_backends[] = {
+    { "scalar", "Portable ISO C99 reference (zero SIMD/OS/GPU deps)", 0,
+      wrap_scalar_create, wrap_scalar_free, wrap_scalar_reset, wrap_scalar_fwd, wrap_scalar_sparsity },
+#if SIL_HAVE_X86_AVX1
+    { "cpu", "x86-64 Ivy Bridge AVX1 + F16C + sparse W2^T", 1,
+      wrap_cpu_avx_create, wrap_cpu_free, wrap_cpu_reset, wrap_cpu_fwd, wrap_cpu_sparsity },
+    { "cpu_int8", "x86-64 SSSE3 pshufb 16-way INT8 LUT", 1,
+      wrap_cpu_int8_create, wrap_cpu_free, wrap_cpu_reset, wrap_cpu_fwd, wrap_cpu_sparsity },
+#endif
+#if SIL_HAVE_OPENCL
+    { "mega", "NVIDIA GT 740M (Kepler sm_35 2-SMX persistent megakernel)", 1,
+      wrap_mega_create, wrap_gpu_free, wrap_gpu_reset, wrap_gpu_fwd, wrap_gpu_sparsity },
+    { "gt740m", "NVIDIA GT 740M (Kepler sm_35 fused PTX kernels)", 1,
+      wrap_gt740m_create, wrap_gpu_free, wrap_gpu_reset, wrap_gpu_fwd, wrap_gpu_sparsity },
+    { "hd4000", "Intel HD Graphics 4000 (Gen7 SLM 4KB zero-copy OpenCL)", 1,
+      wrap_hd4000_create, wrap_gpu_free, wrap_gpu_reset, wrap_gpu_fwd, wrap_gpu_sparsity },
+#endif
+};
+
+struct SilEngine {
+    const SilBackendOps* ops;
+    void*                ctx;
+};
+
+static const SilBackendOps* find_backend(const char* name) {
+    size_t n = sizeof(g_backends) / sizeof(g_backends[0]);
+    if (name) {
+        for (size_t i = 0; i < n; i++) {
+            if (strcmp(g_backends[i].name, name) == 0) return &g_backends[i];
+        }
+    }
+    return NULL;
+}
+
+SilEngine* sil_engine_create(const SilModel* m, const char* backend_name, int num_threads, int fast_int8, const char* kernel_dir) {
+    const SilBackendOps* ops = find_backend(backend_name);
+    if (!ops) {
+        if (!backend_name || strcmp(backend_name, "mega") == 0) {
+            ops = find_backend("cpu");
+            if (!ops) ops = find_backend("scalar");
+        } else {
+            fprintf(stderr, "[BACKEND] Backend '%s' not available in this build.\n", backend_name);
+            return NULL;
+        }
+    }
+    void* ctx = ops->create(m, num_threads, fast_int8, kernel_dir);
+    if (!ctx) return NULL;
+    SilEngine* e = (SilEngine*)calloc(1, sizeof(SilEngine));
+    if (!e) { ops->free(ctx); return NULL; }
+    e->ops = ops;
+    e->ctx = ctx;
+    return e;
+}
+
+void sil_engine_free(SilEngine* e) {
+    if (!e) return;
+    if (e->ctx && e->ops && e->ops->free) e->ops->free(e->ctx);
+    free(e);
+}
+
+void sil_engine_reset_kv(SilEngine* e) {
+    if (e && e->ops && e->ops->reset_kv) e->ops->reset_kv(e->ctx);
+}
+
+int32_t sil_engine_forward_token(SilEngine* e, int32_t token, int32_t pos, float* out_logits) {
+    if (!e || !e->ops || !e->ops->forward_token) return -1;
+    return e->ops->forward_token(e->ctx, token, pos, out_logits);
+}
+
+const char* sil_engine_name(const SilEngine* e) {
+    return (e && e->ops) ? e->ops->name : "none";
+}
+
+double sil_engine_ffn_sparsity(const SilEngine* e) {
+    return (e && e->ops && e->ops->get_ffn_sparsity) ? e->ops->get_ffn_sparsity(e->ctx) : 0.0;
+}
+
+void sil_backend_list_print(void) {
+    size_t n = sizeof(g_backends) / sizeof(g_backends[0]);
+    printf("Compiled Shale Backends (X86_AVX1=%d, OPENCL=%d, BIG_ENDIAN=%d):\n",
+           SIL_HAVE_X86_AVX1, SIL_HAVE_OPENCL, sil_is_big_endian());
+    for (size_t i = 0; i < n; i++) {
+        printf("  %-10s | %-9s | %s\n",
+               g_backends[i].name,
+               g_backends[i].is_native_intrinsic ? "intrinsic" : "portable",
+               g_backends[i].desc);
+    }
+}

@@ -1,0 +1,39 @@
+#ifndef SIL_BACKEND_H
+#define SIL_BACKEND_H
+
+#include "silicon_format.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Pluggable backend ops vtable so portable ISO C99 and platform-specific
+ * SIMD/GPU/accelerator backends (AVX1/SSSE3, Kepler PTX, Intel SLM, NEON,
+ * AltiVec, 3D-API pixel shaders, Metal/ANE, NPUs) deploy side-by-side cleanly. */
+typedef struct {
+    const char* name;
+    const char* desc;
+    int         is_native_intrinsic;
+    void*     (*create)(const SilModel* m, int num_threads, int fast_int8, const char* kernel_dir);
+    void      (*free)(void* ctx);
+    void      (*reset_kv)(void* ctx);
+    int32_t   (*forward_token)(void* ctx, int32_t token, int32_t pos, float* out_logits);
+    double    (*get_ffn_sparsity)(const void* ctx);
+} SilBackendOps;
+
+typedef struct SilEngine SilEngine;
+
+SilEngine*  sil_engine_create(const SilModel* m, const char* backend_name, int num_threads, int fast_int8, const char* kernel_dir);
+void        sil_engine_free(SilEngine* e);
+void        sil_engine_reset_kv(SilEngine* e);
+int32_t     sil_engine_forward_token(SilEngine* e, int32_t token, int32_t pos, float* out_logits);
+const char* sil_engine_name(const SilEngine* e);
+double      sil_engine_ffn_sparsity(const SilEngine* e);
+
+void        sil_backend_list_print(void);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

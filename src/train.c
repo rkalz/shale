@@ -1,19 +1,14 @@
 #include "train.h"
 #include "eval.h"
+#include "platform.h"
+#if SIL_HAVE_OPENCL
 #include "ocl_dyn.h"
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-static double t_now(void) {
-    LARGE_INTEGER f, c;
-    QueryPerformanceFrequency(&f);
-    QueryPerformanceCounter(&c);
-    return (double)c.QuadPart / (double)f.QuadPart;
-}
+static double t_now(void) { return sil_now_sec(); }
 
 typedef struct {
     cl_mem w, q, dw, m, v;
@@ -1043,7 +1038,7 @@ static int save_checkpoint(const char* prefix, TrainOcl* ocl, const SilConfig* c
     }
     fflush(f);
     fclose(f);
-    if (err || !MoveFileExA(tmp_path, dst_path, MOVEFILE_REPLACE_EXISTING)) {
+    if (err || sil_atomic_replace_file(tmp_path, dst_path) != 0) {
         fprintf(stderr, "[CKPT] Failed to commit checkpoint %s\n", dst_path);
         return -1;
     }
@@ -2021,3 +2016,17 @@ SilModel* train_model_gt740m(const SilConfig* cfg, const int32_t* tokens, size_t
     }
     return m;
 }
+
+#else
+int train_sanity_check(const char* kernel_dir) {
+    (void)kernel_dir;
+    fprintf(stderr, "[TRAIN-CHECK] Built with SIL_NO_OPENCL; OpenCL training kernels disabled.\n");
+    return -1;
+}
+SilModel* train_model_gt740m(const SilConfig* cfg, const int32_t* train_tokens, size_t n_tokens,
+                             const SilTrainOpts* opts, const char* kernel_dir) {
+    (void)cfg; (void)train_tokens; (void)n_tokens; (void)opts; (void)kernel_dir;
+    fprintf(stderr, "[TRAIN] Built with SIL_NO_OPENCL; GPU training unavailable.\n");
+    return NULL;
+}
+#endif

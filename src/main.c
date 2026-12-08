@@ -1,23 +1,21 @@
 #include "silicon_format.h"
+#include "platform.h"
 #include "bpe.h"
+#include "cpu_scalar.h"
 #include "cpu_avx1.h"
 #include "gpu_engine.h"
+#include "backend.h"
 #include "speculative.h"
 #include "train.h"
 #include "eval.h"
 
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 static double wall_sec(void) {
-    LARGE_INTEGER f, c;
-    QueryPerformanceFrequency(&f);
-    QueryPerformanceCounter(&c);
-    return (double)c.QuadPart / (double)f.QuadPart;
+    return sil_now_sec();
 }
 
 typedef struct {
@@ -112,6 +110,7 @@ static int cmd_verify(const char* model_path, const char* draft_path) {
     float* ref_logits = (float*)malloc((size_t)m->cfg.vocab_size * sizeof(float));
     float* test_logits = (float*)malloc((size_t)m->cfg.vocab_size * sizeof(float));
     int32_t ref_toks[16], test_toks[16];
+    (void)test_toks;
 
     /* 1. CPU AVX1 reference */
     SilCpuState* cpu = cpu_state_create(m, 4);
@@ -122,10 +121,34 @@ static int cmd_verify(const char* model_path, const char* draft_path) {
         cur = (i + 1 < 4) ? prompt[i + 1] : next;
     }
     cpu_state_free(cpu);
-    printf("  [%s] CPU AVX1 (2T Physical-Pinned) tokens[0..3]: %d %d %d %d\n",
-           "PASS", ref_toks[0], ref_toks[1], ref_toks[2], ref_toks[3]);
+    printf("  [%s] %-28s tokens[0..3]: %d %d %d %d\n",
+           "PASS", SIL_HAVE_X86_AVX1 ? "CPU AVX1 (2T Physical-Pinned)" : "Portable C99 Scalar",
+           ref_toks[0], ref_toks[1], ref_toks[2], ref_toks[3]);
 
     int failures = 0;
+#if SIL_HAVE_X86_AVX1
+    {
+        SilScalarState* sc = cpu_scalar_create(m, 1, 0);
+        cur = prompt[0];
+        for (int i = 0; i < N_TEST; i++) {
+            int32_t next = cpu_scalar_forward_token(sc, cur, i, (i == N_TEST - 1) ? test_logits : NULL);
+            test_toks[i] = next;
+            cur = (i + 1 < 4) ? prompt[i + 1] : next;
+        }
+        cpu_scalar_free(sc);
+        float max_diff_sc = 0.0f;
+        for (int v = 0; v < m->cfg.vocab_size; v++) {
+            float d = fabsf(test_logits[v] - ref_logits[v]);
+            if (d > max_diff_sc) max_diff_sc = d;
+        }
+        int smatch = 1;
+        for (int i = 0; i < N_TEST; i++) if (test_toks[i] != ref_toks[i]) smatch = 0;
+        printf("  [%s] %-26s | max_logit_err=%.6f | greedy_match=%s\n",
+               (smatch && max_diff_sc < 5e-3f) ? "PASS" : "WARN",
+               "Portable C99 Scalar", max_diff_sc, smatch ? "100% EXACT" : "MISMATCH");
+        if (!smatch || max_diff_sc > 1e-2f) failures++;
+    }
+
     if (m->cfg.quant_type == SIL_QUANT_T158) {
         SilCpuState* cpu8 = cpu_state_create_ex(m, 2, 1);
         cur = prompt[0];
@@ -148,7 +171,9 @@ static int cmd_verify(const char* model_path, const char* draft_path) {
                (matched == N_TEST) ? "100% EXACT" : "--fast-int8");
         if (max_diff8 > 0.5f) failures++;
     }
+#endif
 
+#if SIL_HAVE_OPENCL
     const char* bnames[3] = { "GT 740M Fused", "GT 740M 2-SMX Megakernel", "Intel HD 4000 SLM" };
     SilGpuBackend btypes[3] = { SIL_BACKEND_GT740M, SIL_BACKEND_GT740M_MEGA, SIL_BACKEND_HD4000 };
 
@@ -212,6 +237,9 @@ static int cmd_verify(const char* model_path, const char* draft_path) {
             sil_model_free(dm);
         }
     }
+#else
+    (void)draft_path;
+#endif
 
     free(ref_logits);
     free(test_logits);
@@ -246,6 +274,7 @@ static void bench_one_model(const SilModel* m, const char* label, int n_tokens) 
         cpu_state_free(cpu);
     }
 
+#if SIL_HAVE_X86_AVX1
     if (m->cfg.quant_type == SIL_QUANT_T158) {
         const char* ilabels[3] = { "CPU SSSE3 INT8 (1T)", "CPU SSSE3 INT8 (2T Physical-Pin)", "CPU SSSE3 INT8 (4T HT)" };
         for (int ti = 0; ti < 3; ti++) {
@@ -267,7 +296,9 @@ static void bench_one_model(const SilModel* m, const char* label, int n_tokens) 
             cpu_state_free(cpu8);
         }
     }
+#endif
 
+#if SIL_HAVE_OPENCL
     /* GPU Backends */
     SilGpuBackend btypes[3] = { SIL_BACKEND_HD4000, SIL_BACKEND_GT740M, SIL_BACKEND_GT740M_MEGA };
     const char* blabels[3]  = { "Intel HD 4000 (SLM Zero-Copy)", "GT 740M (Fused sm_35 PTX)", "GT 740M (2-SMX Megakernel)" };
@@ -298,6 +329,7 @@ static void bench_one_model(const SilModel* m, const char* label, int n_tokens) 
         }
         gpu_state_free(gpu);
     }
+#endif
 }
 
 static int cmd_bench(const char* model_path, const char* draft_path) {
@@ -421,6 +453,7 @@ static void run_generate(const SilModel* m, const SilBpe* bpe, const char* backe
         SilModel* dm = sil_model_load(draft_path);
         SpecDraftDevice sdev = (strcmp(backend_str, "spec_hd4000") == 0) ? SPEC_DRAFT_HD4000 : SPEC_DRAFT_CPU_AVX1;
         SpecEngine* se = spec_engine_create(m, dm, sdev, 4, "kernels");
+        if (!se) { fprintf(stderr, "\n[GEN] Speculative backend requires OpenCL.\n"); if (dm) sil_model_free(dm); return; }
         int32_t* out = (int32_t*)malloc((size_t)max_new * sizeof(int32_t));
         int gen = spec_generate(se, ptoks, plen, max_new, out);
         for (int i = 0; i < gen; i++) {
@@ -438,17 +471,10 @@ static void run_generate(const SilModel* m, const SilBpe* bpe, const char* backe
         return;
     }
 
-    int use_cpu = (strcmp(backend_str, "cpu") == 0);
-    SilCpuState* cpu = NULL;
-    SilGpuState* gpu = NULL;
-    if (use_cpu) {
-        cpu = cpu_state_create_ex(m, 4, fast_int8);
-    } else {
-        SilGpuBackend b = SIL_BACKEND_GT740M_MEGA;
-        if (strcmp(backend_str, "gt740m") == 0) b = SIL_BACKEND_GT740M;
-        else if (strcmp(backend_str, "hd4000") == 0) b = SIL_BACKEND_HD4000;
-        gpu = gpu_state_create(m, b, "kernels");
-        gpu_warmup(gpu);
+    SilEngine* eng = sil_engine_create(m, backend_str, 4, fast_int8, "kernels");
+    if (!eng) {
+        fprintf(stderr, "\n[GEN] Failed to initialize backend '%s'.\n", backend_str);
+        return;
     }
 
     int need_logits = (temp > 1e-5f || rep_pen > 1.0001f);
@@ -456,21 +482,18 @@ static void run_generate(const SilModel* m, const SilBpe* bpe, const char* backe
     int32_t history[512];
     int hist_len = 0;
     for (int i = 0; i < plen && hist_len < 512; i++) history[hist_len++] = ptoks[i];
-    uint32_t rng = GetTickCount() | 1u;
+    uint32_t rng = sil_seed_from_clock();
     int32_t pos = 0, tok = ptoks[0];
     double t0 = wall_sec();
     int gen = 0;
 
     for (int i = 0; i < plen - 1 && pos < m->cfg.max_seq_len - 1; i++) {
-        if (use_cpu) cpu_forward_token(cpu, ptoks[i], pos, NULL);
-        else         gpu_forward_token(gpu, ptoks[i], pos, NULL);
+        sil_engine_forward_token(eng, ptoks[i], pos, NULL);
         pos++;
     }
     tok = ptoks[plen - 1];
     for (int i = 0; i < max_new && pos < m->cfg.max_seq_len - 1; i++) {
-        int32_t next;
-        if (use_cpu) next = cpu_forward_token(cpu, tok, pos, logits);
-        else         next = gpu_forward_token(gpu, tok, pos, logits);
+        int32_t next = sil_engine_forward_token(eng, tok, pos, logits);
         if (logits) next = sample_logits(logits, m->cfg.vocab_size, temp, top_p, rep_pen, history, hist_len, &rng);
         if (hist_len < 512) history[hist_len++] = next;
         pos++;
@@ -483,15 +506,16 @@ static void run_generate(const SilModel* m, const SilBpe* bpe, const char* backe
         tok = next;
     }
     double dt = wall_sec() - t0;
-    printf("\n[STATS] %d tokens in %.3fs (%.2f tok/s | backend=%s)\n", gen, dt, gen / (dt > 1e-6 ? dt : 1e-6), backend_str);
+    printf("\n[STATS] %d tokens in %.3fs (%.2f tok/s | backend=%s)\n",
+           gen, dt, gen / (dt > 1e-6 ? dt : 1e-6), sil_engine_name(eng));
     free(logits);
-    if (cpu) cpu_state_free(cpu);
-    if (gpu) gpu_state_free(gpu);
+    sil_engine_free(eng);
 }
 
 int main(int argc, char** argv) {
     if (argc < 2) {
         printf("Shale CLI (2013 Ivy Bridge + Kepler GK208 + HD 4000 LLM Engine):\n"
+               "  --backends\n"
                "  --train-bpe <corpus> <out_bpe> [vocab=4096] [max_mb=4]\n"
                "  --train-check\n"
                "  --train <corpus> <bpe> <out_prefix> [--size 2m|13m] [--steps N] [--qat] [--subln]\n"
@@ -503,9 +527,14 @@ int main(int argc, char** argv) {
                "  --verify <model.sil> [draft.sil]\n"
                "  --eval <model.sil> <bpe> <corpus> [--fast-int8]\n"
                "  --bench <target.sil> [draft.sil]\n"
-               "  --generate <model.sil> <bpe> [--backend cpu|gt740m|mega|hd4000|spec_cpu|spec_hd4000] [--fast-int8]\n"
+               "  --generate <model.sil> <bpe> [--backend scalar|cpu|cpu_int8|gt740m|mega|hd4000|spec_cpu|spec_hd4000] [--fast-int8]\n"
                "             [--draft d.sil] [--prompt \"...\"] [--tokens N] [--temp T] [--top-p P] [--rep-pen R]\n"
                "  --chat <model.sil> <bpe> [--backend ...] [--fast-int8] [--draft d.sil] [--temp T] [--top-p P] [--rep-pen R]\n");
+        return 0;
+    }
+
+    if (strcmp(argv[1], "--backends") == 0) {
+        sil_backend_list_print();
         return 0;
     }
 

@@ -1,0 +1,24 @@
+#ifndef CPU_SCALAR_H
+#define CPU_SCALAR_H
+
+#include "silicon_format.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct SilScalarState SilScalarState;
+
+SilScalarState* cpu_scalar_create(const SilModel* m, int num_threads, int fast_int8);
+void            cpu_scalar_free(SilScalarState* st);
+void            cpu_scalar_reset_kv(SilScalarState* st);
+int32_t         cpu_scalar_forward_token(SilScalarState* st, int32_t token, int32_t pos, float* out_logits);
+void            cpu_scalar_build_t158_lut(const float* x, int32_t cols, float* lut_out);
+void            cpu_scalar_gemv(SilScalarState* st, const SilMatrix* w, const float* x, float* y);
+double          cpu_scalar_get_ffn_sparsity(const SilScalarState* st);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

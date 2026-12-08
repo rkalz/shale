@@ -1,24 +1,20 @@
 #include "silicon_format.h"
+#include "platform.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-#include <malloc.h>
 
 static size_t align_up(size_t v, size_t a) {
     return (v + a - 1) & ~(a - 1);
 }
 
 void* sil_alloc_aligned(size_t bytes) {
-    if (bytes == 0) bytes = 64;
-    size_t sz = align_up(bytes, 64);
-    void* p = _aligned_malloc(sz, 4096);
-    if (p) memset(p, 0, sz);
-    return p;
+    return sil_os_alloc_aligned(bytes, 4096u);
 }
 
 void sil_free_aligned(void* ptr) {
-    if (ptr) _aligned_free(ptr);
+    sil_os_free_aligned(ptr);
 }
 
 uint16_t sil_fp32_to_fp16(float f) {
@@ -312,24 +308,66 @@ SilModel* sil_model_create_synthetic(const SilConfig* cfg, uint32_t seed) {
     return qm;
 }
 
+static void bswap_cfg(SilConfig* c) {
+    sil_bswap32_array((uint32_t*)c, sizeof(SilConfig) / 4u);
+}
+
+static int write_floats_le(FILE* f, const float* p, size_t n) {
+    if (!sil_is_big_endian()) {
+        return (fwrite(p, sizeof(float), n, f) == n) ? 0 : -1;
+    }
+    uint32_t tmp[256];
+    for (size_t off = 0; off < n; off += 256u) {
+        size_t chunk = (n - off > 256u) ? 256u : (n - off);
+        memcpy(tmp, p + off, chunk * sizeof(uint32_t));
+        sil_bswap32_array(tmp, chunk);
+        if (fwrite(tmp, sizeof(uint32_t), chunk, f) != chunk) return -1;
+    }
+    return 0;
+}
+
+static int write_u16_le(FILE* f, const uint16_t* p, size_t n) {
+    if (!sil_is_big_endian()) {
+        return (fwrite(p, sizeof(uint16_t), n, f) == n) ? 0 : -1;
+    }
+    uint16_t tmp[512];
+    for (size_t off = 0; off < n; off += 512u) {
+        size_t chunk = (n - off > 512u) ? 512u : (n - off);
+        memcpy(tmp, p + off, chunk * sizeof(uint16_t));
+        sil_bswap16_array(tmp, chunk);
+        if (fwrite(tmp, sizeof(uint16_t), chunk, f) != chunk) return -1;
+    }
+    return 0;
+}
+
+static int read_floats_le(FILE* f, float* p, size_t n) {
+    if (fread(p, sizeof(float), n, f) != n) return -1;
+    if (sil_is_big_endian()) sil_bswap32_array((uint32_t*)p, n);
+    return 0;
+}
+
+static int read_u16_le(FILE* f, uint16_t* p, size_t n) {
+    if (fread(p, sizeof(uint16_t), n, f) != n) return -1;
+    if (sil_is_big_endian()) sil_bswap16_array(p, n);
+    return 0;
+}
+
 static int write_matrix(FILE* f, const SilMatrix* m) {
     if (m->quant_type == SIL_QUANT_FP32) {
-        size_t n = (size_t)m->rows * m->cols;
-        if (fwrite(m->f32, sizeof(float), n, f) != n) return -1;
+        return write_floats_le(f, m->f32, (size_t)m->rows * m->cols);
     } else {
         if (fwrite(m->qs, 1, m->q_bytes, f) != m->q_bytes) return -1;
-        if (fwrite(m->scales, sizeof(uint16_t), m->s_count, f) != m->s_count) return -1;
+        if (write_u16_le(f, m->scales, m->s_count) != 0) return -1;
     }
     return 0;
 }
 
 static int read_matrix(FILE* f, SilMatrix* m) {
     if (m->quant_type == SIL_QUANT_FP32) {
-        size_t n = (size_t)m->rows * m->cols;
-        if (fread(m->f32, sizeof(float), n, f) != n) return -1;
+        return read_floats_le(f, m->f32, (size_t)m->rows * m->cols);
     } else {
         if (fread(m->qs, 1, m->q_bytes, f) != m->q_bytes) return -1;
-        if (fread(m->scales, sizeof(uint16_t), m->s_count, f) != m->s_count) return -1;
+        if (read_u16_le(f, m->scales, m->s_count) != 0) return -1;
     }
     return 0;
 }
@@ -337,19 +375,21 @@ static int read_matrix(FILE* f, SilMatrix* m) {
 int sil_model_save(const SilModel* m, const char* path) {
     FILE* f = fopen(path, "wb");
     if (!f) return -1;
-    if (fwrite(&m->cfg, sizeof(SilConfig), 1, f) != 1) { fclose(f); return -1; }
+    SilConfig disk_cfg = m->cfg;
+    if (sil_is_big_endian()) bswap_cfg(&disk_cfg);
+    if (fwrite(&disk_cfg, sizeof(SilConfig), 1, f) != 1) { fclose(f); return -1; }
     size_t emb_n = (size_t)m->cfg.vocab_size * m->cfg.d_model;
-    if (fwrite(m->token_emb, sizeof(float), emb_n, f) != emb_n) { fclose(f); return -1; }
-    if (fwrite(m->rms_final, sizeof(float), (size_t)m->cfg.d_model, f) != (size_t)m->cfg.d_model) { fclose(f); return -1; }
+    if (write_floats_le(f, m->token_emb, emb_n) != 0) { fclose(f); return -1; }
+    if (write_floats_le(f, m->rms_final, (size_t)m->cfg.d_model) != 0) { fclose(f); return -1; }
     if (write_matrix(f, &m->lm_head) != 0) { fclose(f); return -1; }
     for (int32_t l = 0; l < m->cfg.n_layers; l++) {
         const SilLayer* L = &m->layers[l];
-        if (fwrite(L->rms_att, sizeof(float), (size_t)m->cfg.d_model, f) != (size_t)m->cfg.d_model) { fclose(f); return -1; }
-        if (fwrite(L->rms_ffn, sizeof(float), (size_t)m->cfg.d_model, f) != (size_t)m->cfg.d_model) { fclose(f); return -1; }
+        if (write_floats_le(f, L->rms_att, (size_t)m->cfg.d_model) != 0) { fclose(f); return -1; }
+        if (write_floats_le(f, L->rms_ffn, (size_t)m->cfg.d_model) != 0) { fclose(f); return -1; }
         if (m->cfg.use_subln) {
             size_t qdim = (size_t)m->cfg.n_heads * m->cfg.head_dim;
-            if (fwrite(L->rms_sub_att, sizeof(float), qdim, f) != qdim) { fclose(f); return -1; }
-            if (fwrite(L->rms_sub_ffn, sizeof(float), (size_t)m->cfg.d_ff, f) != (size_t)m->cfg.d_ff) { fclose(f); return -1; }
+            if (write_floats_le(f, L->rms_sub_att, qdim) != 0) { fclose(f); return -1; }
+            if (write_floats_le(f, L->rms_sub_ffn, (size_t)m->cfg.d_ff) != 0) { fclose(f); return -1; }
         }
         if (write_matrix(f, &L->wq) != 0) { fclose(f); return -1; }
         if (write_matrix(f, &L->wk) != 0) { fclose(f); return -1; }
@@ -367,23 +407,28 @@ SilModel* sil_model_load(const char* path) {
     FILE* f = fopen(path, "rb");
     if (!f) return NULL;
     SilConfig cfg;
-    if (fread(&cfg, sizeof(SilConfig), 1, f) != 1 || cfg.magic != SIL_MAGIC || cfg.version != SIL_VERSION) {
+    if (fread(&cfg, sizeof(SilConfig), 1, f) != 1) {
+        fclose(f);
+        return NULL;
+    }
+    if (sil_is_big_endian()) bswap_cfg(&cfg);
+    if (cfg.magic != SIL_MAGIC || cfg.version != SIL_VERSION) {
         fclose(f);
         return NULL;
     }
     SilModel* m = sil_model_create(&cfg);
     size_t emb_n = (size_t)cfg.vocab_size * cfg.d_model;
-    if (fread(m->token_emb, sizeof(float), emb_n, f) != emb_n) goto err;
-    if (fread(m->rms_final, sizeof(float), (size_t)cfg.d_model, f) != (size_t)cfg.d_model) goto err;
+    if (read_floats_le(f, m->token_emb, emb_n) != 0) goto err;
+    if (read_floats_le(f, m->rms_final, (size_t)cfg.d_model) != 0) goto err;
     if (read_matrix(f, &m->lm_head) != 0) goto err;
     for (int32_t l = 0; l < cfg.n_layers; l++) {
         SilLayer* L = &m->layers[l];
-        if (fread(L->rms_att, sizeof(float), (size_t)cfg.d_model, f) != (size_t)cfg.d_model) goto err;
-        if (fread(L->rms_ffn, sizeof(float), (size_t)cfg.d_model, f) != (size_t)cfg.d_model) goto err;
+        if (read_floats_le(f, L->rms_att, (size_t)cfg.d_model) != 0) goto err;
+        if (read_floats_le(f, L->rms_ffn, (size_t)cfg.d_model) != 0) goto err;
         if (cfg.use_subln) {
             size_t qdim = (size_t)cfg.n_heads * cfg.head_dim;
-            if (fread(L->rms_sub_att, sizeof(float), qdim, f) != qdim) goto err;
-            if (fread(L->rms_sub_ffn, sizeof(float), (size_t)cfg.d_ff, f) != (size_t)cfg.d_ff) goto err;
+            if (read_floats_le(f, L->rms_sub_att, qdim) != 0) goto err;
+            if (read_floats_le(f, L->rms_sub_ffn, (size_t)cfg.d_ff) != 0) goto err;
         }
         if (read_matrix(f, &L->wq) != 0) goto err;
         if (read_matrix(f, &L->wk) != 0) goto err;

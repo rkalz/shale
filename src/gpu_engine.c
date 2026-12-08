@@ -1,4 +1,6 @@
 #include "gpu_engine.h"
+#include "platform.h"
+#if SIL_HAVE_OPENCL
 #include "ocl_dyn.h"
 #include <math.h>
 #include <stdio.h>
@@ -901,3 +903,35 @@ int gpu_forward_batch(SilGpuState* st, const int32_t* tokens, int K, int32_t sta
 const char* gpu_device_name(const SilGpuState* st) {
     return st ? st->dev_name : "none";
 }
+
+#else
+SilGpuState* gpu_state_create(const SilModel* m, SilGpuBackend backend, const char* kernel_dir) {
+    (void)m; (void)backend; (void)kernel_dir;
+    return NULL;
+}
+void gpu_state_free(SilGpuState* st) { (void)st; }
+void gpu_state_reset_kv(SilGpuState* st) { (void)st; }
+void gpu_warmup(SilGpuState* st) { (void)st; }
+int32_t gpu_forward_token(SilGpuState* st, int32_t token, int32_t pos, float* out_logits) {
+    (void)st; (void)token; (void)pos; (void)out_logits;
+    return -1;
+}
+int gpu_forward_tokens_mega(SilGpuState* st, int32_t start_tok, int32_t start_pos, int n_steps, int32_t* out_toks) {
+    (void)st; (void)start_tok; (void)start_pos; (void)n_steps; (void)out_toks;
+    return -1;
+}
+int gpu_forward_batch_submit(SilGpuState* st, const int32_t* tokens, int K, int32_t start_pos, float* out_logits_batch) {
+    (void)st; (void)tokens; (void)K; (void)start_pos; (void)out_logits_batch;
+    return -1;
+}
+int gpu_forward_batch_tokens_submit(SilGpuState* st, const int32_t* tokens, int K, int32_t start_pos, int32_t* out_toks_batch) {
+    (void)st; (void)tokens; (void)K; (void)start_pos; (void)out_toks_batch;
+    return -1;
+}
+int gpu_forward_batch_wait(SilGpuState* st) { (void)st; return -1; }
+int gpu_forward_batch(SilGpuState* st, const int32_t* tokens, int K, int32_t start_pos, float* out_logits_batch) {
+    (void)st; (void)tokens; (void)K; (void)start_pos; (void)out_logits_batch;
+    return -1;
+}
+const char* gpu_device_name(const SilGpuState* st) { (void)st; return "disabled"; }
+#endif

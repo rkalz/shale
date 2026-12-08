@@ -1,13 +1,7 @@
 #ifndef OCL_DYN_H
 #define OCL_DYN_H
 
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#include <stdint.h>
-#include <stddef.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
+#include "platform.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -85,7 +79,11 @@ typedef struct _cl_event*         cl_event;
 #define CL_PROFILING_COMMAND_START 0x1282
 #define CL_PROFILING_COMMAND_END   0x1283
 
-#define CL_CALL __stdcall
+#ifdef _WIN32
+  #define CL_CALL __stdcall
+#else
+  #define CL_CALL
+#endif
 
 typedef cl_int (CL_CALL *pfn_clGetPlatformIDs)(cl_uint, cl_platform_id*, cl_uint*);
 typedef cl_int (CL_CALL *pfn_clGetPlatformInfo)(cl_platform_id, cl_platform_info, size_t, void*, size_t*);
@@ -119,7 +117,7 @@ typedef cl_int (CL_CALL *pfn_clReleaseEvent)(cl_event);
 typedef cl_int (CL_CALL *pfn_clGetEventProfilingInfo)(cl_event, cl_profiling_info, size_t, void*, size_t*);
 
 typedef struct {
-    HMODULE dll;
+    SilDynLib dll;
     int initialized;
     pfn_clGetPlatformIDs          clGetPlatformIDs;
     pfn_clGetPlatformInfo         clGetPlatformInfo;
@@ -157,13 +155,21 @@ static OclApi g_ocl;
 
 static inline int ocl_load_api(void) {
     if (g_ocl.initialized) return 0;
-    g_ocl.dll = LoadLibraryA("OpenCL.dll");
+#ifdef _WIN32
+    static const char* const libs[] = { "OpenCL.dll", NULL };
+#else
+    static const char* const libs[] = {
+        "libOpenCL.so.1", "libOpenCL.so",
+        "/System/Library/Frameworks/OpenCL.framework/OpenCL", NULL
+    };
+#endif
+    g_ocl.dll = sil_dlopen_first(libs);
     if (!g_ocl.dll) {
-        fprintf(stderr, "[OCL] Failed to load OpenCL.dll\n");
+        fprintf(stderr, "[OCL] Failed to load OpenCL shared library\n");
         return -1;
     }
     #define LOAD_SYM(name) do { \
-        g_ocl.name = (pfn_##name)(void*)GetProcAddress(g_ocl.dll, #name); \
+        g_ocl.name = (pfn_##name)sil_dlsym(g_ocl.dll, #name); \
         if (!g_ocl.name) { fprintf(stderr, "[OCL] Missing symbol: %s\n", #name); return -1; } \
     } while(0)
 

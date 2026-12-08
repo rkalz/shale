@@ -1,20 +1,20 @@
 #include "cpu_avx1.h"
-
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#include <mmsystem.h>
-#include <immintrin.h>
+#include "platform.h"
+#include "cpu_scalar.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+
+#if SIL_HAVE_X86_AVX1
+#include <immintrin.h>
 
 #define MAX_CPU_WORKERS 4
 
 typedef void (*CpuTaskFn)(void* ctx, int tid, int nthreads);
 
 typedef struct {
-    HANDLE       thread;
+    SilThread    thread;
     int          tid;
     SilCpuState* owner;
 } CpuWorker;
@@ -33,12 +33,12 @@ struct SilCpuState {
     int fast_int8;
 
     /* Spin-barrier worker pool */
-    CpuWorker      workers[MAX_CPU_WORKERS];
-    volatile LONG  job_seq;
-    volatile LONG  done_count;
-    volatile LONG  shutdown;
-    CpuTaskFn      cur_fn;
-    void*          cur_ctx;
+    CpuWorker    workers[MAX_CPU_WORKERS];
+    SilAtomic32  job_seq;
+    SilAtomic32  done_count;
+    SilAtomic32  shutdown;
+    CpuTaskFn    cur_fn;
+    void*        cur_ctx;
 
     /* Precomputed RoPE cos/sin tables [max_seq_len * (head_dim/2)] */
     float* rope_cos;
@@ -78,19 +78,19 @@ struct SilCpuState {
     uint64_t ffn_total_count;
 };
 
-static DWORD WINAPI cpu_worker_proc(LPVOID param) {
+static SilThreadRet SIL_THREAD_CALL cpu_worker_proc(void* param) {
     CpuWorker* w = (CpuWorker*)param;
     SilCpuState* st = w->owner;
-    LONG last_seq = 0;
+    int32_t last_seq = 0;
     for (;;) {
-        while (InterlockedCompareExchange(&st->job_seq, 0, 0) == last_seq) {
-            if (st->shutdown) return 0;
-            _mm_pause();
+        while (sil_atomic_load(&st->job_seq) == last_seq) {
+            if (sil_atomic_load(&st->shutdown)) return (SilThreadRet)0;
+            sil_cpu_pause();
         }
-        if (st->shutdown) return 0;
-        last_seq = st->job_seq;
+        if (sil_atomic_load(&st->shutdown)) return (SilThreadRet)0;
+        last_seq = sil_atomic_load(&st->job_seq);
         st->cur_fn(st->cur_ctx, w->tid, st->num_threads);
-        InterlockedIncrement(&st->done_count);
+        sil_atomic_inc(&st->done_count);
     }
 }
 
@@ -101,28 +101,21 @@ static void cpu_parallel_for(SilCpuState* st, CpuTaskFn fn, void* ctx) {
     }
     st->cur_fn = fn;
     st->cur_ctx = ctx;
-    InterlockedExchange(&st->done_count, 0);
-    MemoryBarrier();
-    InterlockedIncrement(&st->job_seq);
+    sil_atomic_store(&st->done_count, 0);
+    sil_mem_barrier();
+    sil_atomic_inc(&st->job_seq);
 
     /* Main thread executes tid=0 */
     fn(ctx, 0, st->num_threads);
 
-    LONG target = (LONG)(st->num_threads - 1);
-    while (InterlockedCompareExchange(&st->done_count, 0, 0) < target) {
-        _mm_pause();
+    int32_t target = (int32_t)(st->num_threads - 1);
+    while (sil_atomic_load(&st->done_count) < target) {
+        sil_cpu_pause();
     }
 }
 
 static void cpu_init_os_tuning(int num_threads) {
-    SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
-    timeBeginPeriod(1);
-    if (num_threads == 2) {
-        /* Pin main thread to physical Core 0 (LP 0) */
-        SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)1ULL << 0);
-    } else if (num_threads == 1) {
-        SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)1ULL << 0);
-    }
+    sil_os_tune_process(num_threads);
 }
 
 static void pack_t158_int8(const SilMatrix* w, SilT158Int8Mat* dst) {
@@ -251,13 +244,8 @@ SilCpuState* cpu_state_create_ex(const SilModel* m, int num_threads, int fast_in
     for (int t = 1; t < num_threads; t++) {
         st->workers[t].tid = t;
         st->workers[t].owner = st;
-        st->workers[t].thread = CreateThread(NULL, 0, cpu_worker_proc, &st->workers[t], 0, NULL);
-        if (st->workers[t].thread) {
-            /* For 2-thread physical-core mode: LP 0 (main) and LP 2 (worker 1) */
-            DWORD_PTR mask = (num_threads == 2) ? ((DWORD_PTR)1ULL << 2) : ((DWORD_PTR)1ULL << t);
-            SetThreadAffinityMask(st->workers[t].thread, mask);
-            SetThreadPriority(st->workers[t].thread, THREAD_PRIORITY_HIGHEST);
-        }
+        st->workers[t].thread = sil_thread_create(cpu_worker_proc, &st->workers[t]);
+        sil_thread_pin_and_boost(st->workers[t].thread, (num_threads == 2) ? 2 : t);
     }
     return st;
 }
@@ -268,14 +256,11 @@ SilCpuState* cpu_state_create(const SilModel* m, int num_threads) {
 
 void cpu_state_free(SilCpuState* st) {
     if (!st) return;
-    st->shutdown = 1;
-    MemoryBarrier();
-    InterlockedIncrement(&st->job_seq);
+    sil_atomic_store(&st->shutdown, 1);
+    sil_mem_barrier();
+    sil_atomic_inc(&st->job_seq);
     for (int t = 1; t < st->num_threads; t++) {
-        if (st->workers[t].thread) {
-            WaitForSingleObject(st->workers[t].thread, 2000);
-            CloseHandle(st->workers[t].thread);
-        }
+        sil_thread_join(st->workers[t].thread);
     }
     sil_free_aligned(st->rope_cos);
     sil_free_aligned(st->rope_sin);
@@ -1553,3 +1538,27 @@ int32_t cpu_forward_token(SilCpuState* st, int32_t token, int32_t pos, float* ou
     }
     return best;
 }
+
+#else /* !SIL_HAVE_X86_AVX1: cleanly delegate default CPU calls to portable ISO C99 backend */
+
+SilCpuState* cpu_state_create_ex(const SilModel* m, int num_threads, int fast_int8) {
+    return (SilCpuState*)cpu_scalar_create(m, num_threads, fast_int8);
+}
+SilCpuState* cpu_state_create(const SilModel* m, int num_threads) {
+    return (SilCpuState*)cpu_scalar_create(m, num_threads, 0);
+}
+void   cpu_state_free(SilCpuState* st) { cpu_scalar_free((SilScalarState*)st); }
+void   cpu_state_reset_kv(SilCpuState* st) { cpu_scalar_reset_kv((SilScalarState*)st); }
+int32_t cpu_forward_token(SilCpuState* st, int32_t token, int32_t pos, float* out_logits) {
+    return cpu_scalar_forward_token((SilScalarState*)st, token, pos, out_logits);
+}
+void   cpu_build_t158_lut(const float* x, int32_t cols, float* lut_out) {
+    cpu_scalar_build_t158_lut(x, cols, lut_out);
+}
+void   cpu_gemv(SilCpuState* st, const SilMatrix* w, const float* x, float* y) {
+    cpu_scalar_gemv((SilScalarState*)st, w, x, y);
+}
+double cpu_get_ffn_sparsity(const SilCpuState* st) {
+    return cpu_scalar_get_ffn_sparsity((const SilScalarState*)st);
+}
+#endif
