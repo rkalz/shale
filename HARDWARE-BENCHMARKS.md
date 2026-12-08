@@ -1,13 +1,42 @@
 # Shale Hardware Performance Benchmarks
 
-> **Latest active-wave hardware benchmarks (`Waves 17–19`)** on 2013 Toshiba laptop silicon (**Intel Core i5-3337U** Ivy Bridge 2C/4T AVX1+F16C, **NVIDIA GeForce GT 740M** Kepler GK208 `sm_35` 64-bit DDR3 `12.83 GB/s`, and **Intel HD Graphics 4000** 16 EUs `12.59 GB/s` 4 KB zero-copy).
-> - **Historical waves (`Waves 1–16`: training throughput, `--profile` kernel breakdowns, Waves 1–14 inference progressions, speculative decoding, `--bench-power`, and `Shale-25M` scaling)** are preserved verbatim in [`docs/BENCHMARKS-ARCHIVE.md`](docs/BENCHMARKS-ARCHIVE.md).
-> - For model loss, perplexity, BLiMP, and StoryCloze quality results, see [`MODEL-QUALITY.md`](MODEL-QUALITY.md) ([`docs/QUALITY-ARCHIVE.md`](docs/QUALITY-ARCHIVE.md) for Waves 1–13).
-> - For step-by-step fetch/import/benchmark commands on real external pretrained GGUF models, see [`EXTERNAL-MODELS.md`](EXTERNAL-MODELS.md).
+> **Latest active-wave benchmarks alongside Initial / Wave 1 baselines** on 2013 Toshiba laptop silicon (**Intel Core i5-3337U** Ivy Bridge 2C/4T AVX1+F16C, **NVIDIA GeForce GT 740M** Kepler GK208 `sm_35` 64-bit DDR3 `12.83 GB/s`, and **Intel HD Graphics 4000** 16 EUs `12.59 GB/s` 4 KB zero-copy).
+> - **Retired/intermediate suites** (`Waves 1–16` training/kernel profiles, speculative decoding progressions, `--bench-power`, and per-wave intermediate columns) are preserved verbatim in [`docs/BENCHMARKS-ARCHIVE.md`](docs/BENCHMARKS-ARCHIVE.md).
+> - For model quality (`ValLoss`, `PPL`, `BPB`, `BLiMP`, `StoryCloze`), see [`MODEL-QUALITY.md`](MODEL-QUALITY.md) ([`docs/QUALITY-ARCHIVE.md`](docs/QUALITY-ARCHIVE.md) for historical checkpoints).
+> - For external GGUF model instructions (`SmolLM2-135M`, `TinyLlama-1.1B`), see [`EXTERNAL-MODELS.md`](EXTERNAL-MODELS.md).
 
 ---
 
-## 1. Wave 19: Real Pretrained External GGUF Inference (`--import-gguf`)
+## 1. Native Shale Ongoing Benchmarks: Initial Baseline -> Latest Peak (Wave 17)
+
+Ongoing native **Shale** (`T158` + `ReLU^2`) benchmarks tracked from Wave 1 (or initial introduction) through **Wave 17**, keeping initial baselines visible alongside latest peaks to show end-to-end engineering progress:
+
+| Benchmark (`Shale-13M` / `25M` / `110M` `T158`) | Initial Baseline | **Latest Measured (`Wave 17`)** | Latency / Memory | Total Gain |
+| :--- | :---: | :---: | :---: | :---: |
+| **`13M` GT 740M (`Mega Burst` / `1-Step`)** | `212.92 tok/s` *(W1 Mega)* | **`1,226.83` / `813.96 tok/s`** | **`0.82`** / `1.23 ms/tok` (`25.8%` BW) | **`5.76x` / `3.82x`** |
+| **`13M` CPU (`SSSE3 INT8 2T` / `AVX1 4T`)** | `197.19 tok/s` *(W1 AVX1 4T)* | **`1,224.86` / `717.43 tok/s`** *(W11)* | **`0.82`** / `1.39 ms/tok` | **`6.21x` / `3.64x`** |
+| **`13M` Intel HD 4000 (`1-WG Burst` / `Mega`)** | `14.35 tok/s` *(W1 SLM)* | **`389.55` / `302.98 tok/s`** | `2.57` / `3.30 ms/tok` | **`27.15x` / `21.11x`** |
+| **`13M` `128`-Tok Prefill (`740M` / `CPU` / `HD4K`)** | `934.05` / `813.48` / `293.64` *(W16)* | **`1,215.95` / `1,141.07` / `400.52 tok/s`** | `105.27` / `112.18` / `319.58 ms` | **`+30.2%` / `+40.3%` / `+36.4%`** |
+| **`13M` `ctx=512` (`740M FP16` / `HD4K FP32/FP16/INT8`)** | `316.65` / `86.64` / `26.33` / — *(W16)* | **`687.06` / `172.40` / `133.72` / `109.60 tok/s`** | `1.25` / `2.50` / `1.25` / **`0.70 MB`** | **`2.17x` / `1.99x` / `5.08x`** |
+| **`13M` `ctx=1024` (`740M FP32/FP16` \| `HD4K FP32/INT8`)** | *new ceiling (W17)* | **`381.84 / 377.34`** \| **`93.49 / 54.15 tok/s`** | `2.50 MB` \| **`1.41 MB`** | Verified `1024` ceiling |
+| **`Shale-25M` (`740M Burst` / `Mega` / `HD4K Burst`)** | `609.62` / `478.16` / `209.24` *(W16)* | **`609.62` / `518.62` / `234.16 tok/s`** | `1.64` / `1.93` / `4.27 ms/tok` | **`+8.5%` Mega / `+11.9%` HD4K** |
+| **`Stress-110M` CPU (`SSSE3 INT8 4T`)** | `41.39 tok/s` *(W1 AVX1 4T)* | **`447.87 tok/s`** *(W14 peak)* | `2.23 ms/tok` | **`10.82x`** |
+| **`Stress-110M` GT 740M (`Mega Burst` / `1-Step`)** | `61.04 tok/s` *(W1 Fused)* | **`349.17` / `300.80 tok/s`** *(W14 `352.25`)* | **`38.6%` HW BW** (`4.95 GB/s`) | **`5.72x` (`5.77x` peak)** |
+| **`Stress-110M` Intel HD 4000 (`1-WG Burst`)** | `3.08 tok/s` *(W1 SLM)* | **`110.99 tok/s`** | `9.01 ms/tok` | **`36.04x`** |
+
+```mermaid
+xychart-beta
+    title "How Far We Came: Wave 1 Baseline vs Latest Peak Inference (tok/s)"
+    x-axis ["13M 740M", "13M CPU", "13M HD4K", "110M CPU", "110M 740M", "110M HD4K"]
+    y-axis "Tokens / Sec" 0 --> 1250
+    bar [212.9, 197.2, 14.4, 41.4, 61.0, 3.1]
+    bar [1226.8, 1224.9, 389.6, 447.9, 349.2, 111.0]
+```
+*Bars (left to right): **Bar 1** = Wave 1 initial baseline, **Bar 2** = Latest measured peak (`Shale T158`).*
+
+---
+
+## 2. Wave 19: Real Pretrained External GGUF Inference (`--import-gguf`)
 
 Zero-dependency `--import-gguf` + `BPE2` (`GPT-2` / `SentencePiece`) + `SIL_FLAG_SILU` SwiGLU verified `100% EXACT` across CPU Scalar, CPU AVX1, GT 740M (`Fused` / `2-SMX Megakernel` / `Burst`), and Intel HD 4000 (`SLM` / `1-WG Mega` / `KV-FP16` / `KV-INT8`) on real Hugging Face weights (`ctx = 512`, `temp = 0.0`):
 
@@ -16,13 +45,13 @@ Zero-dependency `--import-gguf` + `BPE2` (`GPT-2` / `SentencePiece`) + `SIL_FLAG
 | **`SmolLM2-135M-Instruct`** (`Q8_0 -> Q4_0`, `72.28 MB` active) | `27.43 tok/s` | `17.50 tok/s` | `59.64 tok/s` | **`60.38 tok/s`** | **`157.79 tok/s`** (`gt740m`, `42` tok) | **`17/17` (`100% EXACT`**, `<= 0.000059`) |
 | **`TinyLlama-1.1B-Chat-v1.0`** (`Q4_0` lossless, `555.27 MB` active) | `3.88 tok/s` | — | **`15.79 tok/s`** | *(fallback -> `gt740m`)* | **`20.97 tok/s`** (`gt740m`, `43` tok) | Identical greedy text `gt740m` vs `cpu` |
 
-*(Unlike `T158` (`1.60 bpw`), where `SSSE3 pshufb` INT8 LUT reads `3.47x` fewer bytes than `Q4_0` so CPU outruns the GT 740M's `64`-bit DDR3 bus, real `Q4_0` (`4.50 bpw`) pretrained weights invert the ranking back to the discrete GPU, which beats CPU AVX1 by **`2.20x`** on `SmolLM2-135M` and **`4.07x`** (`4.82x` prefill) on `TinyLlama-1.1B`. See [`EXTERNAL-MODELS.md`](EXTERNAL-MODELS.md) for optimization findings.)*
+*(Unlike `T158` (`1.60 bpw`), where `SSSE3 pshufb` INT8 LUT reads `3.47x` fewer bytes than `Q4_0` so CPU outruns the GT 740M's `64`-bit DDR3 bus, real `Q4_0` (`4.50 bpw`) pretrained weights invert the ranking back to the discrete GPU, beating CPU AVX1 by **`2.20x`** on `SmolLM2-135M` and **`4.07x`** (`4.82x` prefill) on `TinyLlama-1.1B`. Native Shale models remain Priority #1; see [`EXTERNAL-MODELS.md`](EXTERNAL-MODELS.md) for optional external-model tuning notes.)*
 
 ---
 
-## 2. Wave 18: Industry Small-LLM Shape Benchmarks (`--bench-shapes`, `135M` to `1.1B`)
+## 3. Wave 18: Industry Small-LLM Shape Benchmarks (`--bench-shapes`, `135M` to `1.1B`)
 
-Direct low-RAM synthetic benchmarks (`sil_model_create_synthetic_direct()`, `ctx = 128`) measuring hardware memory/compute throughput across four modern small-LLM architectures (with `SmolLM2-135M` cross-backend parity verified `EXACT` on GT 740M `0.000005`, HD 4000 `0.000007`, CPU INT8 `0.354644`):
+Direct low-RAM synthetic benchmarks (`sil_model_create_synthetic_direct()`, `ctx = 128`) measuring hardware memory/compute throughput across four modern small-LLM architectures:
 
 | Shape & Quant | Total RAM (`Active/tok`) | `CPU AVX1` (`4T`) | `CPU SSSE3 INT8` (`1T` / `2T` / `4T`) | `HD 4000` (`SLM` / `Burst`) | `GT 740M` (`Fused` / `Mega` / `Burst`) | Peak Hardware Note |
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
@@ -34,24 +63,6 @@ Direct low-RAM synthetic benchmarks (`sil_model_create_synthetic_direct()`, `ctx
 | **`Qwen2.5-0.5B` `Q4_0`** | `787.46 MB` (`265.15 MB`) | `11.22` | — | — | **`37.18`** (`Fused`) | `10.34 GB/s` (`80.6%` HW BW) |
 | **`TinyLlama-1.1B` `T158`** | `456.71 MB` (`201.21 MB`) | `10.04` | `26.44` / `41.57` / **`47.88`** | `6.90` (`SLM`) | `17.59` / `28.75` / **`28.93`** | **`1.1B` @ `47.88 tok/s`** (`10.10 GB/s`) |
 | **`TinyLlama-1.1B` `Q4_0`** | `810.77 MB` (`555.27 MB`) | `5.72` | — | — | **`21.96`** (`Fused`) | **`12.78 GB/s = 99.6%` HW BW Roof!** |
-
----
-
-## 3. Wave 17: Dual-SMX FlashDecoding, HD 4000 Tiled FlashAttn & `KV-INT8`, and CPU `K=4` Prefill
-
-Wave 17 holds the all-time native **`13M T158`** record (**`1,226.83 tok/s`**, `0.82 ms/tok` on `GT 740M Burst`), **`2.17x`** longer-context `GT 740M` FlashDecoding, **`5.08x`** `HD 4000` `KV-FP16` recovery (`133.72 tok/s`) + native `KV-INT8` (`3.6x` UMA compression), and **`1,141.07 tok/s`** CPU `SSSE3 INT8` `K=4` prompt prefill (`--verify` **`21/21` `13M` / `19/19` `25M` `100% EXACT`**):
-
-| Benchmark (`Shale-13M` / `25M` / `110M` `T158`) | Wave 16 | **Wave 17 Measured** | Latency / Memory | Gain |
-| :--- | :---: | :---: | :---: | :---: |
-| **`13M` GT 740M (`2-SMX Mega Burst` / `1-Step`)** | `1,081.02` / `748.43` | **`1,226.83` / `813.96 tok/s`** | **`0.82`** / `1.23 ms/tok` (`25.8%` BW) | **`+13.5%` (Record!)** |
-| **`13M` GT 740M (`2-SMX Mega Prefill`, `128` tok)** | `934.05 tok/s` | **`1,215.95 tok/s`** | **`105.27 ms`** | **`+30.2%`** |
-| **`13M` CPU `SSSE3 INT8` (`K=4 Prefill`, `2T` / `4T`)** | `813.48` / — | **`1,141.07` / `986.57 tok/s`** | **`112.18`** / `129.74 ms` | **`+40.3%`** |
-| **`13M` HD 4000 (`1-WG Mega` / `Burst` / `Prefill`)** | `261.00` / `384.17` / `293.64` | **`302.98` / `389.55` / `400.52 tok/s`** | `3.30` / `2.57 ms` / `319.58 ms` | **`+36.4%` prefill** |
-| **`13M` GT 740M `ctx=512` (`FP32` / `KV-FP16`)** | `311.60` / `316.65` | **`676.11` / `687.06 tok/s`** | `2.50` / **`1.25 MB`** | **`2.17x`** |
-| **`13M` HD 4000 `ctx=512` (`FP32` / `FP16` / `INT8`)** | `86.64` / `26.33` / — | **`172.40` / `133.72` / `109.60 tok/s`** | `2.50` / `1.25` / **`0.70 MB`** | **`1.99x` / `5.08x`** |
-| **`13M` `ctx=1024` (`740M FP32/FP16` \| `HD4K FP32/INT8`)** | — | **`381.84 / 377.34`** \| **`93.49 / 54.15 tok/s`** | `2.50 MB` \| **`1.41 MB`** | Verified `1024` ceiling |
-| **`Shale-25M` (`740M Mega` / `HD4K Burst` / `HD4K Mega`)** | `478.16` / `209.24` / `143.83` | **`518.62` / `234.16` / `187.81 tok/s`** | `1.93` / `4.27` / `5.32 ms` | **`+8.5%..+30.6%`** |
-| **`Stress-110M` (`740M Burst` / `Mega` / `HD4K Burst`)** | `341.73` / `288.28` / `109.51` | **`349.17` / `300.80` / `110.99 tok/s`** | **`38.6%` HW BW** (`4.95 GB/s`) | `+4.3%` 1-step |
 
 ---
 

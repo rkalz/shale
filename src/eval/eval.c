@@ -23,9 +23,14 @@ static float compute_logprob_and_ranks(const float* logits, int32_t V, int32_t t
     return tv - lse;
 }
 
+static int32_t eval_bos_id(const SilBpe* bpe) {
+    if (!bpe || bpe->mode == BPE_MODE_SHALE) return BPE_EOS_ID;
+    return (bpe->bos_id >= 0) ? bpe->bos_id : ((bpe->eos_id >= 0) ? bpe->eos_id : 0);
+}
+
 static double score_sequence_logprob(SilGpuState* gpu, const SilBpe* bpe, const char* text, float* logits, int32_t V) {
     int32_t toks[256];
-    toks[0] = BPE_EOS_ID;
+    toks[0] = eval_bos_id(bpe);
     int32_t n = bpe_encode(bpe, text, strlen(text), toks + 1, 250);
     int32_t total = 1 + n;
     if (total < 2) return 0.0;
@@ -41,7 +46,7 @@ static double score_sequence_logprob(SilGpuState* gpu, const SilBpe* bpe, const 
 
 static double score_sequence_logprob_cpu(SilCpuState* cpu, const SilBpe* bpe, const char* text, float* logits, int32_t V) {
     int32_t toks[256];
-    toks[0] = BPE_EOS_ID;
+    toks[0] = eval_bos_id(bpe);
     int32_t n = bpe_encode(bpe, text, strlen(text), toks + 1, 250);
     int32_t total = 1 + n;
     if (total < 2) return 0.0;
@@ -133,8 +138,9 @@ int eval_run_suite(const char* model_path, const char* bpe_path, const char* cor
 
     /* 1. Held-out validation perplexity from unseen tail of corpus (offset 15 MB) */
     FILE* f = fopen(corpus_path, "rb");
-    double val_loss = 0.0, ppl = 0.0;
+    double val_loss = 0.0, ppl = 0.0, bpb = 0.0;
     int val_toks = 0, top1_hits = 0, top5_hits = 0;
+    size_t val_bytes = 0;
     if (f) {
         fseek(f, 0, SEEK_END);
         long fsz = ftell(f);
@@ -163,7 +169,11 @@ int eval_run_suite(const char* model_path, const char* bpe_path, const char* cor
                 gpu_forward_batch(gpu, enc + start + off, K, off, logits);
                 for (int j = 0; j < K; j++) {
                     int t1 = 0, t5 = 0;
-                    float lp = compute_logprob_and_ranks(logits + (size_t)j * V, V, enc[start + off + j + 1], &t1, &t5);
+                    int32_t tgt = enc[start + off + j + 1];
+                    float lp = compute_logprob_and_ranks(logits + (size_t)j * V, V, tgt, &t1, &t5);
+                    int32_t tlen = 0;
+                    bpe_decode_token(bpe, tgt, &tlen);
+                    if (tlen > 0) val_bytes += (size_t)tlen;
                     sum_nll -= (double)lp;
                     top1_hits += t1;
                     top5_hits += t5;
@@ -175,6 +185,7 @@ int eval_run_suite(const char* model_path, const char* bpe_path, const char* cor
         if (val_toks > 0) {
             val_loss = sum_nll / (double)val_toks;
             ppl = exp(val_loss);
+            if (val_bytes > 0) bpb = sum_nll / ((double)val_bytes * log(2.0));
         }
     }
 
@@ -197,8 +208,8 @@ int eval_run_suite(const char* model_path, const char* bpe_path, const char* cor
         if (lg > lb) cloze_ok++;
     }
 
-    printf("[EVAL] %-32s | ValLoss=%.4f | PPL=%7.2f | Top1=%5.1f%% | Top5=%5.1f%% | BLiMP=%2d/24 (%4.1f%%) | Cloze=%2d/24 (%4.1f%%)\n",
-           model_path, val_loss, ppl,
+    printf("[EVAL] %-32s | ValLoss=%.4f | PPL=%7.2f | BPB=%5.3f | Top1=%5.1f%% | Top5=%5.1f%% | BLiMP=%2d/24 (%4.1f%%) | Cloze=%2d/24 (%4.1f%%)\n",
+           model_path, val_loss, ppl, bpb,
            val_toks ? (100.0 * top1_hits / val_toks) : 0.0,
            val_toks ? (100.0 * top5_hits / val_toks) : 0.0,
            blimp_ok, 100.0 * blimp_ok / 24.0,
@@ -225,8 +236,9 @@ int eval_model_cpu_ex(const SilModel* m, const SilBpe* bpe, const char* corpus_p
 
     /* 1. Held-out validation perplexity from unseen tail of corpus (offset 15 MB) */
     FILE* f = fopen(corpus_path, "rb");
-    double val_loss = 0.0, ppl = 0.0;
+    double val_loss = 0.0, ppl = 0.0, bpb = 0.0;
     int val_toks = 0, top1_hits = 0, top5_hits = 0;
+    size_t val_bytes = 0;
     if (f) {
         fseek(f, 0, SEEK_END);
         long fsz = ftell(f);
@@ -252,7 +264,11 @@ int eval_model_cpu_ex(const SilModel* m, const SilBpe* bpe, const char* corpus_p
             for (int t = 0; t < win_len - 1; t++) {
                 cpu_forward_token(cpu, enc[start + t], t, logits);
                 int t1 = 0, t5 = 0;
-                float lp = compute_logprob_and_ranks(logits, V, enc[start + t + 1], &t1, &t5);
+                int32_t tgt = enc[start + t + 1];
+                float lp = compute_logprob_and_ranks(logits, V, tgt, &t1, &t5);
+                int32_t tlen = 0;
+                bpe_decode_token(bpe, tgt, &tlen);
+                if (tlen > 0) val_bytes += (size_t)tlen;
                 sum_nll -= (double)lp;
                 top1_hits += t1;
                 top5_hits += t5;
@@ -263,6 +279,7 @@ int eval_model_cpu_ex(const SilModel* m, const SilBpe* bpe, const char* corpus_p
         if (val_toks > 0) {
             val_loss = sum_nll / (double)val_toks;
             ppl = exp(val_loss);
+            if (val_bytes > 0) bpb = sum_nll / ((double)val_bytes * log(2.0));
         }
     }
 
@@ -287,6 +304,7 @@ int eval_model_cpu_ex(const SilModel* m, const SilBpe* bpe, const char* corpus_p
 
     out->val_loss = val_loss;
     out->ppl      = ppl;
+    out->bpb      = bpb;
     out->top1_pct = val_toks ? (100.0 * top1_hits / val_toks) : 0.0;
     out->top5_pct = val_toks ? (100.0 * top5_hits / val_toks) : 0.0;
     out->blimp_ok = blimp_ok;
@@ -313,9 +331,9 @@ int eval_run_suite_cpu(const char* model_path, const char* bpe_path, const char*
     SilEvalResult res;
     int rc = eval_model_cpu_ex(m, bpe, corpus_path, fast_int8, &res);
     if (rc == 0) {
-        printf("[EVAL] %-32s (%s) | ValLoss=%.4f | PPL=%7.2f | Top1=%5.1f%% | Top5=%5.1f%% | BLiMP=%2d/24 (%4.1f%%) | Cloze=%2d/24 (%4.1f%%)\n",
+        printf("[EVAL] %-32s (%s) | ValLoss=%.4f | PPL=%7.2f | BPB=%5.3f | Top1=%5.1f%% | Top5=%5.1f%% | BLiMP=%2d/24 (%4.1f%%) | Cloze=%2d/24 (%4.1f%%)\n",
                model_path, fast_int8 ? "CPU-INT8" : (SIL_HAVE_X86_AVX1 ? "CPU-AVX1" : "CPU-SCALAR"),
-               res.val_loss, res.ppl, res.top1_pct, res.top5_pct,
+               res.val_loss, res.ppl, res.bpb, res.top1_pct, res.top5_pct,
                res.blimp_ok, 100.0 * res.blimp_ok / 24.0,
                res.cloze_ok, 100.0 * res.cloze_ok / 24.0);
     }

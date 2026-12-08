@@ -33,8 +33,14 @@ Only **`~15–20%`** of OpenCL device code (`build_t23_lut`, `T23_ACCUM_BYTE`, `
 - **Observed Inference Speeds (`--ctx 512`, `temp=0.0`)**:
   - **`SmolLM2-135M-Instruct` (`Q4_0`, `72.28 MB` active)**: **`60.38 tok/s`** (`GT 740M Mega`), `59.64 tok/s` (`GT 740M Fused`, **`157.79 tok/s`** prefill), `27.43 tok/s` (`CPU AVX1`), `17.50 tok/s` (`HD 4000 SLM`).
   - **`TinyLlama-1.1B-Chat-v1.0` (`Q4_0`, `555.27 MB` active)**: **`15.79 tok/s`** (`GT 740M Fused`, **`20.97 tok/s`** prefill) vs `3.88 tok/s` (`CPU AVX1`) — **`4.07x` GPU speedup** (vs `T158` where `SSSE3 INT8` CPU leads), with clean greedy English generation & `</s>` EOS stop (`14.82 tok/s` on laptop haiku).
-- **Historical Benchmark Archival**: Superseded Waves 1–16 hardware speeds & `--profile` tables moved to [`docs/BENCHMARKS-ARCHIVE.md`](BENCHMARKS-ARCHIVE.md) and Waves 1–13 quality/ablation tables moved to [`docs/QUALITY-ARCHIVE.md`](QUALITY-ARCHIVE.md), leaving top-level `HARDWARE-BENCHMARKS.md` and `MODEL-QUALITY.md` focused on latest active waves.
-- **Wave 20+ Optimization Roadmap** *(documented with full reproduction steps in [`../EXTERNAL-MODELS.md`](../EXTERNAL-MODELS.md))*:
+- **Cross-Model Quality Benchmark (`--eval` on GT 740M: `BPB`, `BLiMP`, `StoryCloze`)**:
+  - **`Shale-2M-8K-Muon` (`T158`)**: `ValLoss=2.7156 | PPL=15.11 | BPB=1.033 | Top1=43.3% | BLiMP=21/24 (87.5%) | Cloze=23/24 (95.8%)`
+  - **`Shale-13M-15K` (`T158`)**: **`ValLoss=2.2347 | PPL=9.34 | BPB=0.850 | Top1=49.6% | BLiMP=19/24 (79.2%) | Cloze=23/24 (95.8%)`**
+  - **`Shale-13M-SFT5K` (`T158`)**: `ValLoss=2.5103 | PPL=12.31 | BPB=0.954 | Top1=47.2% | BLiMP=21/24 (87.5%) | Cloze=23/24 (95.8%)`
+  - **`SmolLM2-135M-Instruct` (`Q4_0`)**: `ValLoss=2.9653 | PPL=19.40 | BPB=1.054 | Top1=39.2% | BLiMP=20/24 (83.3%) | Cloze=24/24 (100.0%)`
+  - **`TinyLlama-1.1B-Chat-v1.0` (`Q4_0`)**: `ValLoss=2.6303 | PPL=13.88 | BPB=1.057 | Top1=49.3% | BLiMP=22/24 (91.7%) | Cloze=22/24 (91.7%)`
+- **Historical Benchmark Archival & Wave 1 Retention**: Retired/intermediate Waves 1–16 hardware speeds & `--profile` tables moved to [`BENCHMARKS-ARCHIVE.md`](BENCHMARKS-ARCHIVE.md) and Waves 1–13 quality/ablation tables moved to [`QUALITY-ARCHIVE.md`](QUALITY-ARCHIVE.md), while retaining **Wave 1 initial baselines alongside latest peaks** in top-level `HARDWARE-BENCHMARKS.md` and `MODEL-QUALITY.md`. Full index moved from `README.md` into [`TOC.md`](TOC.md).
+- **Secondary / Optional External-Model Notes** *(native **Shale** models remain Priority #1; see [`../EXTERNAL-MODELS.md`](../EXTERNAL-MODELS.md))*:
   1. CPU `Q4_0` `SSSE3`/`AVX1` `pmaddubsw` INT8 activation dot kernel (`~2–3x` CPU `Q4_0` speedup).
   2. Fused `W1 + W3 + SiLU` GPU kernel (`ffn_gate_up_silu`) cutting 2 launches + DRAM round-trip per layer.
   3. Tiled `sx[]` `2-SMX` Kepler megakernel unlocking `d_ff > 2560` (`TinyLlama-1.1B`).

@@ -103,7 +103,19 @@ xychart-beta
 ```
 *Bars (left to right): Observed decode throughput (`tok/s`, `--ctx 512`, `KV-FP32`, `--temp 0.0`) on i5-3337U (`AVX1`), Intel HD 4000 (`SLM`), NVIDIA GT 740M (`Fused`), and GT 740M (`2-SMX Megakernel`).*
 
-### C. Verbatim Observed Outputs (`--temp 0.0`, Identical Across CPU & GPU)
+### C. Model Quality Comparison (`--eval`: `BPB`, `BLiMP`, `StoryCloze`) vs. Native Shale
+
+Compare native **Shale** (`T158` `1.60 bpw`, trained on-silicon) directly against imported pretrained **GGUF (`Q4_0`)** weights using tokenizer-invariant **`BPB` (bits/byte on held-out TinyStories)** plus zero-shot **`BLiMP (24)`** and **`StoryCloze (24)`**:
+
+| Model & Quantization | Size (`Active`) | `ValLoss` | `PPL` | **`BPB`** *(lower=better)* | `Top-1 / Top-5` | **`BLiMP (24)`** | **`StoryCloze (24)`** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`Shale-2M-8K-Muon`** (`T158`) | `~2M` (`<3 MB`) | `2.7156` | `15.11` | `1.033` | `43.3% / 67.4%` | `21/24 (87.5%)` | `23/24 (95.8%)` |
+| **`Shale-13M-15K`** (`T158`) | `~13M` (`7.9 MB`) | **`2.2347`** | **`9.34`** | **`0.850`** | **`49.6% / 75.7%`** | `19/24 (79.2%)` | `23/24 (95.8%)` |
+| **`Shale-13M-SFT5K`** (`T158`) | `~13M` (`7.9 MB`) | `2.5103` | `12.31` | `0.954` | `47.2% / 73.0%` | `21/24 (87.5%)` | `23/24 (95.8%)` |
+| **`SmolLM2-135M-Instruct`** (`Q4_0`) | `135M` (`72.3 MB`) | `2.9653` | `19.40` | `1.054` | `39.2% / 67.9%` | `20/24 (83.3%)` | **`24/24 (100.0%)`** |
+| **`TinyLlama-1.1B-Chat-v1.0`** (`Q4_0`) | `1.1B` (`555.3 MB`) | `2.6303` | `13.88` | `1.057` | `49.3% / 74.8%` | **`22/24 (91.7%)`** | `22/24 (91.7%)` |
+
+### D. Verbatim Observed Outputs (`--temp 0.0`, Identical Across CPU & GPU)
 
 - **`SmolLM2-135M-Instruct`** (`80 tokens in 1.325s`, **`60.38 tok/s`** GT 740M Mega):
   > The key to a good performance in matrix multiplication is to ensure that the input data is well-defined and has a clear meaning. In a multi-stage process, the input data should be well-defined, as the input data may be a single value, a list of values, a set of values, a set of groups, a set of groups, a set of groups, a set of
@@ -147,9 +159,9 @@ Inspecting [`kernels/gk208_infer.cl`](kernels/gk208_infer.cl) alongside [`kernel
 
 ---
 
-## 6. Five Wave 20+ Performance Optimizations Spotted From External Models
+## 6. Secondary / Optional Optimization Notes for External Models
 
-Running `SmolLM2-135M`, `TinyLlama-1.1B`, and `--bench-shapes` (`Qwen2.5-0.5B`) exposed five high-leverage speedups:
+> **Shale-First Priority**: Native **Shale** models (`T158` `1.60 bpw`, `ReLU^2` zero-skipping, `SubLN`, on-silicon Kepler training, and custom scaling) always remain **Priority #1**. The observations below are recorded as **secondary / optional** opportunities discovered while running external dense `Q4_0` + `SiLU` models:
 
 1. **CPU `Q4_0` `SSSE3` / `AVX1` Integer `pmaddubsw` Kernel**: Currently `Q4_0` unpacks every 4-bit nibble into 32-bit `float` (`3.88 tok/s` on `TinyLlama`). Dynamically quantizing the activation vector per 32-weight block into signed `INT8` (matching `--fast-int8`'s `T158` path) unlocks `~2–3x` faster CPU `Q4_0` inference.
 2. **Fused `W1 + W3 + SiLU` GPU Kernel (`ffn_gate_up_silu`)**: Dense `SiLU` models currently dispatch **3** GPU operations per layer (`gemv(W1)`, `gemv(W3)` re-reading normalized `xb` from DRAM, plus `swiglu` global R/W). Fusing `W1 || W3` + `SiLU` eliminates `2` kernel launches per layer (`60` launches on `SmolLM2-135M`, `44` on `TinyLlama`) plus the redundant `d_xb` and `d_hb` DRAM round-trips.

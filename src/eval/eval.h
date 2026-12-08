@@ -11,6 +11,7 @@ extern "C" {
 typedef struct {
     double val_loss;
     double ppl;
+    double bpb;
     double top1_pct;
     double top5_pct;
     int    blimp_ok;
