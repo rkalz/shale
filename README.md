@@ -1,0 +1,71 @@
+# Shale
+
+> *Squeezing liquid fuel out of 2013 silicon.*
+
+**Shale** is a zero-dependency C + AVX1 + OpenCL/Kepler PTX language model training and inference engine built from scratch for constrained 2013 laptop hardware:
+
+- **CPU**: Intel Core i5-3337U (Ivy Bridge, 2C/4T, AVX1 + F16C + SSE4.2, no AVX2/FMA3)
+- **dGPU**: NVIDIA GeForce GT 740M (Kepler GK208, `sm_35`, 2 SMX / 384 cores, 2 GB 64-bit DDR3, `12.83 GB/s`)
+- **iGPU**: Intel HD Graphics 4000 (Ivy Bridge GT2, 16 EUs, 64 KB SLM, `12.59 GB/s` 4 KB zero-copy)
+
+Despite running on decade-old mobile DDR3 hardware (`12.83 GB/s` GPU bandwidth), Shale hits **`515.07 tok/s`** (`1.94 ms/tok`) on `13M T158-TMAC` CPU inference, **`372.53 tok/s`** on `13M Q4_0` GT 740M 2-SMX Megakernel, **`166.30 tok/s`** on `110M Q4_0`, and **`890 tok/s`** GPU on-silicon BitNet QAT training.
+
+---
+
+## Highlights & Applied Techniques
+
+- **Split-SoA Quantized Format (`SIL1`)**: 128-byte aligned `FP32`, `Q4_0` (`4.5 bpw`), and BitNet `T158` (`1.60 bpw`, 5 trits/byte = 80 weights/`uint4`).
+- **T-MAC LUT-GEMM & Zero-Barrier GPU Ternary**: Eliminates weight-activation multiplies via 256-stride branchless CPU LUTs and `__constant uint T158_TRITS[243]` + shared-memory `x_sum` bias folding on GPU.
+- **Persistent 2-SMX Kepler Megakernel**: Dispatches `2048` threads once per token using an L2 atomic global barrier (`global_sync`) and inline `sm_35` PTX (`ld.global.nc.v4.u32`, `shfl.down.b32`, `fma.rn.f32`, `cvt.f32.f16`).
+- **PowerInfer / TurboSparse Exact `ReLU^2` Activation Sparsity**: Gate-driven FFN `W3` zero-skipping skips `50%–69%` of `W3` rows with **`100% EXACT` greedy match** (`max_logit_err <= 0.000004`).
+- **On-Silicon Kepler Trainer**: `128x64` (`8x4` register-tiled) SGEMM, 4-warp SLM Attention (`lws=128`), zero-sync GPU gradient-norm clipping, WSD / Cosine LR schedules, atomic `.silckpt` resume, CPU-AVX1 intermediate validation + CSV logging, and OpenCL event GPU profiling.
+
+---
+
+## Build & Quick Start
+
+Compile cleanly with portable `w64devkit` GCC (`-O3 -march=ivybridge -mavx -mf16c -msse4.2`, zero warnings):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1
+```
+
+Common commands:
+
+```powershell
+# 1. Verify SGEMM + toy transformer gradients
+.\build\shale.exe --train-check
+
+# 2. Verify CPU AVX1, HD 4000, GT 740M Fused, GT 740M Megakernel, & Speculative parity
+.\build\shale.exe --verify models\silicon_13m_v2_t158.sil models\silicon_2m_t158.sil
+
+# 3. Benchmark all backends + live ReLU^2 FFN sparsity
+.\build\shale.exe --bench models\silicon_13m_v2_fp32.sil models\silicon_2m_t158.sil
+
+# 4. Train / resume with checkpoints, WSD LR, intermediate CPU eval, & GPU profiling
+.\build\shale.exe --train data\corpus.txt models\tokenizer.silbpe models\shale_2m --size 2m --steps 400 --qat --lr-sched wsd --ckpt-every 100 --eval-every 100 --profile
+
+# 5. Evaluate quality (held-out PPL + 24 BLiMP + 24 StoryCloze) or generate text
+.\build\shale.exe --eval models\silicon_13m_v2_t158.sil models\tokenizer.silbpe data\corpus.txt
+.\build\shale.exe --generate models\silicon_13m_v2_t158.sil models\tokenizer.silbpe --backend cpu --prompt "Once upon a time, there was a little " --tokens 80 --temp 0
+```
+
+*(Optionally run `scripts\tune_silicon.ps1 -Apply` / `-Restore` to toggle High Performance power plan and PCIe ASPM safely and reversibly.)*
+
+---
+
+## Educational Git History & Design Docs
+
+Every stage of this project — including hardware characterization, failed assumptions, bugfixes, and measured before/after benchmarks — is preserved as a clean chronological commit history:
+
+```bash
+git log --oneline
+```
+
+1. [`docs/01-hardware-profile.md`](docs/01-hardware-profile.md) — Hardware characterization & why OpenCL + inline PTX beat CUDA Driver API
+2. [`docs/02-format-and-tokenizer.md`](docs/02-format-and-tokenizer.md) — Split-SoA `.sil` format (`Q4_0`, `T158`) & 4096-vocab byte-level BPE
+3. [`docs/03-wave1-inference.md`](docs/03-wave1-inference.md) — Wave-1 CPU AVX1 T-MAC, GT 740M PTX & Megakernel, HD 4000, & Speculative Decoding
+4. [`docs/04-wave1-bugfixes-and-baselines.md`](docs/04-wave1-bugfixes-and-baselines.md) — Non-volatile `shfl` bug, non-coherent `ld.global.nc` megakernel bug, Task Manager `Compute 0` vs `Compute 1`, & baselines
+5. [`docs/05-eval-suite-and-wave1-results.md`](docs/05-eval-suite-and-wave1-results.md) — Held-out PPL/BLiMP/StoryCloze evaluation & 4-epoch diminishing-returns math
+6. [`docs/06-wave2-optimizations.md`](docs/06-wave2-optimizations.md) — Zero-barrier `T158_TRITS`, 4-row CPU LUT, `128x64` SGEMM, & zero-sync gradient clipping
+7. [`docs/07-wave3-sparsity-checkpoints-and-profile.md`](docs/07-wave3-sparsity-checkpoints-and-profile.md) — Exact `ReLU^2` zero-skipping, 4-warp SLM attention, checkpoints/WSD, & per-kernel GPU profiles

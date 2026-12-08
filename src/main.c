@@ -183,7 +183,7 @@ static int cmd_bench(const char* model_path, const char* draft_path) {
     if (!base) { fprintf(stderr, "[BENCH] Cannot load %s\n", model_path); return 1; }
 
     printf("===========================================================================\n");
-    printf(" SiliconLM Hardware Benchmark Suite (GT 740M=12.83 GB/s, HD4000=12.59 GB/s)\n");
+    printf(" Shale Hardware Benchmark Suite (GT 740M=12.83 GB/s, HD4000=12.59 GB/s)\n");
     printf("===========================================================================\n");
 
     if (base->cfg.quant_type == SIL_QUANT_FP32) {
@@ -351,7 +351,7 @@ static void run_generate(const SilModel* m, const SilBpe* bpe, const char* backe
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        printf("SiliconLM CLI:\n"
+        printf("Shale CLI (2013 Ivy Bridge + Kepler GK208 + HD 4000 LLM Engine):\n"
                "  --train-bpe <corpus> <out_bpe> [vocab=4096] [max_mb=4]\n"
                "  --train-check\n"
                "  --train <corpus> <bpe> <out_prefix> [--size 2m|13m] [--steps N] [--qat]\n"
@@ -515,7 +515,7 @@ int main(int argc, char** argv) {
             run_generate(m, bpe, backend, draft, prompt, tokens, temp);
         } else {
             char line[512];
-            printf("SiliconLM Interactive REPL (empty line to quit):\n");
+            printf("Shale Interactive REPL (empty line to quit):\n");
             for (;;) {
                 printf("\nPrompt> ");
                 fflush(stdout);
