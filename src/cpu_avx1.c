@@ -784,16 +784,22 @@ int32_t cpu_forward_token(SilCpuState* st, int32_t token, int32_t pos, float* ou
         memcpy(st->k_cache + layer_off + (size_t)pos * kv_dim, st->k, (size_t)kv_dim * sizeof(float));
         memcpy(st->v_cache + layer_off + (size_t)pos * kv_dim, st->v, (size_t)kv_dim * sizeof(float));
 
-        /* GQA Attention */
+        /* GQA Attention (AVX1 SIMD) */
+        int32_t hd = c->head_dim;
         for (int32_t h = 0; h < c->n_heads; h++) {
-            const float* qh = st->q + h * c->head_dim;
+            const float* qh = st->q + h * hd;
             int32_t kvh = h / kv_mul;
             float* ah = st->att + h * c->max_seq_len;
             float max_s = -1e30f;
             for (int32_t t = 0; t <= pos; t++) {
-                const float* kh = st->k_cache + layer_off + (size_t)t * kv_dim + kvh * c->head_dim;
-                float dot = 0.0f;
-                for (int32_t i = 0; i < c->head_dim; i++) dot += qh[i] * kh[i];
+                const float* kh = st->k_cache + layer_off + (size_t)t * kv_dim + kvh * hd;
+                __m256 acc = _mm256_setzero_ps();
+                int32_t i = 0;
+                for (; i + 7 < hd; i += 8) {
+                    acc = _mm256_add_ps(acc, _mm256_mul_ps(_mm256_loadu_ps(qh + i), _mm256_loadu_ps(kh + i)));
+                }
+                float dot = hsum_avx(acc);
+                for (; i < hd; i++) dot += qh[i] * kh[i];
                 dot *= inv_sqrt_hd;
                 ah[t] = dot;
                 if (dot > max_s) max_s = dot;
@@ -807,14 +813,22 @@ int32_t cpu_forward_token(SilCpuState* st, int32_t token, int32_t pos, float* ou
             float inv_se = 1.0f / sum_e;
             for (int32_t t = 0; t <= pos; t++) ah[t] *= inv_se;
 
-            float* oh = st->xb2 + h * c->head_dim;
-            memset(oh, 0, (size_t)c->head_dim * sizeof(float));
+            float* oh = st->xb2 + h * hd;
+            memset(oh, 0, (size_t)hd * sizeof(float));
             for (int32_t t = 0; t <= pos; t++) {
-                const float* vh = st->v_cache + layer_off + (size_t)t * kv_dim + kvh * c->head_dim;
+                const float* vh = st->v_cache + layer_off + (size_t)t * kv_dim + kvh * hd;
                 float a = ah[t];
-                for (int32_t i = 0; i < c->head_dim; i++) oh[i] += a * vh[i];
+                __m256 va = _mm256_set1_ps(a);
+                int32_t i = 0;
+                for (; i + 7 < hd; i += 8) {
+                    __m256 ov = _mm256_loadu_ps(oh + i);
+                    ov = _mm256_add_ps(ov, _mm256_mul_ps(va, _mm256_loadu_ps(vh + i)));
+                    _mm256_storeu_ps(oh + i, ov);
+                }
+                for (; i < hd; i++) oh[i] += a * vh[i];
             }
         }
+        _mm256_zeroupper();
 
         cpu_gemv(st, &L->wo, st->xb2, st->xb);
         for (int32_t i = 0; i < d; i++) st->x[i] += st->xb[i];

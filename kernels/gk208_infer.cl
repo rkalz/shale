@@ -275,6 +275,209 @@ __kernel void gemv_t158_sm35(__global const uchar* qs, __global const ushort* sc
     }
 }
 
+/* Fused Sparse-Gated ReLU^2 FFN (Standalone GT 740M Fused): W1 + exact gate-driven W3 zero-skipping */
+__kernel void ffn_gate_up_fp32_sm35(__global const float* W1, __global const float* W3,
+                                    __global const float* x, __global float* y,
+                                    int rows, int cols) {
+    int lid = get_local_id(0);
+    int wg  = get_group_id(0);
+    int wid = lid >> 5;
+    int lane = lid & 31;
+    int row = wg * (get_local_size(0) >> 5) + wid;
+    if (row >= rows) return;
+
+    const __global float* w1row = W1 + (size_t)row * cols;
+    float acc1 = 0.0f;
+    for (int c = lane; c < cols; c += 32) acc1 = ptx_fma(w1row[c], x[c], acc1);
+    acc1 = warp_reduce_sum(acc1);
+    float g_b;
+    asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(g_b) : "f"(acc1));
+    if (g_b <= 0.0f) {
+        if (lane == 0) y[row] = 0.0f;
+        return;
+    }
+    const __global float* w3row = W3 + (size_t)row * cols;
+    float acc3 = 0.0f;
+    for (int c = lane; c < cols; c += 32) acc3 = ptx_fma(w3row[c], x[c], acc3);
+    acc3 = warp_reduce_sum(acc3);
+    if (lane == 0) y[row] = (g_b * g_b) * acc3;
+}
+
+__kernel void ffn_gate_up_q4_0_sm35(__global const uint4* qs1, __global const ushort* scales1,
+                                    __global const uint4* qs3, __global const ushort* scales3,
+                                    __global const float* x, __global float* y,
+                                    int rows, int cols, int pcols) {
+    int lid = get_local_id(0);
+    int wg  = get_group_id(0);
+    int sub_id = lid >> 3;
+    int sub_lane = lid & 7;
+    int base_lane = (lid & 31) & ~7;
+    int row = wg * (get_local_size(0) >> 3) + sub_id;
+    if (row >= rows) return;
+    (void)cols;
+
+    int nb = pcols >> 5;
+    const __global uint4* qrow1 = qs1 + (size_t)row * nb;
+    const __global ushort* srow1 = scales1 + (size_t)row * nb;
+    float acc1 = 0.0f;
+    for (int b = sub_lane; b < nb; b += 8) {
+        uint4 v = ldg_u4(qrow1 + b);
+        float d = fp16_to_f32(srow1[b]);
+        float bsum = 0.0f;
+        int xbase = b << 5;
+        uint words[4] = { v.x, v.y, v.z, v.w };
+        #pragma unroll
+        for (int k = 0; k < 4; k++) {
+            uint w = words[k];
+            int xb = xbase + (k << 3);
+            float4 xv0 = ldg_f4((const __global float4*)(x + xb));
+            float4 xv1 = ldg_f4((const __global float4*)(x + xb + 4));
+            bsum = ptx_fma((float)((int)((w >> 0)  & 0xFu) - 8), xv0.x, bsum);
+            bsum = ptx_fma((float)((int)((w >> 4)  & 0xFu) - 8), xv0.y, bsum);
+            bsum = ptx_fma((float)((int)((w >> 8)  & 0xFu) - 8), xv0.z, bsum);
+            bsum = ptx_fma((float)((int)((w >> 12) & 0xFu) - 8), xv0.w, bsum);
+            bsum = ptx_fma((float)((int)((w >> 16) & 0xFu) - 8), xv1.x, bsum);
+            bsum = ptx_fma((float)((int)((w >> 20) & 0xFu) - 8), xv1.y, bsum);
+            bsum = ptx_fma((float)((int)((w >> 24) & 0xFu) - 8), xv1.z, bsum);
+            bsum = ptx_fma((float)((int)((w >> 28) & 0xFu) - 8), xv1.w, bsum);
+        }
+        acc1 = ptx_fma(bsum, d, acc1);
+    }
+    acc1 = warp8_reduce_sum(acc1);
+    float g_b;
+    asm volatile("shfl.idx.b32 %0, %1, %2, 31;" : "=f"(g_b) : "f"(acc1), "r"(base_lane));
+    if (g_b <= 0.0f) {
+        if (sub_lane == 0) y[row] = 0.0f;
+        return;
+    }
+
+    const __global uint4* qrow3 = qs3 + (size_t)row * nb;
+    const __global ushort* srow3 = scales3 + (size_t)row * nb;
+    float acc3 = 0.0f;
+    for (int b = sub_lane; b < nb; b += 8) {
+        uint4 v = ldg_u4(qrow3 + b);
+        float d = fp16_to_f32(srow3[b]);
+        float bsum = 0.0f;
+        int xbase = b << 5;
+        uint words[4] = { v.x, v.y, v.z, v.w };
+        #pragma unroll
+        for (int k = 0; k < 4; k++) {
+            uint w = words[k];
+            int xb = xbase + (k << 3);
+            float4 xv0 = ldg_f4((const __global float4*)(x + xb));
+            float4 xv1 = ldg_f4((const __global float4*)(x + xb + 4));
+            bsum = ptx_fma((float)((int)((w >> 0)  & 0xFu) - 8), xv0.x, bsum);
+            bsum = ptx_fma((float)((int)((w >> 4)  & 0xFu) - 8), xv0.y, bsum);
+            bsum = ptx_fma((float)((int)((w >> 8)  & 0xFu) - 8), xv0.z, bsum);
+            bsum = ptx_fma((float)((int)((w >> 12) & 0xFu) - 8), xv0.w, bsum);
+            bsum = ptx_fma((float)((int)((w >> 16) & 0xFu) - 8), xv1.x, bsum);
+            bsum = ptx_fma((float)((int)((w >> 20) & 0xFu) - 8), xv1.y, bsum);
+            bsum = ptx_fma((float)((int)((w >> 24) & 0xFu) - 8), xv1.z, bsum);
+            bsum = ptx_fma((float)((int)((w >> 28) & 0xFu) - 8), xv1.w, bsum);
+        }
+        acc3 = ptx_fma(bsum, d, acc3);
+    }
+    acc3 = warp8_reduce_sum(acc3);
+    if (sub_lane == 0) y[row] = (g_b * g_b) * acc3;
+}
+
+__kernel void ffn_gate_up_t158_sm35(__global const uchar* qs1, __global const ushort* scales1,
+                                    __global const uchar* qs3, __global const ushort* scales3,
+                                    __global const float* x, __global float* y,
+                                    int rows, int cols, int pcols) {
+    __local float sx[2048];
+    __local float warp_tmp[16];
+    int lid = get_local_id(0);
+    int lsz = get_local_size(0);
+    int wid = lid >> 5;
+    int lane = lid & 31;
+    int wg  = get_group_id(0);
+
+    float psum = 0.0f;
+    for (int c = lid; c < pcols; c += lsz) {
+        float v = (c < cols) ? x[c] : 0.0f;
+        sx[c] = v;
+        psum += v;
+    }
+    psum = warp_reduce_sum(psum);
+    if (lane == 0) warp_tmp[wid] = psum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (wid == 0) {
+        float v = (lane < (lsz >> 5)) ? warp_tmp[lane] : 0.0f;
+        v = warp_reduce_sum(v);
+        if (lane == 0) warp_tmp[0] = v;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float x_sum = warp_tmp[0];
+
+    int sub_id = lid >> 2;
+    int sub_lane = lid & 3;
+    int base_lane = lane & ~3;
+    int row = wg * (lsz >> 2) + sub_id;
+    if (row >= rows) return;
+
+    int ntiles = pcols / 80;
+    int row_qbytes = pcols / 5;
+    const __global uint4* qrow1 = (const __global uint4*)(qs1 + (size_t)row * row_qbytes);
+    float acc1 = 0.0f;
+    for (int t = sub_lane; t < ntiles; t += 4) {
+        uint4 v = ldg_u4(qrow1 + t);
+        int base = t * 80;
+        uint words[4] = { v.x, v.y, v.z, v.w };
+        #pragma unroll
+        for (int wi = 0; wi < 4; wi++) {
+            uint w = words[wi];
+            int gbase = base + wi * 20;
+            #pragma unroll
+            for (int bi = 0; bi < 4; bi++) {
+                uint c = T158_TRITS[(w >> (bi * 8)) & 0xFFu];
+                int xb = gbase + bi * 5;
+                acc1 = ptx_fma((float)((c >> 0) & 3u), sx[xb + 0], acc1);
+                acc1 = ptx_fma((float)((c >> 2) & 3u), sx[xb + 1], acc1);
+                acc1 = ptx_fma((float)((c >> 4) & 3u), sx[xb + 2], acc1);
+                acc1 = ptx_fma((float)((c >> 6) & 3u), sx[xb + 3], acc1);
+                acc1 = ptx_fma((float)((c >> 8) & 3u), sx[xb + 4], acc1);
+            }
+        }
+    }
+    acc1 = warp4_reduce_sum(acc1);
+    float g = (sub_lane == 0) ? ((acc1 - x_sum) * fp16_to_f32(scales1[row])) : 0.0f;
+    float g_b;
+    asm volatile("shfl.idx.b32 %0, %1, %2, 31;" : "=f"(g_b) : "f"(g), "r"(base_lane));
+    if (g_b <= 0.0f) {
+        if (sub_lane == 0) y[row] = 0.0f;
+        return;
+    }
+
+    const __global uint4* qrow3 = (const __global uint4*)(qs3 + (size_t)row * row_qbytes);
+    float acc3 = 0.0f;
+    for (int t = sub_lane; t < ntiles; t += 4) {
+        uint4 v = ldg_u4(qrow3 + t);
+        int base = t * 80;
+        uint words[4] = { v.x, v.y, v.z, v.w };
+        #pragma unroll
+        for (int wi = 0; wi < 4; wi++) {
+            uint w = words[wi];
+            int gbase = base + wi * 20;
+            #pragma unroll
+            for (int bi = 0; bi < 4; bi++) {
+                uint c = T158_TRITS[(w >> (bi * 8)) & 0xFFu];
+                int xb = gbase + bi * 5;
+                acc3 = ptx_fma((float)((c >> 0) & 3u), sx[xb + 0], acc3);
+                acc3 = ptx_fma((float)((c >> 2) & 3u), sx[xb + 1], acc3);
+                acc3 = ptx_fma((float)((c >> 4) & 3u), sx[xb + 2], acc3);
+                acc3 = ptx_fma((float)((c >> 6) & 3u), sx[xb + 3], acc3);
+                acc3 = ptx_fma((float)((c >> 8) & 3u), sx[xb + 4], acc3);
+            }
+        }
+    }
+    acc3 = warp4_reduce_sum(acc3);
+    if (sub_lane == 0) {
+        float u = (acc3 - x_sum) * fp16_to_f32(scales3[row]);
+        y[row] = (g_b * g_b) * u;
+    }
+}
+
 /* ======================== BATCHED K-TOKEN GEMM (FOR SPECULATIVE VERIFY) ======================== */
 
 #define MAX_BATCH 8

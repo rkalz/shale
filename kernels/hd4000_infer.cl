@@ -219,6 +219,247 @@ __kernel void gemv_t158_hd4000(__global const uchar* qs, __global const ushort* 
     }
 }
 
+/* Fused Sparse-Gated ReLU^2 FFN on HD 4000: W1 + exact gate-driven W3 zero-skipping (unconditional barriers!) */
+__kernel void ffn_gate_up_fp32_hd4000(__global const float* W1, __global const float* W3,
+                                      __global const float* x, __global float* y,
+                                      int rows, int cols) {
+    __local float sdata[128];
+    int lid = get_local_id(0);
+    int wg  = get_group_id(0);
+    int sub_id = lid >> 4;
+    int sub_lane = lid & 15;
+    int row = wg * (get_local_size(0) >> 4) + sub_id;
+
+    float acc1 = 0.0f;
+    if (row < rows) {
+        const __global float* w1row = W1 + (size_t)row * cols;
+        for (int c = sub_lane; c < cols; c += 16) acc1 = mad(w1row[c], x[c], acc1);
+    }
+    sdata[lid] = acc1;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sub_lane < 8) sdata[lid] += sdata[lid + 8];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sub_lane < 4) sdata[lid] += sdata[lid + 4];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sub_lane < 2) sdata[lid] += sdata[lid + 2];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float g0 = (row < rows && sub_lane == 0) ? (sdata[lid] + sdata[lid + 1]) : 0.0f;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (row < rows && sub_lane == 0) sdata[lid] = g0;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float g = (row < rows) ? sdata[lid & ~15] : 0.0f;
+
+    float acc3 = 0.0f;
+    if (row < rows && g > 0.0f) {
+        const __global float* w3row = W3 + (size_t)row * cols;
+        for (int c = sub_lane; c < cols; c += 16) acc3 = mad(w3row[c], x[c], acc3);
+    }
+    sdata[lid] = acc3;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sub_lane < 8) sdata[lid] += sdata[lid + 8];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sub_lane < 4) sdata[lid] += sdata[lid + 4];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sub_lane < 2) sdata[lid] += sdata[lid + 2];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (row < rows && sub_lane == 0) {
+        y[row] = (g > 0.0f) ? ((g * g) * (sdata[lid] + sdata[lid + 1])) : 0.0f;
+    }
+}
+
+__kernel void ffn_gate_up_q4_0_hd4000(__global const uint4* qs1, __global const ushort* scales1,
+                                      __global const uint4* qs3, __global const ushort* scales3,
+                                      __global const float* x, __global float* y,
+                                      int rows, int cols, int pcols) {
+    __local float sx[2048];
+    __local float sx_bias[64];
+    __local float sdata[128];
+    int lid = get_local_id(0);
+    int lsz = get_local_size(0);
+    int wg  = get_group_id(0);
+    int nb = pcols >> 5;
+
+    for (int c = lid; c < pcols; c += lsz) sx[c] = (c < cols) ? x[c] : 0.0f;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int b = lid; b < nb; b += lsz) {
+        float bs = 0.0f;
+        int bb = b << 5;
+        for (int i = 0; i < 32; i++) bs += sx[bb + i];
+        sx_bias[b] = -8.0f * bs;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    int sub_id = lid >> 3;
+    int sub_lane = lid & 7;
+    int row = wg * (lsz >> 3) + sub_id;
+
+    float acc1 = 0.0f;
+    if (row < rows) {
+        const __global uint4* qrow1 = qs1 + (size_t)row * nb;
+        const __global ushort* srow1 = scales1 + (size_t)row * nb;
+        for (int b = sub_lane; b < nb; b += 8) {
+            uint4 v = qrow1[b];
+            float d = fp16_to_f32(srow1[b]);
+            float bsum = sx_bias[b];
+            int xbase = b << 5;
+            uint words[4] = { v.x, v.y, v.z, v.w };
+            for (int k = 0; k < 4; k++) {
+                uint w = words[k];
+                int xb = xbase + (k << 3);
+                bsum = mad((float)((w >> 0)  & 0xFu), sx[xb + 0], bsum);
+                bsum = mad((float)((w >> 4)  & 0xFu), sx[xb + 1], bsum);
+                bsum = mad((float)((w >> 8)  & 0xFu), sx[xb + 2], bsum);
+                bsum = mad((float)((w >> 12) & 0xFu), sx[xb + 3], bsum);
+                bsum = mad((float)((w >> 16) & 0xFu), sx[xb + 4], bsum);
+                bsum = mad((float)((w >> 20) & 0xFu), sx[xb + 5], bsum);
+                bsum = mad((float)((w >> 24) & 0xFu), sx[xb + 6], bsum);
+                bsum = mad((float)((w >> 28) & 0xFu), sx[xb + 7], bsum);
+            }
+            acc1 = mad(bsum, d, acc1);
+        }
+    }
+    sdata[lid] = acc1;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sub_lane < 4) sdata[lid] += sdata[lid + 4];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sub_lane < 2) sdata[lid] += sdata[lid + 2];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float g0 = (row < rows && sub_lane == 0) ? (sdata[lid] + sdata[lid + 1]) : 0.0f;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (row < rows && sub_lane == 0) sdata[lid] = g0;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float g = (row < rows) ? sdata[lid & ~7] : 0.0f;
+
+    float acc3 = 0.0f;
+    if (row < rows && g > 0.0f) {
+        const __global uint4* qrow3 = qs3 + (size_t)row * nb;
+        const __global ushort* srow3 = scales3 + (size_t)row * nb;
+        for (int b = sub_lane; b < nb; b += 8) {
+            uint4 v = qrow3[b];
+            float d = fp16_to_f32(srow3[b]);
+            float bsum = sx_bias[b];
+            int xbase = b << 5;
+            uint words[4] = { v.x, v.y, v.z, v.w };
+            for (int k = 0; k < 4; k++) {
+                uint w = words[k];
+                int xb = xbase + (k << 3);
+                bsum = mad((float)((w >> 0)  & 0xFu), sx[xb + 0], bsum);
+                bsum = mad((float)((w >> 4)  & 0xFu), sx[xb + 1], bsum);
+                bsum = mad((float)((w >> 8)  & 0xFu), sx[xb + 2], bsum);
+                bsum = mad((float)((w >> 12) & 0xFu), sx[xb + 3], bsum);
+                bsum = mad((float)((w >> 16) & 0xFu), sx[xb + 4], bsum);
+                bsum = mad((float)((w >> 20) & 0xFu), sx[xb + 5], bsum);
+                bsum = mad((float)((w >> 24) & 0xFu), sx[xb + 6], bsum);
+                bsum = mad((float)((w >> 28) & 0xFu), sx[xb + 7], bsum);
+            }
+            acc3 = mad(bsum, d, acc3);
+        }
+    }
+    sdata[lid] = acc3;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sub_lane < 4) sdata[lid] += sdata[lid + 4];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sub_lane < 2) sdata[lid] += sdata[lid + 2];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (row < rows && sub_lane == 0) {
+        y[row] = (g > 0.0f) ? ((g * g) * (sdata[lid] + sdata[lid + 1])) : 0.0f;
+    }
+}
+
+__kernel void ffn_gate_up_t158_hd4000(__global const uchar* qs1, __global const ushort* scales1,
+                                      __global const uchar* qs3, __global const ushort* scales3,
+                                      __global const float* x, __global float* y,
+                                      int rows, int cols, int pcols) {
+    __local float sx[2048];
+    __local float sdata[128];
+    int lid = get_local_id(0);
+    int lsz = get_local_size(0);
+    int wg  = get_group_id(0);
+
+    float psum = 0.0f;
+    for (int c = lid; c < pcols; c += lsz) {
+        float v = (c < cols) ? x[c] : 0.0f;
+        sx[c] = v;
+        psum += v;
+    }
+    sdata[lid] = psum;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int s = lsz >> 1; s > 0; s >>= 1) {
+        if (lid < s) sdata[lid] += sdata[lid + s];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float x_sum = sdata[0];
+
+    int sub_id = lid >> 2;
+    int sub_lane = lid & 3;
+    int row = wg * (lsz >> 2) + sub_id;
+    int ntiles = pcols / 80;
+    int row_qbytes = pcols / 5;
+
+    float acc1 = 0.0f;
+    if (row < rows) {
+        const __global uint4* qrow1 = (const __global uint4*)(qs1 + (size_t)row * row_qbytes);
+        for (int t = sub_lane; t < ntiles; t += 4) {
+            uint4 v = qrow1[t];
+            int base = t * 80;
+            uint words[4] = { v.x, v.y, v.z, v.w };
+            for (int wi = 0; wi < 4; wi++) {
+                uint w = words[wi];
+                int gbase = base + wi * 20;
+                for (int bi = 0; bi < 4; bi++) {
+                    uint c = T158_TRITS[(w >> (bi * 8)) & 0xFFu];
+                    int xb = gbase + bi * 5;
+                    acc1 = mad((float)((c >> 0) & 3u), sx[xb + 0], acc1);
+                    acc1 = mad((float)((c >> 2) & 3u), sx[xb + 1], acc1);
+                    acc1 = mad((float)((c >> 4) & 3u), sx[xb + 2], acc1);
+                    acc1 = mad((float)((c >> 6) & 3u), sx[xb + 3], acc1);
+                    acc1 = mad((float)((c >> 8) & 3u), sx[xb + 4], acc1);
+                }
+            }
+        }
+    }
+    sdata[lid] = acc1;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sub_lane < 2) sdata[lid] += sdata[lid + 2];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float g0 = (row < rows && sub_lane == 0) ? (((sdata[lid] + sdata[lid + 1]) - x_sum) * fp16_to_f32(scales1[row])) : 0.0f;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (row < rows && sub_lane == 0) sdata[lid] = g0;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    float g = (row < rows) ? sdata[lid & ~3] : 0.0f;
+
+    float acc3 = 0.0f;
+    if (row < rows && g > 0.0f) {
+        const __global uint4* qrow3 = (const __global uint4*)(qs3 + (size_t)row * row_qbytes);
+        for (int t = sub_lane; t < ntiles; t += 4) {
+            uint4 v = qrow3[t];
+            int base = t * 80;
+            uint words[4] = { v.x, v.y, v.z, v.w };
+            for (int wi = 0; wi < 4; wi++) {
+                uint w = words[wi];
+                int gbase = base + wi * 20;
+                for (int bi = 0; bi < 4; bi++) {
+                    uint c = T158_TRITS[(w >> (bi * 8)) & 0xFFu];
+                    int xb = gbase + bi * 5;
+                    acc3 = mad((float)((c >> 0) & 3u), sx[xb + 0], acc3);
+                    acc3 = mad((float)((c >> 2) & 3u), sx[xb + 1], acc3);
+                    acc3 = mad((float)((c >> 4) & 3u), sx[xb + 2], acc3);
+                    acc3 = mad((float)((c >> 6) & 3u), sx[xb + 3], acc3);
+                    acc3 = mad((float)((c >> 8) & 3u), sx[xb + 4], acc3);
+                }
+            }
+        }
+    }
+    sdata[lid] = acc3;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (sub_lane < 2) sdata[lid] += sdata[lid + 2];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (row < rows && sub_lane == 0) {
+        float u = ((sdata[lid] + sdata[lid + 1]) - x_sum) * fp16_to_f32(scales3[row]);
+        y[row] = (g > 0.0f) ? ((g * g) * u) : 0.0f;
+    }
+}
+
 __kernel void rope_kv_write_hd4000(__global float* q, __global float* k, __global const float* v,
                                    __global float* k_cache, __global float* v_cache,
                                    __global const float* rope_cos, __global const float* rope_sin,

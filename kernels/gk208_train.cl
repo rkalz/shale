@@ -121,10 +121,10 @@ __kernel void sgemm_nn(__global const float* A, __global const float* B, __globa
 
         #pragma unroll
         for (int k = 0; k < BK; k++) {
-            float b0 = Bs[k][tx * 4 + 0], b1 = Bs[k][tx * 4 + 1], b2 = Bs[k][tx * 4 + 2], b3 = Bs[k][tx * 4 + 3];
+            float b0 = Bs[k][tx + 0], b1 = Bs[k][tx + 16], b2 = Bs[k][tx + 32], b3 = Bs[k][tx + 48];
             #pragma unroll
             for (int i = 0; i < 8; i++) {
-                float a = As[k][ty * 8 + i];
+                float a = As[k][ty + i * 16];
                 acc[i][0] = ptx_fma(a, b0, acc[i][0]);
                 acc[i][1] = ptx_fma(a, b1, acc[i][1]);
                 acc[i][2] = ptx_fma(a, b2, acc[i][2]);
@@ -135,10 +135,10 @@ __kernel void sgemm_nn(__global const float* A, __global const float* B, __globa
     }
 
     for (int i = 0; i < 8; i++) {
-        int r = by + ty * 8 + i;
+        int r = by + ty + i * 16;
         if (r >= M) continue;
         for (int j = 0; j < 4; j++) {
-            int c = bx + tx * 4 + j;
+            int c = bx + tx + j * 16;
             if (c < N) {
                 size_t off = (size_t)r * N + c;
                 C[off] = (beta == 0.0f) ? acc[i][j] : ptx_fma(beta, C[off], acc[i][j]);
@@ -214,10 +214,10 @@ __kernel void sgemm_nt(__global const float* A, __global const float* B, __globa
 
         #pragma unroll
         for (int k = 0; k < BK; k++) {
-            float b0 = Bs[k][tx * 4 + 0], b1 = Bs[k][tx * 4 + 1], b2 = Bs[k][tx * 4 + 2], b3 = Bs[k][tx * 4 + 3];
+            float b0 = Bs[k][tx + 0], b1 = Bs[k][tx + 16], b2 = Bs[k][tx + 32], b3 = Bs[k][tx + 48];
             #pragma unroll
             for (int i = 0; i < 8; i++) {
-                float a = As[k][ty * 8 + i];
+                float a = As[k][ty + i * 16];
                 acc[i][0] = ptx_fma(a, b0, acc[i][0]);
                 acc[i][1] = ptx_fma(a, b1, acc[i][1]);
                 acc[i][2] = ptx_fma(a, b2, acc[i][2]);
@@ -228,10 +228,10 @@ __kernel void sgemm_nt(__global const float* A, __global const float* B, __globa
     }
 
     for (int i = 0; i < 8; i++) {
-        int r = by + ty * 8 + i;
+        int r = by + ty + i * 16;
         if (r >= M) continue;
         for (int j = 0; j < 4; j++) {
-            int c = bx + tx * 4 + j;
+            int c = bx + tx + j * 16;
             if (c < N) {
                 size_t off = (size_t)r * N + c;
                 C[off] = (beta == 0.0f) ? acc[i][j] : ptx_fma(beta, C[off], acc[i][j]);
@@ -310,10 +310,10 @@ __kernel void sgemm_tn(__global const float* A, __global const float* B, __globa
 
         #pragma unroll
         for (int k = 0; k < BK; k++) {
-            float b0 = Bs[k][tx * 4 + 0], b1 = Bs[k][tx * 4 + 1], b2 = Bs[k][tx * 4 + 2], b3 = Bs[k][tx * 4 + 3];
+            float b0 = Bs[k][tx + 0], b1 = Bs[k][tx + 16], b2 = Bs[k][tx + 32], b3 = Bs[k][tx + 48];
             #pragma unroll
             for (int i = 0; i < 8; i++) {
-                float a = As[k][ty * 8 + i];
+                float a = As[k][ty + i * 16];
                 acc[i][0] = ptx_fma(a, b0, acc[i][0]);
                 acc[i][1] = ptx_fma(a, b1, acc[i][1]);
                 acc[i][2] = ptx_fma(a, b2, acc[i][2]);
@@ -324,10 +324,242 @@ __kernel void sgemm_tn(__global const float* A, __global const float* B, __globa
     }
 
     for (int i = 0; i < 8; i++) {
-        int r = by + ty * 8 + i;
+        int r = by + ty + i * 16;
         if (r >= M) continue;
         for (int j = 0; j < 4; j++) {
-            int c = bx + tx * 4 + j;
+            int c = bx + tx + j * 16;
+            if (c < N) {
+                size_t off = (size_t)r * N + c;
+                C[off] = (beta == 0.0f) ? acc[i][j] : ptx_fma(beta, C[off], acc[i][j]);
+            }
+        }
+    }
+}
+
+/* ======================== KEPLER 128x128 DOUBLE-BUFFERED 8x8 SGEMM (BK=8) ======================== */
+inline float4 load_a_tile_nn(__global const float* A, int M, int K, int by, int k0, int tid) {
+    int ar = tid >> 1, ac = (tid & 1) << 2;
+    int gr = by + ar, gc = k0 + ac;
+    if ((K & 3) == 0 && gr < M && (gc + 3) < K) {
+        return ldg_f4((const __global float4*)(A + (size_t)gr * K + gc));
+    }
+    return (float4)(
+        (gr < M && gc + 0 < K) ? ldg_f1(A + (size_t)gr * K + gc + 0) : 0.0f,
+        (gr < M && gc + 1 < K) ? ldg_f1(A + (size_t)gr * K + gc + 1) : 0.0f,
+        (gr < M && gc + 2 < K) ? ldg_f1(A + (size_t)gr * K + gc + 2) : 0.0f,
+        (gr < M && gc + 3 < K) ? ldg_f1(A + (size_t)gr * K + gc + 3) : 0.0f);
+}
+
+inline float4 load_row_tile_k(__global const float* T, int rows, int cols, int rbase, int k0, int tid) {
+    int rr = tid >> 5, rc = (tid & 31) << 2;
+    int gr = k0 + rr, gc = rbase + rc;
+    if ((cols & 3) == 0 && gr < rows && (gc + 3) < cols) {
+        return ldg_f4((const __global float4*)(T + (size_t)gr * cols + gc));
+    }
+    return (float4)(
+        (gr < rows && gc + 0 < cols) ? ldg_f1(T + (size_t)gr * cols + gc + 0) : 0.0f,
+        (gr < rows && gc + 1 < cols) ? ldg_f1(T + (size_t)gr * cols + gc + 1) : 0.0f,
+        (gr < rows && gc + 2 < cols) ? ldg_f1(T + (size_t)gr * cols + gc + 2) : 0.0f,
+        (gr < rows && gc + 3 < cols) ? ldg_f1(T + (size_t)gr * cols + gc + 3) : 0.0f);
+}
+
+__kernel void sgemm128_nn(__global const float* A, __global const float* B, __global float* C,
+                          int M, int N, int K, float beta) {
+    __local float As[2][8][129];
+    __local float Bs[2][8][129];
+    int tx = get_local_id(0), ty = get_local_id(1);
+    int bx = get_group_id(0) * 128, by = get_group_id(1) * 128;
+    int tid = ty * 16 + tx;
+    int ar = tid >> 1, ac = (tid & 1) << 2;
+    int br = tid >> 5, bc = (tid & 31) << 2;
+
+    float acc[8][8];
+    #pragma unroll
+    for (int i = 0; i < 8; i++)
+        #pragma unroll
+        for (int j = 0; j < 8; j++) acc[i][j] = 0.0f;
+
+    if (K > 0) {
+        float4 a0 = load_a_tile_nn(A, M, K, by, 0, tid);
+        float4 b0 = load_row_tile_k(B, K, N, bx, 0, tid);
+        As[0][ac + 0][ar] = a0.x; As[0][ac + 1][ar] = a0.y; As[0][ac + 2][ar] = a0.z; As[0][ac + 3][ar] = a0.w;
+        Bs[0][br][bc + 0] = b0.x; Bs[0][br][bc + 1] = b0.y; Bs[0][br][bc + 2] = b0.z; Bs[0][br][bc + 3] = b0.w;
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    int cur = 0;
+    for (int k0 = 0; k0 < K; k0 += 8) {
+        int nk = k0 + 8;
+        float4 na = (float4)(0.0f), nb = (float4)(0.0f);
+        if (nk < K) {
+            na = load_a_tile_nn(A, M, K, by, nk, tid);
+            nb = load_row_tile_k(B, K, N, bx, nk, tid);
+        }
+
+        #pragma unroll
+        for (int k = 0; k < 8; k++) {
+            float av[8], bv[8];
+            #pragma unroll
+            for (int i = 0; i < 8; i++) av[i] = As[cur][k][ty + i * 16];
+            #pragma unroll
+            for (int j = 0; j < 8; j++) bv[j] = Bs[cur][k][tx + j * 16];
+            #pragma unroll
+            for (int i = 0; i < 8; i++) {
+                #pragma unroll
+                for (int j = 0; j < 8; j++) acc[i][j] = ptx_fma(av[i], bv[j], acc[i][j]);
+            }
+        }
+
+        if (nk < K) {
+            int nxt = cur ^ 1;
+            As[nxt][ac + 0][ar] = na.x; As[nxt][ac + 1][ar] = na.y; As[nxt][ac + 2][ar] = na.z; As[nxt][ac + 3][ar] = na.w;
+            Bs[nxt][br][bc + 0] = nb.x; Bs[nxt][br][bc + 1] = nb.y; Bs[nxt][br][bc + 2] = nb.z; Bs[nxt][br][bc + 3] = nb.w;
+            barrier(CLK_LOCAL_MEM_FENCE);
+            cur = nxt;
+        }
+    }
+
+    for (int i = 0; i < 8; i++) {
+        int r = by + ty + i * 16;
+        if (r >= M) continue;
+        for (int j = 0; j < 8; j++) {
+            int c = bx + tx + j * 16;
+            if (c < N) {
+                size_t off = (size_t)r * N + c;
+                C[off] = (beta == 0.0f) ? acc[i][j] : ptx_fma(beta, C[off], acc[i][j]);
+            }
+        }
+    }
+}
+
+__kernel void sgemm128_nt(__global const float* A, __global const float* B, __global float* C,
+                          int M, int N, int K, float beta) {
+    __local float As[2][8][129];
+    __local float Bs[2][8][129];
+    int tx = get_local_id(0), ty = get_local_id(1);
+    int bx = get_group_id(0) * 128, by = get_group_id(1) * 128;
+    int tid = ty * 16 + tx;
+    int ar = tid >> 1, ac = (tid & 1) << 2;
+
+    float acc[8][8];
+    #pragma unroll
+    for (int i = 0; i < 8; i++)
+        #pragma unroll
+        for (int j = 0; j < 8; j++) acc[i][j] = 0.0f;
+
+    if (K > 0) {
+        float4 a0 = load_a_tile_nn(A, M, K, by, 0, tid);
+        float4 b0 = load_a_tile_nn(B, N, K, bx, 0, tid);
+        As[0][ac + 0][ar] = a0.x; As[0][ac + 1][ar] = a0.y; As[0][ac + 2][ar] = a0.z; As[0][ac + 3][ar] = a0.w;
+        Bs[0][ac + 0][ar] = b0.x; Bs[0][ac + 1][ar] = b0.y; Bs[0][ac + 2][ar] = b0.z; Bs[0][ac + 3][ar] = b0.w;
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    int cur = 0;
+    for (int k0 = 0; k0 < K; k0 += 8) {
+        int nk = k0 + 8;
+        float4 na = (float4)(0.0f), nb = (float4)(0.0f);
+        if (nk < K) {
+            na = load_a_tile_nn(A, M, K, by, nk, tid);
+            nb = load_a_tile_nn(B, N, K, bx, nk, tid);
+        }
+
+        #pragma unroll
+        for (int k = 0; k < 8; k++) {
+            float av[8], bv[8];
+            #pragma unroll
+            for (int i = 0; i < 8; i++) av[i] = As[cur][k][ty + i * 16];
+            #pragma unroll
+            for (int j = 0; j < 8; j++) bv[j] = Bs[cur][k][tx + j * 16];
+            #pragma unroll
+            for (int i = 0; i < 8; i++) {
+                #pragma unroll
+                for (int j = 0; j < 8; j++) acc[i][j] = ptx_fma(av[i], bv[j], acc[i][j]);
+            }
+        }
+
+        if (nk < K) {
+            int nxt = cur ^ 1;
+            As[nxt][ac + 0][ar] = na.x; As[nxt][ac + 1][ar] = na.y; As[nxt][ac + 2][ar] = na.z; As[nxt][ac + 3][ar] = na.w;
+            Bs[nxt][ac + 0][ar] = nb.x; Bs[nxt][ac + 1][ar] = nb.y; Bs[nxt][ac + 2][ar] = nb.z; Bs[nxt][ac + 3][ar] = nb.w;
+            barrier(CLK_LOCAL_MEM_FENCE);
+            cur = nxt;
+        }
+    }
+
+    for (int i = 0; i < 8; i++) {
+        int r = by + ty + i * 16;
+        if (r >= M) continue;
+        for (int j = 0; j < 8; j++) {
+            int c = bx + tx + j * 16;
+            if (c < N) {
+                size_t off = (size_t)r * N + c;
+                C[off] = (beta == 0.0f) ? acc[i][j] : ptx_fma(beta, C[off], acc[i][j]);
+            }
+        }
+    }
+}
+
+__kernel void sgemm128_tn(__global const float* A, __global const float* B, __global float* C,
+                          int M, int N, int K, float beta) {
+    __local float As[2][8][129];
+    __local float Bs[2][8][129];
+    int tx = get_local_id(0), ty = get_local_id(1);
+    int bx = get_group_id(0) * 128, by = get_group_id(1) * 128;
+    int tid = ty * 16 + tx;
+    int kr = tid >> 5, kc = (tid & 31) << 2;
+
+    float acc[8][8];
+    #pragma unroll
+    for (int i = 0; i < 8; i++)
+        #pragma unroll
+        for (int j = 0; j < 8; j++) acc[i][j] = 0.0f;
+
+    if (K > 0) {
+        float4 a0 = load_row_tile_k(A, K, M, by, 0, tid);
+        float4 b0 = load_row_tile_k(B, K, N, bx, 0, tid);
+        As[0][kr][kc + 0] = a0.x; As[0][kr][kc + 1] = a0.y; As[0][kr][kc + 2] = a0.z; As[0][kr][kc + 3] = a0.w;
+        Bs[0][kr][kc + 0] = b0.x; Bs[0][kr][kc + 1] = b0.y; Bs[0][kr][kc + 2] = b0.z; Bs[0][kr][kc + 3] = b0.w;
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    int cur = 0;
+    for (int k0 = 0; k0 < K; k0 += 8) {
+        int nk = k0 + 8;
+        float4 na = (float4)(0.0f), nb = (float4)(0.0f);
+        if (nk < K) {
+            na = load_row_tile_k(A, K, M, by, nk, tid);
+            nb = load_row_tile_k(B, K, N, bx, nk, tid);
+        }
+
+        #pragma unroll
+        for (int k = 0; k < 8; k++) {
+            float av[8], bv[8];
+            #pragma unroll
+            for (int i = 0; i < 8; i++) av[i] = As[cur][k][ty + i * 16];
+            #pragma unroll
+            for (int j = 0; j < 8; j++) bv[j] = Bs[cur][k][tx + j * 16];
+            #pragma unroll
+            for (int i = 0; i < 8; i++) {
+                #pragma unroll
+                for (int j = 0; j < 8; j++) acc[i][j] = ptx_fma(av[i], bv[j], acc[i][j]);
+            }
+        }
+
+        if (nk < K) {
+            int nxt = cur ^ 1;
+            As[nxt][kr][kc + 0] = na.x; As[nxt][kr][kc + 1] = na.y; As[nxt][kr][kc + 2] = na.z; As[nxt][kr][kc + 3] = na.w;
+            Bs[nxt][kr][kc + 0] = nb.x; Bs[nxt][kr][kc + 1] = nb.y; Bs[nxt][kr][kc + 2] = nb.z; Bs[nxt][kr][kc + 3] = nb.w;
+            barrier(CLK_LOCAL_MEM_FENCE);
+            cur = nxt;
+        }
+    }
+
+    for (int i = 0; i < 8; i++) {
+        int r = by + ty + i * 16;
+        if (r >= M) continue;
+        for (int j = 0; j < 8; j++) {
+            int c = bx + tx + j * 16;
             if (c < N) {
                 size_t off = (size_t)r * N + c;
                 C[off] = (beta == 0.0f) ? acc[i][j] : ptx_fma(beta, C[off], acc[i][j]);
@@ -461,13 +693,25 @@ __kernel void rmsnorm_bwd_dx(__global const float* dY, __global const float* X, 
 
 __kernel void rmsnorm_bwd_dw(__global const float* dY, __global const float* X,
                              __global const float* inv_rms, __global float* dW, int N_tok, int d) {
-    int i = get_global_id(0);
-    if (i >= d) return;
+    __local float smem[8][33];
+    int tx = get_local_id(0);
+    int ty = get_local_id(1);
+    int i = get_group_id(0) * 32 + tx;
     float acc = 0.0f;
-    for (int t = 0; t < N_tok; t++) {
-        acc = ptx_fma(X[(size_t)t * d + i] * inv_rms[t], dY[(size_t)t * d + i], acc);
+    if (i < d) {
+        for (int t = ty; t < N_tok; t += 8) {
+            acc = ptx_fma(ldg_f1(X + (size_t)t * d + i) * ldg_f1(inv_rms + t), ldg_f1(dY + (size_t)t * d + i), acc);
+        }
     }
-    dW[i] += acc;
+    smem[ty][tx] = acc;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (ty < 4) smem[ty][tx] += smem[ty + 4][tx];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (ty < 2) smem[ty][tx] += smem[ty + 2][tx];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (ty == 0 && i < d) {
+        dW[i] += smem[0][tx] + smem[1][tx];
+    }
 }
 
 __kernel void rope_fwd_bwd(__global float* X, __global const float* rope_cos, __global const float* rope_sin,
@@ -495,21 +739,111 @@ __kernel void rope_fwd_bwd(__global float* X, __global const float* rope_cos, __
     X[base + half_hd] = x0 * sn + x1 * c;
 }
 
-/* 4-Warp SLM Causal GQA Attention Forward (lws=128 = 100% SMX occupancy) */
+/* 4-Warp Cooperative SLM Tiled Causal GQA Attention Forward (lws=128 = 100% SMX occupancy) */
 __kernel void attn_fwd(__global const float* Q, __global const float* K, __global const float* V,
                        __global float* O, __global float* P_probs,
                        int B, int S, int n_heads, int n_kv_heads, int head_dim) {
+    __local float sKV[32][33];
     __local float s_p[4][256];
     int lid = get_local_id(0);
     int wid = lid >> 5;
     int lane = lid & 31;
-    int wg = get_group_id(0) * 4 + wid;
-    if (wg >= B * n_heads * S) return;
 
-    int q_pos = wg % S;
-    int tmp = wg / S;
+    if (head_dim <= 32 && S <= 256) {
+        int wg = get_group_id(0);
+        int n_qblocks = (S + 3) >> 2;
+        int q_block = wg % n_qblocks;
+        int tmp = wg / n_qblocks;
+        int h = tmp % n_heads;
+        int b = tmp / n_heads;
+        int q_base = q_block << 2;
+        int q_pos = q_base + wid;
+        int q_end = q_base + 4;
+        if (q_end > S) q_end = S;
+
+        int kv_mul = n_heads / n_kv_heads;
+        int kvh = h / kv_mul;
+        int q_dim = n_heads * head_dim;
+        int kv_dim = n_kv_heads * head_dim;
+        float inv_sqrt = rsqrt((float)head_dim);
+
+        const __global float* qh = Q + (size_t)(b * S + ((q_pos < S) ? q_pos : q_base)) * q_dim + h * head_dim;
+        float q0 = (q_pos < S && lane < head_dim) ? ldg_f1(qh + lane) : 0.0f;
+        const __global float* kbase = K + (size_t)(b * S) * kv_dim + kvh * head_dim;
+        const __global float* vbase = V + (size_t)(b * S) * kv_dim + kvh * head_dim;
+
+        float max_s = -1e30f;
+        for (int t0 = 0; t0 < q_end; t0 += 32) {
+            for (int dt = wid; dt < 32; dt += 4) {
+                int t = t0 + dt;
+                sKV[dt][lane] = (t < q_end && lane < head_dim) ? ldg_f1(kbase + (size_t)t * kv_dim + lane) : 0.0f;
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (q_pos < S) {
+                int dt_lim = q_pos - t0 + 1;
+                if (dt_lim > 32) dt_lim = 32;
+                for (int dt = 0; dt < dt_lim; dt++) {
+                    float dot = warp_reduce_sum(q0 * sKV[dt][lane]) * inv_sqrt;
+                    float bcast;
+                    asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bcast) : "f"(dot));
+                    dot = bcast;
+                    if (lane == 0) s_p[wid][t0 + dt] = dot;
+                    if (dot > max_s) max_s = dot;
+                }
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+
+        if (q_pos < S) {
+            __global float* ph = P_probs + ((size_t)(b * n_heads + h) * S + q_pos) * S;
+            float sum_e = 0.0f;
+            for (int t = lane; t <= q_pos; t += 32) {
+                float e = exp(s_p[wid][t] - max_s);
+                s_p[wid][t] = e;
+                sum_e += e;
+            }
+            sum_e = warp_reduce_sum(sum_e);
+            float bcast_se;
+            asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bcast_se) : "f"(sum_e));
+            float inv_se = 1.0f / bcast_se;
+            for (int t = lane; t <= q_pos; t += 32) {
+                float p = s_p[wid][t] * inv_se;
+                s_p[wid][t] = p;
+                ph[t] = p;
+            }
+            mem_fence(CLK_LOCAL_MEM_FENCE);
+        }
+
+        float o0 = 0.0f;
+        for (int t0 = 0; t0 < q_end; t0 += 32) {
+            for (int dt = wid; dt < 32; dt += 4) {
+                int t = t0 + dt;
+                sKV[dt][lane] = (t < q_end && lane < head_dim) ? ldg_f1(vbase + (size_t)t * kv_dim + lane) : 0.0f;
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (q_pos < S) {
+                int dt_lim = q_pos - t0 + 1;
+                if (dt_lim > 32) dt_lim = 32;
+                for (int dt = 0; dt < dt_lim; dt++) {
+                    o0 = ptx_fma(s_p[wid][t0 + dt], sKV[dt][lane], o0);
+                }
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        if (q_pos < S && lane < head_dim) {
+            O[(size_t)(b * S + q_pos) * q_dim + h * head_dim + lane] = o0;
+        }
+        return;
+    }
+
+    int n_qblocks = (S + 3) >> 2;
+    int wgid = get_group_id(0);
+    int q_block = wgid % n_qblocks;
+    int tmp = wgid / n_qblocks;
     int h = tmp % n_heads;
     int b = tmp / n_heads;
+    int q_pos = (q_block << 2) + wid;
+    if (b >= B || q_pos >= S) return;
 
     int kv_mul = n_heads / n_kv_heads;
     int kvh = h / kv_mul;
@@ -524,104 +858,142 @@ __kernel void attn_fwd(__global const float* Q, __global const float* K, __globa
     float q1 = (lane + 32 < head_dim) ? ldg_f1(qh + lane + 32) : 0.0f;
 
     float max_s = -1e30f;
-    if (S <= 256) {
-        for (int t = 0; t <= q_pos; t++) {
-            const __global float* kh = K + (size_t)(b * S + t) * kv_dim + kvh * head_dim;
-            float dot = 0.0f;
-            if (lane < head_dim)      dot = ptx_fma(q0, ldg_f1(kh + lane), dot);
-            if (lane + 32 < head_dim) dot = ptx_fma(q1, ldg_f1(kh + lane + 32), dot);
-            dot = warp_reduce_sum(dot) * inv_sqrt;
-            float bcast;
-            asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bcast) : "f"(dot));
-            dot = bcast;
-            if (lane == 0) s_p[wid][t] = dot;
-            if (dot > max_s) max_s = dot;
-        }
-        mem_fence(CLK_LOCAL_MEM_FENCE);
-
-        float sum_e = 0.0f;
-        for (int t = lane; t <= q_pos; t += 32) {
-            float e = exp(s_p[wid][t] - max_s);
-            s_p[wid][t] = e;
-            sum_e += e;
-        }
-        sum_e = warp_reduce_sum(sum_e);
-        float bcast_se;
-        asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bcast_se) : "f"(sum_e));
-        float inv_se = 1.0f / bcast_se;
-        for (int t = lane; t <= q_pos; t += 32) {
-            float p = s_p[wid][t] * inv_se;
-            s_p[wid][t] = p;
-            ph[t] = p;
-        }
-        mem_fence(CLK_LOCAL_MEM_FENCE);
-
-        float o0 = 0.0f, o1 = 0.0f;
-        for (int t = 0; t <= q_pos; t++) {
-            float p = s_p[wid][t];
-            const __global float* vh = V + (size_t)(b * S + t) * kv_dim + kvh * head_dim;
-            if (lane < head_dim)      o0 = ptx_fma(p, ldg_f1(vh + lane), o0);
-            if (lane + 32 < head_dim) o1 = ptx_fma(p, ldg_f1(vh + lane + 32), o1);
-        }
-        __global float* oh = O + (size_t)(b * S + q_pos) * q_dim + h * head_dim;
-        if (lane < head_dim)      oh[lane]      = o0;
-        if (lane + 32 < head_dim) oh[lane + 32] = o1;
-    } else {
-        for (int t = 0; t <= q_pos; t++) {
-            const __global float* kh = K + (size_t)(b * S + t) * kv_dim + kvh * head_dim;
-            float dot = 0.0f;
-            if (lane < head_dim)      dot = ptx_fma(q0, ldg_f1(kh + lane), dot);
-            if (lane + 32 < head_dim) dot = ptx_fma(q1, ldg_f1(kh + lane + 32), dot);
-            dot = warp_reduce_sum(dot) * inv_sqrt;
-            float bcast;
-            asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bcast) : "f"(dot));
-            dot = bcast;
-            if (lane == 0) ph[t] = dot;
-            if (dot > max_s) max_s = dot;
-        }
-        mem_fence(CLK_GLOBAL_MEM_FENCE);
-
-        float sum_e = 0.0f;
-        for (int t = lane; t <= q_pos; t += 32) {
-            float e = exp(ph[t] - max_s);
-            ph[t] = e;
-            sum_e += e;
-        }
-        sum_e = warp_reduce_sum(sum_e);
-        float bcast_se;
-        asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bcast_se) : "f"(sum_e));
-        float inv_se = 1.0f / bcast_se;
-        for (int t = lane; t <= q_pos; t += 32) ph[t] *= inv_se;
-        mem_fence(CLK_GLOBAL_MEM_FENCE);
-
-        float o0 = 0.0f, o1 = 0.0f;
-        for (int t = 0; t <= q_pos; t++) {
-            float p = ph[t];
-            const __global float* vh = V + (size_t)(b * S + t) * kv_dim + kvh * head_dim;
-            if (lane < head_dim)      o0 = ptx_fma(p, ldg_f1(vh + lane), o0);
-            if (lane + 32 < head_dim) o1 = ptx_fma(p, ldg_f1(vh + lane + 32), o1);
-        }
-        __global float* oh = O + (size_t)(b * S + q_pos) * q_dim + h * head_dim;
-        if (lane < head_dim)      oh[lane]      = o0;
-        if (lane + 32 < head_dim) oh[lane + 32] = o1;
+    for (int t = 0; t <= q_pos; t++) {
+        const __global float* kh = K + (size_t)(b * S + t) * kv_dim + kvh * head_dim;
+        float dot = 0.0f;
+        if (lane < head_dim)      dot = ptx_fma(q0, ldg_f1(kh + lane), dot);
+        if (lane + 32 < head_dim) dot = ptx_fma(q1, ldg_f1(kh + lane + 32), dot);
+        dot = warp_reduce_sum(dot) * inv_sqrt;
+        float bcast;
+        asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bcast) : "f"(dot));
+        dot = bcast;
+        if (lane == 0) ph[t] = dot;
+        if (dot > max_s) max_s = dot;
     }
+    mem_fence(CLK_GLOBAL_MEM_FENCE);
+
+    float sum_e = 0.0f;
+    for (int t = lane; t <= q_pos; t += 32) {
+        float e = exp(ph[t] - max_s);
+        ph[t] = e;
+        sum_e += e;
+    }
+    sum_e = warp_reduce_sum(sum_e);
+    float bcast_se;
+    asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bcast_se) : "f"(sum_e));
+    float inv_se = 1.0f / bcast_se;
+    for (int t = lane; t <= q_pos; t += 32) ph[t] *= inv_se;
+    mem_fence(CLK_GLOBAL_MEM_FENCE);
+
+    float o0 = 0.0f, o1 = 0.0f;
+    for (int t = 0; t <= q_pos; t++) {
+        float p = ph[t];
+        const __global float* vh = V + (size_t)(b * S + t) * kv_dim + kvh * head_dim;
+        if (lane < head_dim)      o0 = ptx_fma(p, ldg_f1(vh + lane), o0);
+        if (lane + 32 < head_dim) o1 = ptx_fma(p, ldg_f1(vh + lane + 32), o1);
+    }
+    __global float* oh = O + (size_t)(b * S + q_pos) * q_dim + h * head_dim;
+    if (lane < head_dim)      oh[lane]      = o0;
+    if (lane + 32 < head_dim) oh[lane + 32] = o1;
 }
 
-/* 4-Warp SLM Attention Backward dQ (lws=128) */
+/* 4-Warp Cooperative SLM Tiled Attention Backward dQ (lws=128) */
 __kernel void attn_bwd_dq(__global const float* dO, __global const float* K, __global const float* V,
                           __global const float* P_probs, __global float* dS_buf, __global float* dQ,
                           int B, int S, int n_heads, int n_kv_heads, int head_dim) {
+    __local float sKV[32][33];
     __local float s_dp[4][256];
     int lid = get_local_id(0);
     int wid = lid >> 5;
     int lane = lid & 31;
-    int wg = get_group_id(0) * 4 + wid;
-    if (wg >= B * n_heads * S) return;
 
-    int q_pos = wg % S;
-    int tmp = wg / S;
+    if (head_dim <= 32 && S <= 256) {
+        int wg = get_group_id(0);
+        int n_qblocks = (S + 3) >> 2;
+        int q_block = wg % n_qblocks;
+        int tmp = wg / n_qblocks;
+        int h = tmp % n_heads;
+        int b = tmp / n_heads;
+        int q_base = q_block << 2;
+        int q_pos = q_base + wid;
+        int q_end = q_base + 4;
+        if (q_end > S) q_end = S;
+
+        int kv_mul = n_heads / n_kv_heads;
+        int kvh = h / kv_mul;
+        int q_dim = n_heads * head_dim;
+        int kv_dim = n_kv_heads * head_dim;
+        float inv_sqrt = rsqrt((float)head_dim);
+
+        const __global float* doh = dO + (size_t)(b * S + ((q_pos < S) ? q_pos : q_base)) * q_dim + h * head_dim;
+        float do0 = (q_pos < S && lane < head_dim) ? ldg_f1(doh + lane) : 0.0f;
+        const __global float* ph = P_probs + ((size_t)(b * n_heads + h) * S + ((q_pos < S) ? q_pos : q_base)) * S;
+        const __global float* kbase = K + (size_t)(b * S) * kv_dim + kvh * head_dim;
+        const __global float* vbase = V + (size_t)(b * S) * kv_dim + kvh * head_dim;
+
+        float D = 0.0f;
+        for (int t0 = 0; t0 < q_end; t0 += 32) {
+            for (int dt = wid; dt < 32; dt += 4) {
+                int t = t0 + dt;
+                sKV[dt][lane] = (t < q_end && lane < head_dim) ? ldg_f1(vbase + (size_t)t * kv_dim + lane) : 0.0f;
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (q_pos < S) {
+                int dt_lim = q_pos - t0 + 1;
+                if (dt_lim > 32) dt_lim = 32;
+                for (int dt = 0; dt < dt_lim; dt++) {
+                    float dp = warp_reduce_sum(do0 * sKV[dt][lane]);
+                    float bcast_dp;
+                    asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bcast_dp) : "f"(dp));
+                    if (lane == 0) {
+                        s_dp[wid][t0 + dt] = bcast_dp;
+                        D = ptx_fma(ldg_f1(ph + t0 + dt), bcast_dp, D);
+                    }
+                }
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        if (q_pos < S) {
+            float bcast_D;
+            asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bcast_D) : "f"(D));
+            D = bcast_D;
+            mem_fence(CLK_LOCAL_MEM_FENCE);
+        }
+
+        __global float* dsh = dS_buf + ((size_t)(b * n_heads + h) * S + ((q_pos < S) ? q_pos : q_base)) * S;
+        float dq0 = 0.0f;
+        for (int t0 = 0; t0 < q_end; t0 += 32) {
+            for (int dt = wid; dt < 32; dt += 4) {
+                int t = t0 + dt;
+                sKV[dt][lane] = (t < q_end && lane < head_dim) ? ldg_f1(kbase + (size_t)t * kv_dim + lane) : 0.0f;
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+            if (q_pos < S) {
+                int dt_lim = q_pos - t0 + 1;
+                if (dt_lim > 32) dt_lim = 32;
+                for (int dt = 0; dt < dt_lim; dt++) {
+                    int t = t0 + dt;
+                    float ds = ldg_f1(ph + t) * (s_dp[wid][t] - D) * inv_sqrt;
+                    if (lane == 0) dsh[t] = ds;
+                    dq0 = ptx_fma(ds, sKV[dt][lane], dq0);
+                }
+            }
+            barrier(CLK_LOCAL_MEM_FENCE);
+        }
+        if (q_pos < S && lane < head_dim) {
+            dQ[(size_t)(b * S + q_pos) * q_dim + h * head_dim + lane] = dq0;
+        }
+        return;
+    }
+
+    int n_qblocks = (S + 3) >> 2;
+    int wgid = get_group_id(0);
+    int q_block = wgid % n_qblocks;
+    int tmp = wgid / n_qblocks;
     int h = tmp % n_heads;
     int b = tmp / n_heads;
+    int q_pos = (q_block << 2) + wid;
+    if (b >= B || q_pos >= S) return;
 
     int kv_mul = n_heads / n_kv_heads;
     int kvh = h / kv_mul;
@@ -799,14 +1171,28 @@ __kernel void cross_entropy_fwd_bwd(__global float* logits, __global const int* 
 __kernel void grad_sq_norm(__global const float* g, __global float* partial, int out_idx, int n) {
     int lid = get_local_id(0);
     int lsz = get_local_size(0);
+    int gid = get_group_id(0);
+    int ngrps = get_num_groups(0);
     int wid = lid >> 5;
     int lane = lid & 31;
     __local float smem[16];
 
     float acc = 0.0f;
-    for (int i = lid; i < n; i += lsz) {
-        float v = g[i];
-        acc = ptx_fma(v, v, acc);
+    if ((n & 3) == 0) {
+        int n4 = n >> 2;
+        const __global float4* g4 = (const __global float4*)g;
+        for (int i = gid * lsz + lid; i < n4; i += ngrps * lsz) {
+            float4 v = g4[i];
+            acc = ptx_fma(v.x, v.x, acc);
+            acc = ptx_fma(v.y, v.y, acc);
+            acc = ptx_fma(v.z, v.z, acc);
+            acc = ptx_fma(v.w, v.w, acc);
+        }
+    } else {
+        for (int i = gid * lsz + lid; i < n; i += ngrps * lsz) {
+            float v = g[i];
+            acc = ptx_fma(v, v, acc);
+        }
     }
     acc = warp_reduce_sum(acc);
     if (lane == 0) smem[wid] = acc;
@@ -814,7 +1200,7 @@ __kernel void grad_sq_norm(__global const float* g, __global float* partial, int
     if (wid == 0) {
         float v = (lane < (lsz >> 5)) ? smem[lane] : 0.0f;
         v = warp_reduce_sum(v);
-        if (lane == 0) partial[out_idx] = v;
+        if (lane == 0) partial[out_idx + gid] = v;
     }
 }
 
@@ -858,6 +1244,29 @@ __kernel void adamw_step(__global float* W, __global float* dW, __global float* 
     float vh = v * bc2_inv;
     W[i] = w * (1.0f - lr * wd) - lr * mh / (sqrt(vh) + eps);
     dW[i] = 0.0f;
+}
+
+__kernel void adamw_step_f4(__global float4* W, __global float4* dW, __global float4* M, __global float4* V,
+                          int n4, float lr, float beta1, float beta2, float eps, float wd,
+                          float bc1_inv, float bc2_inv, __global const float* d_scale_norm) {
+    int i = get_global_id(0);
+    if (i >= n4) return;
+    float grad_scale = d_scale_norm[0];
+    float decay = 1.0f - lr * wd;
+    float4 w = W[i];
+    float4 g = dW[i] * grad_scale;
+    float4 m = beta1 * M[i] + (1.0f - beta1) * g;
+    float4 v = beta2 * V[i] + (1.0f - beta2) * (g * g);
+    M[i] = m;
+    V[i] = v;
+    float4 mh = m * bc1_inv;
+    float4 vh = v * bc2_inv;
+    w.x = w.x * decay - lr * mh.x / (sqrt(vh.x) + eps);
+    w.y = w.y * decay - lr * mh.y / (sqrt(vh.y) + eps);
+    w.z = w.z * decay - lr * mh.z / (sqrt(vh.z) + eps);
+    w.w = w.w * decay - lr * mh.w / (sqrt(vh.w) + eps);
+    W[i] = w;
+    dW[i] = (float4)(0.0f);
 }
 
 __kernel void zero_buf(__global float* buf, int n) {

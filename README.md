@@ -8,7 +8,7 @@
 - **dGPU**: NVIDIA GeForce GT 740M (Kepler GK208, `sm_35`, 2 SMX / 384 cores, 2 GB 64-bit DDR3, `12.83 GB/s`)
 - **iGPU**: Intel HD Graphics 4000 (Ivy Bridge GT2, 16 EUs, 64 KB SLM, `12.59 GB/s` 4 KB zero-copy)
 
-Despite running on decade-old mobile DDR3 hardware (`12.83 GB/s` GPU bandwidth), Shale hits **`515.07 tok/s`** (`1.94 ms/tok`) on `13M T158-TMAC` CPU inference, **`372.53 tok/s`** on `13M Q4_0` GT 740M 2-SMX Megakernel, **`166.30 tok/s`** on `110M Q4_0`, and **`890 tok/s`** GPU on-silicon BitNet QAT training.
+Despite running on decade-old mobile DDR3 hardware (`12.83 GB/s` GPU bandwidth), Shale hits **`515.07 tok/s`** (`1.94 ms/tok`) on `13M T158-TMAC` CPU inference (`483–515 tok/s` AVX1 4T, `381.90 tok/s` 1T), **`391.48 tok/s`** on `13M Q4_0` GT 740M Fused (`380.50 tok/s` 2-SMX Megakernel), **`178.55 tok/s`** (`55.7% HW BW`) on `110M Q4_0`, and **`1,227 tok/s`** GPU on-silicon BitNet QAT training (`211.8 GFLOP/s` double-buffered `128x128` Kepler SGEMM).
 
 ---
 
@@ -18,7 +18,7 @@ Despite running on decade-old mobile DDR3 hardware (`12.83 GB/s` GPU bandwidth),
 - **T-MAC LUT-GEMM & Zero-Barrier GPU Ternary**: Eliminates weight-activation multiplies via 256-stride branchless CPU LUTs and `__constant uint T158_TRITS[243]` + shared-memory `x_sum` bias folding on GPU.
 - **Persistent 2-SMX Kepler Megakernel**: Dispatches `2048` threads once per token using an L2 atomic global barrier (`global_sync`) and inline `sm_35` PTX (`ld.global.nc.v4.u32`, `shfl.down.b32`, `fma.rn.f32`, `cvt.f32.f16`).
 - **PowerInfer / TurboSparse Exact `ReLU^2` Activation Sparsity**: Gate-driven FFN `W3` zero-skipping skips `50%–69%` of `W3` rows with **`100% EXACT` greedy match** (`max_logit_err <= 0.000004`).
-- **On-Silicon Kepler Trainer**: `128x64` (`8x4` register-tiled) SGEMM, 4-warp SLM Attention (`lws=128`), zero-sync GPU gradient-norm clipping, WSD / Cosine LR schedules, atomic `.silckpt` resume, CPU-AVX1 intermediate validation + CSV logging, and OpenCL event GPU profiling.
+- **On-Silicon Kepler Trainer**: `128x128` (`8x8` double-buffered register-tiled) SGEMM (`211.8 GFLOP/s`), cooperative 4-warp SLM Attention, zero-sync vectorized GPU gradient-norm clipping & `float4` AdamW, WSD / Cosine LR schedules, atomic `.silckpt` resume, CPU-AVX1 intermediate validation + CSV logging, and OpenCL event GPU profiling.
 
 ---
 
@@ -69,3 +69,4 @@ git log --oneline
 5. [`docs/05-eval-suite-and-wave1-results.md`](docs/05-eval-suite-and-wave1-results.md) — Held-out PPL/BLiMP/StoryCloze evaluation & 4-epoch diminishing-returns math
 6. [`docs/06-wave2-optimizations.md`](docs/06-wave2-optimizations.md) — Zero-barrier `T158_TRITS`, 4-row CPU LUT, `128x64` SGEMM, & zero-sync gradient clipping
 7. [`docs/07-wave3-sparsity-checkpoints-and-profile.md`](docs/07-wave3-sparsity-checkpoints-and-profile.md) — Exact `ReLU^2` zero-skipping, 4-warp SLM attention, checkpoints/WSD, & per-kernel GPU profiles
+8. [`docs/08-wave4-sgemm128-and-fused-sparsity.md`](docs/08-wave4-sgemm128-and-fused-sparsity.md) — `128x128` double-buffered Kepler SGEMM (`211.8 GFLOP/s`), cooperative tiled attention, `float4` AdamW, & fused sparse FFN across all GPUs (`1,227 tok/s` train, `391.48 tok/s` `13M Q4_0`)

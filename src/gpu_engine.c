@@ -56,7 +56,7 @@ struct SilGpuState {
     void*  zero_tok_ptr;
 
     /* Kernels */
-    cl_kernel k_embed, k_rmsnorm, k_gemv, k_rope_kv, k_attn, k_swiglu, k_argmax;
+    cl_kernel k_embed, k_rmsnorm, k_gemv, k_ffn_gate_up, k_rope_kv, k_attn, k_swiglu, k_argmax;
     cl_kernel k_embed_batch, k_rmsnorm_batch, k_gemm_batch, k_rope_kv_batch, k_attn_batch, k_swiglu_batch;
     cl_kernel k_mega;
 };
@@ -279,6 +279,7 @@ SilGpuState* gpu_state_create(const SilModel* m, SilGpuBackend backend, const ch
         st->k_embed = g_ocl.clCreateKernel(st->prog, "embed_lookup", &err);
         snprintf(kname, sizeof(kname), "rmsnorm_%s", suf);   st->k_rmsnorm = g_ocl.clCreateKernel(st->prog, kname, &err);
         snprintf(kname, sizeof(kname), "gemv_%s_%s", qname, suf); st->k_gemv = g_ocl.clCreateKernel(st->prog, kname, &err);
+        snprintf(kname, sizeof(kname), "ffn_gate_up_%s_%s", qname, suf); st->k_ffn_gate_up = g_ocl.clCreateKernel(st->prog, kname, &err);
         snprintf(kname, sizeof(kname), "rope_kv_write_%s", suf); st->k_rope_kv = g_ocl.clCreateKernel(st->prog, kname, &err);
         snprintf(kname, sizeof(kname), "gqa_attn_%s", suf);  st->k_attn = g_ocl.clCreateKernel(st->prog, kname, &err);
         snprintf(kname, sizeof(kname), "swiglu_%s", suf);    st->k_swiglu = g_ocl.clCreateKernel(st->prog, kname, &err);
@@ -303,6 +304,7 @@ void gpu_state_free(SilGpuState* st) {
     if (st->k_embed) g_ocl.clReleaseKernel(st->k_embed);
     if (st->k_rmsnorm) g_ocl.clReleaseKernel(st->k_rmsnorm);
     if (st->k_gemv) g_ocl.clReleaseKernel(st->k_gemv);
+    if (st->k_ffn_gate_up) g_ocl.clReleaseKernel(st->k_ffn_gate_up);
     if (st->k_rope_kv) g_ocl.clReleaseKernel(st->k_rope_kv);
     if (st->k_attn) g_ocl.clReleaseKernel(st->k_attn);
     if (st->k_swiglu) g_ocl.clReleaseKernel(st->k_swiglu);
@@ -398,6 +400,31 @@ static void enqueue_gemv(SilGpuState* st, const GpuMat* gm, cl_mem x, cl_mem y, 
         rows_per_wg = (quant == SIL_QUANT_T158) ? 64 : (quant == SIL_QUANT_Q4_0 ? 32 : 8);
     }
     size_t gws = ((size_t)(gm->rows + rows_per_wg - 1) / rows_per_wg) * lws;
+    g_ocl.clEnqueueNDRangeKernel(st->queue, k, 1, NULL, &gws, &lws, 0, NULL, NULL);
+}
+
+static void enqueue_ffn_gate_up(SilGpuState* st, const GpuMat* w1, const GpuMat* w3, cl_mem x, cl_mem y) {
+    int quant = st->m->cfg.quant_type;
+    cl_kernel k = st->k_ffn_gate_up;
+    int arg = 0;
+    g_ocl.clSetKernelArg(k, arg++, sizeof(cl_mem), &w1->qs);
+    if (quant != SIL_QUANT_FP32) g_ocl.clSetKernelArg(k, arg++, sizeof(cl_mem), &w1->scales);
+    g_ocl.clSetKernelArg(k, arg++, sizeof(cl_mem), &w3->qs);
+    if (quant != SIL_QUANT_FP32) g_ocl.clSetKernelArg(k, arg++, sizeof(cl_mem), &w3->scales);
+    g_ocl.clSetKernelArg(k, arg++, sizeof(cl_mem), &x);
+    g_ocl.clSetKernelArg(k, arg++, sizeof(cl_mem), &y);
+    g_ocl.clSetKernelArg(k, arg++, sizeof(int), &w1->rows);
+    g_ocl.clSetKernelArg(k, arg++, sizeof(int), &w1->cols);
+    if (quant != SIL_QUANT_FP32) g_ocl.clSetKernelArg(k, arg++, sizeof(int), &w1->pcols);
+
+    size_t lws = (st->backend == SIL_BACKEND_HD4000) ? 128 : 256;
+    size_t rows_per_wg;
+    if (st->backend == SIL_BACKEND_HD4000) {
+        rows_per_wg = (quant == SIL_QUANT_T158) ? 32 : ((quant == SIL_QUANT_Q4_0) ? 16 : 8);
+    } else {
+        rows_per_wg = (quant == SIL_QUANT_T158) ? 64 : (quant == SIL_QUANT_Q4_0 ? 32 : 8);
+    }
+    size_t gws = ((size_t)(w1->rows + rows_per_wg - 1) / rows_per_wg) * lws;
     g_ocl.clEnqueueNDRangeKernel(st->queue, k, 1, NULL, &gws, &lws, 0, NULL, NULL);
 }
 
@@ -533,15 +560,8 @@ int32_t gpu_forward_token(SilGpuState* st, int32_t token, int32_t pos, float* ou
         g_ocl.clSetKernelArg(st->k_rmsnorm, 4, sizeof(float), &c->rms_eps);
         g_ocl.clEnqueueNDRangeKernel(st->queue, st->k_rmsnorm, 1, NULL, &lws_norm, &lws_norm, 0, NULL, NULL);
 
-        /* W1, W3 + SwiGLU + W2 + residual */
-        enqueue_gemv(st, &G->w1, st->d_xb, st->d_hb, 0);
-        enqueue_gemv(st, &G->w3, st->d_xb, st->d_hb2, 0);
-        g_ocl.clSetKernelArg(st->k_swiglu, 0, sizeof(cl_mem), &st->d_hb);
-        g_ocl.clSetKernelArg(st->k_swiglu, 1, sizeof(cl_mem), &st->d_hb2);
-        g_ocl.clSetKernelArg(st->k_swiglu, 2, sizeof(int), &c->d_ff);
-        size_t l_sw = 128;
-        size_t g_sw = ((size_t)(c->d_ff + 127) / 128) * 128;
-        g_ocl.clEnqueueNDRangeKernel(st->queue, st->k_swiglu, 1, NULL, &g_sw, &l_sw, 0, NULL, NULL);
+        /* Fused Sparse-Gated ReLU^2-GLU (W1 + gate-driven W3 zero-skipping) + W2 + residual */
+        enqueue_ffn_gate_up(st, &G->w1, &G->w3, st->d_xb, st->d_hb);
         enqueue_gemv(st, &G->w2, st->d_hb, st->d_x, 1);
     }
 
