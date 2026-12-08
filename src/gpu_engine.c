@@ -183,7 +183,7 @@ SilGpuState* gpu_state_create(const SilModel* m, SilGpuBackend backend, const ch
     st->d_k_cache = make_rw_buf(st->ctx, (size_t)c->n_layers * c->max_seq_len * kv_dim * sizeof(float), zc);
     st->d_v_cache = make_rw_buf(st->ctx, (size_t)c->n_layers * c->max_seq_len * kv_dim * sizeof(float), zc);
     st->d_logits  = make_rw_buf(st->ctx, (size_t)batch_cap * c->vocab_size * sizeof(float), zc);
-    st->d_out_tok = make_rw_buf(st->ctx, sizeof(int32_t), zc);
+    st->d_out_tok = make_rw_buf(st->ctx, 256u * sizeof(int32_t), zc);
     st->d_batch_toks = make_rw_buf(st->ctx, sizeof(int32_t) * GPU_MAX_BATCH, 0);
 
     if (backend == SIL_BACKEND_GT740M_MEGA) {
@@ -449,55 +449,66 @@ static void enqueue_ffn_gate_up(SilGpuState* st, const GpuMat* w1, const GpuMat*
     g_ocl.clEnqueueNDRangeKernel(st->queue, k, 1, NULL, &gws, &lws, 0, NULL, NULL);
 }
 
+int gpu_forward_tokens_mega(SilGpuState* st, int32_t start_tok, int32_t start_pos, int n_steps, int32_t* out_toks) {
+    if (!st || st->backend != SIL_BACKEND_GT740M_MEGA || !out_toks) return -1;
+    const SilConfig* c = &st->m->cfg;
+    if (n_steps < 1 || n_steps > 256 || start_pos < 0 || start_pos + n_steps > c->max_seq_len) return -1;
+    if (start_tok < 0 || start_tok >= c->vocab_size) start_tok = 0;
+
+    cl_kernel k = st->k_mega;
+    int a = 0;
+    g_ocl.clSetKernelArg(k, a++, sizeof(cl_mem), &st->d_token_emb);
+    g_ocl.clSetKernelArg(k, a++, sizeof(cl_mem), &st->d_all_norms);
+    g_ocl.clSetKernelArg(k, a++, sizeof(cl_mem), &st->d_all_qs);
+    g_ocl.clSetKernelArg(k, a++, sizeof(cl_mem), &st->d_all_scales);
+    g_ocl.clSetKernelArg(k, a++, sizeof(cl_mem), &st->d_layer_meta);
+    g_ocl.clSetKernelArg(k, a++, sizeof(cl_mem), &st->d_rope_cos);
+    g_ocl.clSetKernelArg(k, a++, sizeof(cl_mem), &st->d_rope_sin);
+    g_ocl.clSetKernelArg(k, a++, sizeof(cl_mem), &st->d_x);
+    g_ocl.clSetKernelArg(k, a++, sizeof(cl_mem), &st->d_xb);
+    g_ocl.clSetKernelArg(k, a++, sizeof(cl_mem), &st->d_xb2);
+    g_ocl.clSetKernelArg(k, a++, sizeof(cl_mem), &st->d_hb);
+    g_ocl.clSetKernelArg(k, a++, sizeof(cl_mem), &st->d_hb2);
+    g_ocl.clSetKernelArg(k, a++, sizeof(cl_mem), &st->d_q);
+    g_ocl.clSetKernelArg(k, a++, sizeof(cl_mem), &st->d_k);
+    g_ocl.clSetKernelArg(k, a++, sizeof(cl_mem), &st->d_v);
+    g_ocl.clSetKernelArg(k, a++, sizeof(cl_mem), &st->d_att);
+    g_ocl.clSetKernelArg(k, a++, sizeof(cl_mem), &st->d_k_cache);
+    g_ocl.clSetKernelArg(k, a++, sizeof(cl_mem), &st->d_v_cache);
+    g_ocl.clSetKernelArg(k, a++, sizeof(cl_mem), &st->d_logits);
+    g_ocl.clSetKernelArg(k, a++, sizeof(cl_mem), &st->d_bar_cnt);
+    g_ocl.clSetKernelArg(k, a++, sizeof(cl_mem), &st->d_bar_gen);
+    g_ocl.clSetKernelArg(k, a++, sizeof(cl_mem), &st->d_out_tok);
+    g_ocl.clSetKernelArg(k, a++, sizeof(int), &start_tok);
+    g_ocl.clSetKernelArg(k, a++, sizeof(int), &start_pos);
+    g_ocl.clSetKernelArg(k, a++, sizeof(int), &c->quant_type);
+    g_ocl.clSetKernelArg(k, a++, sizeof(int), &c->vocab_size);
+    g_ocl.clSetKernelArg(k, a++, sizeof(int), &c->d_model);
+    g_ocl.clSetKernelArg(k, a++, sizeof(int), &c->n_layers);
+    g_ocl.clSetKernelArg(k, a++, sizeof(int), &c->n_heads);
+    g_ocl.clSetKernelArg(k, a++, sizeof(int), &c->n_kv_heads);
+    g_ocl.clSetKernelArg(k, a++, sizeof(int), &c->head_dim);
+    g_ocl.clSetKernelArg(k, a++, sizeof(int), &c->d_ff);
+    g_ocl.clSetKernelArg(k, a++, sizeof(int), &c->max_seq_len);
+    g_ocl.clSetKernelArg(k, a++, sizeof(float), &c->rms_eps);
+    g_ocl.clSetKernelArg(k, a++, sizeof(int), &st->mega_lm_qoff);
+    g_ocl.clSetKernelArg(k, a++, sizeof(int), &st->mega_lm_soff);
+    g_ocl.clSetKernelArg(k, a++, sizeof(int), &st->mega_rms_final_off);
+    g_ocl.clSetKernelArg(k, a++, sizeof(int), &n_steps);
+
+    size_t gws = 2048, lws = 1024;
+    g_ocl.clEnqueueNDRangeKernel(st->queue, k, 1, NULL, &gws, &lws, 0, NULL, NULL);
+    g_ocl.clEnqueueReadBuffer(st->queue, st->d_out_tok, CL_TRUE, 0, (size_t)n_steps * sizeof(int32_t), out_toks, 0, NULL, NULL);
+    return 0;
+}
+
 int32_t gpu_forward_token(SilGpuState* st, int32_t token, int32_t pos, float* out_logits) {
     const SilConfig* c = &st->m->cfg;
     if (token < 0 || token >= c->vocab_size) token = 0;
 
     if (st->backend == SIL_BACKEND_GT740M_MEGA) {
-        cl_kernel k = st->k_mega;
-        int a = 0;
-        g_ocl.clSetKernelArg(k, a++, sizeof(cl_mem), &st->d_token_emb);
-        g_ocl.clSetKernelArg(k, a++, sizeof(cl_mem), &st->d_all_norms);
-        g_ocl.clSetKernelArg(k, a++, sizeof(cl_mem), &st->d_all_qs);
-        g_ocl.clSetKernelArg(k, a++, sizeof(cl_mem), &st->d_all_scales);
-        g_ocl.clSetKernelArg(k, a++, sizeof(cl_mem), &st->d_layer_meta);
-        g_ocl.clSetKernelArg(k, a++, sizeof(cl_mem), &st->d_rope_cos);
-        g_ocl.clSetKernelArg(k, a++, sizeof(cl_mem), &st->d_rope_sin);
-        g_ocl.clSetKernelArg(k, a++, sizeof(cl_mem), &st->d_x);
-        g_ocl.clSetKernelArg(k, a++, sizeof(cl_mem), &st->d_xb);
-        g_ocl.clSetKernelArg(k, a++, sizeof(cl_mem), &st->d_xb2);
-        g_ocl.clSetKernelArg(k, a++, sizeof(cl_mem), &st->d_hb);
-        g_ocl.clSetKernelArg(k, a++, sizeof(cl_mem), &st->d_hb2);
-        g_ocl.clSetKernelArg(k, a++, sizeof(cl_mem), &st->d_q);
-        g_ocl.clSetKernelArg(k, a++, sizeof(cl_mem), &st->d_k);
-        g_ocl.clSetKernelArg(k, a++, sizeof(cl_mem), &st->d_v);
-        g_ocl.clSetKernelArg(k, a++, sizeof(cl_mem), &st->d_att);
-        g_ocl.clSetKernelArg(k, a++, sizeof(cl_mem), &st->d_k_cache);
-        g_ocl.clSetKernelArg(k, a++, sizeof(cl_mem), &st->d_v_cache);
-        g_ocl.clSetKernelArg(k, a++, sizeof(cl_mem), &st->d_logits);
-        g_ocl.clSetKernelArg(k, a++, sizeof(cl_mem), &st->d_bar_cnt);
-        g_ocl.clSetKernelArg(k, a++, sizeof(cl_mem), &st->d_bar_gen);
-        g_ocl.clSetKernelArg(k, a++, sizeof(cl_mem), &st->d_out_tok);
-        g_ocl.clSetKernelArg(k, a++, sizeof(int), &token);
-        g_ocl.clSetKernelArg(k, a++, sizeof(int), &pos);
-        g_ocl.clSetKernelArg(k, a++, sizeof(int), &c->quant_type);
-        g_ocl.clSetKernelArg(k, a++, sizeof(int), &c->vocab_size);
-        g_ocl.clSetKernelArg(k, a++, sizeof(int), &c->d_model);
-        g_ocl.clSetKernelArg(k, a++, sizeof(int), &c->n_layers);
-        g_ocl.clSetKernelArg(k, a++, sizeof(int), &c->n_heads);
-        g_ocl.clSetKernelArg(k, a++, sizeof(int), &c->n_kv_heads);
-        g_ocl.clSetKernelArg(k, a++, sizeof(int), &c->head_dim);
-        g_ocl.clSetKernelArg(k, a++, sizeof(int), &c->d_ff);
-        g_ocl.clSetKernelArg(k, a++, sizeof(int), &c->max_seq_len);
-        g_ocl.clSetKernelArg(k, a++, sizeof(float), &c->rms_eps);
-        g_ocl.clSetKernelArg(k, a++, sizeof(int), &st->mega_lm_qoff);
-        g_ocl.clSetKernelArg(k, a++, sizeof(int), &st->mega_lm_soff);
-        g_ocl.clSetKernelArg(k, a++, sizeof(int), &st->mega_rms_final_off);
-
-        size_t gws = 2048, lws = 1024;
-        g_ocl.clEnqueueNDRangeKernel(st->queue, k, 1, NULL, &gws, &lws, 0, NULL, NULL);
         int32_t out_tok = 0;
-        g_ocl.clEnqueueReadBuffer(st->queue, st->d_out_tok, CL_TRUE, 0, sizeof(int32_t), &out_tok, 0, NULL, NULL);
+        gpu_forward_tokens_mega(st, token, pos, 1, &out_tok);
         if (out_logits) {
             g_ocl.clEnqueueReadBuffer(st->queue, st->d_logits, CL_TRUE, 0, (size_t)c->vocab_size * sizeof(float), out_logits, 0, NULL, NULL);
         }

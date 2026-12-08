@@ -1726,7 +1726,7 @@ inline void mega_rope_attn_global(__global float* act_q, __global const float* a
     global_sync(bar_cnt, bar_gen, lid, local_gen);
 }
 
-inline void mega_argmax_wg0(__local float* smem, __global const float* logits, __global int* out_tok, int vocab_size, int lid) {
+inline void mega_argmax_wg0(__local float* smem, __global const float* logits, __global volatile int* out_tok, int vocab_size, int lid) {
     int wid = lid >> 5;
     int lane = lid & 31;
     __local float* sval = smem;
@@ -1759,7 +1759,7 @@ inline void mega_argmax_wg0(__local float* smem, __global const float* logits, _
     }
 }
 
-/* Specialized Zero-Spill Persistent 2-SMX Megakernel: T158 Ternary */
+/* Specialized Zero-Spill Persistent 2-SMX Megakernel: T158 Ternary (Multi-Step + Sparse W2^T) */
 __kernel void gk208_megakernel_t158(
     __global const float*  token_emb,
     __global const float*  all_norms,
@@ -1782,10 +1782,10 @@ __kernel void gk208_megakernel_t158(
     __global float*        logits,
     __global volatile int* bar_cnt,
     __global volatile int* bar_gen,
-    __global int*          out_tok,
+    __global volatile int* out_tok,
     int token, int pos, int quant_type,
     int vocab_size, int d_model, int n_layers, int n_heads, int n_kv_heads, int head_dim, int d_ff, int max_seq,
-    float rms_eps, int lm_qoff_bytes, int lm_soff, int rms_final_off)
+    float rms_eps, int lm_qoff_bytes, int lm_soff, int rms_final_off, int n_steps)
 {
     __local float lut2[240 * 9];   /* 8.44 KB */
     __local float lut3[240 * 27];  /* 25.31 KB (also holds ah[h*max_seq] during Attention) */
@@ -1803,81 +1803,88 @@ __kernel void gk208_megakernel_t158(
     int p_d  = ((d_model + 79) / 80) * 80;
     int p_q  = ((q_dim + 79) / 80) * 80;
     int p_ff = ((d_ff + 79) / 80) * 80;
-
-    for (int i = gid; i < d_model; i += 2048) act_x[i] = token_emb[(size_t)token * d_model + i];
-    global_sync(bar_cnt, bar_gen, lid, &local_gen);
-
     float inv_sqrt_hd = rsqrt((float)head_dim);
 
-    for (int l = 0; l < n_layers; l++) {
-        __global const int* M = layer_meta + l * 18;
-
-        if (p_d <= 1200) {
-            mega_rmsnorm_to_t23_lut(smem, s_xn, lut2, lut3, act_x, all_norms + M[0], d_model, p_d / 5, rms_eps, lid);
-            mega_gemv_t158(lut2, lut3, all_qs + M[2], all_scales + M[9], act_xb, act_q, q_dim, d_model, p_d, 0, 1, wg, lid);
-            if (wg == 0) mega_gemv_t158_single_wg(lut2, lut3, all_qs + M[3], all_scales + M[10], act_k, kv_dim, p_d, lid);
-            else         mega_gemv_t158_single_wg(lut2, lut3, all_qs + M[4], all_scales + M[11], act_v, kv_dim, p_d, lid);
-        } else {
-            if (wg == 0) mega_rmsnorm(smem, act_x, all_norms + M[0], act_xb, d_model, rms_eps, lid);
-            global_sync(bar_cnt, bar_gen, lid, &local_gen);
-            mega_gemv_t158(lut2, lut3, all_qs + M[2], all_scales + M[9],  act_xb, act_q, q_dim,  d_model, p_d, 0, 0, wg, lid);
-            mega_gemv_t158(lut2, lut3, all_qs + M[3], all_scales + M[10], act_xb, act_k, kv_dim, d_model, p_d, 0, 0, wg, lid);
-            mega_gemv_t158(lut2, lut3, all_qs + M[4], all_scales + M[11], act_xb, act_v, kv_dim, d_model, p_d, 0, 0, wg, lid);
-        }
+    int cur_tok = token;
+    for (int step = 0; step < n_steps; step++) {
+        int cur_pos = pos + step;
+        for (int i = gid; i < d_model; i += 2048) act_x[i] = token_emb[(size_t)cur_tok * d_model + i];
         global_sync(bar_cnt, bar_gen, lid, &local_gen);
 
-        int layer_kv_off = l * max_seq * kv_dim;
-        if (n_heads <= 32 && n_heads * half_hd <= 1024 && n_heads * max_seq <= 240 * 27) {
-            if (wg == 0) {
-                mega_rope_attn_slm(lut3, act_q, act_k, act_v, k_cache, v_cache, act_xb2,
-                                   rope_cos, rope_sin, pos, n_heads, n_kv_heads, head_dim, max_seq,
-                                   layer_kv_off, inv_sqrt_hd, lid);
+        for (int l = 0; l < n_layers; l++) {
+            __global const int* M = layer_meta + l * 18;
+
+            if (p_d <= 1200) {
+                mega_rmsnorm_to_t23_lut(smem, s_xn, lut2, lut3, act_x, all_norms + M[0], d_model, p_d / 5, rms_eps, lid);
+                mega_gemv_t158(lut2, lut3, all_qs + M[2], all_scales + M[9], act_xb, act_q, q_dim, d_model, p_d, 0, 1, wg, lid);
+                if (wg == 0) mega_gemv_t158_single_wg(lut2, lut3, all_qs + M[3], all_scales + M[10], act_k, kv_dim, p_d, lid);
+                else         mega_gemv_t158_single_wg(lut2, lut3, all_qs + M[4], all_scales + M[11], act_v, kv_dim, p_d, lid);
+            } else {
+                if (wg == 0) mega_rmsnorm(smem, act_x, all_norms + M[0], act_xb, d_model, rms_eps, lid);
+                global_sync(bar_cnt, bar_gen, lid, &local_gen);
+                mega_gemv_t158(lut2, lut3, all_qs + M[2], all_scales + M[9],  act_xb, act_q, q_dim,  d_model, p_d, 0, 0, wg, lid);
+                mega_gemv_t158(lut2, lut3, all_qs + M[3], all_scales + M[10], act_xb, act_k, kv_dim, d_model, p_d, 0, 0, wg, lid);
+                mega_gemv_t158(lut2, lut3, all_qs + M[4], all_scales + M[11], act_xb, act_v, kv_dim, d_model, p_d, 0, 0, wg, lid);
             }
             global_sync(bar_cnt, bar_gen, lid, &local_gen);
-        } else {
-            mega_rope_attn_global(act_q, act_k, act_v, k_cache, v_cache, act_xb2, att_scratch,
-                                  rope_cos, rope_sin, pos, n_heads, n_kv_heads, head_dim, max_seq,
-                                  layer_kv_off, inv_sqrt_hd, gid, lid, bar_cnt, bar_gen, &local_gen);
-        }
 
-        if (M[16] >= 0) {
-            if (wg == 0) mega_rmsnorm(smem, act_xb2, all_norms + M[16], act_xb2, q_dim, rms_eps, lid);
+            int layer_kv_off = l * max_seq * kv_dim;
+            if (n_heads <= 32 && n_heads * half_hd <= 1024 && n_heads * max_seq <= 240 * 27) {
+                if (wg == 0) {
+                    mega_rope_attn_slm(lut3, act_q, act_k, act_v, k_cache, v_cache, act_xb2,
+                                       rope_cos, rope_sin, cur_pos, n_heads, n_kv_heads, head_dim, max_seq,
+                                       layer_kv_off, inv_sqrt_hd, lid);
+                }
+                global_sync(bar_cnt, bar_gen, lid, &local_gen);
+            } else {
+                mega_rope_attn_global(act_q, act_k, act_v, k_cache, v_cache, act_xb2, att_scratch,
+                                      rope_cos, rope_sin, cur_pos, n_heads, n_kv_heads, head_dim, max_seq,
+                                      layer_kv_off, inv_sqrt_hd, gid, lid, bar_cnt, bar_gen, &local_gen);
+            }
+
+            if (M[16] >= 0) {
+                if (wg == 0) mega_rmsnorm(smem, act_xb2, all_norms + M[16], act_xb2, q_dim, rms_eps, lid);
+                global_sync(bar_cnt, bar_gen, lid, &local_gen);
+            }
+            mega_gemv_t158(lut2, lut3, all_qs + M[5], all_scales + M[12], act_xb2, act_x, d_model, q_dim, p_q, 1, 0, wg, lid);
+            global_sync(bar_cnt, bar_gen, lid, &local_gen);
+
+            if (p_d <= 1200) {
+                mega_rmsnorm_to_t23_lut(smem, s_xn, lut2, lut3, act_x, all_norms + M[1], d_model, p_d / 5, rms_eps, lid);
+                mega_ffn_gate_up_t158(lut2, lut3, all_qs + M[6], all_scales + M[13], all_qs + M[7], all_scales + M[14],
+                                      act_xb, act_hb, d_ff, d_model, p_d, 1, wg, lid);
+            } else {
+                if (wg == 0) mega_rmsnorm(smem, act_x, all_norms + M[1], act_xb, d_model, rms_eps, lid);
+                global_sync(bar_cnt, bar_gen, lid, &local_gen);
+                mega_ffn_gate_up_t158(lut2, lut3, all_qs + M[6], all_scales + M[13], all_qs + M[7], all_scales + M[14],
+                                      act_xb, act_hb, d_ff, d_model, p_d, 0, wg, lid);
+            }
+            global_sync(bar_cnt, bar_gen, lid, &local_gen);
+
+            if (M[17] >= 0) {
+                if (wg == 0) mega_rmsnorm(smem, act_hb, all_norms + M[17], act_hb, d_ff, rms_eps, lid);
+                global_sync(bar_cnt, bar_gen, lid, &local_gen);
+            }
+            mega_gemv_t158(lut2, lut3, all_qs + M[8], all_scales + M[15], act_hb, act_x, d_model, d_ff, p_ff, 1, 0, wg, lid);
             global_sync(bar_cnt, bar_gen, lid, &local_gen);
         }
-        mega_gemv_t158(lut2, lut3, all_qs + M[5], all_scales + M[12], act_xb2, act_x, d_model, q_dim, p_q, 1, 0, wg, lid);
-        global_sync(bar_cnt, bar_gen, lid, &local_gen);
 
         if (p_d <= 1200) {
-            mega_rmsnorm_to_t23_lut(smem, s_xn, lut2, lut3, act_x, all_norms + M[1], d_model, p_d / 5, rms_eps, lid);
-            mega_ffn_gate_up_t158(lut2, lut3, all_qs + M[6], all_scales + M[13], all_qs + M[7], all_scales + M[14],
-                                  act_xb, act_hb, d_ff, d_model, p_d, 1, wg, lid);
+            mega_rmsnorm_to_t23_lut(smem, s_xn, lut2, lut3, act_x, all_norms + rms_final_off, d_model, p_d / 5, rms_eps, lid);
+            mega_gemv_t158(lut2, lut3, all_qs + lm_qoff_bytes, all_scales + lm_soff, act_xb, logits, vocab_size, d_model, p_d, 0, 1, wg, lid);
         } else {
-            if (wg == 0) mega_rmsnorm(smem, act_x, all_norms + M[1], act_xb, d_model, rms_eps, lid);
+            if (wg == 0) mega_rmsnorm(smem, act_x, all_norms + rms_final_off, act_xb, d_model, rms_eps, lid);
             global_sync(bar_cnt, bar_gen, lid, &local_gen);
-            mega_ffn_gate_up_t158(lut2, lut3, all_qs + M[6], all_scales + M[13], all_qs + M[7], all_scales + M[14],
-                                  act_xb, act_hb, d_ff, d_model, p_d, 0, wg, lid);
+            mega_gemv_t158(lut2, lut3, all_qs + lm_qoff_bytes, all_scales + lm_soff, act_xb, logits, vocab_size, d_model, p_d, 0, 0, wg, lid);
         }
         global_sync(bar_cnt, bar_gen, lid, &local_gen);
 
-        if (M[17] >= 0) {
-            if (wg == 0) mega_rmsnorm(smem, act_hb, all_norms + M[17], act_hb, d_ff, rms_eps, lid);
+        if (wg == 0) mega_argmax_wg0(smem, logits, out_tok + step, vocab_size, lid);
+        if (step + 1 < n_steps) {
             global_sync(bar_cnt, bar_gen, lid, &local_gen);
+            cur_tok = out_tok[step];
         }
-        mega_gemv_t158(lut2, lut3, all_qs + M[8], all_scales + M[15], act_hb, act_x, d_model, d_ff, p_ff, 1, 0, wg, lid);
-        global_sync(bar_cnt, bar_gen, lid, &local_gen);
     }
-
-    if (p_d <= 1200) {
-        mega_rmsnorm_to_t23_lut(smem, s_xn, lut2, lut3, act_x, all_norms + rms_final_off, d_model, p_d / 5, rms_eps, lid);
-        mega_gemv_t158(lut2, lut3, all_qs + lm_qoff_bytes, all_scales + lm_soff, act_xb, logits, vocab_size, d_model, p_d, 0, 1, wg, lid);
-    } else {
-        if (wg == 0) mega_rmsnorm(smem, act_x, all_norms + rms_final_off, act_xb, d_model, rms_eps, lid);
-        global_sync(bar_cnt, bar_gen, lid, &local_gen);
-        mega_gemv_t158(lut2, lut3, all_qs + lm_qoff_bytes, all_scales + lm_soff, act_xb, logits, vocab_size, d_model, p_d, 0, 0, wg, lid);
-    }
-    global_sync(bar_cnt, bar_gen, lid, &local_gen);
-
-    if (wg == 0) mega_argmax_wg0(smem, logits, out_tok, vocab_size, lid);
 }
 
 /* Specialized Zero-Spill Persistent 2-SMX Megakernel: Q4_0 */
@@ -1903,10 +1910,10 @@ __kernel void gk208_megakernel_q4(
     __global float*        logits,
     __global volatile int* bar_cnt,
     __global volatile int* bar_gen,
-    __global int*          out_tok,
+    __global volatile int* out_tok,
     int token, int pos, int quant_type,
     int vocab_size, int d_model, int n_layers, int n_heads, int n_kv_heads, int head_dim, int d_ff, int max_seq,
-    float rms_eps, int lm_qoff_bytes, int lm_soff, int rms_final_off)
+    float rms_eps, int lm_qoff_bytes, int lm_soff, int rms_final_off, int n_steps)
 {
     __local float sx[2560];
     __local float smem[64];
@@ -1922,83 +1929,90 @@ __kernel void gk208_megakernel_q4(
     int p_d  = (d_model + 31) & ~31;
     int p_q  = (q_dim + 31) & ~31;
     int p_ff = (d_ff + 31) & ~31;
-
-    for (int i = gid; i < d_model; i += 2048) act_x[i] = token_emb[(size_t)token * d_model + i];
-    global_sync(bar_cnt, bar_gen, lid, &local_gen);
-
     float inv_sqrt_hd = rsqrt((float)head_dim);
 
-    for (int l = 0; l < n_layers; l++) {
-        __global const int* M = layer_meta + l * 18;
-
-        if (p_d <= 2048) {
-            mega_rmsnorm_to_q4_sx(smem, sx, act_x, all_norms + M[0], d_model, p_d, rms_eps, lid);
-            mega_gemv_q4(sx, smem, (const __global uint4*)(all_qs + M[2]), all_scales + M[9],  act_xb, act_q, q_dim,  d_model, p_d, 0, 1, lid, gid);
-            mega_gemv_q4(sx, smem, (const __global uint4*)(all_qs + M[3]), all_scales + M[10], act_xb, act_k, kv_dim, d_model, p_d, 0, 1, lid, gid);
-            mega_gemv_q4(sx, smem, (const __global uint4*)(all_qs + M[4]), all_scales + M[11], act_xb, act_v, kv_dim, d_model, p_d, 0, 1, lid, gid);
-        } else {
-            if (wg == 0) mega_rmsnorm(smem, act_x, all_norms + M[0], act_xb, d_model, rms_eps, lid);
-            global_sync(bar_cnt, bar_gen, lid, &local_gen);
-            mega_gemv_q4(sx, smem, (const __global uint4*)(all_qs + M[2]), all_scales + M[9],  act_xb, act_q, q_dim,  d_model, p_d, 0, 0, lid, gid);
-            mega_gemv_q4(sx, smem, (const __global uint4*)(all_qs + M[3]), all_scales + M[10], act_xb, act_k, kv_dim, d_model, p_d, 0, 0, lid, gid);
-            mega_gemv_q4(sx, smem, (const __global uint4*)(all_qs + M[4]), all_scales + M[11], act_xb, act_v, kv_dim, d_model, p_d, 0, 0, lid, gid);
-        }
+    int cur_tok = token;
+    for (int step = 0; step < n_steps; step++) {
+        int cur_pos = pos + step;
+        for (int i = gid; i < d_model; i += 2048) act_x[i] = token_emb[(size_t)cur_tok * d_model + i];
         global_sync(bar_cnt, bar_gen, lid, &local_gen);
 
-        int layer_kv_off = l * max_seq * kv_dim;
-        if (n_heads <= 32 && n_heads * half_hd <= 1024 && n_heads * max_seq <= 2560) {
-            if (wg == 0) {
-                mega_rope_attn_slm(sx, act_q, act_k, act_v, k_cache, v_cache, act_xb2,
-                                   rope_cos, rope_sin, pos, n_heads, n_kv_heads, head_dim, max_seq,
-                                   layer_kv_off, inv_sqrt_hd, lid);
+        for (int l = 0; l < n_layers; l++) {
+            __global const int* M = layer_meta + l * 18;
+
+            if (p_d <= 2048) {
+                mega_rmsnorm_to_q4_sx(smem, sx, act_x, all_norms + M[0], d_model, p_d, rms_eps, lid);
+                mega_gemv_q4(sx, smem, (const __global uint4*)(all_qs + M[2]), all_scales + M[9],  act_xb, act_q, q_dim,  d_model, p_d, 0, 1, lid, gid);
+                mega_gemv_q4(sx, smem, (const __global uint4*)(all_qs + M[3]), all_scales + M[10], act_xb, act_k, kv_dim, d_model, p_d, 0, 1, lid, gid);
+                mega_gemv_q4(sx, smem, (const __global uint4*)(all_qs + M[4]), all_scales + M[11], act_xb, act_v, kv_dim, d_model, p_d, 0, 1, lid, gid);
+            } else {
+                if (wg == 0) mega_rmsnorm(smem, act_x, all_norms + M[0], act_xb, d_model, rms_eps, lid);
+                global_sync(bar_cnt, bar_gen, lid, &local_gen);
+                mega_gemv_q4(sx, smem, (const __global uint4*)(all_qs + M[2]), all_scales + M[9],  act_xb, act_q, q_dim,  d_model, p_d, 0, 0, lid, gid);
+                mega_gemv_q4(sx, smem, (const __global uint4*)(all_qs + M[3]), all_scales + M[10], act_xb, act_k, kv_dim, d_model, p_d, 0, 0, lid, gid);
+                mega_gemv_q4(sx, smem, (const __global uint4*)(all_qs + M[4]), all_scales + M[11], act_xb, act_v, kv_dim, d_model, p_d, 0, 0, lid, gid);
             }
             global_sync(bar_cnt, bar_gen, lid, &local_gen);
-        } else {
-            mega_rope_attn_global(act_q, act_k, act_v, k_cache, v_cache, act_xb2, att_scratch,
-                                  rope_cos, rope_sin, pos, n_heads, n_kv_heads, head_dim, max_seq,
-                                  layer_kv_off, inv_sqrt_hd, gid, lid, bar_cnt, bar_gen, &local_gen);
-        }
 
-        if (M[16] >= 0) {
-            if (wg == 0) mega_rmsnorm(smem, act_xb2, all_norms + M[16], act_xb2, q_dim, rms_eps, lid);
+            int layer_kv_off = l * max_seq * kv_dim;
+            if (n_heads <= 32 && n_heads * half_hd <= 1024 && n_heads * max_seq <= 2560) {
+                if (wg == 0) {
+                    mega_rope_attn_slm(sx, act_q, act_k, act_v, k_cache, v_cache, act_xb2,
+                                       rope_cos, rope_sin, cur_pos, n_heads, n_kv_heads, head_dim, max_seq,
+                                       layer_kv_off, inv_sqrt_hd, lid);
+                }
+                global_sync(bar_cnt, bar_gen, lid, &local_gen);
+            } else {
+                mega_rope_attn_global(act_q, act_k, act_v, k_cache, v_cache, act_xb2, att_scratch,
+                                      rope_cos, rope_sin, cur_pos, n_heads, n_kv_heads, head_dim, max_seq,
+                                      layer_kv_off, inv_sqrt_hd, gid, lid, bar_cnt, bar_gen, &local_gen);
+            }
+
+            if (M[16] >= 0) {
+                if (wg == 0) mega_rmsnorm(smem, act_xb2, all_norms + M[16], act_xb2, q_dim, rms_eps, lid);
+                global_sync(bar_cnt, bar_gen, lid, &local_gen);
+            }
+            mega_gemv_q4(sx, smem, (const __global uint4*)(all_qs + M[5]), all_scales + M[12], act_xb2, act_x, d_model, q_dim, p_q, 1, 0, lid, gid);
+            global_sync(bar_cnt, bar_gen, lid, &local_gen);
+
+            if (p_d <= 2048) {
+                mega_rmsnorm_to_q4_sx(smem, sx, act_x, all_norms + M[1], d_model, p_d, rms_eps, lid);
+                mega_ffn_gate_up_q4(sx, smem, (const __global uint4*)(all_qs + M[6]), all_scales + M[13],
+                                    (const __global uint4*)(all_qs + M[7]), all_scales + M[14],
+                                    act_xb, act_hb, d_ff, d_model, p_d, 1, lid, gid);
+            } else {
+                if (wg == 0) mega_rmsnorm(smem, act_x, all_norms + M[1], act_xb, d_model, rms_eps, lid);
+                global_sync(bar_cnt, bar_gen, lid, &local_gen);
+                mega_ffn_gate_up_q4(sx, smem, (const __global uint4*)(all_qs + M[6]), all_scales + M[13],
+                                    (const __global uint4*)(all_qs + M[7]), all_scales + M[14],
+                                    act_xb, act_hb, d_ff, d_model, p_d, 0, lid, gid);
+            }
+            global_sync(bar_cnt, bar_gen, lid, &local_gen);
+
+            if (M[17] >= 0) {
+                if (wg == 0) mega_rmsnorm(smem, act_hb, all_norms + M[17], act_hb, d_ff, rms_eps, lid);
+                global_sync(bar_cnt, bar_gen, lid, &local_gen);
+            }
+            mega_gemv_q4(sx, smem, (const __global uint4*)(all_qs + M[8]), all_scales + M[15], act_hb, act_x, d_model, d_ff, p_ff, 1, 0, lid, gid);
             global_sync(bar_cnt, bar_gen, lid, &local_gen);
         }
-        mega_gemv_q4(sx, smem, (const __global uint4*)(all_qs + M[5]), all_scales + M[12], act_xb2, act_x, d_model, q_dim, p_q, 1, 0, lid, gid);
-        global_sync(bar_cnt, bar_gen, lid, &local_gen);
 
         if (p_d <= 2048) {
-            mega_rmsnorm_to_q4_sx(smem, sx, act_x, all_norms + M[1], d_model, p_d, rms_eps, lid);
-            mega_ffn_gate_up_q4(sx, smem, (const __global uint4*)(all_qs + M[6]), all_scales + M[13],
-                                (const __global uint4*)(all_qs + M[7]), all_scales + M[14],
-                                act_xb, act_hb, d_ff, d_model, p_d, 1, lid, gid);
+            mega_rmsnorm_to_q4_sx(smem, sx, act_x, all_norms + rms_final_off, d_model, p_d, rms_eps, lid);
+            mega_gemv_q4(sx, smem, (const __global uint4*)(all_qs + lm_qoff_bytes), all_scales + lm_soff, act_xb, logits, vocab_size, d_model, p_d, 0, 1, lid, gid);
         } else {
-            if (wg == 0) mega_rmsnorm(smem, act_x, all_norms + M[1], act_xb, d_model, rms_eps, lid);
+            if (wg == 0) mega_rmsnorm(smem, act_x, all_norms + rms_final_off, act_xb, d_model, rms_eps, lid);
             global_sync(bar_cnt, bar_gen, lid, &local_gen);
-            mega_ffn_gate_up_q4(sx, smem, (const __global uint4*)(all_qs + M[6]), all_scales + M[13],
-                                (const __global uint4*)(all_qs + M[7]), all_scales + M[14],
-                                act_xb, act_hb, d_ff, d_model, p_d, 0, lid, gid);
+            mega_gemv_q4(sx, smem, (const __global uint4*)(all_qs + lm_qoff_bytes), all_scales + lm_soff, act_xb, logits, vocab_size, d_model, p_d, 0, 0, lid, gid);
         }
         global_sync(bar_cnt, bar_gen, lid, &local_gen);
 
-        if (M[17] >= 0) {
-            if (wg == 0) mega_rmsnorm(smem, act_hb, all_norms + M[17], act_hb, d_ff, rms_eps, lid);
+        if (wg == 0) mega_argmax_wg0(smem, logits, out_tok + step, vocab_size, lid);
+        if (step + 1 < n_steps) {
             global_sync(bar_cnt, bar_gen, lid, &local_gen);
+            cur_tok = out_tok[step];
         }
-        mega_gemv_q4(sx, smem, (const __global uint4*)(all_qs + M[8]), all_scales + M[15], act_hb, act_x, d_model, d_ff, p_ff, 1, 0, lid, gid);
-        global_sync(bar_cnt, bar_gen, lid, &local_gen);
     }
-
-    if (p_d <= 2048) {
-        mega_rmsnorm_to_q4_sx(smem, sx, act_x, all_norms + rms_final_off, d_model, p_d, rms_eps, lid);
-        mega_gemv_q4(sx, smem, (const __global uint4*)(all_qs + lm_qoff_bytes), all_scales + lm_soff, act_xb, logits, vocab_size, d_model, p_d, 0, 1, lid, gid);
-    } else {
-        if (wg == 0) mega_rmsnorm(smem, act_x, all_norms + rms_final_off, act_xb, d_model, rms_eps, lid);
-        global_sync(bar_cnt, bar_gen, lid, &local_gen);
-        mega_gemv_q4(sx, smem, (const __global uint4*)(all_qs + lm_qoff_bytes), all_scales + lm_soff, act_xb, logits, vocab_size, d_model, p_d, 0, 0, lid, gid);
-    }
-    global_sync(bar_cnt, bar_gen, lid, &local_gen);
-
-    if (wg == 0) mega_argmax_wg0(smem, logits, out_tok, vocab_size, lid);
 }
 
 /* Specialized Zero-Spill Persistent 2-SMX Megakernel: FP32 */
@@ -2024,10 +2038,10 @@ __kernel void gk208_megakernel_fp32(
     __global float*        logits,
     __global volatile int* bar_cnt,
     __global volatile int* bar_gen,
-    __global int*          out_tok,
+    __global volatile int* out_tok,
     int token, int pos, int quant_type,
     int vocab_size, int d_model, int n_layers, int n_heads, int n_kv_heads, int head_dim, int d_ff, int max_seq,
-    float rms_eps, int lm_qoff_bytes, int lm_soff, int rms_final_off)
+    float rms_eps, int lm_qoff_bytes, int lm_soff, int rms_final_off, int n_steps)
 {
     __local float s_att[2560];
     __local float smem[64];
@@ -2040,64 +2054,71 @@ __kernel void gk208_megakernel_fp32(
     int q_dim   = n_heads * head_dim;
     int kv_dim  = n_kv_heads * head_dim;
     int half_hd = head_dim >> 1;
-
-    for (int i = gid; i < d_model; i += 2048) act_x[i] = token_emb[(size_t)token * d_model + i];
-    global_sync(bar_cnt, bar_gen, lid, &local_gen);
-
     float inv_sqrt_hd = rsqrt((float)head_dim);
 
-    for (int l = 0; l < n_layers; l++) {
-        __global const int* M = layer_meta + l * 18;
-
-        if (wg == 0) mega_rmsnorm(smem, act_x, all_norms + M[0], act_xb, d_model, rms_eps, lid);
+    int cur_tok = token;
+    for (int step = 0; step < n_steps; step++) {
+        int cur_pos = pos + step;
+        for (int i = gid; i < d_model; i += 2048) act_x[i] = token_emb[(size_t)cur_tok * d_model + i];
         global_sync(bar_cnt, bar_gen, lid, &local_gen);
 
-        mega_gemv_fp32((const __global float*)(all_qs + M[2]), act_xb, act_q, q_dim,  d_model, 0, gid);
-        mega_gemv_fp32((const __global float*)(all_qs + M[3]), act_xb, act_k, kv_dim, d_model, 0, gid);
-        mega_gemv_fp32((const __global float*)(all_qs + M[4]), act_xb, act_v, kv_dim, d_model, 0, gid);
-        global_sync(bar_cnt, bar_gen, lid, &local_gen);
+        for (int l = 0; l < n_layers; l++) {
+            __global const int* M = layer_meta + l * 18;
 
-        int layer_kv_off = l * max_seq * kv_dim;
-        if (n_heads <= 32 && n_heads * half_hd <= 1024 && n_heads * max_seq <= 2560) {
-            if (wg == 0) {
-                mega_rope_attn_slm(s_att, act_q, act_k, act_v, k_cache, v_cache, act_xb2,
-                                   rope_cos, rope_sin, pos, n_heads, n_kv_heads, head_dim, max_seq,
-                                   layer_kv_off, inv_sqrt_hd, lid);
+            if (wg == 0) mega_rmsnorm(smem, act_x, all_norms + M[0], act_xb, d_model, rms_eps, lid);
+            global_sync(bar_cnt, bar_gen, lid, &local_gen);
+
+            mega_gemv_fp32((const __global float*)(all_qs + M[2]), act_xb, act_q, q_dim,  d_model, 0, gid);
+            mega_gemv_fp32((const __global float*)(all_qs + M[3]), act_xb, act_k, kv_dim, d_model, 0, gid);
+            mega_gemv_fp32((const __global float*)(all_qs + M[4]), act_xb, act_v, kv_dim, d_model, 0, gid);
+            global_sync(bar_cnt, bar_gen, lid, &local_gen);
+
+            int layer_kv_off = l * max_seq * kv_dim;
+            if (n_heads <= 32 && n_heads * half_hd <= 1024 && n_heads * max_seq <= 2560) {
+                if (wg == 0) {
+                    mega_rope_attn_slm(s_att, act_q, act_k, act_v, k_cache, v_cache, act_xb2,
+                                       rope_cos, rope_sin, cur_pos, n_heads, n_kv_heads, head_dim, max_seq,
+                                       layer_kv_off, inv_sqrt_hd, lid);
+                }
+                global_sync(bar_cnt, bar_gen, lid, &local_gen);
+            } else {
+                mega_rope_attn_global(act_q, act_k, act_v, k_cache, v_cache, act_xb2, att_scratch,
+                                      rope_cos, rope_sin, cur_pos, n_heads, n_kv_heads, head_dim, max_seq,
+                                      layer_kv_off, inv_sqrt_hd, gid, lid, bar_cnt, bar_gen, &local_gen);
             }
+
+            if (M[16] >= 0) {
+                if (wg == 0) mega_rmsnorm(smem, act_xb2, all_norms + M[16], act_xb2, q_dim, rms_eps, lid);
+                global_sync(bar_cnt, bar_gen, lid, &local_gen);
+            }
+            mega_gemv_fp32((const __global float*)(all_qs + M[5]), act_xb2, act_x, d_model, q_dim, 1, gid);
             global_sync(bar_cnt, bar_gen, lid, &local_gen);
-        } else {
-            mega_rope_attn_global(act_q, act_k, act_v, k_cache, v_cache, act_xb2, att_scratch,
-                                  rope_cos, rope_sin, pos, n_heads, n_kv_heads, head_dim, max_seq,
-                                  layer_kv_off, inv_sqrt_hd, gid, lid, bar_cnt, bar_gen, &local_gen);
-        }
 
-        if (M[16] >= 0) {
-            if (wg == 0) mega_rmsnorm(smem, act_xb2, all_norms + M[16], act_xb2, q_dim, rms_eps, lid);
+            if (wg == 0) mega_rmsnorm(smem, act_x, all_norms + M[1], act_xb, d_model, rms_eps, lid);
             global_sync(bar_cnt, bar_gen, lid, &local_gen);
-        }
-        mega_gemv_fp32((const __global float*)(all_qs + M[5]), act_xb2, act_x, d_model, q_dim, 1, gid);
-        global_sync(bar_cnt, bar_gen, lid, &local_gen);
 
-        if (wg == 0) mega_rmsnorm(smem, act_x, all_norms + M[1], act_xb, d_model, rms_eps, lid);
-        global_sync(bar_cnt, bar_gen, lid, &local_gen);
+            mega_ffn_gate_up_fp32((const __global float*)(all_qs + M[6]), (const __global float*)(all_qs + M[7]),
+                                  act_xb, act_hb, d_ff, d_model, gid);
+            global_sync(bar_cnt, bar_gen, lid, &local_gen);
 
-        mega_ffn_gate_up_fp32((const __global float*)(all_qs + M[6]), (const __global float*)(all_qs + M[7]),
-                              act_xb, act_hb, d_ff, d_model, gid);
-        global_sync(bar_cnt, bar_gen, lid, &local_gen);
-
-        if (M[17] >= 0) {
-            if (wg == 0) mega_rmsnorm(smem, act_hb, all_norms + M[17], act_hb, d_ff, rms_eps, lid);
+            if (M[17] >= 0) {
+                if (wg == 0) mega_rmsnorm(smem, act_hb, all_norms + M[17], act_hb, d_ff, rms_eps, lid);
+                global_sync(bar_cnt, bar_gen, lid, &local_gen);
+            }
+            mega_gemv_fp32((const __global float*)(all_qs + M[8]), act_hb, act_x, d_model, d_ff, 1, gid);
             global_sync(bar_cnt, bar_gen, lid, &local_gen);
         }
-        mega_gemv_fp32((const __global float*)(all_qs + M[8]), act_hb, act_x, d_model, d_ff, 1, gid);
+
+        if (wg == 0) mega_rmsnorm(smem, act_x, all_norms + rms_final_off, act_xb, d_model, rms_eps, lid);
         global_sync(bar_cnt, bar_gen, lid, &local_gen);
+
+        mega_gemv_fp32((const __global float*)(all_qs + lm_qoff_bytes), act_xb, logits, vocab_size, d_model, 0, gid);
+        global_sync(bar_cnt, bar_gen, lid, &local_gen);
+
+        if (wg == 0) mega_argmax_wg0(smem, logits, out_tok + step, vocab_size, lid);
+        if (step + 1 < n_steps) {
+            global_sync(bar_cnt, bar_gen, lid, &local_gen);
+            cur_tok = out_tok[step];
+        }
     }
-
-    if (wg == 0) mega_rmsnorm(smem, act_x, all_norms + rms_final_off, act_xb, d_model, rms_eps, lid);
-    global_sync(bar_cnt, bar_gen, lid, &local_gen);
-
-    mega_gemv_fp32((const __global float*)(all_qs + lm_qoff_bytes), act_xb, logits, vocab_size, d_model, 0, gid);
-    global_sync(bar_cnt, bar_gen, lid, &local_gen);
-
-    if (wg == 0) mega_argmax_wg0(smem, logits, out_tok, vocab_size, lid);
 }

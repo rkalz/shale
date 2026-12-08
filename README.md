@@ -8,9 +8,9 @@
 - **dGPU**: NVIDIA GeForce GT 740M (Kepler GK208, `sm_35`, 2 SMX / 384 cores, 2 GB 64-bit DDR3, `12.83 GB/s`)
 - **iGPU**: Intel HD Graphics 4000 (Ivy Bridge GT2, 16 EUs, 64 KB SLM, `12.59 GB/s` 4 KB zero-copy)
 
-Despite running on decade-old mobile DDR3 hardware (`12.83 GB/s` GPU bandwidth), Shale hits **`754.44 tok/s`** (`1.33 ms/tok`) on `13M T158` GT 740M Megakernel inference, **`618.69 tok/s`** (`1.62 ms/tok`) on `13M T158` CPU AVX1 inference, **`287.11 tok/s`** on `110M T158` GT 740M Megakernel inference, and **`1,625 tok/s`** on-silicon `13M` BitNet QAT training (`211.8 GFLOP/s` Kepler SGEMM, `68.94 ms` tiled Attention).
+Despite running on decade-old mobile DDR3 hardware (`12.83 GB/s` GPU bandwidth), Shale hits **`1,056.94 tok/s`** (`0.95 ms/tok`) on `13M T158` GT 740M Mega Burst inference (`729.12–754.44 tok/s` single-step), **`625.86 tok/s`** (`605.25` `2T` / `458.25` `1T`) on `13M T158` CPU AVX1 inference, **`340.22 tok/s`** on `110M T158` GT 740M Mega Burst inference, and **`1,625 tok/s`** on-silicon `13M` BitNet QAT training (`211.8 GFLOP/s` Kepler SGEMM, `68.94 ms` tiled Attention).
 
-> For wave-by-wave progression, charts, and historical baselines across Waves 1–7, see [`BENCHMARKS.md`](BENCHMARKS.md).
+> For wave-by-wave progression, charts, and historical baselines across Waves 1–8, see [`BENCHMARKS.md`](BENCHMARKS.md).
 > For the byte-level `.sil`, `.silckpt`, and `.silbpe` binary specification, see [`docs/SIL-FORMAT.md`](docs/SIL-FORMAT.md), and for research papers & technical sources applied across Shale, see [`docs/REFERENCES.md`](docs/REFERENCES.md).
 
 ## Latest Model Layout & Current Snapshot
@@ -23,16 +23,16 @@ flowchart TD
     FFN --> OUT["Final RMSNorm -> Tied lm_head [4096 x d] -> CPU AVX1 | GT 740M Fused & Megakernel | HD 4000"]
 ```
 
-| Workload / Model | Current Peak Result (Wave 7) |
+| Workload / Model | Current Peak Result (Wave 8) |
 | :--- | :--- |
 | **`13M` BitNet QAT Training (`GT 740M`)** | **`1,625 tok/s`** (`587.15 ms` step kernel sum; `211.3 GFLOP/s` SGEMM; `68.94 ms` Attn) |
 | **Toy `--train-check` (`GT 740M`)** | **`10,285 tok/s`** (`loss=0.0984`, `max_err=0.000000` SGEMM & Attention) |
-| **`13M T158` GT 740M (`Megakernel` / `Fused` / `HD 4000`)** | **`754.44 tok/s`** (`1.33 ms/tok`) / **`273.32 tok/s`** / **`111.50 tok/s`** |
-| **`13M T158` CPU AVX1 (`4T` / `2T` / `1T`)** | **`618.69 tok/s`** / **`529.19 tok/s`** / **`408.68 tok/s`** (`79.6%` FFN sparsity) |
-| **`13M Q4_0` GT 740M (`2-SMX Megakernel` / `Fused`)** | **`453.94 tok/s`** (`2.20 ms/tok`) / **`391.48 tok/s`** |
+| **`13M T158` GT 740M (`Mega Burst` / `1-Step` / `Fused` / `HD 4000`)** | **`1,056.94 tok/s`** (`0.95 ms/tok`) / **`754.44 tok/s`** / **`309.28 tok/s`** / **`111.50 tok/s`** |
+| **`13M T158` CPU AVX1 (`4T` / `2T` / `1T`)** | **`625.86 tok/s`** / **`605.25 tok/s`** / **`458.25 tok/s`** (`79.6%` FFN sparsity, gated `W2^T`) |
+| **`13M Q4_0` GT 740M (`Mega Burst` / `1-Step` / `Fused`)** | **`509.20 tok/s`** (`1.96 ms/tok`) / **`453.94 tok/s`** / **`391.48 tok/s`** |
 | **`13M FP32` (`GT 740M Megakernel` / `HD 4000`)** | **`211.79 tok/s`** (`85.8%` HW BW) / **`84.61 tok/s`** |
-| **`Stress-110M` (`GT 740M T158 Mega` / `GT 740M Q4_0` / `CPU T158 4T`)** | **`287.11 tok/s`** (`296.21` peak) / **`185.90 tok/s`** / **`157.72 tok/s`** |
-| **Speculative (`CPU+GT740M` / `HD4000+GT740M`)** | **`220.58 tok/s`** (`ssd=4/28`) / **`113.13 tok/s`** (`100% EXACT`) |
+| **`Stress-110M` (`GT 740M T158 Burst` / `GT 740M Q4_0` / `CPU T158 4T`)** | **`340.22 tok/s`** / **`185.90 tok/s`** / **`157.72 tok/s`** |
+| **Speculative (`CPU+GT740M` / `HD4000+GT740M`)** | **`226.32 tok/s`** (`ssd=4/28`) / **`113.36 tok/s`** (`100% EXACT`) |
 | **Latest `13M T158` Quality (`Shale-13M-3K`, `3000` steps)** | **`ValLoss = 2.7256`**, **`PPL = 15.27`**, **`Top-1 = 43.4%`**, **`Top-5 = 68.2%`**, **`Cloze = 23/24 (95.8%)`** |
 
 ---
@@ -86,7 +86,7 @@ Common commands:
   - [Highlights & Applied Techniques](#highlights--applied-techniques)
   - [Build & Quick Start](#build--quick-start)
 - **Standalone Specifications, Benchmarks & Citations**
-  - [`BENCHMARKS.md`](BENCHMARKS.md) — Historical training, kernel-profile, inference, and quality benchmarks across Waves 1–7
+  - [`BENCHMARKS.md`](BENCHMARKS.md) — Historical training, kernel-profile, inference, and quality benchmarks across Waves 1–8
   - [`docs/SIL-FORMAT.md`](docs/SIL-FORMAT.md) — Binary `.sil`, `.silckpt`, and `.silbpe` file format specification
   - [`docs/REFERENCES.md`](docs/REFERENCES.md) — Citations, papers, and technical sources mapped to Shale implementations
 - **Design & Optimization Docs**
@@ -102,4 +102,4 @@ Common commands:
   - [10 — 13M 1-Epoch Training & Sampling](docs/10-13m-3k-epoch-training.md) — `Shale-13M-3K` 3,000-step QAT (`PPL = 15.27`), `--top-p`, & `--rep-pen`
   - [11 — Wave-6 `T2+T3` GPU T-MAC & L1d Blocking](docs/11-wave6-t23-gpu-tmac-and-l1-blocking.md) — `T2+T3` Split-Byte SLM LUT (`707.39 tok/s` `13M` / `278.19 tok/s` `110M`) & `16 KB` CPU L1d blocking
   - [12 — Wave-7 Specialized Megakernels, `Vec-LUT`, & `SSD`](docs/12-wave7-2026-research.md) — 2026 research optimizations (`754.44 tok/s` `13M`, `453.94 tok/s` `Q4_0`, `220.58 tok/s` `SSD` Speculative, & `BITCOS` measurement)
-  - [10 — 3,000-Step `13M` QAT Run](docs/10-13m-3k-epoch-training.md) — Full ~1-epoch `13M` training curve (`PPL=15.27`, `Cloze=23/24`) & generation samples
+  - [13 — Wave-8 Adaptive Sparse `W2^T` & `Mega Burst`](docs/13-wave8-sparse-w2-and-burst-megakernel.md) — **`1,056.94 tok/s`** multi-step persistent megakernel burst (`509.20` `Q4_0`, `340.22` `110M`) & sparsity-gated CPU `W2^T` (`605.25` `2T` / `458.25` `1T`)

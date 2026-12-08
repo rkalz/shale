@@ -153,6 +153,19 @@ static int cmd_verify(const char* model_path, const char* draft_path) {
                (tok_match && max_diff < 5e-3f) ? "PASS" : "WARN",
                bnames[b], max_diff, tok_match ? "100% EXACT" : "MISMATCH", gpu_device_name(gpu));
         if (!tok_match || max_diff > 1e-2f) failures++;
+        if (btypes[b] == SIL_BACKEND_GT740M_MEGA) {
+            int32_t burst_toks[16] = {0};
+            gpu_state_reset_kv(gpu);
+            for (int i = 0; i < 3; i++) gpu_forward_token(gpu, prompt[i], i, NULL);
+            gpu_forward_tokens_mega(gpu, prompt[3], 3, N_TEST - 3, burst_toks);
+            int bmatch = 1;
+            for (int i = 0; i < N_TEST - 3; i++) {
+                if (burst_toks[i] != ref_toks[3 + i]) bmatch = 0;
+            }
+            printf("  [%s] GT 740M Megakernel Burst  | steps=%d | greedy_match=%s\n",
+                   bmatch ? "PASS" : "FAIL", N_TEST - 3, bmatch ? "100% EXACT" : "MISMATCH");
+            if (!bmatch) failures++;
+        }
         gpu_state_free(gpu);
     }
 
@@ -226,6 +239,18 @@ static void bench_one_model(const SilModel* m, const char* label, int n_tokens) 
         double pct = (btypes[b] == SIL_BACKEND_HD4000) ? (gbps / 12.59 * 100.0) : (gbps / 12.83 * 100.0);
         printf("  %-32s | %7.2f tok/s | %6.2f ms/tok | %5.2f GB/s (%4.1f%% HW BW)\n",
                blabels[b], tps, 1000.0 / tps, gbps, pct);
+        if (btypes[b] == SIL_BACKEND_GT740M_MEGA && n_tokens <= 256 && n_tokens < m->cfg.max_seq_len) {
+            int32_t burst_toks[256];
+            gpu_state_reset_kv(gpu);
+            double tb0 = wall_sec();
+            gpu_forward_tokens_mega(gpu, 1, 0, n_tokens, burst_toks);
+            double dtb = wall_sec() - tb0;
+            double tps_b = (double)n_tokens / dtb;
+            double gbps_b = tps_b * active_gb;
+            double pct_b = gbps_b / 12.83 * 100.0;
+            printf("  %-32s | %7.2f tok/s | %6.2f ms/tok | %5.2f GB/s (%4.1f%% HW BW)\n",
+                   "GT 740M (2-SMX Mega Burst)", tps_b, 1000.0 / tps_b, gbps_b, pct_b);
+        }
         gpu_state_free(gpu);
     }
 }
