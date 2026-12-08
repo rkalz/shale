@@ -60,7 +60,7 @@ xychart-beta
 | Model & Backend | Wave 1 | Wave 2 | Wave 3 | Waves 4–5 | Wave 6 | Wave 7 | Wave 8 (`Mega Burst` / Sparse Gate) | Gain vs W1 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **`13M T158` CPU SSSE3 INT8 (`--fast-int8`, `4T`)** | — | — | — | — | — | — | — | **`1,160.60`** (`0.86 ms`, `1.64x` AVX1) |
-| **`13M T158` CPU SSSE3 INT8 (`2T` / `1T`)** | — | — | — | — | — | — | — | **`1,059.53`** (`2T`) / **`749.32`** (`1T`) |
+| **`13M T158` CPU SSSE3 INT8 (`2T` / `1T`)** | — | — | — | — | — | — | — | **`1,224.86`** (`2T`, `0.82 ms`) / **`899.40`** (`1T`) |
 | **`13M T158` GT 740M Megakernel** | `212.92` | `239.10` | `252.24` | `269.36` | `707.39` | `754.44` | **`1,060.42`** *(Burst)* / `729.12` *(1-step)* | **4.98x** |
 | **`13M T158` CPU AVX1 (4T HT)** | `197.19` | `472.79` | `515.07` | `553.58` | `618.69` | `617.50` | **`705.53`** (`625.86` warm, `711.71` peak) | **3.58x** |
 | **`13M T158` CPU AVX1 (2T Pinned)** | — | — | — | `383.93` | `527.85` | `515.39` | **`608.80`** (`1.64 ms/tok`) | **+58.6%** vs W5 |
@@ -79,20 +79,20 @@ xychart-beta
 | **`Stress-110M T158` Intel HD 4000** | `3.08` | `28.97` | — | `36.48` | `39.39` | `50.23` (`19.91 ms/tok`) | **`50.42`** (`19.83 ms/tok`) | **16.37x** |
 | **`Stress-110M Q4_0` GT 740M Fused** | `148.68` | `114.81` *(regressed)* | `166.30` | `178.55` | `179.39` | **`185.90`** (`5.38 ms/tok`, `58.0%` BW) | `184.46` (`174.60` W9 run) | **1.25x** |
 | **`Stress-110M Q4_0` GT 740M Megakernel** | — | — | — | — | `131.15` | `136.03` (`7.35 ms/tok`, `42.4%` BW) | **`152.16`** *(Burst)* / `140.16` *(1-step)* | **+16.0%** vs W6 |
-| **Speculative `CPU + GT 740M`** | — | `150.70` | `179.99` | `179.70` | `157.86` | `220.58` (`225.66` peak) | **`231.35`** (`ssd=4/28`, `100% EXACT`) | **+53.5%** vs W2 |
-| **Speculative `HD 4000 + GT 740M`** | `33.77` | `72.81` | `86.34` | `91.50` | `86.69` | `113.13` (`117.71` peak) | **`116.37`** (`Vec-LUT`) | **3.45x** |
+| **Speculative `CPU + GT 740M`** | — | `150.70` | `179.99` | `179.70` | `157.86` | `220.58` (`225.66` peak) | **`322.63`** *(W11 `63.3%` accept, `ssd=10/22`)* | **+114%** vs W2 |
+| **Speculative `HD 4000 + GT 740M`** | `33.77` | `72.81` | `86.34` | `91.50` | `86.69` | `113.13` (`117.71` peak) | **`146.39`** *(W11 `Shale-2M-3K` + `argmax_batch`)* | **4.33x** |
 
 *(Live PowerInfer/TurboSparse exact `ReLU^2` FFN zero-skipping activation sparsity measured in `--bench`: **`61.9%`** on `13M-v2 T158`, **`79.6%`** on 1-epoch `13M-3K T158`, **`68.3%`** on `13M Q4_0`, **`69.1%`** on `13M FP32`, and **`50.2%–50.5%`** on `Stress-110M`.)*
 
 ```mermaid
 xychart-beta
-    title "Inference Speedup Across Key Backends (tok/s): Wave 1 vs Wave 8/9 Peak"
-    x-axis ["13M CPU-INT8 4T", "13M 740M-Burst", "13M Q4 740M-Burst", "110M CPU-INT8 4T", "110M 740M-Burst", "Spec CPU+740M"]
-    y-axis "Tokens / Sec" 0 --> 1200
+    title "Inference Speedup Across Key Backends (tok/s): Wave 1 vs Latest Peak"
+    x-axis ["13M CPU-INT8 2T", "13M 740M-Burst", "13M Q4 740M-Burst", "110M CPU-INT8 4T", "110M 740M-Burst", "Spec CPU+740M"]
+    y-axis "Tokens / Sec" 0 --> 1250
     bar [197.2, 212.9, 309.1, 41.4, 70.9, 150.7]
-    bar [1160.6, 1060.4, 509.2, 409.9, 352.3, 231.4]
+    bar [1224.9, 1060.4, 509.2, 409.9, 352.3, 322.6]
 ```
-*Bars (left to right): **Bar 1** = Wave 1 (or initial baseline), **Bar 2** = Wave 8/9 Peak (`SSSE3 INT8` / `Mega Burst`).*
+*Bars (left to right): **Bar 1** = Wave 1 (or initial baseline), **Bar 2** = Latest Peak (Waves 8–11).*
 
 ---
 
@@ -103,7 +103,8 @@ Evaluated on strictly disjoint held-out data (`64 KB` @ `15 MB` offset of `TinyS
 | Model (`T158` 1.60 bpw) | Wave | Schedule / Notes | Val Loss | PPL | Top-1 | Top-5 | BLiMP | StoryCloze |
 | :--- | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | **`SiliconLM-2M`** | Wave 1 | `450` steps Cosine (`137.8s`) | `4.0049` | `54.87` | `29.5%` | `51.0%` | `15/24 (62.5%)` | `17/24 (70.8%)` |
-| **`SiliconLM-2M-v2`** | Wave 3 | `400` steps WSD (`200+200` resume, `94.9s`) | **`3.8896`** | **`48.89`** | **`30.6%`** | **`51.8%`** | **`16/24 (66.7%)`** | **`18/24 (75.0%)`** |
+| **`SiliconLM-2M-v2`** | Wave 3 | `400` steps WSD (`200+200` resume, `94.9s`) | `3.8896` | `48.89` | `30.6%` | `51.8%` | `16/24 (66.7%)` | `18/24 (75.0%)` |
+| **`Shale-2M-3K`** | Wave 11 | `3000` steps WSD QAT (`464.1s`, `6,620 tok/s`) | **`2.9336`** | **`18.79`** | **`40.3%`** | **`64.9%`** | **`21/24 (87.5%)`** | **`21/24 (87.5%)`** *(peak `23/24`)* |
 | **`Shale-2M-SubLN`** | Wave 5 | `400` steps WSD `--subln` (`59.2s`) | `4.1041` | `60.59` | `27.5%` | `49.4%` | `16/24 (66.7%)` | `16/24 (66.7%)` |
 | **`SiliconLM-13M-v1`** | Wave 1 | `240` steps Cosine (`453.3s`) | `4.5046` | `90.43` | `25.2%` | `45.2%` | `15/24 (62.5%)` | `16/24 (66.7%)` |
 | **`SiliconLM-13M-v2`** | Wave 2 | `500` steps Cosine (`855.3s`, `0.16` epochs) | `3.8169` | `45.46` | `32.4%` | `53.4%` | `19/24 (79.2%)` | `16/24 (66.7%)` |

@@ -2122,3 +2122,42 @@ __kernel void gk208_megakernel_fp32(
         }
     }
 }
+
+__kernel void argmax_batch_sm35(__global const float* logits, __global int* out_toks, int K, int vocab_size) {
+    int k = get_group_id(0);
+    if (k >= K) return;
+    int lid = get_local_id(0);
+    int wid = lid >> 5;
+    int lane = lid & 31;
+    __local float s_val[8];
+    __local int   s_idx[8];
+
+    const __global float* row = logits + (size_t)k * vocab_size;
+    float best_v = -1e30f;
+    int   best_i = 0;
+    for (int i = lid; i < vocab_size; i += 256) {
+        float v = row[i];
+        if (v > best_v || (v == best_v && i < best_i)) { best_v = v; best_i = i; }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov; int oi;
+        asm("shfl.down.b32 %0, %1, %2, 31;" : "=f"(ov) : "f"(best_v), "r"(off));
+        asm("shfl.down.b32 %0, %1, %2, 31;" : "=r"(oi) : "r"(best_i), "r"(off));
+        if (ov > best_v || (ov == best_v && oi < best_i)) { best_v = ov; best_i = oi; }
+    }
+    if (lane == 0) { s_val[wid] = best_v; s_idx[wid] = best_i; }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    if (wid == 0) {
+        float v = (lane < 8) ? s_val[lane] : -1e30f;
+        int   i = (lane < 8) ? s_idx[lane] : 0;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov; int oi;
+            asm("shfl.down.b32 %0, %1, %2, 31;" : "=f"(ov) : "f"(v), "r"(off));
+            asm("shfl.down.b32 %0, %1, %2, 31;" : "=r"(oi) : "r"(i), "r"(off));
+            if (ov > v || (ov == v && oi < i)) { v = ov; i = oi; }
+        }
+        if (lane == 0) out_toks[k] = i;
+    }
+}
