@@ -24,7 +24,7 @@
 | **Wave 13A `QKNorm` / `VRes` / `Softcap` Flags** | `Shale-2M` `1K` QAT | `--softcap 3.3929`, `--vres 3.3956`, `--qknorm 3.4078` vs `base 3.3892` | `--vres`/`--softcap` warm up faster at step `500` (`3.7788`/`3.7965`), slightly trail after `1K` WSD decay at `2M` scale | **Kept Opt-In** (`--qknorm`, `--vres`, `--softcap` flags in `arch_flags`) |
 | **Wave 14 3-Way Whole-Silicon Speculative** | `CPU+HD4000+740M` Decode | `175.39` (`2M-6K`) / `154.48 tok/s` (`2M-8K-Muon`) vs 2-way `280.59` / `259.91 tok/s` | Beats HD4000-only (`133.56`), catches `alt=1`, but HD 4000 sync latency & shared DDR3 stall 2-way CPU+740M speed | **Kept Opt-In** (`--backend spec_3way`; 2-way `spec_cpu` & `INT8` remain faster) |
 | **Wave 14 Cold-Restart `13M-14K-Muon` Polish** | `13M-12K -> 14K` QAT | `ValLoss 2.2881 / PPL 9.86` (`3,731.4s`) vs `13M-12K 2.2729 / PPL 9.71` | Boosted `BLiMP` (`20/24 -> 22/24`) & `2M-8K-Muon` set record (`2.7156`), but fresh optimizer states @ `3e-4` for `2K` lagged `13M-12K` `ValLoss` | **`13M-12K` Kept Flagship** (`2M-8K-Muon` promoted for `2M`) |
-| **Wave 16 HD 4000 `KV-FP16` (`vload_half` & SW FP16)** | HD 4000 Long-Ctx | `ctx=512` burst slowed **`86.64 -> 26.33 tok/s`** (`26.36` SW) despite `2.50 -> 1.25 MB` RAM cut (`0.000681` err) | 2013 Intel Gen7 OpenCL lowers `vload_half` / `vstore_half` to scalar ALU bit-unpacking (unlike GT 740M Kepler PTX `cvt.rn.f16.f32`: `311.60 -> 316.65 tok/s`) | **Kept Opt-In (`--kv fp16`)** (`fp32` stays default for speed on HD 4000) |
+| **Wave 16–17 HD 4000 `KV-FP16` / `KV-INT8`** | HD 4000 Long-Ctx | W16: `ctx=512` burst `86.64 -> 26.33 tok/s`; **W17 Tiled**: **`133.72 tok/s` (`5.08x`)**, `KV-INT8`: `109.60` (`0.70 MB`) vs `FP32` `172.40` | Gen7 OpenCL lowers `vload_half` to scalar ALU, but GQA-shared SLM tiling cut reads `5x`; `KV-INT8` pays scale/`I2F` ALU to hit `3.6x` UMA cut | **Both Opt-In (`--kv fp16\|int8`)** (`fp32` fastest; `int8` smallest) |
 
 ---
 
@@ -101,7 +101,8 @@
   - **GT 740M (`sm_35` inline PTX `cvt.rn.f16.f32` / `cvt.f32.f16`)**: Halved VRAM (`2.50 -> 1.25 MB`) **and** gained throughput (`311.60 -> 316.65 tok/s`, `max_logit_err = 0.000755`, `12/12 100% EXACT`).
   - **Intel HD 4000 (`OpenCL 1.2` `vload_half` / `vstore_half` vs SW bit-pack)**: Halved UMA memory (`2.50 -> 1.25 MB`, `max_logit_err = 0.000681` vs SW `0.000693`, `12/12 100% EXACT`), **but** throughput dropped **`86.64 tok/s` (`KV-FP32`) -> `26.33 tok/s` (`vload_half`)** — virtually identical to software bit-unpacking (`26.36 tok/s`).
 - **Hardware Root Cause**: Unlike Ivy Bridge CPU (`F16C` `vcvtph2ps` / `vcvtps2ph`) and Kepler (`cvt` PTX), the 2013 Gen7 HD 4000 OpenCL compiler lowers `vload_half` / `vstore_half` inside scalar-like megakernel inner loops to scalar ALU integer bit shifts/masks.
-- **Disposition**: Kept opt-in via `--kv fp16` for UMA capacity-constrained runs; `--kv fp32` remains the default when decoding speed on HD 4000 matters.
+- **Wave 17 Follow-Up (`hd4k_rope_attn_tiled`, [`22-wave17-flashdecoding-hd4k-kv-int8-and-cpu-batch-prefill.md`](22-wave17-flashdecoding-hd4k-kv-int8-and-cpu-batch-prefill.md))**: GQA-shared SLM tiling (`t_tile = 16`) cut `vload_half` calls `5x` across the `5:1` query heads and recovered HD 4000 `ctx=512` `KV-FP16` by **`5.08x`** (`26.33 -> 133.72 tok/s`), while native `char` `KV-INT8` hit **`109.60 tok/s`** (`0.70 MB` = `3.6x` UMA cut, `54.15 tok/s` at `ctx=1024`).
+- **Disposition**: Both `--kv fp16` (`2.0x` UMA cut, faster on Gen7 once tiled) and `--kv int8` (`3.6x` UMA cut) remain opt-in; `--kv fp32` (`172.40 tok/s` at `ctx=512`) stays default when maximum decode speed on HD 4000 matters.
 
 ---
 

@@ -184,7 +184,25 @@ Unified `sil_engine_prefill()` skips intermediate `lm_head` passes across prompt
 
 ---
 
-## 7. Hardware Benchmarking & Profiling Citations
+## 7. Wave 17: Dual-SMX FlashDecoding, HD 4000 Tiled FlashAttn & `KV-INT8`, and CPU `K=4` Prefill
+
+Wave 17 unlocked **`1,226.83 tok/s`** (`0.82 ms/tok`) on `13M T158` (`GT 740M Burst`), **`2.17x`** longer-context `GT 740M` FlashDecoding, **`5.08x`** `HD 4000` `KV-FP16` recovery (`133.72 tok/s`) + native `KV-INT8` (`3.6x` UMA compression), and **`1,141.07 tok/s`** CPU `SSSE3 INT8` `K=4` prompt prefill (`--verify` **`21/21` `13M` / `19/19` `25M` `100% EXACT`**):
+
+| Benchmark (`Shale-13M` / `25M` / `110M` `T158`) | Wave 16 | **Wave 17 Measured** | Latency / Memory | Gain |
+| :--- | :---: | :---: | :---: | :---: |
+| **`13M` GT 740M (`2-SMX Mega Burst` / `1-Step`)** | `1,081.02` / `748.43` | **`1,226.83` / `813.96 tok/s`** | **`0.82`** / `1.23 ms/tok` (`25.8%` BW) | **`+13.5%` (Record!)** |
+| **`13M` GT 740M (`2-SMX Mega Prefill`, `128` tok)** | `934.05 tok/s` | **`1,215.95 tok/s`** | **`105.27 ms`** | **`+30.2%`** |
+| **`13M` CPU `SSSE3 INT8` (`K=4 Prefill`, `2T` / `4T`)** | `813.48` / — | **`1,141.07` / `986.57 tok/s`** | **`112.18`** / `129.74 ms` | **`+40.3%`** |
+| **`13M` HD 4000 (`1-WG Mega` / `Burst` / `Prefill`)** | `261.00` / `384.17` / `293.64` | **`302.98` / `389.55` / `400.52 tok/s`** | `3.30` / `2.57 ms` / `319.58 ms` | **`+36.4%` prefill** |
+| **`13M` GT 740M `ctx=512` (`FP32` / `KV-FP16`)** | `311.60` / `316.65` | **`676.11` / `687.06 tok/s`** | `2.50` / **`1.25 MB`** | **`2.17x`** |
+| **`13M` HD 4000 `ctx=512` (`FP32` / `FP16` / `INT8`)** | `86.64` / `26.33` / — | **`172.40` / `133.72` / `109.60 tok/s`** | `2.50` / `1.25` / **`0.70 MB`** | **`1.99x` / `5.08x`** |
+| **`13M` `ctx=1024` (`740M FP32/FP16` \| `HD4K FP32/INT8`)** | — | **`381.84 / 377.34`** \| **`93.49 / 54.15 tok/s`** | `2.50 MB` \| **`1.41 MB`** | Verified `1024` ceiling |
+| **`Shale-25M` (`740M Mega` / `HD4K Burst` / `HD4K Mega`)** | `478.16` / `209.24` / `143.83` | **`518.62` / `234.16` / `187.81 tok/s`** | `1.93` / `4.27` / `5.32 ms` | **`+8.5%..+30.6%`** |
+| **`Stress-110M` (`740M Burst` / `Mega` / `HD4K Burst`)** | `341.73` / `288.28` / `109.51` | **`349.17` / `300.80` / `110.99 tok/s`** | **`38.6%` HW BW** (`4.95 GB/s`) | `+4.3%` 1-step |
+
+---
+
+## 8. Hardware Benchmarking & Profiling Citations
 
 | Metric / Methodology | Reference & Source | How Shale Applies It (`src/cli/main.c`, `src/train/train.c`) |
 | :--- | :--- | :--- |

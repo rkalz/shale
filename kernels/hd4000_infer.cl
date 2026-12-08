@@ -30,6 +30,10 @@ inline float fp16_to_f32(ushort h) {
 typedef ushort kv_t;
 #define KV_LOAD_AT(ptr, idx)       vload_half((size_t)(idx), (const __global half*)(ptr))
 #define KV_STORE_AT(ptr, idx, val) vstore_half((val), (size_t)(idx), (__global half*)(ptr))
+#elif defined(SIL_GPU_KV_INT8)
+typedef char kv_t;
+#define KV_LOAD_AT(ptr, idx)       ((float)((ptr)[(idx)]))
+#define KV_STORE_AT(ptr, idx, val) ((ptr)[(idx)] = (char)clamp((int)rint(val), -127, 127))
 #else
 typedef float kv_t;
 #define KV_LOAD_AT(ptr, idx)       ((ptr)[(idx)])
@@ -847,20 +851,21 @@ inline void hd4k_q4_build_bias(__local float* sx_bias, const __local float* sx, 
     barrier(CLK_LOCAL_MEM_FENCE);
 }
 
-inline void hd4k_rope_attn_online(
+inline void hd4k_rope_attn_tiled(
     __local float* s_q, __local float* s_k, __local float* s_v, __local float* s_hb,
+    __local float* s_kv_scratch, int scratch_cap,
     __global kv_t* k_cache, __global kv_t* v_cache,
     __global const float* rope_cos, __global const float* rope_sin, __local float* s_red,
-    int pos, int n_heads, int n_kv_heads, int head_dim, int max_seq,
+    int pos, int n_heads, int n_kv_heads, int head_dim, int max_seq, int n_layers,
     int layer_kv_off, float inv_sqrt_hd, int arch_flags, int layer_idx, float rms_eps,
     int lid, int lsz)
 {
     int half_hd = head_dim >> 1;
-    int kv_dim = n_kv_heads * head_dim;
-    int kv_mul = n_heads / n_kv_heads;
-    int n_subs = lsz >> 5;
-    int sub = lid >> 5;
-    int lane = lid & 31;
+    int kv_dim  = n_kv_heads * head_dim;
+    int kv_mul  = n_heads / n_kv_heads;
+    int n_subs  = lsz >> 5;
+    int sub     = lid >> 5;
+    int lane    = lid & 31;
 
     for (int i = lid; i < n_heads * half_hd; i += lsz) {
         int h = i / half_hd;
@@ -921,59 +926,162 @@ inline void hd4k_rope_attn_online(
         }
     }
 
-    int dst_base = layer_kv_off + pos * kv_dim;
-    int dst0_base = pos * kv_dim;
-    for (int i = lid; i < kv_dim; i += lsz) {
-        KV_STORE_AT(k_cache, dst_base + i, s_k[i]);
-        float vv = s_v[i];
-        if ((arch_flags & 2) && layer_idx > 0) {
-            vv = 0.5f * (vv + KV_LOAD_AT(v_cache, dst0_base + i));
+#ifdef SIL_GPU_KV_INT8
+    size_t kv_scale_off = (((size_t)n_layers * (size_t)max_seq * (size_t)kv_dim) + 127u) & ~127u;
+    __global float* k_scales = (__global float*)(k_cache + kv_scale_off);
+    __global float* v_scales = (__global float*)(v_cache + kv_scale_off);
+    if ((arch_flags & 2) && layer_idx > 0) {
+        for (int i = lid; i < kv_dim; i += lsz) {
+            int kvh = i / head_dim;
+            float v0 = (float)v_cache[(size_t)pos * kv_dim + i] * v_scales[(size_t)pos * n_kv_heads + kvh];
+            s_v[i] = 0.5f * (s_v[i] + v0);
         }
-        KV_STORE_AT(v_cache, dst_base + i, vv);
-    }
-    barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
-
-    (void)max_seq;
-    for (int h_base = 0; h_base < n_heads; h_base += n_subs) {
-        int h = h_base + sub;
-        int active = (h < n_heads);
-        int kvh = active ? (h / kv_mul) : 0;
-        float q0 = (active && lane < head_dim) ? s_q[h * head_dim + lane] : 0.0f;
-        float q1 = (active && lane + 32 < head_dim) ? s_q[h * head_dim + lane + 32] : 0.0f;
-        float m = -1e30f, l_sum = 0.0f, acc0 = 0.0f, acc1 = 0.0f;
-
-        for (int t = 0; t <= pos; t++) {
-            const __global kv_t* kh = k_cache + layer_kv_off + t * kv_dim + kvh * head_dim;
-            float d = 0.0f;
-            if (active && lane < head_dim)      d = mad(q0, KV_LOAD_AT(kh, lane), d);
-            if (active && lane + 32 < head_dim) d = mad(q1, KV_LOAD_AT(kh, lane + 32), d);
-            s_red[lid] = d;
-            barrier(CLK_LOCAL_MEM_FENCE);
-            if (lane < 16) s_red[lid] += s_red[lid + 16]; barrier(CLK_LOCAL_MEM_FENCE);
-            if (lane < 8)  s_red[lid] += s_red[lid + 8];  barrier(CLK_LOCAL_MEM_FENCE);
-            if (lane < 4)  s_red[lid] += s_red[lid + 4];  barrier(CLK_LOCAL_MEM_FENCE);
-            if (lane < 2)  s_red[lid] += s_red[lid + 2];  barrier(CLK_LOCAL_MEM_FENCE);
-            if (lane < 1)  s_red[lid] += s_red[lid + 1];  barrier(CLK_LOCAL_MEM_FENCE);
-
-            float dot = s_red[sub << 5] * inv_sqrt_hd;
-            float new_m = fmax(m, dot);
-            float s_old = (t == 0) ? 0.0f : native_exp(m - new_m);
-            float p = native_exp(dot - new_m);
-            l_sum = l_sum * s_old + p;
-            const __global kv_t* vh = v_cache + layer_kv_off + t * kv_dim + kvh * head_dim;
-            float v0 = (active && lane < head_dim) ? KV_LOAD_AT(vh, lane) : 0.0f;
-            float v1 = (active && lane + 32 < head_dim) ? KV_LOAD_AT(vh, lane + 32) : 0.0f;
-            acc0 = acc0 * s_old + p * v0;
-            acc1 = acc1 * s_old + p * v1;
-            m = new_m;
-            barrier(CLK_LOCAL_MEM_FENCE);
-        }
-
-        float inv_l = (l_sum > 0.0f) ? native_recip(l_sum) : 0.0f;
-        if (active && lane < head_dim)      s_hb[h * head_dim + lane]      = acc0 * inv_l;
-        if (active && lane + 32 < head_dim) s_hb[h * head_dim + lane + 32] = acc1 * inv_l;
         barrier(CLK_LOCAL_MEM_FENCE);
     }
+    if (lid < n_kv_heads) {
+        int h = lid;
+        float mxk = 0.0f, mxv = 0.0f;
+        for (int j = 0; j < head_dim; j++) {
+            float ak = fabs(s_k[h * head_dim + j]);
+            float av = fabs(s_v[h * head_dim + j]);
+            if (ak > mxk) mxk = ak;
+            if (av > mxv) mxv = av;
+        }
+        float ks = (mxk > 1e-12f) ? (mxk / 127.0f) : 1.0f;
+        float vs = (mxv > 1e-12f) ? (mxv / 127.0f) : 1.0f;
+        size_t s_pos = ((size_t)layer_idx * max_seq + pos) * n_kv_heads + h;
+        k_scales[s_pos] = ks;
+        v_scales[s_pos] = vs;
+        s_red[h]      = 1.0f / ks;
+        s_red[64 + h] = 1.0f / vs;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+    int dst_base = layer_kv_off + pos * kv_dim;
+    for (int i = lid; i < kv_dim; i += lsz) {
+        int h = i / head_dim;
+        float fk = s_k[i] * s_red[h];
+        float fv = s_v[i] * s_red[64 + h];
+        int qk = (int)(fk >= 0.0f ? (fk + 0.5f) : (fk - 0.5f));
+        int qv = (int)(fv >= 0.0f ? (fv + 0.5f) : (fv - 0.5f));
+        k_cache[dst_base + i] = (char)clamp(qk, -127, 127);
+        v_cache[dst_base + i] = (char)clamp(qv, -127, 127);
+    }
+#else
+    (void)n_layers;
+    if ((arch_flags & 2) && layer_idx > 0) {
+        for (int i = lid; i < kv_dim; i += lsz) {
+            s_v[i] = 0.5f * (s_v[i] + KV_LOAD_AT(v_cache, (size_t)pos * kv_dim + i));
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    int dst_base = layer_kv_off + pos * kv_dim;
+    for (int i = lid; i < kv_dim; i += lsz) {
+        KV_STORE_AT(k_cache, dst_base + i, s_k[i]);
+        KV_STORE_AT(v_cache, dst_base + i, s_v[i]);
+    }
+#endif
+    barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
+
+    int t_tile = 16;
+    while (t_tile > 1 && (2 * t_tile * kv_dim + n_heads * t_tile > scratch_cap || n_heads * t_tile > lsz)) {
+        t_tile >>= 1;
+    }
+
+    __local float* s_Kt      = s_kv_scratch;
+    __local float* s_Vt      = s_Kt + t_tile * kv_dim;
+    __local float* s_sc      = s_Vt + t_tile * kv_dim;
+    __local float* s_m       = s_red;
+    __local float* s_l       = s_red + 64;
+    __local float* s_old_arr = s_red + 128;
+
+    if (lid < n_heads) {
+        s_m[lid] = -1e30f;
+        s_l[lid] = 0.0f;
+    }
+    for (int idx = lid; idx < n_heads * head_dim; idx += lsz) {
+        s_hb[idx] = 0.0f;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    int q_dim = n_heads * head_dim;
+    for (int t0 = 0; t0 <= pos; t0 += t_tile) {
+        int tlen = pos + 1 - t0;
+        if (tlen > t_tile) tlen = t_tile;
+
+        int total_kv_tile = tlen * kv_dim;
+        for (int idx = lid; idx < total_kv_tile; idx += lsz) {
+            int dt = idx / kv_dim;
+            int c  = idx - dt * kv_dim;
+            size_t gidx = (size_t)layer_kv_off + (size_t)(t0 + dt) * kv_dim + c;
+#ifdef SIL_GPU_KV_INT8
+            int kvh = c / head_dim;
+            size_t sidx = ((size_t)layer_idx * max_seq + (t0 + dt)) * n_kv_heads + kvh;
+            s_Kt[idx] = (float)k_cache[gidx] * k_scales[sidx];
+            s_Vt[idx] = (float)v_cache[gidx] * v_scales[sidx];
+#else
+            s_Kt[idx] = KV_LOAD_AT(k_cache, gidx);
+            s_Vt[idx] = KV_LOAD_AT(v_cache, gidx);
+#endif
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        int total_pairs = n_heads * tlen;
+        if (lid < total_pairs) {
+            int h   = lid / tlen;
+            int dt  = lid - h * tlen;
+            int kvh = h / kv_mul;
+            const __local float* qh = s_q + h * head_dim;
+            const __local float* kh = s_Kt + dt * kv_dim + kvh * head_dim;
+            float dot = 0.0f;
+            for (int j = 0; j < head_dim; j++) {
+                dot = mad(qh[j], kh[j], dot);
+            }
+            s_sc[lid] = dot * inv_sqrt_hd;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        if (lid < n_heads) {
+            int h = lid;
+            float tm = -1e30f;
+            for (int dt = 0; dt < tlen; dt++) {
+                tm = fmax(tm, s_sc[h * tlen + dt]);
+            }
+            float om    = s_m[h];
+            float nm    = (t0 == 0) ? tm : fmax(om, tm);
+            float s_old = (t0 == 0) ? 0.0f : native_exp(om - nm);
+            float l_tile = 0.0f;
+            for (int dt = 0; dt < tlen; dt++) {
+                float p = native_exp(s_sc[h * tlen + dt] - nm);
+                s_sc[h * tlen + dt] = p;
+                l_tile += p;
+            }
+            s_m[h]       = nm;
+            s_l[h]       = s_l[h] * s_old + l_tile;
+            s_old_arr[h] = s_old;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        for (int idx = lid; idx < q_dim; idx += lsz) {
+            int h   = idx / head_dim;
+            int j   = idx - h * head_dim;
+            int kvh = h / kv_mul;
+            float acc = (t0 == 0) ? 0.0f : (s_hb[idx] * s_old_arr[h]);
+            const __local float* ph = s_sc + h * tlen;
+            const __local float* vb = s_Vt + kvh * head_dim + j;
+            for (int dt = 0; dt < tlen; dt++) {
+                acc = mad(ph[dt], vb[dt * kv_dim], acc);
+            }
+            s_hb[idx] = acc;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    for (int idx = lid; idx < q_dim; idx += lsz) {
+        int h = idx / head_dim;
+        float inv_l = (s_l[h] > 0.0f) ? native_recip(s_l[h]) : 0.0f;
+        s_hb[idx] *= inv_l;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
 }
 
 /* Single-Workgroup Persistent Megakernel on HD 4000: T158 Ternary (42.25 KB SLM < 64 KB) */
@@ -1089,11 +1197,11 @@ __kernel void hd4000_megakernel_t158(
             }
             barrier(CLK_LOCAL_MEM_FENCE);
 
-            /* 3. RoPE + QKNorm/VRes + KV write + Online Softmax GQA Attention -> s_hb[0..q_dim-1] */
+            /* 3. RoPE + QKNorm/VRes + KV write + Tiled SLM FlashAttention -> s_hb[0..q_dim-1] */
             int layer_kv_off = l * max_seq * kv_dim;
-            hd4k_rope_attn_online(s_q, s_k, s_v, s_hb, k_cache, v_cache, rope_cos, rope_sin, s_red,
-                                  cur_pos, n_heads, n_kv_heads, head_dim, max_seq, layer_kv_off,
-                                  inv_sqrt_hd, arch_flags, l, rms_eps, lid, lsz);
+            hd4k_rope_attn_tiled(s_q, s_k, s_v, s_hb, lut3, 144 * 27, k_cache, v_cache, rope_cos, rope_sin, s_red,
+                                 cur_pos, n_heads, n_kv_heads, head_dim, max_seq, n_layers, layer_kv_off,
+                                 inv_sqrt_hd, arch_flags, l, rms_eps, lid, lsz);
 
             /* 4. Optional SubLN att -> in-place s_hb[0..q_dim-1] */
             if (M[16] >= 0) {
@@ -1290,6 +1398,7 @@ __kernel void hd4000_megakernel_q4(
     __local float s_v[256];
     __local float s_bias[128];
     __local float s_red[512];
+    __local float s_kv_tile[2560];
     __local int   s_idx[512];
 
     (void)act_x; (void)act_xb; (void)act_xb2; (void)act_hb; (void)act_hb2;
@@ -1340,9 +1449,9 @@ __kernel void hd4000_megakernel_q4(
             barrier(CLK_LOCAL_MEM_FENCE);
 
             int layer_kv_off = l * max_seq * kv_dim;
-            hd4k_rope_attn_online(s_q, s_k, s_v, s_hb, k_cache, v_cache, rope_cos, rope_sin, s_red,
-                                  cur_pos, n_heads, n_kv_heads, head_dim, max_seq, layer_kv_off,
-                                  inv_sqrt_hd, arch_flags, l, rms_eps, lid, lsz);
+            hd4k_rope_attn_tiled(s_q, s_k, s_v, s_hb, s_kv_tile, 2560, k_cache, v_cache, rope_cos, rope_sin, s_red,
+                                 cur_pos, n_heads, n_kv_heads, head_dim, max_seq, n_layers, layer_kv_off,
+                                 inv_sqrt_hd, arch_flags, l, rms_eps, lid, lsz);
 
             if (M[16] >= 0) hd4k_rmsnorm(s_red, s_hb, all_norms + M[16], s_hb, q_dim, rms_eps, lid, lsz);
             for (int c = q_dim + lid; c < (nb_q << 5); c += lsz) s_hb[c] = 0.0f;
@@ -1453,6 +1562,7 @@ __kernel void hd4000_megakernel_fp32(
     __local float s_k[256];
     __local float s_v[256];
     __local float s_red[512];
+    __local float s_kv_tile[2560];
     __local int   s_idx[512];
 
     (void)all_scales; (void)lm_soff;
@@ -1504,9 +1614,9 @@ __kernel void hd4000_megakernel_fp32(
             barrier(CLK_LOCAL_MEM_FENCE);
 
             int layer_kv_off = l * max_seq * kv_dim;
-            hd4k_rope_attn_online(s_q, s_k, s_v, s_hb, k_cache, v_cache, rope_cos, rope_sin, s_red,
-                                  cur_pos, n_heads, n_kv_heads, head_dim, max_seq, layer_kv_off,
-                                  inv_sqrt_hd, arch_flags, l, rms_eps, lid, lsz);
+            hd4k_rope_attn_tiled(s_q, s_k, s_v, s_hb, s_kv_tile, 2560, k_cache, v_cache, rope_cos, rope_sin, s_red,
+                                 cur_pos, n_heads, n_kv_heads, head_dim, max_seq, n_layers, layer_kv_off,
+                                 inv_sqrt_hd, arch_flags, l, rms_eps, lid, lsz);
 
             if (M[16] >= 0) hd4k_rmsnorm(s_red, s_hb, all_norms + M[16], s_hb, q_dim, rms_eps, lid, lsz);
             for (int r = lid; r < d_model; r += lsz) {

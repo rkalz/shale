@@ -275,12 +275,14 @@ static int cmd_verify(const char* model_path, const char* draft_path) {
         gpu_state_free(gpu);
     }
 
-    /* GPU Packed FP16 KV Cache parity (GT 740M Mega + HD 4000 1-WG Mega) */
+    /* GPU Packed FP16 & HD 4000 INT8 KV Cache parity */
     {
-        SilGpuBackend kv_btypes[2] = { SIL_BACKEND_GT740M_MEGA, SIL_BACKEND_HD4000_MEGA };
-        const char* kv_names[2]   = { "GT 740M 2-SMX KV-FP16", "Intel HD 4000 1-WG KV-FP16" };
-        for (int kb = 0; kb < 2; kb++) {
-            SilGpuState* gk = gpu_state_create_kv(m, kv_btypes[kb], SIL_KV_FP16, "kernels");
+        SilGpuBackend kv_btypes[3] = { SIL_BACKEND_GT740M_MEGA, SIL_BACKEND_HD4000_MEGA, SIL_BACKEND_HD4000_MEGA };
+        SilKvType     kv_qtypes[3] = { SIL_KV_FP16,             SIL_KV_FP16,             SIL_KV_INT8 };
+        const char*   kv_names[3]  = { "GT 740M 2-SMX KV-FP16", "Intel HD 4000 1-WG KV-FP16", "Intel HD 4000 1-WG KV-INT8" };
+        float         kv_tols[3]   = { 0.05f,                   0.05f,                   0.25f };
+        for (int kb = 0; kb < 3; kb++) {
+            SilGpuState* gk = gpu_state_create_kv(m, kv_btypes[kb], kv_qtypes[kb], "kernels");
             if (!gk) {
                 printf("  [FAIL] %s init failed!\n", kv_names[kb]);
                 failures++;
@@ -300,10 +302,10 @@ static int cmd_verify(const char* model_path, const char* draft_path) {
             int matched = 0;
             for (int i = 0; i < N_TEST; i++) if (test_toks[i] == ref_toks[i]) matched++;
             printf("  [%s] %-26s | max_logit_err=%.6f | greedy_match=%d/%d (%s)\n",
-                   (matched == N_TEST && md <= 0.05f) ? "PASS" : "WARN",
+                   (matched == N_TEST && md <= kv_tols[kb]) ? "PASS" : "WARN",
                    kv_names[kb], md, matched, N_TEST,
                    (matched == N_TEST) ? "100% EXACT" : "MISMATCH");
-            if (matched != N_TEST || md > 0.05f) failures++;
+            if (matched != N_TEST || md > kv_tols[kb]) failures++;
             gpu_state_free(gk);
         }
     }
@@ -327,6 +329,23 @@ static int cmd_verify(const char* model_path, const char* draft_path) {
         printf("  [%s] %-26s | max_logit_err=%.6f | greedy_match=%s\n",
                c_ok ? "PASS" : "FAIL", "CPU AVX1 Prefill (11+1)", c_md, c_ok ? "100% EXACT" : "MISMATCH");
         if (!c_ok) failures++;
+
+        if (m->cfg.quant_type == SIL_QUANT_T158) {
+            SilCpuState* cp8 = cpu_state_create_opts(m, 2, 1, SIL_KV_FP32);
+            cpu_prefill_tokens(cp8, pre_seq, N_TEST - 1, 0);
+            int32_t c8_last = cpu_forward_token(cp8, pre_seq[N_TEST - 1], N_TEST - 1, test_logits);
+            cpu_state_free(cp8);
+            float c8_md = 0.0f;
+            for (int v = 0; v < m->cfg.vocab_size; v++) {
+                float d = fabsf(test_logits[v] - ref_logits[v]);
+                if (d > c8_md) c8_md = d;
+            }
+            int c8_ok = (c8_last == ref_toks[N_TEST - 1] && c8_md <= 0.5f);
+            printf("  [%s] %-26s | max_logit_err=%.6f | greedy_match=%s\n",
+                   c8_ok ? "PASS" : "FAIL", "CPU INT8 Prefill (11+1)", c8_md,
+                   (c8_last == ref_toks[N_TEST - 1]) ? "100% EXACT" : "MISMATCH");
+            if (!c8_ok) failures++;
+        }
 
         SilGpuBackend pf_btypes[3] = { SIL_BACKEND_GT740M, SIL_BACKEND_GT740M_MEGA, SIL_BACKEND_HD4000_MEGA };
         const char* pf_names[3]   = { "GT 740M Vec-LUT Prefill", "GT 740M Mega Prefill", "HD 4000 1-WG Prefill" };
@@ -489,21 +508,25 @@ static void bench_one_model(const SilModel* m, const char* label, int n_tokens) 
         int32_t pre128[128];
         for (int i = 0; i < 128; i++) pre128[i] = (i * 17 + 3) % m512.cfg.vocab_size;
 
-        printf("\n  [Prefill 128-tok Prompt & ctx=512 GPU KV-FP16 Summary (13M T158)]\n");
+        printf("\n  [Prefill 128-tok Prompt & Long-Context ctx=512/1024 Summary (13M T158)]\n");
 #if SIL_HAVE_X86_AVX1
         {
-            SilCpuState* cp = cpu_state_create_opts(&m512, 2, 1, SIL_KV_FP32);
-            if (cp) {
-                cpu_prefill_tokens(cp, pre128, 32, 0);
-                double tp0 = wall_sec();
-                for (int r = 0; r < 3; r++) {
-                    cpu_state_reset_kv(cp);
-                    cpu_prefill_tokens(cp, pre128, 128, 0);
+            int p_threads[2] = { 2, 4 };
+            const char* p_labels[2] = { "CPU SSSE3 INT8 Prefill (2T)", "CPU SSSE3 INT8 Prefill (4T)" };
+            for (int ti = 0; ti < 2; ti++) {
+                SilCpuState* cp = cpu_state_create_opts(&m512, p_threads[ti], 1, SIL_KV_FP32);
+                if (cp) {
+                    cpu_prefill_tokens(cp, pre128, 32, 0);
+                    double tp0 = wall_sec();
+                    for (int r = 0; r < 3; r++) {
+                        cpu_state_reset_kv(cp);
+                        cpu_prefill_tokens(cp, pre128, 128, 0);
+                    }
+                    double dtp = (wall_sec() - tp0) / 3.0;
+                    printf("  %-32s | %7.2f tok/s | %6.2f ms (128-tok prefill)\n",
+                           p_labels[ti], 128.0 / dtp, dtp * 1000.0);
+                    cpu_state_free(cp);
                 }
-                double dtp = (wall_sec() - tp0) / 3.0;
-                printf("  %-32s | %7.2f tok/s | %6.2f ms (128-tok prefill)\n",
-                       "CPU SSSE3 INT8 Prefill (2T)", 128.0 / dtp, dtp * 1000.0);
-                cpu_state_free(cp);
             }
         }
 #endif
@@ -528,32 +551,92 @@ static void bench_one_model(const SilModel* m, const char* label, int n_tokens) 
             int32_t* pre384 = (int32_t*)malloc(384u * sizeof(int32_t));
             int32_t btoks[64];
             for (int i = 0; i < 384; i++) pre384[i] = (i * 19 + 5) % m512.cfg.vocab_size;
-            SilGpuBackend kb[2] = { SIL_BACKEND_GT740M_MEGA, SIL_BACKEND_HD4000_MEGA };
-            const char* kl[2] = { "GT 740M Burst ctx=512", "Intel HD 4000 Burst ctx=512" };
-            SilKvType kvt[2] = { SIL_KV_FP32, SIL_KV_FP16 };
-            for (int ki = 0; ki < 2; ki++) {
-                double tps_pair[2] = { 0.0, 0.0 };
-                int bsteps = (kb[ki] == SIL_BACKEND_HD4000_MEGA) ? 16 : 64;
+            {
+                double tps_740[2] = { 0.0, 0.0 };
+                SilKvType kvt740[2] = { SIL_KV_FP32, SIL_KV_FP16 };
                 for (int kv = 0; kv < 2; kv++) {
-                    SilGpuState* gk = gpu_state_create_kv(&m512, kb[ki], kvt[kv], "kernels");
+                    SilGpuState* gk = gpu_state_create_kv(&m512, SIL_BACKEND_GT740M_MEGA, kvt740[kv], "kernels");
                     if (!gk) continue;
                     gpu_prefill_tokens(gk, pre384, 384, 0);
-                    gpu_forward_tokens_mega(gk, 1, 384, bsteps, btoks);
+                    gpu_forward_tokens_mega(gk, 1, 384, 64, btoks);
                     double tk0 = wall_sec();
-                    for (int r = 0; r < 2; r++) {
-                        gpu_forward_tokens_mega(gk, 1, 384, bsteps, btoks);
-                    }
-                    double dtk = (wall_sec() - tk0) / 2.0;
-                    tps_pair[kv] = (double)bsteps / dtk;
+                    for (int r = 0; r < 2; r++) gpu_forward_tokens_mega(gk, 1, 384, 64, btoks);
+                    tps_740[kv] = 64.0 / ((wall_sec() - tk0) / 2.0);
                     gpu_state_free(gk);
                 }
-                double kv32_mb = (double)sil_kv_cache_bytes(&m512.cfg, SIL_KV_FP32) / (1024.0 * 1024.0);
-                double kv16_mb = (double)sil_kv_cache_bytes(&m512.cfg, SIL_KV_FP16) / (1024.0 * 1024.0);
                 printf("  %-32s | FP32=%7.2f (%.2f MB) | FP16=%7.2f tok/s (%.2f MB)\n",
-                       kl[ki], tps_pair[0], kv32_mb, tps_pair[1], kv16_mb);
-                fflush(stdout);
+                       "GT 740M Burst ctx=512", tps_740[0],
+                       (double)sil_kv_cache_bytes(&m512.cfg, SIL_KV_FP32) / (1024.0 * 1024.0),
+                       tps_740[1],
+                       (double)sil_kv_cache_bytes(&m512.cfg, SIL_KV_FP16) / (1024.0 * 1024.0));
+            }
+            {
+                double tps_hd[3] = { 0.0, 0.0, 0.0 };
+                SilKvType kvthd[3] = { SIL_KV_FP32, SIL_KV_FP16, SIL_KV_INT8 };
+                for (int kv = 0; kv < 3; kv++) {
+                    SilGpuState* gk = gpu_state_create_kv(&m512, SIL_BACKEND_HD4000_MEGA, kvthd[kv], "kernels");
+                    if (!gk) continue;
+                    gpu_prefill_tokens(gk, pre384, 384, 0);
+                    gpu_forward_tokens_mega(gk, 1, 384, 16, btoks);
+                    double tk0 = wall_sec();
+                    for (int r = 0; r < 2; r++) gpu_forward_tokens_mega(gk, 1, 384, 16, btoks);
+                    tps_hd[kv] = 16.0 / ((wall_sec() - tk0) / 2.0);
+                    gpu_state_free(gk);
+                }
+                printf("  %-32s | FP32=%7.2f (%.2f MB) | FP16=%7.2f (%.2f MB) | INT8=%7.2f tok/s (%.2f MB)\n",
+                       "Intel HD 4000 Burst ctx=512", tps_hd[0],
+                       (double)sil_kv_cache_bytes(&m512.cfg, SIL_KV_FP32) / (1024.0 * 1024.0),
+                       tps_hd[1],
+                       (double)sil_kv_cache_bytes(&m512.cfg, SIL_KV_FP16) / (1024.0 * 1024.0),
+                       tps_hd[2],
+                       (double)sil_kv_cache_bytes(&m512.cfg, SIL_KV_INT8) / (1024.0 * 1024.0));
             }
             free(pre384);
+
+            SilModel m1024 = *m;
+            m1024.cfg.max_seq_len = 1024;
+            int32_t* pre896 = (int32_t*)malloc(896u * sizeof(int32_t));
+            for (int i = 0; i < 896; i++) pre896[i] = (i * 23 + 7) % m1024.cfg.vocab_size;
+            {
+                double tps_740[2] = { 0.0, 0.0 };
+                SilKvType kvt740[2] = { SIL_KV_FP32, SIL_KV_FP16 };
+                for (int kv = 0; kv < 2; kv++) {
+                    SilGpuState* gk = gpu_state_create_kv(&m1024, SIL_BACKEND_GT740M_MEGA, kvt740[kv], "kernels");
+                    if (!gk) continue;
+                    gpu_prefill_tokens(gk, pre896, 896, 0);
+                    gpu_forward_tokens_mega(gk, 1, 896, 64, btoks);
+                    double tk0 = wall_sec();
+                    for (int r = 0; r < 2; r++) gpu_forward_tokens_mega(gk, 1, 896, 64, btoks);
+                    tps_740[kv] = 64.0 / ((wall_sec() - tk0) / 2.0);
+                    gpu_state_free(gk);
+                }
+                printf("  %-32s | FP32=%7.2f (%.2f MB) | FP16=%7.2f tok/s (%.2f MB)\n",
+                       "GT 740M Burst ctx=1024", tps_740[0],
+                       (double)sil_kv_cache_bytes(&m1024.cfg, SIL_KV_FP32) / (1024.0 * 1024.0),
+                       tps_740[1],
+                       (double)sil_kv_cache_bytes(&m1024.cfg, SIL_KV_FP16) / (1024.0 * 1024.0));
+            }
+            {
+                double tps_hd[2] = { 0.0, 0.0 };
+                SilKvType kvthd[2] = { SIL_KV_FP32, SIL_KV_INT8 };
+                for (int kv = 0; kv < 2; kv++) {
+                    SilGpuState* gk = gpu_state_create_kv(&m1024, SIL_BACKEND_HD4000_MEGA, kvthd[kv], "kernels");
+                    if (!gk) continue;
+                    gpu_prefill_tokens(gk, pre896, 896, 0);
+                    gpu_forward_tokens_mega(gk, 1, 896, 16, btoks);
+                    double tk0 = wall_sec();
+                    for (int r = 0; r < 2; r++) gpu_forward_tokens_mega(gk, 1, 896, 16, btoks);
+                    tps_hd[kv] = 16.0 / ((wall_sec() - tk0) / 2.0);
+                    gpu_state_free(gk);
+                }
+                printf("  %-32s | FP32=%7.2f (%.2f MB) | INT8=%7.2f tok/s (%.2f MB)\n",
+                       "Intel HD 4000 Burst ctx=1024", tps_hd[0],
+                       (double)sil_kv_cache_bytes(&m1024.cfg, SIL_KV_FP32) / (1024.0 * 1024.0),
+                       tps_hd[1],
+                       (double)sil_kv_cache_bytes(&m1024.cfg, SIL_KV_INT8) / (1024.0 * 1024.0));
+            }
+            free(pre896);
+            fflush(stdout);
         }
     }
     fflush(stdout);
@@ -995,6 +1078,14 @@ static int cmd_self_test(void) {
 
     st_run_avx(t158, 1, SIL_KV_FP32, seq8, 8, test_logits, test_next);
     st_check_logits("CPU SSSE3 INT8 (--fast-int8)", ref_logits, test_logits, V, ref_next, test_next, 8, 0.50f, 0, &failures);
+
+    {
+        SilCpuState* cp8 = cpu_state_create_opts(t158, 2, 1, SIL_KV_FP32);
+        cpu_prefill_tokens(cp8, seq8, 7, 0);
+        int32_t i8_last = cpu_forward_token(cp8, seq8[7], 7, test_logits);
+        cpu_state_free(cp8);
+        st_check_logits("CPU SSSE3 INT8 Prefill (7+1)", ref_logits, test_logits, V, &ref_next[7], &i8_last, 1, 0.50f, 0, &failures);
+    }
 
     st_run_scalar(t158_flags, SIL_KV_FP32, seq8, 6, ref_logits, ref_next);
     st_run_avx(t158_flags, 0, SIL_KV_FP32, seq8, 6, test_logits, test_next);

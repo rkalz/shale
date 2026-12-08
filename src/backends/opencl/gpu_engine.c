@@ -122,8 +122,8 @@ static size_t align128(size_t v) { return (v + 127u) & ~127u; }
 SilGpuState* gpu_state_create_kv(const SilModel* m, SilGpuBackend backend, SilKvType kv_type, const char* kernel_dir) {
     int is_intel = (backend == SIL_BACKEND_HD4000 || backend == SIL_BACKEND_HD4000_MEGA);
     int is_mega  = (backend == SIL_BACKEND_GT740M_MEGA || backend == SIL_BACKEND_HD4000_MEGA);
-    SilKvType eff_kv = (kv_type == SIL_KV_INT8) ? SIL_KV_FP16 : kv_type;
-    if (kv_type == SIL_KV_INT8) {
+    SilKvType eff_kv = (kv_type == SIL_KV_INT8 && backend != SIL_BACKEND_HD4000_MEGA) ? SIL_KV_FP16 : kv_type;
+    if (kv_type == SIL_KV_INT8 && eff_kv == SIL_KV_FP16) {
         fprintf(stderr, "[GPU] Note: GPU backends map INT8 KV request to packed FP16 KV cache (2.0x RAM savings).\n");
     }
     SilOclTarget target = is_intel ? SIL_DEV_INTEL_GPU : SIL_DEV_NVIDIA_GPU;
@@ -145,7 +145,8 @@ SilGpuState* gpu_state_create_kv(const SilModel* m, SilGpuBackend backend, SilKv
     if (!st->queue || err != CL_SUCCESS) { gpu_state_free(st); return NULL; }
 
     char kpath[512];
-    const char* kv_def = (eff_kv == SIL_KV_FP16) ? " -DSIL_GPU_KV_FP16" : "";
+    const char* kv_def = (eff_kv == SIL_KV_FP16) ? " -DSIL_GPU_KV_FP16"
+                       : ((eff_kv == SIL_KV_INT8) ? " -DSIL_GPU_KV_INT8" : "");
     char bopts[256];
     if (is_intel) {
         snprintf(kpath, sizeof(kpath), "%s/hd4000_infer.cl", kernel_dir);
@@ -186,7 +187,12 @@ SilGpuState* gpu_state_create_kv(const SilModel* m, SilGpuBackend backend, SilKv
     st->d_token_emb = make_ro_buf(st->ctx, m->token_emb, (size_t)c->vocab_size * c->d_model * sizeof(float), zc);
 
     int batch_cap = (backend == SIL_BACKEND_GT740M) ? GPU_MAX_BATCH : 1;
-    size_t kv_elem_bytes = (eff_kv == SIL_KV_FP16) ? sizeof(uint16_t) : sizeof(float);
+    size_t kv_elem_bytes = (eff_kv == SIL_KV_FP16) ? sizeof(uint16_t)
+                         : ((eff_kv == SIL_KV_INT8) ? sizeof(int8_t) : sizeof(float));
+    size_t kv_buf_bytes = (eff_kv == SIL_KV_INT8)
+        ? (align128((size_t)c->n_layers * c->max_seq_len * kv_dim * sizeof(int8_t))
+           + (size_t)c->n_layers * c->max_seq_len * c->n_kv_heads * sizeof(float))
+        : ((size_t)c->n_layers * c->max_seq_len * kv_dim * kv_elem_bytes);
     st->d_x       = make_rw_zero_buf(st->ctx, (size_t)batch_cap * pad160_f32(c->d_model), zc);
     st->d_xb      = make_rw_zero_buf(st->ctx, (size_t)batch_cap * pad160_f32(c->d_model), zc);
     st->d_xb2     = make_rw_zero_buf(st->ctx, (size_t)batch_cap * pad160_f32(q_dim), zc);
@@ -196,8 +202,8 @@ SilGpuState* gpu_state_create_kv(const SilModel* m, SilGpuBackend backend, SilKv
     st->d_k       = make_rw_buf(st->ctx, (size_t)batch_cap * kv_dim * sizeof(float), zc);
     st->d_v       = make_rw_buf(st->ctx, (size_t)batch_cap * kv_dim * sizeof(float), zc);
     st->d_att     = make_rw_buf(st->ctx, (size_t)batch_cap * c->n_heads * c->max_seq_len * sizeof(float), zc);
-    st->d_k_cache = make_rw_buf(st->ctx, (size_t)c->n_layers * c->max_seq_len * kv_dim * kv_elem_bytes, zc);
-    st->d_v_cache = make_rw_buf(st->ctx, (size_t)c->n_layers * c->max_seq_len * kv_dim * kv_elem_bytes, zc);
+    st->d_k_cache = make_rw_buf(st->ctx, kv_buf_bytes, zc);
+    st->d_v_cache = make_rw_buf(st->ctx, kv_buf_bytes, zc);
     st->d_logits  = make_rw_buf(st->ctx, (size_t)batch_cap * c->vocab_size * sizeof(float), zc);
     st->d_out_tok = make_rw_buf(st->ctx, 256u * sizeof(int32_t), zc);
     st->d_batch_toks = make_rw_buf(st->ctx, sizeof(int32_t) * GPU_MAX_BATCH, 0);
