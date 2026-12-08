@@ -1,0 +1,102 @@
+#ifndef SILICON_FORMAT_H
+#define SILICON_FORMAT_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define SIL_MAGIC   0x314C4953u /* "SIL1" */
+#define SIL_VERSION 1u
+
+typedef enum {
+    SIL_QUANT_FP32 = 0,
+    SIL_QUANT_Q4_0 = 1,
+    SIL_QUANT_T158 = 2
+} SilQuantType;
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    int32_t  vocab_size;
+    int32_t  d_model;
+    int32_t  n_layers;
+    int32_t  n_heads;
+    int32_t  n_kv_heads;
+    int32_t  head_dim;
+    int32_t  d_ff;
+    int32_t  max_seq_len;
+    float    rope_theta;
+    float    rms_eps;
+    int32_t  quant_type;
+    int32_t  tied_embeddings;
+    int32_t  reserved[2];
+} SilConfig;
+
+/* 16-byte aligned Split-SoA quantized matrix */
+typedef struct {
+    int32_t  rows;
+    int32_t  cols;
+    int32_t  padded_cols; /* multiple of 32 (Q4_0) or 80 (T158) */
+    int32_t  quant_type;
+    size_t   q_bytes;     /* padded to multiple of 128 bytes */
+    size_t   s_count;     /* number of uint16_t scales, padded to multiple of 64 (128 bytes) */
+    float*    f32;        /* valid when quant_type == SIL_QUANT_FP32 */
+    uint8_t*  qs;         /* valid when quant_type != SIL_QUANT_FP32 */
+    uint16_t* scales;     /* FP16 scales */
+} SilMatrix;
+
+typedef struct {
+    float*    rms_att;    /* [d_model] */
+    float*    rms_ffn;    /* [d_model] */
+    SilMatrix wq;         /* [n_heads * head_dim, d_model] */
+    SilMatrix wk;         /* [n_kv_heads * head_dim, d_model] */
+    SilMatrix wv;         /* [n_kv_heads * head_dim, d_model] */
+    SilMatrix wo;         /* [d_model, n_heads * head_dim] */
+    SilMatrix w1;         /* [d_ff, d_model] (SwiGLU gate) */
+    SilMatrix w3;         /* [d_ff, d_model] (SwiGLU up) */
+    SilMatrix w2;         /* [d_model, d_ff] (SwiGLU down) */
+} SilLayer;
+
+typedef struct {
+    SilConfig cfg;
+    float*    token_emb;  /* [vocab_size, d_model] FP32 for embedding lookup */
+    float*    rms_final;  /* [d_model] */
+    SilMatrix lm_head;    /* [vocab_size, d_model] (in cfg.quant_type) */
+    SilLayer* layers;     /* [n_layers] */
+} SilModel;
+
+/* Aligned allocation helpers (64-byte cache-line aligned) */
+void* sil_alloc_aligned(size_t bytes);
+void  sil_free_aligned(void* ptr);
+
+/* IEEE-754 FP16 <-> FP32 bit-exact software helpers */
+uint16_t sil_fp32_to_fp16(float f);
+float    sil_fp16_to_fp32(uint16_t h);
+
+/* Matrix allocation & quantization */
+void sil_matrix_alloc(SilMatrix* m, int32_t rows, int32_t cols, int32_t quant_type);
+void sil_matrix_free(SilMatrix* m);
+void sil_quantize_matrix(const float* src_f32, int32_t rows, int32_t cols, int32_t quant_type, SilMatrix* dst);
+
+/* Model lifecycle */
+SilModel* sil_model_create(const SilConfig* cfg);
+void      sil_model_free(SilModel* m);
+SilModel* sil_model_quantize(const SilModel* fp32_model, int32_t target_quant);
+SilModel* sil_model_create_synthetic(const SilConfig* cfg, uint32_t seed);
+
+/* Disk I/O */
+int       sil_model_save(const SilModel* m, const char* path);
+SilModel* sil_model_load(const char* path);
+
+/* Stats */
+size_t sil_model_active_bytes(const SilModel* m);
+const char* sil_quant_name(int32_t q);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

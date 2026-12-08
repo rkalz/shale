@@ -1,0 +1,403 @@
+#include "silicon_format.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <malloc.h>
+
+static size_t align_up(size_t v, size_t a) {
+    return (v + a - 1) & ~(a - 1);
+}
+
+void* sil_alloc_aligned(size_t bytes) {
+    if (bytes == 0) bytes = 64;
+    void* p = _aligned_malloc(align_up(bytes, 64), 64);
+    if (p) memset(p, 0, align_up(bytes, 64));
+    return p;
+}
+
+void sil_free_aligned(void* ptr) {
+    if (ptr) _aligned_free(ptr);
+}
+
+uint16_t sil_fp32_to_fp16(float f) {
+    uint32_t x;
+    memcpy(&x, &f, sizeof(x));
+    uint32_t sign = (x >> 16) & 0x8000u;
+    int32_t  exp  = (int32_t)((x >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = x & 0x7FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return (uint16_t)sign;
+        mant = (mant | 0x800000u) >> (1 - exp);
+        return (uint16_t)(sign | ((mant + 0x1000u) >> 13));
+    } else if (exp == 0xFF - 127 + 15) {
+        if (mant == 0) return (uint16_t)(sign | 0x7C00u);
+        return (uint16_t)(sign | 0x7C00u | (mant >> 13) | 1u);
+    } else if (exp > 30) {
+        return (uint16_t)(sign | 0x7BFFu);
+    }
+    return (uint16_t)(sign | ((uint32_t)exp << 10) | ((mant + 0x1000u) >> 13));
+}
+
+float sil_fp16_to_fp32(uint16_t h) {
+    uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+    uint32_t exp  = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x3FFu;
+    uint32_t res;
+    if (exp == 0) {
+        if (mant == 0) {
+            res = sign;
+        } else {
+            exp = 1;
+            while ((mant & 0x400u) == 0) { mant <<= 1; exp--; }
+            mant &= 0x3FFu;
+            res = sign | ((exp + 127 - 15) << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        res = sign | 0x7F800000u | (mant << 13);
+    } else {
+        res = sign | ((exp + 127 - 15) << 23) | (mant << 13);
+    }
+    float out;
+    memcpy(&out, &res, sizeof(out));
+    return out;
+}
+
+void sil_matrix_alloc(SilMatrix* m, int32_t rows, int32_t cols, int32_t quant_type) {
+    memset(m, 0, sizeof(*m));
+    m->rows = rows;
+    m->cols = cols;
+    m->quant_type = quant_type;
+    if (quant_type == SIL_QUANT_FP32) {
+        m->padded_cols = cols;
+        m->q_bytes = align_up((size_t)rows * (size_t)cols * sizeof(float), 128);
+        m->f32 = (float*)sil_alloc_aligned(m->q_bytes);
+    } else if (quant_type == SIL_QUANT_Q4_0) {
+        m->padded_cols = (int32_t)align_up((size_t)cols, 32);
+        size_t raw_q = (size_t)rows * (size_t)(m->padded_cols / 2);
+        size_t raw_s = (size_t)rows * (size_t)(m->padded_cols / 32);
+        m->q_bytes = align_up(raw_q, 128);
+        m->s_count = align_up(raw_s, 64);
+        m->qs = (uint8_t*)sil_alloc_aligned(m->q_bytes);
+        m->scales = (uint16_t*)sil_alloc_aligned(m->s_count * sizeof(uint16_t));
+    } else if (quant_type == SIL_QUANT_T158) {
+        m->padded_cols = (int32_t)(((size_t)cols + 79) / 80) * 80;
+        size_t raw_q = (size_t)rows * (size_t)(m->padded_cols / 5);
+        size_t raw_s = (size_t)rows;
+        m->q_bytes = align_up(raw_q, 128);
+        m->s_count = align_up(raw_s, 64);
+        m->qs = (uint8_t*)sil_alloc_aligned(m->q_bytes);
+        m->scales = (uint16_t*)sil_alloc_aligned(m->s_count * sizeof(uint16_t));
+    }
+}
+
+void sil_matrix_free(SilMatrix* m) {
+    if (!m) return;
+    sil_free_aligned(m->f32);
+    sil_free_aligned(m->qs);
+    sil_free_aligned(m->scales);
+    memset(m, 0, sizeof(*m));
+}
+
+void sil_quantize_matrix(const float* src_f32, int32_t rows, int32_t cols, int32_t quant_type, SilMatrix* dst) {
+    sil_matrix_alloc(dst, rows, cols, quant_type);
+    if (quant_type == SIL_QUANT_FP32) {
+        memcpy(dst->f32, src_f32, (size_t)rows * (size_t)cols * sizeof(float));
+        return;
+    }
+    if (quant_type == SIL_QUANT_Q4_0) {
+        int32_t pcols = dst->padded_cols;
+        int32_t nb = pcols / 32;
+        int32_t row_qbytes = pcols / 2;
+        for (int32_t r = 0; r < rows; r++) {
+            const float* row = src_f32 + (size_t)r * cols;
+            uint8_t* qrow = dst->qs + (size_t)r * row_qbytes;
+            uint16_t* srow = dst->scales + (size_t)r * nb;
+            for (int32_t b = 0; b < nb; b++) {
+                float amax = 0.0f;
+                int32_t base = b * 32;
+                for (int32_t i = 0; i < 32; i++) {
+                    float v = (base + i < cols) ? fabsf(row[base + i]) : 0.0f;
+                    if (v > amax) amax = v;
+                }
+                float d = amax / 7.0f;
+                uint16_t dh = sil_fp32_to_fp16(d);
+                float d_quant = sil_fp16_to_fp32(dh);
+                float id = (d_quant > 0.0f) ? (1.0f / d_quant) : 0.0f;
+                srow[b] = dh;
+                for (int32_t i = 0; i < 32; i += 2) {
+                    float v0 = (base + i < cols) ? row[base + i] : 0.0f;
+                    float v1 = (base + i + 1 < cols) ? row[base + i + 1] : 0.0f;
+                    int q0 = (int)roundf(v0 * id);
+                    int q1 = (int)roundf(v1 * id);
+                    if (q0 < -8) q0 = -8;
+                    if (q0 > 7) q0 = 7;
+                    if (q1 < -8) q1 = -8;
+                    if (q1 > 7) q1 = 7;
+                    uint8_t u0 = (uint8_t)(q0 + 8);
+                    uint8_t u1 = (uint8_t)(q1 + 8);
+                    qrow[b * 16 + (i >> 1)] = (uint8_t)((u0 & 0x0Fu) | ((u1 & 0x0Fu) << 4));
+                }
+            }
+        }
+        return;
+    }
+    if (quant_type == SIL_QUANT_T158) {
+        int32_t pcols = dst->padded_cols;
+        int32_t row_qbytes = pcols / 5;
+        for (int32_t r = 0; r < rows; r++) {
+            const float* row = src_f32 + (size_t)r * cols;
+            uint8_t* qrow = dst->qs + (size_t)r * row_qbytes;
+            double sum_abs = 0.0;
+            for (int32_t c = 0; c < cols; c++) sum_abs += fabsf(row[c]);
+            float gamma = (float)(sum_abs / (double)cols);
+            if (gamma < 1e-7f) gamma = 1e-7f;
+            uint16_t gh = sil_fp32_to_fp16(gamma);
+            float g_quant = sil_fp16_to_fp32(gh);
+            if (g_quant < 1e-7f) g_quant = 1e-7f;
+            float inv_g = 1.0f / g_quant;
+            dst->scales[r] = gh;
+            for (int32_t c = 0; c < pcols; c += 5) {
+                uint32_t code = 0;
+                uint32_t mul = 1;
+                for (int32_t k = 0; k < 5; k++) {
+                    int trit = 1; /* 0 -> code 1 */
+                    if (c + k < cols) {
+                        float v = row[c + k] * inv_g;
+                        if (v > 0.5f) trit = 2;       /* +1 -> code 2 */
+                        else if (v < -0.5f) trit = 0; /* -1 -> code 0 */
+                    }
+                    code += (uint32_t)trit * mul;
+                    mul *= 3u;
+                }
+                qrow[c / 5] = (uint8_t)code;
+            }
+        }
+    }
+}
+
+SilModel* sil_model_create(const SilConfig* cfg) {
+    SilModel* m = (SilModel*)calloc(1, sizeof(SilModel));
+    m->cfg = *cfg;
+    m->cfg.magic = SIL_MAGIC;
+    m->cfg.version = SIL_VERSION;
+    m->token_emb = (float*)sil_alloc_aligned((size_t)cfg->vocab_size * cfg->d_model * sizeof(float));
+    m->rms_final = (float*)sil_alloc_aligned((size_t)cfg->d_model * sizeof(float));
+    sil_matrix_alloc(&m->lm_head, cfg->vocab_size, cfg->d_model, cfg->quant_type);
+    m->layers = (SilLayer*)calloc((size_t)cfg->n_layers, sizeof(SilLayer));
+    int32_t qdim  = cfg->n_heads * cfg->head_dim;
+    int32_t kvdim = cfg->n_kv_heads * cfg->head_dim;
+    for (int32_t l = 0; l < cfg->n_layers; l++) {
+        SilLayer* L = &m->layers[l];
+        L->rms_att = (float*)sil_alloc_aligned((size_t)cfg->d_model * sizeof(float));
+        L->rms_ffn = (float*)sil_alloc_aligned((size_t)cfg->d_model * sizeof(float));
+        sil_matrix_alloc(&L->wq, qdim, cfg->d_model, cfg->quant_type);
+        sil_matrix_alloc(&L->wk, kvdim, cfg->d_model, cfg->quant_type);
+        sil_matrix_alloc(&L->wv, kvdim, cfg->d_model, cfg->quant_type);
+        sil_matrix_alloc(&L->wo, cfg->d_model, qdim, cfg->quant_type);
+        sil_matrix_alloc(&L->w1, cfg->d_ff, cfg->d_model, cfg->quant_type);
+        sil_matrix_alloc(&L->w3, cfg->d_ff, cfg->d_model, cfg->quant_type);
+        sil_matrix_alloc(&L->w2, cfg->d_model, cfg->d_ff, cfg->quant_type);
+    }
+    return m;
+}
+
+void sil_model_free(SilModel* m) {
+    if (!m) return;
+    sil_free_aligned(m->token_emb);
+    sil_free_aligned(m->rms_final);
+    sil_matrix_free(&m->lm_head);
+    if (m->layers) {
+        for (int32_t l = 0; l < m->cfg.n_layers; l++) {
+            SilLayer* L = &m->layers[l];
+            sil_free_aligned(L->rms_att);
+            sil_free_aligned(L->rms_ffn);
+            sil_matrix_free(&L->wq);
+            sil_matrix_free(&L->wk);
+            sil_matrix_free(&L->wv);
+            sil_matrix_free(&L->wo);
+            sil_matrix_free(&L->w1);
+            sil_matrix_free(&L->w3);
+            sil_matrix_free(&L->w2);
+        }
+        free(m->layers);
+    }
+    free(m);
+}
+
+SilModel* sil_model_quantize(const SilModel* src, int32_t target_quant) {
+    if (src->cfg.quant_type != SIL_QUANT_FP32) {
+        fprintf(stderr, "[SIL] Source model must be FP32 to quantize!\n");
+        return NULL;
+    }
+    SilConfig cfg = src->cfg;
+    cfg.quant_type = target_quant;
+    SilModel* dst = (SilModel*)calloc(1, sizeof(SilModel));
+    dst->cfg = cfg;
+    size_t emb_elems = (size_t)cfg.vocab_size * cfg.d_model;
+    dst->token_emb = (float*)sil_alloc_aligned(emb_elems * sizeof(float));
+    memcpy(dst->token_emb, src->token_emb, emb_elems * sizeof(float));
+    dst->rms_final = (float*)sil_alloc_aligned((size_t)cfg.d_model * sizeof(float));
+    memcpy(dst->rms_final, src->rms_final, (size_t)cfg.d_model * sizeof(float));
+    sil_quantize_matrix(src->lm_head.f32, src->lm_head.rows, src->lm_head.cols, target_quant, &dst->lm_head);
+    dst->layers = (SilLayer*)calloc((size_t)cfg.n_layers, sizeof(SilLayer));
+    for (int32_t l = 0; l < cfg.n_layers; l++) {
+        const SilLayer* sL = &src->layers[l];
+        SilLayer* dL = &dst->layers[l];
+        dL->rms_att = (float*)sil_alloc_aligned((size_t)cfg.d_model * sizeof(float));
+        dL->rms_ffn = (float*)sil_alloc_aligned((size_t)cfg.d_model * sizeof(float));
+        memcpy(dL->rms_att, sL->rms_att, (size_t)cfg.d_model * sizeof(float));
+        memcpy(dL->rms_ffn, sL->rms_ffn, (size_t)cfg.d_model * sizeof(float));
+        sil_quantize_matrix(sL->wq.f32, sL->wq.rows, sL->wq.cols, target_quant, &dL->wq);
+        sil_quantize_matrix(sL->wk.f32, sL->wk.rows, sL->wk.cols, target_quant, &dL->wk);
+        sil_quantize_matrix(sL->wv.f32, sL->wv.rows, sL->wv.cols, target_quant, &dL->wv);
+        sil_quantize_matrix(sL->wo.f32, sL->wo.rows, sL->wo.cols, target_quant, &dL->wo);
+        sil_quantize_matrix(sL->w1.f32, sL->w1.rows, sL->w1.cols, target_quant, &dL->w1);
+        sil_quantize_matrix(sL->w3.f32, sL->w3.rows, sL->w3.cols, target_quant, &dL->w3);
+        sil_quantize_matrix(sL->w2.f32, sL->w2.rows, sL->w2.cols, target_quant, &dL->w2);
+    }
+    return dst;
+}
+
+static float xorshift_f(uint32_t* s) {
+    uint32_t x = *s;
+    x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+    *s = x;
+    return ((float)(x & 0xFFFFFFu) / (float)0x800000u) - 1.0f;
+}
+
+static void fill_rand_f32(float* dst, size_t n, float scale, uint32_t* seed) {
+    for (size_t i = 0; i < n; i++) dst[i] = xorshift_f(seed) * scale;
+}
+
+SilModel* sil_model_create_synthetic(const SilConfig* cfg, uint32_t seed) {
+    SilConfig fcfg = *cfg;
+    fcfg.quant_type = SIL_QUANT_FP32;
+    SilModel* fp32 = sil_model_create(&fcfg);
+    uint32_t s = seed ? seed : 1337u;
+    fill_rand_f32(fp32->token_emb, (size_t)cfg->vocab_size * cfg->d_model, 0.04f, &s);
+    memcpy(fp32->lm_head.f32, fp32->token_emb, (size_t)cfg->vocab_size * cfg->d_model * sizeof(float));
+    for (int32_t i = 0; i < cfg->d_model; i++) fp32->rms_final[i] = 1.0f;
+    float sc = 1.0f / sqrtf((float)cfg->d_model);
+    for (int32_t l = 0; l < cfg->n_layers; l++) {
+        SilLayer* L = &fp32->layers[l];
+        for (int32_t i = 0; i < cfg->d_model; i++) { L->rms_att[i] = 1.0f; L->rms_ffn[i] = 1.0f; }
+        fill_rand_f32(L->wq.f32, (size_t)L->wq.rows * L->wq.cols, sc, &s);
+        fill_rand_f32(L->wk.f32, (size_t)L->wk.rows * L->wk.cols, sc, &s);
+        fill_rand_f32(L->wv.f32, (size_t)L->wv.rows * L->wv.cols, sc, &s);
+        fill_rand_f32(L->wo.f32, (size_t)L->wo.rows * L->wo.cols, sc * 0.5f, &s);
+        fill_rand_f32(L->w1.f32, (size_t)L->w1.rows * L->w1.cols, sc, &s);
+        fill_rand_f32(L->w3.f32, (size_t)L->w3.rows * L->w3.cols, sc, &s);
+        fill_rand_f32(L->w2.f32, (size_t)L->w2.rows * L->w2.cols, 1.0f / sqrtf((float)cfg->d_ff) * 0.5f, &s);
+    }
+    if (cfg->quant_type == SIL_QUANT_FP32) return fp32;
+    SilModel* qm = sil_model_quantize(fp32, cfg->quant_type);
+    sil_model_free(fp32);
+    return qm;
+}
+
+static int write_matrix(FILE* f, const SilMatrix* m) {
+    if (m->quant_type == SIL_QUANT_FP32) {
+        size_t n = (size_t)m->rows * m->cols;
+        if (fwrite(m->f32, sizeof(float), n, f) != n) return -1;
+    } else {
+        if (fwrite(m->qs, 1, m->q_bytes, f) != m->q_bytes) return -1;
+        if (fwrite(m->scales, sizeof(uint16_t), m->s_count, f) != m->s_count) return -1;
+    }
+    return 0;
+}
+
+static int read_matrix(FILE* f, SilMatrix* m) {
+    if (m->quant_type == SIL_QUANT_FP32) {
+        size_t n = (size_t)m->rows * m->cols;
+        if (fread(m->f32, sizeof(float), n, f) != n) return -1;
+    } else {
+        if (fread(m->qs, 1, m->q_bytes, f) != m->q_bytes) return -1;
+        if (fread(m->scales, sizeof(uint16_t), m->s_count, f) != m->s_count) return -1;
+    }
+    return 0;
+}
+
+int sil_model_save(const SilModel* m, const char* path) {
+    FILE* f = fopen(path, "wb");
+    if (!f) return -1;
+    if (fwrite(&m->cfg, sizeof(SilConfig), 1, f) != 1) { fclose(f); return -1; }
+    size_t emb_n = (size_t)m->cfg.vocab_size * m->cfg.d_model;
+    if (fwrite(m->token_emb, sizeof(float), emb_n, f) != emb_n) { fclose(f); return -1; }
+    if (fwrite(m->rms_final, sizeof(float), (size_t)m->cfg.d_model, f) != (size_t)m->cfg.d_model) { fclose(f); return -1; }
+    if (write_matrix(f, &m->lm_head) != 0) { fclose(f); return -1; }
+    for (int32_t l = 0; l < m->cfg.n_layers; l++) {
+        const SilLayer* L = &m->layers[l];
+        if (fwrite(L->rms_att, sizeof(float), (size_t)m->cfg.d_model, f) != (size_t)m->cfg.d_model) { fclose(f); return -1; }
+        if (fwrite(L->rms_ffn, sizeof(float), (size_t)m->cfg.d_model, f) != (size_t)m->cfg.d_model) { fclose(f); return -1; }
+        if (write_matrix(f, &L->wq) != 0) { fclose(f); return -1; }
+        if (write_matrix(f, &L->wk) != 0) { fclose(f); return -1; }
+        if (write_matrix(f, &L->wv) != 0) { fclose(f); return -1; }
+        if (write_matrix(f, &L->wo) != 0) { fclose(f); return -1; }
+        if (write_matrix(f, &L->w1) != 0) { fclose(f); return -1; }
+        if (write_matrix(f, &L->w3) != 0) { fclose(f); return -1; }
+        if (write_matrix(f, &L->w2) != 0) { fclose(f); return -1; }
+    }
+    fclose(f);
+    return 0;
+}
+
+SilModel* sil_model_load(const char* path) {
+    FILE* f = fopen(path, "rb");
+    if (!f) return NULL;
+    SilConfig cfg;
+    if (fread(&cfg, sizeof(SilConfig), 1, f) != 1 || cfg.magic != SIL_MAGIC || cfg.version != SIL_VERSION) {
+        fclose(f);
+        return NULL;
+    }
+    SilModel* m = sil_model_create(&cfg);
+    size_t emb_n = (size_t)cfg.vocab_size * cfg.d_model;
+    if (fread(m->token_emb, sizeof(float), emb_n, f) != emb_n) goto err;
+    if (fread(m->rms_final, sizeof(float), (size_t)cfg.d_model, f) != (size_t)cfg.d_model) goto err;
+    if (read_matrix(f, &m->lm_head) != 0) goto err;
+    for (int32_t l = 0; l < cfg.n_layers; l++) {
+        SilLayer* L = &m->layers[l];
+        if (fread(L->rms_att, sizeof(float), (size_t)cfg.d_model, f) != (size_t)cfg.d_model) goto err;
+        if (fread(L->rms_ffn, sizeof(float), (size_t)cfg.d_model, f) != (size_t)cfg.d_model) goto err;
+        if (read_matrix(f, &L->wq) != 0) goto err;
+        if (read_matrix(f, &L->wk) != 0) goto err;
+        if (read_matrix(f, &L->wv) != 0) goto err;
+        if (read_matrix(f, &L->wo) != 0) goto err;
+        if (read_matrix(f, &L->w1) != 0) goto err;
+        if (read_matrix(f, &L->w3) != 0) goto err;
+        if (read_matrix(f, &L->w2) != 0) goto err;
+    }
+    fclose(f);
+    return m;
+err:
+    fclose(f);
+    sil_model_free(m);
+    return NULL;
+}
+
+static size_t mat_bytes(const SilMatrix* m) {
+    if (m->quant_type == SIL_QUANT_FP32) return (size_t)m->rows * m->cols * sizeof(float);
+    return (size_t)m->rows * (m->quant_type == SIL_QUANT_Q4_0 ? (size_t)(m->padded_cols / 2) : (size_t)(m->padded_cols / 5))
+         + m->s_count * sizeof(uint16_t);
+}
+
+size_t sil_model_active_bytes(const SilModel* m) {
+    size_t b = (size_t)m->cfg.d_model * sizeof(float) * 2; /* embed row + rms_final */
+    b += mat_bytes(&m->lm_head);
+    for (int32_t l = 0; l < m->cfg.n_layers; l++) {
+        const SilLayer* L = &m->layers[l];
+        b += (size_t)m->cfg.d_model * sizeof(float) * 2;
+        b += mat_bytes(&L->wq) + mat_bytes(&L->wk) + mat_bytes(&L->wv) + mat_bytes(&L->wo);
+        b += mat_bytes(&L->w1) + mat_bytes(&L->w3) + mat_bytes(&L->w2);
+    }
+    return b;
+}
+
+const char* sil_quant_name(int32_t q) {
+    switch (q) {
+        case SIL_QUANT_FP32: return "FP32";
+        case SIL_QUANT_Q4_0: return "Q4_0";
+        case SIL_QUANT_T158: return "T158-TMAC";
+        default: return "UNKNOWN";
+    }
+}
