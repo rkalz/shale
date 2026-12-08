@@ -93,7 +93,7 @@ Common commands:
   - [`MODEL-QUALITY.md`](MODEL-QUALITY.md) — Held-out validation loss/perplexity, INT8 fidelity, optimizer A/B, BLiMP, and StoryCloze quality benchmarks across Waves 1–13
   - [`docs/MODEL-ARCHITECTURE.md`](docs/MODEL-ARCHITECTURE.md) — Human-readable layer definitions, presets (`2M`, `13M`, `110M`), math, and code map
   - [`docs/SIL-FORMAT.md`](docs/SIL-FORMAT.md) — Binary `.sil`, `.silckpt`, and `.silbpe` file format specification
-  - [`docs/PORTING-PLAYBOOK.md`](docs/PORTING-PLAYBOOK.md) — Hardware-first lessons from implemented backends + hypothetical future target notes (CPU-only, 3D-API GPUs, retro consoles, PowerPC, ARM64, Metal, RDNA, RVV)
+  - [`docs/PORTING-PLAYBOOK.md`](docs/PORTING-PLAYBOOK.md) — Hardware-first lessons from implemented backends + hypothetical future target notes (whole-silicon legacy/console/3D-API GPUs, modern NPU/ANE, PowerPC, ARM64, RDNA, RVV)
   - [`docs/DEAD-ENDS.md`](docs/DEAD-ENDS.md) — Rejected, reverted, and non-default experiments with measured root causes
   - [`docs/REFERENCES.md`](docs/REFERENCES.md) — Citations, papers, and technical sources mapped to Shale implementations
 - **Design & Optimization Docs**

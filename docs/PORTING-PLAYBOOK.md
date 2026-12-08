@@ -7,7 +7,7 @@ Lessons distilled from **Waves 1–13** pushing zero-dependency LLM training and
 
 ---
 
-## 1. Six Hardware-First Design Rules
+## 1. Seven Hardware-First Design Rules
 
 1. **Split-SoA Weights First (`SIL1`)**: Separate hot packed nibbles/trits (`qs[]`, 128-byte aligned) from FP16 block scales (`scales[]`) instead of Array-of-Structs (`ggml` `block_q4_0`). Every SIMD lane / GPU warp loads contiguous `128-bit` vectors without bit-unaligned stride math or bank conflicts.
 2. **Replace Multiplies with Hardware-Matched LUTs**:
@@ -19,6 +19,7 @@ Lessons distilled from **Waves 1–13** pushing zero-dependency LLM training and
    - Column-major `int8_t` sparse `W2^T` (`8 bpw`) only beats dense `1.60 bpw` `T158-TMAC` once activation sparsity exceeds **`60%`** (`na * 5 <= d_ff * 2`). Gate it dynamically per layer (`13M-3K` `79.6%` -> fast sparse `W2^T`; `Stress-110M` `50.2%` -> dense `T158`).
    - Similarly, measure weight zero-fraction `z` before changing disk formats (`BITCOS` bitmap coding beats `5-trit/byte` `1.60 bpw` only when `z > 40%`; dense `13M-3K` at `31.48%` zeros is denser in `T158`).
 6. **Hardware Speculative Heterogeneity (`SSD`)**: Let the lower-bandwidth co-processor or CPU draft `K` tokens while the higher-bandwidth engine runs batched `Vec-LUT` verify (`K+1` tokens amortized over one weight sweep) and immediately overlaps the next async draft (`SSD`) before host readback completes.
+7. **Maximize Whole-Silicon Utilization (Legacy) vs. Dedicated AI Accelerators (Modern)**: On outdated or obsolete hardware, aim to leverage **every available compute unit on the board** (CPU SIMD, iGPU, dGPU, vector/geometry co-processors, and 3D or fixed-function pipelines) rather than discarding components as a fallback — following Shale's existing heterogeneous CPU + `HD 4000` + `GT 740M` design. On modern devices that include dedicated AI silicon (Apple Silicon `ANE`/`AMX`, mobile/laptop `NPU`s), future ports should shift focus toward those AI-specific accelerators first.
 
 ---
 
@@ -31,15 +32,16 @@ Lessons distilled from **Waves 1–13** pushing zero-dependency LLM training and
 | **NVIDIA Kepler (`sm_35` GT 740M OpenCL/PTX)** | **Implemented** *(Maxwell+ hypothetical)* | `T2+T3` SLM LUT + `ld.global.nc.v4.u32` (`__ldg`) + **non-volatile** `shfl.down.b32`; specialized `2-SMX` megakernels | L2-coherent `atom_add` global barrier (`__global volatile int*`) + `n_steps` decode burst | Splits `FP32`/`Q4`/`T158` megakernels (`64`-reg limit -> `0` spills) |
 | **x86-64 Modern (`AVX2` / `VNNI` / `AVX-512`)** | *Hypothetical* | Same pair layout promoted to 256-bit `_mm256_shuffle_epi8` (`32` rows/iter) or 512-bit `vpdpbusd` | `32`-row & `64`-row L2 tiling; `prefetcht0` ahead by `2` quads | Would widen `_mm256_cvtph_ps` (`8` scales/op) |
 | **ARM64 (`NEON` / `SVE` — Apple M-series, Snapdragon, Pi)** | *Hypothetical* | Same `[rb][quad][16]` layout + `vqtbl1q_u8` (`tbl`) 16-byte in-register LUT + `vpaddl`/`vpadal` | `32`-row NEON pairs share LUT registers | `32` × 128-bit NEON regs may allow `4`-block (`64`-row) register unrolling |
-| **Apple Silicon Metal (`M1`–`M4` Unified RAM)** | *Hypothetical* | `T2+T3` Split-Byte (`threadgroup` `9 + 27` float LUT) or `ushort4` coalesced loads (`MTLStorageModeShared`) | `simd_sum` / `simdgroup_barrier`; persistent command encoder | High unified bandwidth likely shifts bottlenecks from DRAM toward ALU |
+| **Apple Silicon (`ANE` / `AMX` + `Metal`)** | *Hypothetical* | Primary focus on **Apple Neural Engine (`ANE`)** / `AMX` matrix blocks + `T2+T3` Metal GPU compute (`MTLStorageModeShared`) | CoreML / `ANE` graph dispatch or persistent Metal `simdgroup` command buffer | On modern Apple Silicon, prioritize `ANE`/`AMX` AI blocks ahead of general-purpose shader fallback |
+| **Modern `NPU`s (`Qualcomm Hexagon`, `Intel/AMD XDNA`, `CoreML`/`NNAPI`)** | *Hypothetical* | Hardware INT4/INT8/ternary tensor arrays fed from Split-SoA weights | Graph-compiled async NPU dispatch overlapped with CPU embeddings/sampling | Shifts new hardware focus onto dedicated AI matrix engines rather than legacy ALU tricks |
 | **AMD `GCN` / `RDNA` (`Vulkan` / `ROCm`)** | *Hypothetical* | `T2+T3` Split-Byte in `LDS` (`32 KB`–`64 KB`/CU), coalesced `uint4` loads aligned to `wave64` / `wave32` | `__ds_swizzle` / subgroup ballot reductions | Watch VGPR pressure on `RDNA` `wave32` |
 | **RISC-V Vector (`RVV 1.0`, `vrgather`)** | *Hypothetical* | Pair-packed nibbles + `vrgather.vv` on `LMUL=1` / `LMUL=2` (`VLEN=128/256`) + `vwaddu`/`vwredsum` | `vsetvli` per row tile; `lut_u8` aligned to `VLEN/8` | Would need pairing across row groups to hide `vrgather` latency |
 
 ---
 
-## 2B. Hypothetical CPU-Only Targets (Consoles, PowerPC, Android NDK, WASM)
+## 2B. Hypothetical CPU & Co-Processor Targets (Complementing On-Board GPUs)
 
-> *Status: **Hypothetical / Unimplemented.** None of the targets below have been built or tested yet; they are sketched only because Shale's `bias = 63` `16`-entry in-register `T158` LUT relies solely on byte table lookups (`pshufb`-style) and integer adds, with `Shale-13M`'s `2.57 MB` active weights fitting in tight memory budgets.*
+> *Status: **Hypothetical / Unimplemented.** None of the targets below have been built or tested yet. Rather than replacing on-board GPUs, these CPU SIMD / co-processor notes (`AltiVec`, `Cell SPU`, `NEON`, `Jaguar`, `WASM`) are meant to work alongside 3D-API or fixed-function GPU offload (Sections 2C–2D) to utilize as much of the hardware as possible, using Shale's `bias = 63` `16`-entry `T158` LUT.*
 
 | Hypothetical Target | Candidate SIMD ISA | Possible `pshufb` Analogue | Possible Horizontal Add | Memory / Endianness Consideration |
 | :--- | :--- | :--- | :--- | :--- |
@@ -67,7 +69,7 @@ Because `.sil` Split-SoA stores `qs[]` and `scales[]` in contiguous `128`-byte r
 | **`OpenGL ES 3.0` / `WebGL 2.0`** *(Android Adreno/Mali, Browsers)* | `RGBA8UI` / `R32UI` weight textures + `R16F`/`R32F` `scales`; `RGBA32F` `4× MRT` FBOs | Might allow GPU offload without OpenCL/WebGPU using `texelFetch`, scissored `1`-px KV appends, and `4 B` reduced argmax readback |
 | **`OpenGL 2.1` (`GLSL 120`) / `Direct3D 9` (`PS 3.0`) / `PS3 RSX`** | `RGBA8 UNORM` (`0..242`) weight textures + `256 × n_groups` `NEAREST` `R32F` LUT texture | Legacy GPUs without integer textures might sample `u_lut256` directly via TMU hardware (`0` integer ALU), subject to precision/driver checks |
 | **`Direct3D 10/11` (PS `FL 10_0+`) / `Xbox 360 Xenos` / `Wii U GX2`** | `Texture2D<uint4>` (`80` trits/fetch) + `4× MRT` `RGBA32F` RTVs | Quad-width `[ceil(rows/4), K+1]` draws could mimic `Vec-LUT`; Xbox 360 `memexport` might bypass `10 MB` eDRAM resolves |
-| **`OpenGL ES 2.0` + Extensions** *(Legacy Mobile)* | `RGBA8 UNORM` + `OES_texture_float` | Requires float FBO extensions (`EXT_color_buffer_float`); otherwise would stay CPU-only (Section 2B) |
+| **`OpenGL ES 2.0` + Extensions** *(Legacy Mobile)* | `RGBA8 UNORM` + `OES_texture_float` | Requires float FBO extensions (`EXT_color_buffer_float`); where float FBOs are absent, fixed-point GPU offload (Section 2D) would still be explored alongside CPU SIMD rather than leaving the GPU unused |
 | **Fixed-Function / Pre-SM3.0 GPUs** *(Xbox `NV2A`, PS2 `GS`/`VU1`, GC/Wii `TEV`, `3DS PICA200`)* | Palette `CLUT`/`TLUT`, combiners, or vertex/vector units (`VS 1.1`/`VU1`) | Lacks `FP32` FBOs for `exp()`/`RMSNorm` -> would likely need a **CPU `FP32` + GPU GEMV hybrid** (Section 2D) |
 
 Other speculative ideas for future 3D-API ports — such as Early-Z / `Hi-Z` `discard` culling for `ReLU^2` `W3` row skipping, or `64 -> 1` fragment argmax reductions — are unmeasured until an actual shader prototype is built and profiled.
