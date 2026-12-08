@@ -22,9 +22,11 @@ typedef struct {
 /* Runs small-LLM quality benchmarks (Held-out Val Loss/PPL/Top-1/Top-5,
  * 24-pair BLiMP Grammar, and 24-item StoryCloze Commonsense) on GT 740M. */
 int eval_run_suite(const char* model_path, const char* bpe_path, const char* corpus_path);
+int eval_run_suite_cpu(const char* model_path, const char* bpe_path, const char* corpus_path, int fast_int8);
 
 /* In-memory CPU AVX1 version for intermediate validation during GPU training (zero VRAM impact). */
 int eval_model_cpu(const SilModel* m, const SilBpe* bpe, const char* corpus_path, SilEvalResult* out);
+int eval_model_cpu_ex(const SilModel* m, const SilBpe* bpe, const char* corpus_path, int fast_int8, SilEvalResult* out);
 
 #ifdef __cplusplus
 }

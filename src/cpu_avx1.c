@@ -19,9 +19,18 @@ typedef struct {
     SilCpuState* owner;
 } CpuWorker;
 
+typedef struct {
+    uint8_t* qs;       /* [n_rb * n_quads * 16], 64-byte aligned */
+    int32_t  rows;
+    int32_t  n_rb;     /* (rows + 15) / 16 */
+    int32_t  n_blocks; /* pcols / 80 */
+    int32_t  n_quads;  /* pcols / 4 (always n_blocks * 20) */
+} SilT158Int8Mat;
+
 struct SilCpuState {
     const SilModel* m;
     int num_threads;
+    int fast_int8;
 
     /* Spin-barrier worker pool */
     CpuWorker      workers[MAX_CPU_WORKERS];
@@ -57,6 +66,12 @@ struct SilCpuState {
     int32_t  w2_col_stride;
     int32_t* nz_idx;
     float*   nz_val;
+
+    /* SSSE3 pshufb 16-way INT8 LUT cache (--fast-int8, T158 only) */
+    uint8_t*       t158_lut_u8;
+    float*         t158_act_scales;
+    SilT158Int8Mat* p_layers;
+    SilT158Int8Mat  p_lm_head;
 
     /* PowerInfer/TurboSparse exact ReLU^2 activation sparsity telemetry */
     uint64_t ffn_zero_count;
@@ -110,13 +125,49 @@ static void cpu_init_os_tuning(int num_threads) {
     }
 }
 
-SilCpuState* cpu_state_create(const SilModel* m, int num_threads) {
+static void pack_t158_int8(const SilMatrix* w, SilT158Int8Mat* dst) {
+    int32_t pcols = ((w->cols + 79) / 80) * 80;
+    if (w->padded_cols > pcols) pcols = w->padded_cols;
+    dst->rows     = w->rows;
+    dst->n_rb     = (w->rows + 15) / 16;
+    dst->n_blocks = pcols / 80;
+    dst->n_quads  = pcols / 4;
+    size_t qbytes = (size_t)dst->n_rb * (size_t)dst->n_quads * 16u;
+    dst->qs = (uint8_t*)sil_alloc_aligned(qbytes);
+    memset(dst->qs, 0x44, qbytes); /* 0x44 = pair (4,4) -> (0,0,0,0) for padded lanes */
+
+    int8_t* trits = (int8_t*)calloc((size_t)pcols, sizeof(int8_t));
+    int32_t ng = w->padded_cols / 5;
+    for (int32_t r = 0; r < w->rows; r++) {
+        memset(trits, 0, (size_t)pcols);
+        const uint8_t* qrow = w->qs + (size_t)r * ng;
+        for (int32_t g = 0; g < ng; g++) {
+            uint8_t b = qrow[g];
+            for (int32_t k = 0; k < 5; k++) {
+                int32_t col = g * 5 + k;
+                int8_t tr = (int8_t)((b % 3u) - 1);
+                b /= 3u;
+                if (col < w->cols) trits[col] = tr;
+            }
+        }
+        size_t rb_base = ((size_t)(r >> 4) * dst->n_quads) * 16u + (size_t)(r & 15);
+        for (int32_t q = 0; q < dst->n_quads; q++) {
+            uint8_t lo = (uint8_t)((trits[4 * q + 0] + 1) + 3 * (trits[4 * q + 1] + 1));
+            uint8_t hi = (uint8_t)((trits[4 * q + 2] + 1) + 3 * (trits[4 * q + 3] + 1));
+            dst->qs[rb_base + (size_t)q * 16u] = (uint8_t)(lo | (hi << 4));
+        }
+    }
+    free(trits);
+}
+
+SilCpuState* cpu_state_create_ex(const SilModel* m, int num_threads, int fast_int8) {
     if (num_threads < 1) num_threads = 2;
     if (num_threads > MAX_CPU_WORKERS) num_threads = MAX_CPU_WORKERS;
 
     SilCpuState* st = (SilCpuState*)sil_alloc_aligned(sizeof(SilCpuState));
     st->m = m;
     st->num_threads = num_threads;
+    st->fast_int8 = (fast_int8 && m->cfg.quant_type == SIL_QUANT_T158) ? 1 : 0;
     cpu_init_os_tuning(num_threads);
 
     const SilConfig* c = &m->cfg;
@@ -171,6 +222,20 @@ SilCpuState* cpu_state_create(const SilModel* m, int num_threads) {
         }
     }
 
+    if (st->fast_int8) {
+        st->t158_lut_u8     = (uint8_t*)sil_alloc_aligned((size_t)(max_pcols / 80) * 640u);
+        st->t158_act_scales = (float*)sil_alloc_aligned((size_t)(max_pcols / 80) * sizeof(float));
+        st->p_layers        = (SilT158Int8Mat*)calloc((size_t)c->n_layers * 7u, sizeof(SilT158Int8Mat));
+        for (int32_t l = 0; l < c->n_layers; l++) {
+            const SilLayer* L = &m->layers[l];
+            const SilMatrix* mats[7] = { &L->wq, &L->wk, &L->wv, &L->wo, &L->w1, &L->w3, &L->w2 };
+            for (int k = 0; k < 7; k++) {
+                pack_t158_int8(mats[k], &st->p_layers[l * 7 + k]);
+            }
+        }
+        pack_t158_int8(&m->lm_head, &st->p_lm_head);
+    }
+
     int32_t half_hd = c->head_dim / 2;
     st->rope_cos = (float*)sil_alloc_aligned((size_t)c->max_seq_len * half_hd * sizeof(float));
     st->rope_sin = (float*)sil_alloc_aligned((size_t)c->max_seq_len * half_hd * sizeof(float));
@@ -195,6 +260,10 @@ SilCpuState* cpu_state_create(const SilModel* m, int num_threads) {
         }
     }
     return st;
+}
+
+SilCpuState* cpu_state_create(const SilModel* m, int num_threads) {
+    return cpu_state_create_ex(m, num_threads, 0);
 }
 
 void cpu_state_free(SilCpuState* st) {
@@ -231,6 +300,15 @@ void cpu_state_free(SilCpuState* st) {
     }
     sil_free_aligned(st->nz_idx);
     sil_free_aligned(st->nz_val);
+    sil_free_aligned(st->t158_lut_u8);
+    sil_free_aligned(st->t158_act_scales);
+    if (st->p_layers) {
+        for (int32_t i = 0; i < st->m->cfg.n_layers * 7; i++) {
+            sil_free_aligned(st->p_layers[i].qs);
+        }
+        free(st->p_layers);
+    }
+    sil_free_aligned(st->p_lm_head.qs);
     sil_free_aligned(st);
 }
 
@@ -879,6 +957,269 @@ static void gemv_w2_sparse_col_t158_worker(void* vctx, int tid, int nthreads) {
     _mm256_zeroupper();
 }
 
+/* =========================================================================
+ * Wave 9: SSSE3 pshufb In-Register 16-Way INT8 LUT Path (--fast-int8)
+ * ========================================================================= */
+
+static inline uint8_t quant_u8_bias127(float v) {
+    int iv = (int)(v + 127.5f);
+    if (iv < 0) iv = 0;
+    else if (iv > 254) iv = 254;
+    return (uint8_t)iv;
+}
+
+static void build_t158_int8_lut(const float* x, int32_t cols, uint8_t* lut_u8, float* act_scales) {
+    int32_t pcols = ((cols + 79) / 80) * 80;
+    int32_t n_blocks = pcols / 80;
+    for (int32_t blk = 0; blk < n_blocks; blk++) {
+        float max_pair = 0.0f;
+        int32_t bstart = blk * 80;
+        for (int32_t p = 0; p < 40; p++) {
+            int32_t c0 = bstart + 2 * p;
+            float x0 = (c0 + 0 < cols) ? fabsf(x[c0 + 0]) : 0.0f;
+            float x1 = (c0 + 1 < cols) ? fabsf(x[c0 + 1]) : 0.0f;
+            float s = x0 + x1;
+            if (s > max_pair) max_pair = s;
+        }
+        uint8_t* blk_dst = lut_u8 + (size_t)blk * 640u;
+        if (max_pair < 1e-12f) {
+            act_scales[blk] = 0.0f;
+            memset(blk_dst, 127, 640u);
+            continue;
+        }
+        float inv_s = 127.0f / max_pair;
+        act_scales[blk] = max_pair / 127.0f;
+        for (int32_t p = 0; p < 40; p++) {
+            int32_t c0 = bstart + 2 * p;
+            float qa = ((c0 + 0 < cols) ? x[c0 + 0] : 0.0f) * inv_s;
+            float qb = ((c0 + 1 < cols) ? x[c0 + 1] : 0.0f) * inv_s;
+            uint8_t* d = blk_dst + (size_t)p * 16u;
+            d[0] = quant_u8_bias127(-qa - qb);
+            d[1] = quant_u8_bias127(-qb);
+            d[2] = quant_u8_bias127( qa - qb);
+            d[3] = quant_u8_bias127(-qa);
+            d[4] = 127;
+            d[5] = quant_u8_bias127( qa);
+            d[6] = quant_u8_bias127(-qa + qb);
+            d[7] = quant_u8_bias127( qb);
+            d[8] = quant_u8_bias127( qa + qb);
+            d[9] = 0; d[10] = 0; d[11] = 0; d[12] = 0; d[13] = 0; d[14] = 0; d[15] = 0;
+        }
+    }
+}
+
+typedef struct {
+    const SilT158Int8Mat* pm;
+    const uint16_t*       scales;
+    const uint8_t*        lut_u8;
+    const float*          act_scales;
+    const float*          gate;
+    float*                y;
+} CpuInt8GemvCtx;
+
+static inline void eval_t158_int8_2blocks(
+    const SilT158Int8Mat* pm, const uint8_t* lut_u8, const float* act_scales,
+    int32_t rb_a, int32_t rb_b, __m128 out_a[4], __m128 out_b[4])
+{
+    const __m128i mask0f   = _mm_set1_epi8(0x0F);
+    const __m128i ones     = _mm_set1_epi8(1);
+    const __m128i bias5080 = _mm_set1_epi16(5080);
+
+    __m128 f0_0 = _mm_setzero_ps(), f0_1 = _mm_setzero_ps(), f0_2 = _mm_setzero_ps(), f0_3 = _mm_setzero_ps();
+    __m128 f1_0 = _mm_setzero_ps(), f1_1 = _mm_setzero_ps(), f1_2 = _mm_setzero_ps(), f1_3 = _mm_setzero_ps();
+
+    int32_t n_blocks = pm->n_blocks;
+    int32_t n_quads  = pm->n_quads;
+    const uint8_t* base_a = pm->qs + (size_t)rb_a * n_quads * 16u;
+    const uint8_t* base_b = pm->qs + (size_t)rb_b * n_quads * 16u;
+
+    for (int32_t blk = 0; blk < n_blocks; blk++) {
+        float sc = act_scales[blk];
+        if (sc == 0.0f) continue;
+        const uint8_t* lp  = lut_u8 + (size_t)blk * 640u;
+        const uint8_t* wp0 = base_a + (size_t)blk * 20u * 16u;
+        const uint8_t* wp1 = base_b + (size_t)blk * 20u * 16u;
+
+        __m128i a0_lo = _mm_setzero_si128(), a0_hi = _mm_setzero_si128();
+        __m128i a1_lo = _mm_setzero_si128(), a1_hi = _mm_setzero_si128();
+
+        for (int32_t q = 0; q < 20; q++) {
+            __m128i lut0 = _mm_load_si128((const __m128i*)(lp + q * 32));
+            __m128i lut1 = _mm_load_si128((const __m128i*)(lp + q * 32 + 16));
+
+            __m128i w0  = _mm_load_si128((const __m128i*)(wp0 + q * 16));
+            __m128i lo0 = _mm_and_si128(w0, mask0f);
+            __m128i hi0 = _mm_and_si128(_mm_srli_epi16(w0, 4), mask0f);
+            __m128i p00 = _mm_shuffle_epi8(lut0, lo0);
+            __m128i p01 = _mm_shuffle_epi8(lut1, hi0);
+            a0_lo = _mm_add_epi16(a0_lo, _mm_maddubs_epi16(_mm_unpacklo_epi8(p00, p01), ones));
+            a0_hi = _mm_add_epi16(a0_hi, _mm_maddubs_epi16(_mm_unpackhi_epi8(p00, p01), ones));
+
+            __m128i w1  = _mm_load_si128((const __m128i*)(wp1 + q * 16));
+            __m128i lo1 = _mm_and_si128(w1, mask0f);
+            __m128i hi1 = _mm_and_si128(_mm_srli_epi16(w1, 4), mask0f);
+            __m128i p10 = _mm_shuffle_epi8(lut0, lo1);
+            __m128i p11 = _mm_shuffle_epi8(lut1, hi1);
+            a1_lo = _mm_add_epi16(a1_lo, _mm_maddubs_epi16(_mm_unpacklo_epi8(p10, p11), ones));
+            a1_hi = _mm_add_epi16(a1_hi, _mm_maddubs_epi16(_mm_unpackhi_epi8(p10, p11), ones));
+        }
+
+        a0_lo = _mm_sub_epi16(a0_lo, bias5080);
+        a0_hi = _mm_sub_epi16(a0_hi, bias5080);
+        a1_lo = _mm_sub_epi16(a1_lo, bias5080);
+        a1_hi = _mm_sub_epi16(a1_hi, bias5080);
+
+        __m128 vsc = _mm_set1_ps(sc);
+        f0_0 = _mm_add_ps(f0_0, _mm_mul_ps(_mm_cvtepi32_ps(_mm_cvtepi16_epi32(a0_lo)), vsc));
+        f0_1 = _mm_add_ps(f0_1, _mm_mul_ps(_mm_cvtepi32_ps(_mm_cvtepi16_epi32(_mm_srli_si128(a0_lo, 8))), vsc));
+        f0_2 = _mm_add_ps(f0_2, _mm_mul_ps(_mm_cvtepi32_ps(_mm_cvtepi16_epi32(a0_hi)), vsc));
+        f0_3 = _mm_add_ps(f0_3, _mm_mul_ps(_mm_cvtepi32_ps(_mm_cvtepi16_epi32(_mm_srli_si128(a0_hi, 8))), vsc));
+
+        f1_0 = _mm_add_ps(f1_0, _mm_mul_ps(_mm_cvtepi32_ps(_mm_cvtepi16_epi32(a1_lo)), vsc));
+        f1_1 = _mm_add_ps(f1_1, _mm_mul_ps(_mm_cvtepi32_ps(_mm_cvtepi16_epi32(_mm_srli_si128(a1_lo, 8))), vsc));
+        f1_2 = _mm_add_ps(f1_2, _mm_mul_ps(_mm_cvtepi32_ps(_mm_cvtepi16_epi32(a1_hi)), vsc));
+        f1_3 = _mm_add_ps(f1_3, _mm_mul_ps(_mm_cvtepi32_ps(_mm_cvtepi16_epi32(_mm_srli_si128(a1_hi, 8))), vsc));
+    }
+
+    out_a[0] = f0_0; out_a[1] = f0_1; out_a[2] = f0_2; out_a[3] = f0_3;
+    out_b[0] = f1_0; out_b[1] = f1_1; out_b[2] = f1_2; out_b[3] = f1_3;
+}
+
+static inline void eval_t158_int8_1block(
+    const SilT158Int8Mat* pm, const uint8_t* lut_u8, const float* act_scales,
+    int32_t rb, __m128 out[4])
+{
+    const __m128i mask0f   = _mm_set1_epi8(0x0F);
+    const __m128i ones     = _mm_set1_epi8(1);
+    const __m128i bias5080 = _mm_set1_epi16(5080);
+
+    __m128 f0 = _mm_setzero_ps(), f1 = _mm_setzero_ps(), f2 = _mm_setzero_ps(), f3 = _mm_setzero_ps();
+    int32_t n_blocks = pm->n_blocks;
+    int32_t n_quads  = pm->n_quads;
+    const uint8_t* base = pm->qs + (size_t)rb * n_quads * 16u;
+
+    for (int32_t blk = 0; blk < n_blocks; blk++) {
+        float sc = act_scales[blk];
+        if (sc == 0.0f) continue;
+        const uint8_t* lp = lut_u8 + (size_t)blk * 640u;
+        const uint8_t* wp = base + (size_t)blk * 20u * 16u;
+
+        __m128i a_lo = _mm_setzero_si128(), a_hi = _mm_setzero_si128();
+        for (int32_t q = 0; q < 20; q++) {
+            __m128i lut0 = _mm_load_si128((const __m128i*)(lp + q * 32));
+            __m128i lut1 = _mm_load_si128((const __m128i*)(lp + q * 32 + 16));
+            __m128i w0   = _mm_load_si128((const __m128i*)(wp + q * 16));
+            __m128i lo0  = _mm_and_si128(w0, mask0f);
+            __m128i hi0  = _mm_and_si128(_mm_srli_epi16(w0, 4), mask0f);
+            __m128i p00  = _mm_shuffle_epi8(lut0, lo0);
+            __m128i p01  = _mm_shuffle_epi8(lut1, hi0);
+            a_lo = _mm_add_epi16(a_lo, _mm_maddubs_epi16(_mm_unpacklo_epi8(p00, p01), ones));
+            a_hi = _mm_add_epi16(a_hi, _mm_maddubs_epi16(_mm_unpackhi_epi8(p00, p01), ones));
+        }
+
+        a_lo = _mm_sub_epi16(a_lo, bias5080);
+        a_hi = _mm_sub_epi16(a_hi, bias5080);
+
+        __m128 vsc = _mm_set1_ps(sc);
+        f0 = _mm_add_ps(f0, _mm_mul_ps(_mm_cvtepi32_ps(_mm_cvtepi16_epi32(a_lo)), vsc));
+        f1 = _mm_add_ps(f1, _mm_mul_ps(_mm_cvtepi32_ps(_mm_cvtepi16_epi32(_mm_srli_si128(a_lo, 8))), vsc));
+        f2 = _mm_add_ps(f2, _mm_mul_ps(_mm_cvtepi32_ps(_mm_cvtepi16_epi32(a_hi)), vsc));
+        f3 = _mm_add_ps(f3, _mm_mul_ps(_mm_cvtepi32_ps(_mm_cvtepi16_epi32(_mm_srli_si128(a_hi, 8))), vsc));
+    }
+
+    out[0] = f0; out[1] = f1; out[2] = f2; out[3] = f3;
+}
+
+static inline void store_t158_int8_block(
+    const __m128 o[4], const uint16_t* scales, int32_t rbase, int32_t rows, const float* gate, float* y)
+{
+    if (!gate && rbase + 16 <= rows) {
+        _mm_storeu_ps(y + rbase + 0,  _mm_mul_ps(o[0], _mm_cvtph_ps(_mm_loadl_epi64((const __m128i*)(scales + rbase + 0)))));
+        _mm_storeu_ps(y + rbase + 4,  _mm_mul_ps(o[1], _mm_cvtph_ps(_mm_loadl_epi64((const __m128i*)(scales + rbase + 4)))));
+        _mm_storeu_ps(y + rbase + 8,  _mm_mul_ps(o[2], _mm_cvtph_ps(_mm_loadl_epi64((const __m128i*)(scales + rbase + 8)))));
+        _mm_storeu_ps(y + rbase + 12, _mm_mul_ps(o[3], _mm_cvtph_ps(_mm_loadl_epi64((const __m128i*)(scales + rbase + 12)))));
+        return;
+    }
+    float tmp[16];
+    _mm_storeu_ps(tmp + 0,  o[0]);
+    _mm_storeu_ps(tmp + 4,  o[1]);
+    _mm_storeu_ps(tmp + 8,  o[2]);
+    _mm_storeu_ps(tmp + 12, o[3]);
+    int32_t rn = (rbase + 16 <= rows) ? 16 : (rows - rbase);
+    for (int32_t i = 0; i < rn; i++) {
+        int32_t r = rbase + i;
+        float val = tmp[i] * _cvtsh_ss(scales[r]);
+        if (gate) {
+            float g = gate[r];
+            y[r] = (g > 0.0f) ? (g * g) * val : 0.0f;
+        } else {
+            y[r] = val;
+        }
+    }
+}
+
+static void gemv_t158_int8_worker(void* vctx, int tid, int nthreads) {
+    CpuInt8GemvCtx* ctx = (CpuInt8GemvCtx*)vctx;
+    const SilT158Int8Mat* pm = ctx->pm;
+    int32_t rb0 = (pm->n_rb * tid) / nthreads;
+    int32_t rb1 = (pm->n_rb * (tid + 1)) / nthreads;
+
+    int32_t rb = rb0;
+    for (; rb + 1 < rb1; rb += 2) {
+        __m128 oa[4], ob[4];
+        eval_t158_int8_2blocks(pm, ctx->lut_u8, ctx->act_scales, rb, rb + 1, oa, ob);
+        store_t158_int8_block(oa, ctx->scales, rb * 16, pm->rows, NULL, ctx->y);
+        store_t158_int8_block(ob, ctx->scales, (rb + 1) * 16, pm->rows, NULL, ctx->y);
+    }
+    if (rb < rb1) {
+        __m128 oa[4];
+        eval_t158_int8_1block(pm, ctx->lut_u8, ctx->act_scales, rb, oa);
+        store_t158_int8_block(oa, ctx->scales, rb * 16, pm->rows, NULL, ctx->y);
+    }
+}
+
+static void gemv_t158_int8_sparse_glu_worker(void* vctx, int tid, int nthreads) {
+    CpuInt8GemvCtx* ctx = (CpuInt8GemvCtx*)vctx;
+    const SilT158Int8Mat* pm = ctx->pm;
+    const float* gate = ctx->gate;
+    float* y = ctx->y;
+    int32_t rows = pm->rows;
+    int32_t rb0 = (pm->n_rb * tid) / nthreads;
+    int32_t rb1 = (pm->n_rb * (tid + 1)) / nthreads;
+
+    int32_t act_rb[32];
+    int32_t na = 0;
+    for (int32_t rb = rb0; rb <= rb1; rb++) {
+        if (rb < rb1) {
+            int32_t rbase = rb * 16;
+            int32_t rend = (rbase + 16 <= rows) ? (rbase + 16) : rows;
+            int any_act = 0;
+            for (int32_t r = rbase; r < rend; r++) {
+                if (gate[r] > 0.0f) { any_act = 1; break; }
+            }
+            if (!any_act) {
+                for (int32_t r = rbase; r < rend; r++) y[r] = 0.0f;
+                continue;
+            }
+            act_rb[na++] = rb;
+            if (na < 32) continue;
+        }
+        int32_t i = 0;
+        for (; i + 1 < na; i += 2) {
+            __m128 oa[4], ob[4];
+            eval_t158_int8_2blocks(pm, ctx->lut_u8, ctx->act_scales, act_rb[i], act_rb[i + 1], oa, ob);
+            store_t158_int8_block(oa, ctx->scales, act_rb[i] * 16, rows, gate, y);
+            store_t158_int8_block(ob, ctx->scales, act_rb[i + 1] * 16, rows, gate, y);
+        }
+        if (i < na) {
+            __m128 oa[4];
+            eval_t158_int8_1block(pm, ctx->lut_u8, ctx->act_scales, act_rb[i], oa);
+            store_t158_int8_block(oa, ctx->scales, act_rb[i] * 16, rows, gate, y);
+        }
+        na = 0;
+    }
+}
+
 int32_t cpu_forward_token(SilCpuState* st, int32_t token, int32_t pos, float* out_logits) {
     const SilModel* m = st->m;
     const SilConfig* c = &m->cfg;
@@ -899,7 +1240,15 @@ int32_t cpu_forward_token(SilCpuState* st, int32_t token, int32_t pos, float* ou
         rmsnorm_avx1(st->xb, st->x, L->rms_att, d, c->rms_eps);
 
         /* Q, K, V projections (T158 shares LUT since xb is identical!) */
-        if (L->wq.quant_type == SIL_QUANT_T158) {
+        if (st->fast_int8 && st->p_layers && L->wq.quant_type == SIL_QUANT_T158) {
+            build_t158_int8_lut(st->xb, d, st->t158_lut_u8, st->t158_act_scales);
+            CpuInt8GemvCtx c0 = { &st->p_layers[l * 7 + 0], L->wq.scales, st->t158_lut_u8, st->t158_act_scales, NULL, st->q };
+            CpuInt8GemvCtx c1 = { &st->p_layers[l * 7 + 1], L->wk.scales, st->t158_lut_u8, st->t158_act_scales, NULL, st->k };
+            CpuInt8GemvCtx c2 = { &st->p_layers[l * 7 + 2], L->wv.scales, st->t158_lut_u8, st->t158_act_scales, NULL, st->v };
+            cpu_parallel_for(st, gemv_t158_int8_worker, &c0);
+            cpu_parallel_for(st, gemv_t158_int8_worker, &c1);
+            cpu_parallel_for(st, gemv_t158_int8_worker, &c2);
+        } else if (L->wq.quant_type == SIL_QUANT_T158) {
             cpu_build_t158_lut_parallel(st, st->xb, d);
             CpuGemvCtx c0 = { &L->wq, st->xb, st->t158_lut, NULL, st->q };
             CpuGemvCtx c1 = { &L->wk, st->xb, st->t158_lut, NULL, st->k };
@@ -983,12 +1332,24 @@ int32_t cpu_forward_token(SilCpuState* st, int32_t token, int32_t pos, float* ou
         _mm256_zeroupper();
 
         if (c->use_subln) rmsnorm_avx1(st->xb2, st->xb2, L->rms_sub_att, c->n_heads * hd, c->rms_eps);
-        cpu_gemv(st, &L->wo, st->xb2, st->xb);
+        if (st->fast_int8 && st->p_layers && L->wo.quant_type == SIL_QUANT_T158) {
+            build_t158_int8_lut(st->xb2, c->n_heads * hd, st->t158_lut_u8, st->t158_act_scales);
+            CpuInt8GemvCtx co = { &st->p_layers[l * 7 + 3], L->wo.scales, st->t158_lut_u8, st->t158_act_scales, NULL, st->xb };
+            cpu_parallel_for(st, gemv_t158_int8_worker, &co);
+        } else {
+            cpu_gemv(st, &L->wo, st->xb2, st->xb);
+        }
         for (int32_t i = 0; i < d; i++) st->x[i] += st->xb[i];
 
         /* FFN ReLU^2-GLU with PowerInfer/TurboSparse Exact Gate-Driven W3 Zero-Skipping */
         rmsnorm_avx1(st->xb, st->x, L->rms_ffn, d, c->rms_eps);
-        cpu_gemv(st, &L->w1, st->xb, st->hb);
+        if (st->fast_int8 && st->p_layers && L->w1.quant_type == SIL_QUANT_T158) {
+            build_t158_int8_lut(st->xb, d, st->t158_lut_u8, st->t158_act_scales);
+            CpuInt8GemvCtx cw1 = { &st->p_layers[l * 7 + 4], L->w1.scales, st->t158_lut_u8, st->t158_act_scales, NULL, st->hb };
+            cpu_parallel_for(st, gemv_t158_int8_worker, &cw1);
+        } else {
+            cpu_gemv(st, &L->w1, st->xb, st->hb);
+        }
         uint64_t zeros = 0;
         for (int32_t i = 0; i < c->d_ff; i++) {
             if (st->hb[i] <= 0.0f) zeros++;
@@ -997,7 +1358,10 @@ int32_t cpu_forward_token(SilCpuState* st, int32_t token, int32_t pos, float* ou
         st->ffn_total_count += (uint64_t)c->d_ff;
 
         CpuGemvCtx cf = { &L->w3, st->xb, st->t158_lut, st->hb, st->hb };
-        if (L->w3.quant_type == SIL_QUANT_T158) {
+        if (st->fast_int8 && st->p_layers && L->w3.quant_type == SIL_QUANT_T158) {
+            CpuInt8GemvCtx cw3 = { &st->p_layers[l * 7 + 5], L->w3.scales, st->t158_lut_u8, st->t158_act_scales, st->hb, st->hb };
+            cpu_parallel_for(st, gemv_t158_int8_sparse_glu_worker, &cw3);
+        } else if (L->w3.quant_type == SIL_QUANT_T158) {
             cpu_parallel_for(st, gemv_t158_sparse_glu_worker, &cf); /* reuses W1's t158_lut! */
         } else if (L->w3.quant_type == SIL_QUANT_Q4_0) {
             cpu_parallel_for(st, gemv_q4_0_sparse_glu_worker, &cf);
@@ -1020,6 +1384,11 @@ int32_t cpu_forward_token(SilCpuState* st, int32_t token, int32_t pos, float* ou
             } else if (na * 5 <= c->d_ff * 2) {
                 CpuW2SparseCtx w2c = { st->w2_col_t158[l], L->w2.scales, st->nz_idx, st->nz_val, st->x, d, st->w2_col_stride, na };
                 cpu_parallel_for(st, gemv_w2_sparse_col_t158_worker, &w2c);
+            } else if (st->fast_int8 && st->p_layers) {
+                build_t158_int8_lut(st->hb, c->d_ff, st->t158_lut_u8, st->t158_act_scales);
+                CpuInt8GemvCtx cw2 = { &st->p_layers[l * 7 + 6], L->w2.scales, st->t158_lut_u8, st->t158_act_scales, NULL, st->xb };
+                cpu_parallel_for(st, gemv_t158_int8_worker, &cw2);
+                for (int32_t i = 0; i < d; i++) st->x[i] += st->xb[i];
             } else {
                 cpu_gemv(st, &L->w2, st->hb, st->xb);
                 for (int32_t i = 0; i < d; i++) st->x[i] += st->xb[i];
@@ -1031,7 +1400,13 @@ int32_t cpu_forward_token(SilCpuState* st, int32_t token, int32_t pos, float* ou
     }
 
     rmsnorm_avx1(st->xb, st->x, m->rms_final, d, c->rms_eps);
-    cpu_gemv(st, &m->lm_head, st->xb, st->logits);
+    if (st->fast_int8 && st->p_layers && m->lm_head.quant_type == SIL_QUANT_T158) {
+        build_t158_int8_lut(st->xb, d, st->t158_lut_u8, st->t158_act_scales);
+        CpuInt8GemvCtx clm = { &st->p_lm_head, m->lm_head.scales, st->t158_lut_u8, st->t158_act_scales, NULL, st->logits };
+        cpu_parallel_for(st, gemv_t158_int8_worker, &clm);
+    } else {
+        cpu_gemv(st, &m->lm_head, st->xb, st->logits);
+    }
     if (out_logits) memcpy(out_logits, st->logits, (size_t)c->vocab_size * sizeof(float));
 
     int32_t best = 0;

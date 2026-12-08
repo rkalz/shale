@@ -11,6 +11,7 @@ typedef struct SilCpuState SilCpuState;
 
 /* Creates CPU inference state and initializes pinned worker thread pool (default 2 physical cores). */
 SilCpuState* cpu_state_create(const SilModel* m, int num_threads);
+SilCpuState* cpu_state_create_ex(const SilModel* m, int num_threads, int fast_int8);
 void         cpu_state_free(SilCpuState* st);
 void         cpu_state_reset_kv(SilCpuState* st);
 

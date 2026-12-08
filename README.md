@@ -8,9 +8,9 @@
 - **dGPU**: NVIDIA GeForce GT 740M (Kepler GK208, `sm_35`, 2 SMX / 384 cores, 2 GB 64-bit DDR3, `12.83 GB/s`)
 - **iGPU**: Intel HD Graphics 4000 (Ivy Bridge GT2, 16 EUs, 64 KB SLM, `12.59 GB/s` 4 KB zero-copy)
 
-Despite running on decade-old mobile DDR3 hardware (`12.83 GB/s` GPU bandwidth), Shale hits **`1,056.94 tok/s`** (`0.95 ms/tok`) on `13M T158` GT 740M Mega Burst inference (`729.12–754.44 tok/s` single-step), **`625.86 tok/s`** (`605.25` `2T` / `458.25` `1T`) on `13M T158` CPU AVX1 inference, **`340.22 tok/s`** on `110M T158` GT 740M Mega Burst inference, and **`1,625 tok/s`** on-silicon `13M` BitNet QAT training (`211.8 GFLOP/s` Kepler SGEMM, `68.94 ms` tiled Attention).
+Despite running on decade-old mobile DDR3 hardware (`12.83 GB/s` GPU bandwidth), Shale hits **`1,160.60 tok/s`** (`0.86 ms/tok`) on `13M T158` `CPU SSSE3 INT8` (`--fast-int8`, `749.32` `1T`), **`1,060.42 tok/s`** (`0.94 ms/tok`) on `13M T158` GT 740M `Mega Burst`, **`409.85 tok/s`** on `110M T158` `CPU SSSE3 INT8` (`352.25` GT 740M `Mega Burst`), and **`1,625 tok/s`** on-silicon `13M` BitNet QAT training (`211.8 GFLOP/s` Kepler SGEMM, `68.94 ms` tiled Attention).
 
-> For wave-by-wave progression, charts, and historical baselines across Waves 1–8, see [`BENCHMARKS.md`](BENCHMARKS.md).
+> For wave-by-wave progression, charts, and historical baselines across Waves 1–9, see [`BENCHMARKS.md`](BENCHMARKS.md).
 > For the byte-level `.sil`, `.silckpt`, and `.silbpe` binary specification, see [`docs/SIL-FORMAT.md`](docs/SIL-FORMAT.md), and for research papers & technical sources applied across Shale, see [`docs/REFERENCES.md`](docs/REFERENCES.md).
 
 ## Latest Model Layout & Current Snapshot
@@ -23,17 +23,18 @@ flowchart TD
     FFN --> OUT["Final RMSNorm -> Tied lm_head [4096 x d] -> CPU AVX1 | GT 740M Fused & Megakernel | HD 4000"]
 ```
 
-| Workload / Model | Current Peak Result (Wave 8) |
+| Workload / Model | Current Peak Result (Wave 9) |
 | :--- | :--- |
 | **`13M` BitNet QAT Training (`GT 740M`)** | **`1,625 tok/s`** (`587.15 ms` step kernel sum; `211.3 GFLOP/s` SGEMM; `68.94 ms` Attn) |
 | **Toy `--train-check` (`GT 740M`)** | **`10,285 tok/s`** (`loss=0.0984`, `max_err=0.000000` SGEMM & Attention) |
-| **`13M T158` GT 740M (`Mega Burst` / `1-Step` / `Fused` / `HD 4000`)** | **`1,056.94 tok/s`** (`0.95 ms/tok`) / **`754.44 tok/s`** / **`309.28 tok/s`** / **`111.50 tok/s`** |
-| **`13M T158` CPU AVX1 (`4T` / `2T` / `1T`)** | **`625.86 tok/s`** / **`605.25 tok/s`** / **`458.25 tok/s`** (`79.6%` FFN sparsity, gated `W2^T`) |
+| **`13M T158` CPU `SSSE3` INT8 (`4T` / `2T` / `1T`)** | **`1,160.60 tok/s`** (`0.86 ms`) / **`1,059.53 tok/s`** / **`749.32 tok/s`** (`--fast-int8`, `PPL=15.26`) |
+| **`13M T158` GT 740M (`Mega Burst` / `1-Step` / `Fused` / `HD 4000`)** | **`1,060.42 tok/s`** (`0.94 ms/tok`) / **`754.44 tok/s`** / **`343.20 tok/s`** / **`111.50 tok/s`** |
+| **`13M T158` CPU AVX1 Exact (`4T` / `2T` / `1T`)** | **`705.53 tok/s`** / **`608.80 tok/s`** / **`458.25 tok/s`** (`79.6%` FFN sparsity, gated `W2^T`) |
 | **`13M Q4_0` GT 740M (`Mega Burst` / `1-Step` / `Fused`)** | **`509.20 tok/s`** (`1.96 ms/tok`) / **`453.94 tok/s`** / **`391.48 tok/s`** |
 | **`13M FP32` (`GT 740M Megakernel` / `HD 4000`)** | **`211.79 tok/s`** (`85.8%` HW BW) / **`84.61 tok/s`** |
-| **`Stress-110M` (`GT 740M T158 Burst` / `GT 740M Q4_0` / `CPU T158 4T`)** | **`340.22 tok/s`** / **`185.90 tok/s`** / **`157.72 tok/s`** |
-| **Speculative (`CPU+GT740M` / `HD4000+GT740M`)** | **`226.32 tok/s`** (`ssd=4/28`) / **`113.36 tok/s`** (`100% EXACT`) |
-| **Latest `13M T158` Quality (`Shale-13M-3K`, `3000` steps)** | **`ValLoss = 2.7256`**, **`PPL = 15.27`**, **`Top-1 = 43.4%`**, **`Top-5 = 68.2%`**, **`Cloze = 23/24 (95.8%)`** |
+| **`Stress-110M` (`CPU INT8 4T` / `740M T158 Burst` / `740M Q4_0`)** | **`409.85 tok/s`** (`249.78` `1T`) / **`352.25 tok/s`** / **`185.90 tok/s`** |
+| **Speculative (`CPU+GT740M` / `HD4000+GT740M`)** | **`231.35 tok/s`** (`ssd=4/28`) / **`116.37 tok/s`** (`100% EXACT`) |
+| **Latest `13M T158` Quality (`Shale-13M-3K`, `3000` steps)** | **`ValLoss = 2.7256`** (`2.7254` INT8), **`PPL = 15.27`** (`15.26`), **`Top-5 = 68.2%`**, **`Cloze = 23/24 (95.8%)`** |
 
 ---
 
@@ -70,9 +71,9 @@ Common commands:
 # 4. Train / resume with checkpoints, WSD LR, intermediate CPU eval, optional SubLN, & GPU profiling
 .\build\shale.exe --train data\corpus.txt models\tokenizer.silbpe models\shale_2m --size 2m --steps 400 --qat --subln --lr-sched wsd --ckpt-every 100 --eval-every 100 --profile
 
-# 5. Evaluate quality (held-out PPL + 24 BLiMP + 24 StoryCloze) or generate text (with top-p + repetition penalty)
-.\build\shale.exe --eval models\shale_13m_3k_best_t158.sil models\tokenizer.silbpe data\corpus.txt
-.\build\shale.exe --generate models\shale_13m_3k_best_t158.sil models\tokenizer.silbpe --backend cpu --prompt "Once upon a time, there was a little " --tokens 100 --temp 0.7 --top-p 0.9 --rep-pen 1.15
+# 5. Evaluate quality (held-out PPL + 24 BLiMP + 24 StoryCloze) or generate text (with top-p + repetition penalty + optional --fast-int8)
+.\build\shale.exe --eval models\shale_13m_3k_best_t158.sil models\tokenizer.silbpe data\corpus.txt --fast-int8
+.\build\shale.exe --generate models\shale_13m_3k_best_t158.sil models\tokenizer.silbpe --backend cpu --fast-int8 --prompt "Once upon a time, there was a little " --tokens 100 --temp 0.7 --top-p 0.9 --rep-pen 1.15
 ```
 
 *(Optionally run `scripts\tune_silicon.ps1 -Apply` / `-Restore` to toggle High Performance power plan and PCIe ASPM safely and reversibly.)*
@@ -86,7 +87,7 @@ Common commands:
   - [Highlights & Applied Techniques](#highlights--applied-techniques)
   - [Build & Quick Start](#build--quick-start)
 - **Standalone Specifications, Benchmarks & Citations**
-  - [`BENCHMARKS.md`](BENCHMARKS.md) — Historical training, kernel-profile, inference, and quality benchmarks across Waves 1–8
+  - [`BENCHMARKS.md`](BENCHMARKS.md) — Historical training, kernel-profile, inference, and quality benchmarks across Waves 1–9
   - [`docs/SIL-FORMAT.md`](docs/SIL-FORMAT.md) — Binary `.sil`, `.silckpt`, and `.silbpe` file format specification
   - [`docs/REFERENCES.md`](docs/REFERENCES.md) — Citations, papers, and technical sources mapped to Shale implementations
 - **Design & Optimization Docs**
@@ -103,3 +104,4 @@ Common commands:
   - [11 — Wave-6 `T2+T3` GPU T-MAC & L1d Blocking](docs/11-wave6-t23-gpu-tmac-and-l1-blocking.md) — `T2+T3` Split-Byte SLM LUT (`707.39 tok/s` `13M` / `278.19 tok/s` `110M`) & `16 KB` CPU L1d blocking
   - [12 — Wave-7 Specialized Megakernels, `Vec-LUT`, & `SSD`](docs/12-wave7-2026-research.md) — 2026 research optimizations (`754.44 tok/s` `13M`, `453.94 tok/s` `Q4_0`, `220.58 tok/s` `SSD` Speculative, & `BITCOS` measurement)
   - [13 — Wave-8 Adaptive Sparse `W2^T` & `Mega Burst`](docs/13-wave8-sparse-w2-and-burst-megakernel.md) — **`1,056.94 tok/s`** multi-step persistent megakernel burst (`509.20` `Q4_0`, `340.22` `110M`) & sparsity-gated CPU `W2^T` (`605.25` `2T` / `458.25` `1T`)
+  - [14 — Wave-9 `SSSE3` `pshufb` 16-Way INT8 LUT](docs/14-wave9-ssse3-pshufb-int8-lut.md) — **`1,160.60 tok/s`** `13M` / **`409.85 tok/s`** `110M` (`2.68x–3.28x` CPU speedup, lossless `PPL = 15.26`) via `--fast-int8`

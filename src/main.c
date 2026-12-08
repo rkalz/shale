@@ -122,12 +122,35 @@ static int cmd_verify(const char* model_path, const char* draft_path) {
         cur = (i + 1 < 4) ? prompt[i + 1] : next;
     }
     cpu_state_free(cpu);
-    printf("  [PASS] CPU AVX1 (2T Physical-Pinned) tokens[0..3]: %d %d %d %d\n",
-           ref_toks[0], ref_toks[1], ref_toks[2], ref_toks[3]);
+    printf("  [%s] CPU AVX1 (2T Physical-Pinned) tokens[0..3]: %d %d %d %d\n",
+           "PASS", ref_toks[0], ref_toks[1], ref_toks[2], ref_toks[3]);
+
+    int failures = 0;
+    if (m->cfg.quant_type == SIL_QUANT_T158) {
+        SilCpuState* cpu8 = cpu_state_create_ex(m, 2, 1);
+        cur = prompt[0];
+        for (int i = 0; i < N_TEST; i++) {
+            int32_t next = cpu_forward_token(cpu8, cur, i, (i == N_TEST - 1) ? test_logits : NULL);
+            test_toks[i] = next;
+            cur = (i + 1 < 4) ? prompt[i + 1] : next;
+        }
+        cpu_state_free(cpu8);
+        float max_diff8 = 0.0f;
+        for (int v = 0; v < m->cfg.vocab_size; v++) {
+            float d = fabsf(test_logits[v] - ref_logits[v]);
+            if (d > max_diff8) max_diff8 = d;
+        }
+        int matched = 0;
+        for (int i = 0; i < N_TEST; i++) if (test_toks[i] == ref_toks[i]) matched++;
+        printf("  [%s] CPU SSSE3 pshufb INT8     | max_logit_err=%.6f | greedy_match=%d/%d (%s)\n",
+               (max_diff8 <= 0.5f) ? "PASS" : "WARN",
+               max_diff8, matched, N_TEST,
+               (matched == N_TEST) ? "100% EXACT" : "--fast-int8");
+        if (max_diff8 > 0.5f) failures++;
+    }
 
     const char* bnames[3] = { "GT 740M Fused", "GT 740M 2-SMX Megakernel", "Intel HD 4000 SLM" };
     SilGpuBackend btypes[3] = { SIL_BACKEND_GT740M, SIL_BACKEND_GT740M_MEGA, SIL_BACKEND_HD4000 };
-    int failures = 0;
 
     for (int b = 0; b < 3; b++) {
         SilGpuState* gpu = gpu_state_create(m, btypes[b], "kernels");
@@ -221,6 +244,28 @@ static void bench_one_model(const SilModel* m, const char* label, int n_tokens) 
             printf("  %-32s | %7.2f tok/s | %6.2f ms/tok | %5.2f GB/s\n", tlabels[ti], tps, 1000.0 / tps, gbps);
         }
         cpu_state_free(cpu);
+    }
+
+    if (m->cfg.quant_type == SIL_QUANT_T158) {
+        const char* ilabels[3] = { "CPU SSSE3 INT8 (1T)", "CPU SSSE3 INT8 (2T Physical-Pin)", "CPU SSSE3 INT8 (4T HT)" };
+        for (int ti = 0; ti < 3; ti++) {
+            SilCpuState* cpu8 = cpu_state_create_ex(m, tmodes[ti], 1);
+            for (int w = 0; w < 3; w++) cpu_forward_token(cpu8, w + 1, w, NULL);
+            double t0 = wall_sec();
+            int32_t tok = 1;
+            for (int i = 0; i < n_tokens; i++) tok = cpu_forward_token(cpu8, tok, i % (m->cfg.max_seq_len - 1), NULL);
+            double dt = wall_sec() - t0;
+            double tps = (double)n_tokens / dt;
+            double gbps = tps * active_gb;
+            double sp = cpu_get_ffn_sparsity(cpu8);
+            if (ti == 0) {
+                printf("  %-32s | %7.2f tok/s | %6.2f ms/tok | %5.2f GB/s | FFN_sparsity=%.1f%%\n",
+                       ilabels[ti], tps, 1000.0 / tps, gbps, sp);
+            } else {
+                printf("  %-32s | %7.2f tok/s | %6.2f ms/tok | %5.2f GB/s\n", ilabels[ti], tps, 1000.0 / tps, gbps);
+            }
+            cpu_state_free(cpu8);
+        }
     }
 
     /* GPU Backends */
@@ -363,7 +408,7 @@ static int cmd_bench(const char* model_path, const char* draft_path) {
 
 static void run_generate(const SilModel* m, const SilBpe* bpe, const char* backend_str,
                          const char* draft_path, const char* prompt, int max_new,
-                         float temp, float top_p, float rep_pen) {
+                         float temp, float top_p, float rep_pen, int fast_int8) {
     int32_t ptoks[512];
     int32_t plen = bpe_encode(bpe, prompt, strlen(prompt), ptoks, 512);
     if (plen <= 0) { ptoks[0] = 0; plen = 1; }
@@ -397,7 +442,7 @@ static void run_generate(const SilModel* m, const SilBpe* bpe, const char* backe
     SilCpuState* cpu = NULL;
     SilGpuState* gpu = NULL;
     if (use_cpu) {
-        cpu = cpu_state_create(m, 4);
+        cpu = cpu_state_create_ex(m, 4, fast_int8);
     } else {
         SilGpuBackend b = SIL_BACKEND_GT740M_MEGA;
         if (strcmp(backend_str, "gt740m") == 0) b = SIL_BACKEND_GT740M;
@@ -454,11 +499,11 @@ int main(int argc, char** argv) {
                "          [--resume file.silckpt] [--init-from file_fp32.sil] [--max-train-mb N] [--profile]\n"
                "  --quantize <in_fp32.sil> <out.sil> <q4|t158>\n"
                "  --verify <model.sil> [draft.sil]\n"
-               "  --eval <model.sil> <bpe> <corpus>\n"
+               "  --eval <model.sil> <bpe> <corpus> [--fast-int8]\n"
                "  --bench <target.sil> [draft.sil]\n"
-               "  --generate <model.sil> <bpe> [--backend cpu|gt740m|mega|hd4000|spec_cpu|spec_hd4000]\n"
+               "  --generate <model.sil> <bpe> [--backend cpu|gt740m|mega|hd4000|spec_cpu|spec_hd4000] [--fast-int8]\n"
                "             [--draft d.sil] [--prompt \"...\"] [--tokens N] [--temp T] [--top-p P] [--rep-pen R]\n"
-               "  --chat <model.sil> <bpe> [--backend ...] [--draft d.sil] [--temp T] [--top-p P] [--rep-pen R]\n");
+               "  --chat <model.sil> <bpe> [--backend ...] [--fast-int8] [--draft d.sil] [--temp T] [--top-p P] [--rep-pen R]\n");
         return 0;
     }
 
@@ -586,6 +631,11 @@ int main(int argc, char** argv) {
     }
 
     if (strcmp(argv[1], "--eval") == 0 && argc >= 5) {
+        int fast_int8 = 0;
+        for (int i = 5; i < argc; i++) {
+            if (strcmp(argv[i], "--fast-int8") == 0) fast_int8 = 1;
+        }
+        if (fast_int8) return eval_run_suite_cpu(argv[2], argv[3], argv[4], 1);
         return eval_run_suite(argv[2], argv[3], argv[4]);
     }
 
@@ -605,6 +655,7 @@ int main(int argc, char** argv) {
         float temp = is_chat ? 0.7f : 0.0f;
         float top_p = 0.9f;
         float rep_pen = -1.0f;
+        int fast_int8 = 0;
         for (int i = 4; i < argc; i++) {
             if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) backend = argv[++i];
             else if (strcmp(argv[i], "--draft") == 0 && i + 1 < argc) draft = argv[++i];
@@ -613,10 +664,11 @@ int main(int argc, char** argv) {
             else if (strcmp(argv[i], "--temp") == 0 && i + 1 < argc) temp = (float)atof(argv[++i]);
             else if (strcmp(argv[i], "--top-p") == 0 && i + 1 < argc) top_p = (float)atof(argv[++i]);
             else if (strcmp(argv[i], "--rep-pen") == 0 && i + 1 < argc) rep_pen = (float)atof(argv[++i]);
+            else if (strcmp(argv[i], "--fast-int8") == 0) fast_int8 = 1;
         }
         if (rep_pen < 0.0f) rep_pen = (temp > 1e-5f) ? 1.15f : 1.0f;
         if (!is_chat) {
-            run_generate(m, bpe, backend, draft, prompt, tokens, temp, top_p, rep_pen);
+            run_generate(m, bpe, backend, draft, prompt, tokens, temp, top_p, rep_pen, fast_int8);
         } else {
             char line[512];
             printf("Shale Interactive REPL (temp=%.2f, top-p=%.2f, rep-pen=%.2f | empty line to quit):\n",
@@ -628,7 +680,7 @@ int main(int argc, char** argv) {
                 size_t l = strlen(line);
                 while (l > 0 && (line[l-1] == '\n' || line[l-1] == '\r')) line[--l] = '\0';
                 if (l == 0) break;
-                run_generate(m, bpe, backend, draft, line, tokens, temp, top_p, rep_pen);
+                run_generate(m, bpe, backend, draft, line, tokens, temp, top_p, rep_pen, fast_int8);
             }
         }
         bpe_free(bpe);

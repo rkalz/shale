@@ -210,13 +210,13 @@ int eval_run_suite(const char* model_path, const char* bpe_path, const char* cor
     return 0;
 }
 
-int eval_model_cpu(const SilModel* m, const SilBpe* bpe, const char* corpus_path, SilEvalResult* out) {
+int eval_model_cpu_ex(const SilModel* m, const SilBpe* bpe, const char* corpus_path, int fast_int8, SilEvalResult* out) {
     if (!m || !bpe || !corpus_path || !out) return 1;
     memset(out, 0, sizeof(*out));
     out->blimp_total = 24;
     out->cloze_total = 24;
 
-    SilCpuState* cpu = cpu_state_create(m, 4);
+    SilCpuState* cpu = cpu_state_create_ex(m, 4, fast_int8);
     if (!cpu) return 1;
 
     int32_t V = m->cfg.vocab_size;
@@ -294,4 +294,31 @@ int eval_model_cpu(const SilModel* m, const SilBpe* bpe, const char* corpus_path
     free(logits);
     cpu_state_free(cpu);
     return 0;
+}
+
+int eval_model_cpu(const SilModel* m, const SilBpe* bpe, const char* corpus_path, SilEvalResult* out) {
+    return eval_model_cpu_ex(m, bpe, corpus_path, 0, out);
+}
+
+int eval_run_suite_cpu(const char* model_path, const char* bpe_path, const char* corpus_path, int fast_int8) {
+    SilModel* m = sil_model_load(model_path);
+    SilBpe* bpe = bpe_load(bpe_path);
+    if (!m || !bpe) {
+        fprintf(stderr, "[EVAL] Failed to load model or BPE!\n");
+        if (m) sil_model_free(m);
+        if (bpe) bpe_free(bpe);
+        return 1;
+    }
+    SilEvalResult res;
+    int rc = eval_model_cpu_ex(m, bpe, corpus_path, fast_int8, &res);
+    if (rc == 0) {
+        printf("[EVAL] %-32s (%s) | ValLoss=%.4f | PPL=%7.2f | Top1=%5.1f%% | Top5=%5.1f%% | BLiMP=%2d/24 (%4.1f%%) | Cloze=%2d/24 (%4.1f%%)\n",
+               model_path, fast_int8 ? "CPU-INT8" : "CPU-AVX1",
+               res.val_loss, res.ppl, res.top1_pct, res.top5_pct,
+               res.blimp_ok, 100.0 * res.blimp_ok / 24.0,
+               res.cloze_ok, 100.0 * res.cloze_ok / 24.0);
+    }
+    bpe_free(bpe);
+    sil_model_free(m);
+    return rc;
 }
