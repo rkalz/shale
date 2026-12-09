@@ -96,6 +96,76 @@ static int32_t sample_logits(float* logits, int32_t V, float temp, float top_p, 
     return sel;
 }
 
+#define SIL_TOK_MAGIC   0x4B544C53u /* "SLTK" */
+#define SIL_TOK_VERSION 1u
+
+static int32_t* load_tok_cache(const char* path, int32_t expect_vocab, size_t* out_count) {
+    FILE* f = fopen(path, "rb");
+    if (!f) return NULL;
+    uint32_t hdr[4] = {0};
+    uint64_t n_tok = 0;
+    if (fread(hdr, sizeof(uint32_t), 4, f) != 4 || fread(&n_tok, sizeof(uint64_t), 1, f) != 1 ||
+        hdr[0] != SIL_TOK_MAGIC || hdr[1] != SIL_TOK_VERSION || (int32_t)hdr[2] != expect_vocab ||
+        (hdr[3] != 2u && hdr[3] != 4u) || n_tok == 0u || n_tok > 2000000000ULL) {
+        fclose(f);
+        return NULL;
+    }
+    int32_t* ids = (int32_t*)malloc((size_t)n_tok * sizeof(int32_t));
+    if (!ids) { fclose(f); return NULL; }
+    if (hdr[3] == 2u) {
+        size_t chunk = 65536u;
+        uint16_t* tmp = (uint16_t*)malloc(chunk * sizeof(uint16_t));
+        size_t pos = 0;
+        while (pos < (size_t)n_tok) {
+            size_t want = ((size_t)n_tok - pos < chunk) ? ((size_t)n_tok - pos) : chunk;
+            if (!tmp || fread(tmp, sizeof(uint16_t), want, f) != want) {
+                free(tmp); free(ids); fclose(f); return NULL;
+            }
+            for (size_t i = 0; i < want; i++) ids[pos + i] = (int32_t)tmp[i];
+            pos += want;
+        }
+        free(tmp);
+    } else {
+        if (fread(ids, sizeof(int32_t), (size_t)n_tok, f) != (size_t)n_tok) {
+            free(ids); fclose(f); return NULL;
+        }
+    }
+    fclose(f);
+    *out_count = (size_t)n_tok;
+    return ids;
+}
+
+static int save_tok_cache(const char* path, int32_t vocab_size, const int32_t* ids, size_t n_tok) {
+    char tmp_path[512];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+    FILE* f = fopen(tmp_path, "wb");
+    if (!f) return -1;
+    uint32_t elem_b = (vocab_size <= 65535) ? 2u : 4u;
+    uint32_t hdr[4] = { SIL_TOK_MAGIC, SIL_TOK_VERSION, (uint32_t)vocab_size, elem_b };
+    uint64_t cnt = (uint64_t)n_tok;
+    int err = (fwrite(hdr, sizeof(uint32_t), 4, f) != 4 || fwrite(&cnt, sizeof(uint64_t), 1, f) != 1);
+    if (!err) {
+        if (elem_b == 2u) {
+            size_t chunk = 65536u;
+            uint16_t* tmp = (uint16_t*)malloc(chunk * sizeof(uint16_t));
+            size_t pos = 0;
+            while (pos < n_tok && !err) {
+                size_t want = (n_tok - pos < chunk) ? (n_tok - pos) : chunk;
+                for (size_t i = 0; i < want; i++) tmp[i] = (uint16_t)ids[pos + i];
+                if (!tmp || fwrite(tmp, sizeof(uint16_t), want, f) != want) err = 1;
+                pos += want;
+            }
+            free(tmp);
+        } else {
+            if (fwrite(ids, sizeof(int32_t), n_tok, f) != n_tok) err = 1;
+        }
+    }
+    fflush(f);
+    fclose(f);
+    if (err || sil_atomic_replace_file(tmp_path, path) != 0) return -1;
+    return 0;
+}
+
 static SilKvType parse_kv_type(const char* s) {
     if (s && strcmp(s, "fp16") == 0) return SIL_KV_FP16;
     if (s && strcmp(s, "int8") == 0) return SIL_KV_INT8;
@@ -494,11 +564,11 @@ int main(int argc, char** argv) {
                "  --self-test\n"
                "  --train-bpe <corpus> <out_bpe> [vocab=4096] [max_mb=4]\n"
                "  --train-check\n"
-               "  --train <corpus> <bpe> <out_prefix> [--size 2m|13m|25m] [--steps N] [--max-seq N] [--qat] [--sft]\n"
-               "          [--subln] [--opt adamw|muon] [--qknorm] [--vres] [--softcap] [--seed U]\n"
-               "          [--lr-sched wsd|cosine] [--lr F] [--min-lr F] [--ckpt-every N] [--eval-every N]\n"
-               "          [--eval-corpus path] [--resume file.silckpt] [--init-from file_fp32.sil]\n"
-               "          [--max-train-mb N] [--profile]\n"
+               "  --train <corpus> <bpe> <out_prefix> [--size 2m|13m|25m] [--steps N] [--batch N] [--seq-len N] [--max-seq N]\n"
+               "          [--grad-accum K] [--qat] [--qat-after N] [--sft] [--subln] [--opt adamw|muon]\n"
+               "          [--qknorm] [--vres] [--softcap] [--seed U] [--lr-sched wsd|cosine] [--lr F] [--min-lr F]\n"
+               "          [--ckpt-every N] [--eval-every N] [--eval-corpus path] [--resume file.silckpt]\n"
+               "          [--init-from file_fp32.sil] [--tok-cache file.siltok] [--max-train-mb N] [--profile]\n"
                "  --quantize <in_fp32.sil> <out.sil> <q4|t158>\n"
                "  --import-gguf <in.gguf> <out.sil> <out.silbpe> [--quant q4|t158|fp32] [--max-seq N]\n"
                "  --verify <model.sil> [draft.sil]\n"
@@ -542,7 +612,11 @@ int main(int argc, char** argv) {
         const char* prefix = argv[4];
         int model_size = 13;
         int steps = 350;
+        int batch_size = 8;
+        int seq_len = 128;
+        int grad_accum = 1;
         int qat = 0;
+        int qat_after = 0;
         int sft_mode = 0;
         int use_muon = 0;
         int use_subln = 0;
@@ -557,6 +631,7 @@ int main(int argc, char** argv) {
         const char* resume_path = NULL;
         const char* init_path = NULL;
         const char* eval_corpus = corpus;
+        const char* tok_cache = NULL;
         float custom_lr = -1.0f;
         float custom_min_lr = -1.0f;
         for (int i = 5; i < argc; i++) {
@@ -567,7 +642,21 @@ int main(int argc, char** argv) {
                 else model_size = 13;
             }
             else if (strcmp(argv[i], "--steps") == 0 && i + 1 < argc) { steps = atoi(argv[++i]); }
+            else if (strcmp(argv[i], "--batch") == 0 && i + 1 < argc) {
+                batch_size = atoi(argv[++i]);
+                if (batch_size < 1) batch_size = 1;
+            }
+            else if (strcmp(argv[i], "--seq-len") == 0 && i + 1 < argc) {
+                seq_len = atoi(argv[++i]);
+                if (seq_len < 16) seq_len = 16;
+                if (seq_len > 1024) seq_len = 1024;
+            }
+            else if (strcmp(argv[i], "--grad-accum") == 0 && i + 1 < argc) {
+                grad_accum = atoi(argv[++i]);
+                if (grad_accum < 1) grad_accum = 1;
+            }
             else if (strcmp(argv[i], "--qat") == 0) { qat = 1; }
+            else if (strcmp(argv[i], "--qat-after") == 0 && i + 1 < argc) { qat_after = atoi(argv[++i]); }
             else if (strcmp(argv[i], "--sft") == 0) { sft_mode = 1; }
             else if (strcmp(argv[i], "--subln") == 0) { use_subln = 1; }
             else if (strcmp(argv[i], "--qknorm") == 0) { arch_flags |= SIL_FLAG_QKNORM; }
@@ -590,12 +679,14 @@ int main(int argc, char** argv) {
             }
             else if (strcmp(argv[i], "--resume") == 0 && i + 1 < argc) { resume_path = argv[++i]; }
             else if (strcmp(argv[i], "--init-from") == 0 && i + 1 < argc) { init_path = argv[++i]; }
+            else if (strcmp(argv[i], "--tok-cache") == 0 && i + 1 < argc) { tok_cache = argv[++i]; }
             else if (strcmp(argv[i], "--profile") == 0) { profile_gpu = 1; }
             else if (strcmp(argv[i], "--lr-sched") == 0 && i + 1 < argc) {
                 const char* ls = argv[++i];
                 lr_sched = (strcmp(ls, "cosine") == 0) ? 0 : 1;
             }
         }
+        if (max_seq < seq_len) max_seq = seq_len;
         if (max_train_mb > 15 && strcmp(eval_corpus, corpus) == 0) {
             printf("[WARN] --max-train-mb=%d overlaps held-out eval offset at 15 MB!\n", max_train_mb);
         }
@@ -606,15 +697,30 @@ int main(int argc, char** argv) {
         int32_t* sft_in = NULL;
         int32_t* sft_tgt = NULL;
         if (sft_mode) {
-            if (load_sft_dataset(bpe, corpus, 128, &sft_in, &sft_tgt, &sft_n) != 0) {
+            if (load_sft_dataset(bpe, corpus, seq_len, &sft_in, &sft_tgt, &sft_n) != 0) {
                 fprintf(stderr, "[SFT] No valid User/Assistant blocks in %s\n", corpus);
                 bpe_free(bpe);
                 return 1;
             }
-            printf("[SFT] Loaded %zu masked instruction pairs from %s (S=128)\n", sft_n, corpus);
+            printf("[SFT] Loaded %zu masked instruction pairs from %s (S=%d)\n", sft_n, corpus, seq_len);
         } else {
-            toks = bpe_encode_file(bpe, corpus, (size_t)max_train_mb * 1024u * 1024u, &n_toks);
-            printf("[DATA] Encoded %zu tokens from %s (%d MB cap)\n", n_toks, corpus, max_train_mb);
+            double td0 = wall_sec();
+            if (tok_cache) {
+                toks = load_tok_cache(tok_cache, bpe->vocab_size, &n_toks);
+                if (toks) {
+                    printf("[DATA] Loaded %zu cached tokens from %s in %.3fs\n", n_toks, tok_cache, wall_sec() - td0);
+                }
+            }
+            if (!toks) {
+                size_t cap_b = (max_train_mb > 0) ? ((size_t)max_train_mb * 1024u * 1024u) : 0u;
+                toks = bpe_encode_file(bpe, corpus, cap_b, &n_toks);
+                printf("[DATA] Encoded %zu tokens from %s (%d MB cap) in %.2fs\n", n_toks, corpus, max_train_mb, wall_sec() - td0);
+                if (tok_cache && toks && n_toks > 0) {
+                    if (save_tok_cache(tok_cache, bpe->vocab_size, toks, n_toks) == 0) {
+                        printf("[DATA] Wrote binary token cache -> %s\n", tok_cache);
+                    }
+                }
+            }
         }
 
         SilConfig cfg = {0};
@@ -636,19 +742,22 @@ int main(int argc, char** argv) {
         float def_lr = (model_size == 25) ? 5e-4f : ((model_size == 13) ? 8e-4f : 1.5e-3f);
         uint32_t def_seed = (model_size == 25) ? 3026u : ((model_size == 13) ? 2026u : 1337u);
         SilTrainOpts opts = {0};
-        opts.batch_size   = 8;
-        opts.seq_len      = 128;
+        opts.batch_size   = batch_size;
+        opts.seq_len      = seq_len;
         opts.steps        = steps;
         opts.lr           = (custom_lr > 0.0f) ? custom_lr : def_lr;
         opts.min_lr       = (custom_min_lr > 0.0f) ? custom_min_lr : 1e-4f;
         opts.weight_decay = 0.01f;
         opts.grad_clip    = 1.0f;
         opts.qat_t158     = qat;
+        opts.qat_after    = qat_after;
+        opts.grad_accum   = grad_accum;
         opts.use_muon     = use_muon;
         opts.lr_sched     = lr_sched;
         opts.ckpt_every   = ckpt_every;
         opts.eval_every   = eval_every;
         opts.profile_gpu  = profile_gpu;
+        opts.eot_id       = sft_mode ? -1 : ((bpe->mode == BPE_MODE_SHALE) ? BPE_EOS_ID : ((bpe->eot_id >= 0) ? bpe->eot_id : bpe->eos_id));
         opts.seed         = custom_seed ? custom_seed : def_seed;
         opts.out_prefix   = prefix;
         opts.resume_path  = resume_path;

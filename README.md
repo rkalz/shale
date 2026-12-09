@@ -8,7 +8,7 @@
 - **dGPU**: NVIDIA GeForce GT 740M (Kepler GK208, `sm_35`, 2 SMX / 384 cores, 2 GB 64-bit DDR3, `12.83 GB/s`)
 - **iGPU**: Intel HD Graphics 4000 (Ivy Bridge GT2, 16 EUs, 64 KB SLM, `12.59 GB/s` 4 KB zero-copy)
 
-On decade-old mobile DDR3 silicon (`12.83 GB/s` GPU), Shale reaches **`1,226.83 tok/s`** (`5.76x` vs Wave 1 `212.92`, **`0.82 ms/tok`**) on `13M T158` (`GT 740M Mega Burst`), **`1,224.86 tok/s`** (`6.21x` vs Wave 1, `1,141.07 tok/s` `K=4` prefill) on `CPU SSSE3 INT8`, **`389.55 tok/s`** (**`27.15x`** vs Wave 1 `14.35`, **`2.2%` CPU `dGPU=NO`**) on **Intel HD 4000 `1-WG` FlashAttention**, **`1,625 tok/s`** on-silicon BitNet QAT training (`211.9 GFLOP/s` Kepler SGEMM), and **`8.86x` lower WikiText-103 PPL** (`111.69`, `2.025 Organic BPB`, `67.2% GenBench 64`) on 100% human-authored organic prose (**`Shale-13M-Organic-3K`**, within `0.124 BPB` of May 2026 **`MiniCPM5-1B`**) alongside **`PPL = 9.34` (`0.850 BPB`)** on TinyStories — plus **`100% EXACT` GGUF inference** across **`SmolLM2-135M/360M`**, **`Baguettotron-321M`**, **`MiniCPM5-1B`** (`head_dim=128`), and **`TinyLlama-1.1B`**.
+On decade-old mobile DDR3 silicon (`12.83 GB/s` GPU), Shale reaches **`1,226.83 tok/s`** (`5.76x` vs Wave 1 `212.92`, **`0.82 ms/tok`**) on `13M T158` (`GT 740M Mega Burst`), **`1,224.86 tok/s`** (`6.21x` vs Wave 1, `1,141.07 tok/s` `K=4` prefill) on `CPU SSSE3 INT8`, **`389.55 tok/s`** (**`27.15x`** vs Wave 1 `14.35`, **`2.2%` CPU `dGPU=NO`**) on **Intel HD 4000 `1-WG` FlashAttention**, **`1,276 tok/s`** honest wall-clock BitNet QAT training (`257.2 GFLOP/s` Kepler `sgemm128`, `0.006s` `.siltok` cache, `<|endoftext|>` doc-masked attention), and **`8.86x` lower WikiText-103 PPL** (`111.69`, `2.025 Organic BPB`, `67.2% GenBench 64`) on 100% human-authored organic prose (**`Shale-13M-Organic-3K`**, within `0.124 BPB` of May 2026 **`MiniCPM5-1B`**) alongside **`PPL = 9.34` (`0.850 BPB`)** on TinyStories — plus **`100% EXACT` GGUF inference** across **`SmolLM2-135M/360M`**, **`Baguettotron-321M`**, **`MiniCPM5-1B`** (`head_dim=128`), and **`TinyLlama-1.1B`**.
 
 > New to the repo? Start with [`AGENTS.md`](AGENTS.md) for repo layout and rules, [`HARDWARE-BENCHMARKS.md`](HARDWARE-BENCHMARKS.md) for Wave 1 -> latest speeds, [`MODEL-QUALITY.md`](MODEL-QUALITY.md) for `BPB`/`PPL`/`BLiMP`/`StoryCloze` (including Shale vs GGUF comparisons), and [`EXTERNAL-MODELS.md`](EXTERNAL-MODELS.md) for GGUF commands. **Full repository documentation index: [`docs/TOC.md`](docs/TOC.md).**
 
@@ -29,7 +29,7 @@ flowchart TD
 | **`13M T158` GT 740M (`Mega Burst` / `1-Step` / `ctx=512`)** | `212.92 tok/s` *(W1 Mega)* | **`1,226.83`** (`0.82 ms`, **`5.76x`**) / **`813.96`** / **`687.06 tok/s`** (`KV-FP16`) |
 | **`13M T158` CPU `SSSE3` INT8 (`2T` / `K=4 Prefill`)** | `197.19 tok/s` *(W1 AVX1)* | **`1,224.86 tok/s`** (**`6.21x`**, `0.82 ms`) / **`1,141.07 tok/s`** prefill |
 | **`13M T158` Intel HD 4000 (`1-WG Burst` / `Prefill`)** | `14.35 tok/s` *(W1 SLM)* | **`389.55 tok/s`** (**`27.15x`**, `2.2%` CPU `dGPU=NO`) / **`400.52`** prefill |
-| **`13M` BitNet QAT Training (`GT 740M`)** | `542 tok/s` *(W1)* | **`1,625 tok/s`** (**`3.00x`**, `211.9 GFLOP/s` SGEMM, `68.94 ms` Attn) |
+| **`13M` BitNet QAT Training (`GT 740M`)** | `542 tok/s` *(W1)* | **`1,276 tok/s`** `AdamW` / **`954 tok/s`** `Muon ga=8` (**`257.2 GFLOP/s`**, `66.24 ms` Attn, **`25M` `600`/`531` `tok/s`**) |
 | **`Shale-25M T158`** (`13.39 MB`, `d=448, L=12`) | `478.16` `Mega` / `209.24` `HD4K` | **`609.62 tok/s`** (`740M Burst`, **`518.62`** `Mega`) / **`602.98`** (`CPU INT8`) / **`234.16`** (`HD4K`) |
 | **`Stress-110M T158`** (`CPU INT8 4T` / `740M` / `HD4K`) | `41.39` / `61.04` / `3.08 tok/s` | **`447.87`** (**`10.82x`**) / **`352.25`** (**`5.77x`**) / **`110.99 tok/s`** (**`36.04x`**) |
 | **Native Organic Quality (`13M-Org-3K` \| `25M-Org-2K` \| `13M-15K`)** | `13M PPL 90.43` \| `2M 54.87` | **`13M-Org`: `2.025 Org BPB`, `WT103 PPL 111.69` (`8.86x` cut), `Gen64 67.2%`** \| **`25M-Org`: `2.099 BPB`** \| **`13M-15K`: `0.850` TS `BPB`** |
@@ -42,7 +42,7 @@ flowchart TD
 
 - **Bespoke `T158` (`1.60 bpw`) + `T-MAC` / `T2+T3` Split-Byte Engine**: Eliminates weight-activation multiplies via `16 KB` L1d-blocked `SSSE3 pshufb` INT8 LUTs on CPU (`--fast-int8`, `K=4` batched prefill) and a `9 + 27` float SLM LUT on GT 740M & Intel HD 4000 (`0` FMAs, `0` divisions), paired with exact **`ReLU^2` `W3` zero-skipping** (`50%–79.6%` sparsity, `100% EXACT`) and adaptive sparse `W2^T`.
 - **Hardware-Resident Persistent Megakernels & FlashDecoding**: Specialized `gk208_megakernel_{t158,q4,fp32}` (`2-SMX`, inline Kepler PTX `shfl.down.b32` / `ld.global.nc.v4`, `KV-FP16`, Burst, negative-`n_steps` prefill) and `hd4000_megakernel_*` (`1-WG` `64 KB` SLM tiled FlashAttention, native `KV-INT8`, `4 KB` zero-copy at **`2.2%` CPU**, `dGPU=NO`), plus heterogeneous 2-way/3-way speculative decoding (`322.63 tok/s`).
-- **On-Silicon Kepler QAT Trainer & Prompt-Masked SFT**: `128x128` SGEMM (`211.9 GFLOP/s`), tiled Attention (`68.94 ms`), BitNet STE QAT, `WSD` schedule, `AdamW` / hybrid `Muon NS5`, `.silckpt` resume, and last-`Assistant:` masked `--sft`.
+- **On-Silicon Kepler QAT Trainer & Prompt-Masked SFT**: Vectorized `LDS.128`/`STG.128` `sgemm128` (**`257.2 GFLOP/s`**, `0 B` spill), zero-copy `D` fusion, `S<=128`/`S<=256` `<|endoftext|>` doc-masked Attention (`66.24 ms`), `--grad-accum`, `--qat-after`, `.siltok` cache (`0.006s`), BitNet STE QAT, `WSD`, `AdamW` / hybrid `Muon NS5`, `.silckpt` resume, and last-`Assistant:` masked `--sft`.
 - **Clean Modularity, Organic Corpora & `GGUF` Support**: **Shale-bespoke** [`src/core/`](src/core/) (`O(N log N)` BPE), [`src/layers/`](src/layers/) *(intrinsic deferral)*, [`src/compat/`](src/compat/) (`--import-gguf` `F32..Q6_K` + `Q4_1`/`Q5_1`, `head_dim=128`), `100%` human-authored organic data/SFT ([`scripts/fetch_organic_corpus.ps1`](scripts/fetch_organic_corpus.ps1)), **`10 GB`** hygiene ([`scripts/prune_models.ps1`](scripts/prune_models.ps1), [`prune_data.ps1`](scripts/prune_data.ps1)), `GenBench (64)` [`src/eval/`](src/eval/), and green **6-job** CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)).
 
 ---
@@ -77,9 +77,9 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1
 
 ## Documentation
 
-- **Full Index & All 24 Engineering Wave Docs**: [`docs/TOC.md`](docs/TOC.md)
+- **Full Index & All 26 Engineering Wave Docs**: [`docs/TOC.md`](docs/TOC.md)
 - **Contributor Rules & Repo Layout**: [`AGENTS.md`](AGENTS.md)
-- **Active Speed Benchmarks (`Wave 1 -> Wave 19`)**: [`HARDWARE-BENCHMARKS.md`](HARDWARE-BENCHMARKS.md) *(historical archive: [`docs/BENCHMARKS-ARCHIVE.md`](docs/BENCHMARKS-ARCHIVE.md))*
+- **Active Speed Benchmarks (`Wave 1 -> Wave 21`)**: [`HARDWARE-BENCHMARKS.md`](HARDWARE-BENCHMARKS.md) *(historical archive: [`docs/BENCHMARKS-ARCHIVE.md`](docs/BENCHMARKS-ARCHIVE.md))*
 - **Model Quality (`Wave 1 -> Active`, `BPB`, `BLiMP`, `StoryCloze`)**: [`MODEL-QUALITY.md`](MODEL-QUALITY.md) *(historical archive: [`docs/QUALITY-ARCHIVE.md`](docs/QUALITY-ARCHIVE.md))*
 - **External GGUF Models Guide & Results**: [`EXTERNAL-MODELS.md`](EXTERNAL-MODELS.md)
 - **Architecture & Binary Spec**: [`docs/MODEL-ARCHITECTURE.md`](docs/MODEL-ARCHITECTURE.md) | [`docs/SIL-FORMAT.md`](docs/SIL-FORMAT.md)

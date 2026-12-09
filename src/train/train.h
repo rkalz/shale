@@ -17,11 +17,14 @@ typedef struct {
     float   weight_decay;   /* e.g. 0.01f */
     float   grad_clip;      /* e.g. 1.0f */
     int     qat_t158;       /* 1 = BitNet b1.58 STE QAT */
+    int     qat_after;      /* skip STE QAT for step <= qat_after (0 = always QAT) */
+    int     grad_accum;     /* micro-batches per optimizer step (default 1) */
     int     use_muon;       /* 0 = AdamW, 1 = Hybrid Muon (NS5) + AdamW */
     int     lr_sched;       /* 0 = cosine, 1 = WSD (warmup-stable-decay) */
     int     ckpt_every;     /* save .silckpt every N steps (0 = final only if out_prefix != NULL) */
     int     eval_every;     /* run intermediate CPU eval every N steps (0 = off) */
     int     profile_gpu;    /* 1 = OpenCL event profile on 1 warm step */
+    int32_t eot_id;         /* <0 disables; >=0 resets causal attn across eot boundaries */
     uint32_t seed;
     const char*   out_prefix;
     const char*   resume_path;

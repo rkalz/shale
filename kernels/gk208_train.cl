@@ -64,27 +64,72 @@ inline float halfwarp_reduce_max(float v) {
     return v;
 }
 
-/* ======================== KEPLER 128x64 REGISTER-TILED SGEMM ======================== */
-/* C[M, N] = beta * C[M, N] + A_op * B_op, 16x16 threads/WG, each thread computes 8x4 output tile (32 FMAs/k).
+inline float4 fma_s4(float a, float4 b, float4 c) {
+    float4 o;
+    o.x = ptx_fma(a, b.x, c.x);
+    o.y = ptx_fma(a, b.y, c.y);
+    o.z = ptx_fma(a, b.z, c.z);
+    o.w = ptx_fma(a, b.w, c.w);
+    return o;
+}
+
+inline void sgemm_store_4x4(__global const float* D, __global float* C, int M, int N, float beta,
+                            int rbase, int cbase, float4 v0, float4 v1, float4 v2, float4 v3) {
+    float4 rows[4];
+    rows[0] = v0; rows[1] = v1; rows[2] = v2; rows[3] = v3;
+    int aligned4 = ((N & 3) == 0 && (cbase + 3) < N);
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        int r = rbase + i;
+        if (r >= M) continue;
+        size_t off = (size_t)r * N + cbase;
+        if (aligned4) {
+            float4 out = rows[i];
+            if (beta != 0.0f) {
+                float4 d = ldg_f4((const __global float4*)(D + off));
+                out.x = ptx_fma(beta, d.x, out.x);
+                out.y = ptx_fma(beta, d.y, out.y);
+                out.z = ptx_fma(beta, d.z, out.z);
+                out.w = ptx_fma(beta, d.w, out.w);
+            }
+            vstore4(out, 0, C + off);
+        } else {
+            float vals[4];
+            vals[0] = rows[i].x; vals[1] = rows[i].y; vals[2] = rows[i].z; vals[3] = rows[i].w;
+            #pragma unroll
+            for (int j = 0; j < 4; j++) {
+                int c = cbase + j;
+                if (c < N) {
+                    size_t o = off + (size_t)j;
+                    C[o] = (beta == 0.0f) ? vals[j] : ptx_fma(beta, D[o], vals[j]);
+                }
+            }
+        }
+    }
+}
+
+/* ======================== KEPLER 128x64 VECTORIZED (LDS.128 / STG.128) SGEMM ======================== */
+/* C[M, N] = beta * D[M, N] + A_op * B_op, 16x16 threads/WG, contiguous two 4x4 sub-blocks/thread.
  * Local sizes MUST be (16, 16), global sizes (((N+63)/64)*16, ((M+127)/128)*16).
  */
 #define BK 16
 
-__kernel void sgemm_nn(__global const float* A, __global const float* B, __global float* C,
+__kernel void sgemm_nn(__global const float* A, __global const float* B,
+                       __global const float* D, __global float* C,
                        int M, int N, int K, float beta) {
-    __local float As[BK][129];
-    __local float Bs[BK][65];
+    __local float4 As[BK][33];
+    __local float4 Bs[BK][17];
+    __local float* As_f = (__local float*)As;
+    __local float* Bs_f = (__local float*)Bs;
     int tx = get_local_id(0);
     int ty = get_local_id(1);
     int bx = get_group_id(0) * 64;
     int by = get_group_id(1) * 128;
     int tid = ty * 16 + tx; /* 0..255 */
 
-    float acc[8][4];
+    float4 c0[4], c1[4];
     #pragma unroll
-    for (int i = 0; i < 8; i++)
-        #pragma unroll
-        for (int j = 0; j < 4; j++) acc[i][j] = 0.0f;
+    for (int i = 0; i < 4; i++) { c0[i] = (float4)(0.0f); c1[i] = (float4)(0.0f); }
 
     for (int k0 = 0; k0 < K; k0 += BK) {
         if ((K & 3) == 0) {
@@ -96,11 +141,12 @@ __kernel void sgemm_nn(__global const float* A, __global const float* B, __globa
                 int gr = by + r, gc = k0 + c4;
                 if (gr < M && (gc + 3) < K) {
                     float4 v = ldg_f4((const __global float4*)(A + (size_t)gr * K + gc));
-                    As[c4 + 0][r] = v.x; As[c4 + 1][r] = v.y; As[c4 + 2][r] = v.z; As[c4 + 3][r] = v.w;
+                    As_f[(c4 + 0) * 132 + r] = v.x; As_f[(c4 + 1) * 132 + r] = v.y;
+                    As_f[(c4 + 2) * 132 + r] = v.z; As_f[(c4 + 3) * 132 + r] = v.w;
                 } else {
                     #pragma unroll
                     for (int t = 0; t < 4; t++)
-                        As[c4 + t][r] = (gr < M && (gc + t) < K) ? ldg_f1(A + (size_t)gr * K + gc + t) : 0.0f;
+                        As_f[(c4 + t) * 132 + r] = (gr < M && (gc + t) < K) ? ldg_f1(A + (size_t)gr * K + gc + t) : 0.0f;
                 }
             }
         } else {
@@ -110,21 +156,21 @@ __kernel void sgemm_nn(__global const float* A, __global const float* B, __globa
                 int r = idx >> 4;
                 int c = idx & 15;
                 int gr = by + r, gc = k0 + c;
-                As[c][r] = (gr < M && gc < K) ? ldg_f1(A + (size_t)gr * K + gc) : 0.0f;
+                As_f[c * 132 + r] = (gr < M && gc < K) ? ldg_f1(A + (size_t)gr * K + gc) : 0.0f;
             }
         }
         if ((N & 3) == 0) {
             int br = tid >> 4;
             int bc4 = (tid & 15) << 2;
             int gbr = k0 + br, gbc = bx + bc4;
-            if (gbr < K && (gbc + 3) < N) {
-                float4 v = ldg_f4((const __global float4*)(B + (size_t)gbr * N + gbc));
-                Bs[br][bc4 + 0] = v.x; Bs[br][bc4 + 1] = v.y; Bs[br][bc4 + 2] = v.z; Bs[br][bc4 + 3] = v.w;
-            } else {
-                #pragma unroll
-                for (int t = 0; t < 4; t++)
-                    Bs[br][bc4 + t] = (gbr < K && (gbc + t) < N) ? ldg_f1(B + (size_t)gbr * N + gbc + t) : 0.0f;
-            }
+            float4 v = (gbr < K && (gbc + 3) < N)
+                ? ldg_f4((const __global float4*)(B + (size_t)gbr * N + gbc))
+                : (float4)(
+                    (gbr < K && gbc + 0 < N) ? ldg_f1(B + (size_t)gbr * N + gbc + 0) : 0.0f,
+                    (gbr < K && gbc + 1 < N) ? ldg_f1(B + (size_t)gbr * N + gbc + 1) : 0.0f,
+                    (gbr < K && gbc + 2 < N) ? ldg_f1(B + (size_t)gbr * N + gbc + 2) : 0.0f,
+                    (gbr < K && gbc + 3 < N) ? ldg_f1(B + (size_t)gbr * N + gbc + 3) : 0.0f);
+            Bs[br][tid & 15] = v;
         } else {
             #pragma unroll
             for (int s = 0; s < 4; s++) {
@@ -132,55 +178,46 @@ __kernel void sgemm_nn(__global const float* A, __global const float* B, __globa
                 int br = idx >> 6;
                 int bc = idx & 63;
                 int gbr = k0 + br, gbc = bx + bc;
-                Bs[br][bc] = (gbr < K && gbc < N) ? ldg_f1(B + (size_t)gbr * N + gbc) : 0.0f;
+                Bs_f[br * 68 + bc] = (gbr < K && gbc < N) ? ldg_f1(B + (size_t)gbr * N + gbc) : 0.0f;
             }
         }
         barrier(CLK_LOCAL_MEM_FENCE);
 
-        #pragma unroll
+        #pragma unroll 4
         for (int k = 0; k < BK; k++) {
-            float b0 = Bs[k][tx + 0], b1 = Bs[k][tx + 16], b2 = Bs[k][tx + 32], b3 = Bs[k][tx + 48];
-            #pragma unroll
-            for (int i = 0; i < 8; i++) {
-                float a = As[k][ty + i * 16];
-                acc[i][0] = ptx_fma(a, b0, acc[i][0]);
-                acc[i][1] = ptx_fma(a, b1, acc[i][1]);
-                acc[i][2] = ptx_fma(a, b2, acc[i][2]);
-                acc[i][3] = ptx_fma(a, b3, acc[i][3]);
-            }
+            float4 av0 = As[k][ty];
+            float4 av1 = As[k][ty + 16];
+            float4 bv  = Bs[k][tx];
+            c0[0] = fma_s4(av0.x, bv, c0[0]); c0[1] = fma_s4(av0.y, bv, c0[1]);
+            c0[2] = fma_s4(av0.z, bv, c0[2]); c0[3] = fma_s4(av0.w, bv, c0[3]);
+            c1[0] = fma_s4(av1.x, bv, c1[0]); c1[1] = fma_s4(av1.y, bv, c1[1]);
+            c1[2] = fma_s4(av1.z, bv, c1[2]); c1[3] = fma_s4(av1.w, bv, c1[3]);
         }
         barrier(CLK_LOCAL_MEM_FENCE);
     }
 
-    for (int i = 0; i < 8; i++) {
-        int r = by + ty + i * 16;
-        if (r >= M) continue;
-        for (int j = 0; j < 4; j++) {
-            int c = bx + tx + j * 16;
-            if (c < N) {
-                size_t off = (size_t)r * N + c;
-                C[off] = (beta == 0.0f) ? acc[i][j] : ptx_fma(beta, C[off], acc[i][j]);
-            }
-        }
-    }
+    int cbase = bx + (tx << 2);
+    sgemm_store_4x4(D, C, M, N, beta, by + (ty << 2),      cbase, c0[0], c0[1], c0[2], c0[3]);
+    sgemm_store_4x4(D, C, M, N, beta, by + (ty << 2) + 64, cbase, c1[0], c1[1], c1[2], c1[3]);
 }
 
-/* C[M, N] = beta * C[M, N] + A[M, K] * B^T[N, K] */
-__kernel void sgemm_nt(__global const float* A, __global const float* B, __global float* C,
+/* C[M, N] = beta * D[M, N] + A[M, K] * B^T[N, K] */
+__kernel void sgemm_nt(__global const float* A, __global const float* B,
+                       __global const float* D, __global float* C,
                        int M, int N, int K, float beta) {
-    __local float As[BK][129];
-    __local float Bs[BK][65];
+    __local float4 As[BK][33];
+    __local float4 Bs[BK][17];
+    __local float* As_f = (__local float*)As;
+    __local float* Bs_f = (__local float*)Bs;
     int tx = get_local_id(0);
     int ty = get_local_id(1);
     int bx = get_group_id(0) * 64;
     int by = get_group_id(1) * 128;
     int tid = ty * 16 + tx;
 
-    float acc[8][4];
+    float4 c0[4], c1[4];
     #pragma unroll
-    for (int i = 0; i < 8; i++)
-        #pragma unroll
-        for (int j = 0; j < 4; j++) acc[i][j] = 0.0f;
+    for (int i = 0; i < 4; i++) { c0[i] = (float4)(0.0f); c1[i] = (float4)(0.0f); }
 
     for (int k0 = 0; k0 < K; k0 += BK) {
         if ((K & 3) == 0) {
@@ -192,11 +229,12 @@ __kernel void sgemm_nt(__global const float* A, __global const float* B, __globa
                 int gr = by + r, gc = k0 + c4;
                 if (gr < M && (gc + 3) < K) {
                     float4 v = ldg_f4((const __global float4*)(A + (size_t)gr * K + gc));
-                    As[c4 + 0][r] = v.x; As[c4 + 1][r] = v.y; As[c4 + 2][r] = v.z; As[c4 + 3][r] = v.w;
+                    As_f[(c4 + 0) * 132 + r] = v.x; As_f[(c4 + 1) * 132 + r] = v.y;
+                    As_f[(c4 + 2) * 132 + r] = v.z; As_f[(c4 + 3) * 132 + r] = v.w;
                 } else {
                     #pragma unroll
                     for (int t = 0; t < 4; t++)
-                        As[c4 + t][r] = (gr < M && (gc + t) < K) ? ldg_f1(A + (size_t)gr * K + gc + t) : 0.0f;
+                        As_f[(c4 + t) * 132 + r] = (gr < M && (gc + t) < K) ? ldg_f1(A + (size_t)gr * K + gc + t) : 0.0f;
                 }
             }
             int br = tid >> 2;
@@ -204,11 +242,12 @@ __kernel void sgemm_nt(__global const float* A, __global const float* B, __globa
             int bn = bx + br, bk = k0 + bc4;
             if (bn < N && (bk + 3) < K) {
                 float4 v = ldg_f4((const __global float4*)(B + (size_t)bn * K + bk));
-                Bs[bc4 + 0][br] = v.x; Bs[bc4 + 1][br] = v.y; Bs[bc4 + 2][br] = v.z; Bs[bc4 + 3][br] = v.w;
+                Bs_f[(bc4 + 0) * 68 + br] = v.x; Bs_f[(bc4 + 1) * 68 + br] = v.y;
+                Bs_f[(bc4 + 2) * 68 + br] = v.z; Bs_f[(bc4 + 3) * 68 + br] = v.w;
             } else {
                 #pragma unroll
                 for (int t = 0; t < 4; t++)
-                    Bs[bc4 + t][br] = (bn < N && (bk + t) < K) ? ldg_f1(B + (size_t)bn * K + bk + t) : 0.0f;
+                    Bs_f[(bc4 + t) * 68 + br] = (bn < N && (bk + t) < K) ? ldg_f1(B + (size_t)bn * K + bk + t) : 0.0f;
             }
         } else {
             #pragma unroll
@@ -217,7 +256,7 @@ __kernel void sgemm_nt(__global const float* A, __global const float* B, __globa
                 int r = idx >> 4;
                 int c = idx & 15;
                 int gr = by + r, gc = k0 + c;
-                As[c][r] = (gr < M && gc < K) ? ldg_f1(A + (size_t)gr * K + gc) : 0.0f;
+                As_f[c * 132 + r] = (gr < M && gc < K) ? ldg_f1(A + (size_t)gr * K + gc) : 0.0f;
             }
             #pragma unroll
             for (int s = 0; s < 4; s++) {
@@ -225,55 +264,46 @@ __kernel void sgemm_nt(__global const float* A, __global const float* B, __globa
                 int r = idx >> 4;
                 int c = idx & 15;
                 int bn = bx + r, bk = k0 + c;
-                Bs[c][r] = (bn < N && bk < K) ? ldg_f1(B + (size_t)bn * K + bk) : 0.0f;
+                Bs_f[c * 68 + r] = (bn < N && bk < K) ? ldg_f1(B + (size_t)bn * K + bk) : 0.0f;
             }
         }
         barrier(CLK_LOCAL_MEM_FENCE);
 
-        #pragma unroll
+        #pragma unroll 4
         for (int k = 0; k < BK; k++) {
-            float b0 = Bs[k][tx + 0], b1 = Bs[k][tx + 16], b2 = Bs[k][tx + 32], b3 = Bs[k][tx + 48];
-            #pragma unroll
-            for (int i = 0; i < 8; i++) {
-                float a = As[k][ty + i * 16];
-                acc[i][0] = ptx_fma(a, b0, acc[i][0]);
-                acc[i][1] = ptx_fma(a, b1, acc[i][1]);
-                acc[i][2] = ptx_fma(a, b2, acc[i][2]);
-                acc[i][3] = ptx_fma(a, b3, acc[i][3]);
-            }
+            float4 av0 = As[k][ty];
+            float4 av1 = As[k][ty + 16];
+            float4 bv  = Bs[k][tx];
+            c0[0] = fma_s4(av0.x, bv, c0[0]); c0[1] = fma_s4(av0.y, bv, c0[1]);
+            c0[2] = fma_s4(av0.z, bv, c0[2]); c0[3] = fma_s4(av0.w, bv, c0[3]);
+            c1[0] = fma_s4(av1.x, bv, c1[0]); c1[1] = fma_s4(av1.y, bv, c1[1]);
+            c1[2] = fma_s4(av1.z, bv, c1[2]); c1[3] = fma_s4(av1.w, bv, c1[3]);
         }
         barrier(CLK_LOCAL_MEM_FENCE);
     }
 
-    for (int i = 0; i < 8; i++) {
-        int r = by + ty + i * 16;
-        if (r >= M) continue;
-        for (int j = 0; j < 4; j++) {
-            int c = bx + tx + j * 16;
-            if (c < N) {
-                size_t off = (size_t)r * N + c;
-                C[off] = (beta == 0.0f) ? acc[i][j] : ptx_fma(beta, C[off], acc[i][j]);
-            }
-        }
-    }
+    int cbase = bx + (tx << 2);
+    sgemm_store_4x4(D, C, M, N, beta, by + (ty << 2),      cbase, c0[0], c0[1], c0[2], c0[3]);
+    sgemm_store_4x4(D, C, M, N, beta, by + (ty << 2) + 64, cbase, c1[0], c1[1], c1[2], c1[3]);
 }
 
-/* C[M, N] = beta * C[M, N] + A^T[K, M] * B[K, N] */
-__kernel void sgemm_tn(__global const float* A, __global const float* B, __global float* C,
+/* C[M, N] = beta * D[M, N] + A^T[K, M] * B[K, N] */
+__kernel void sgemm_tn(__global const float* A, __global const float* B,
+                       __global const float* D, __global float* C,
                        int M, int N, int K, float beta) {
-    __local float As[BK][129];
-    __local float Bs[BK][65];
+    __local float4 As[BK][33];
+    __local float4 Bs[BK][17];
+    __local float* As_f = (__local float*)As;
+    __local float* Bs_f = (__local float*)Bs;
     int tx = get_local_id(0);
     int ty = get_local_id(1);
     int bx = get_group_id(0) * 64;
     int by = get_group_id(1) * 128;
     int tid = ty * 16 + tx;
 
-    float acc[8][4];
+    float4 c0[4], c1[4];
     #pragma unroll
-    for (int i = 0; i < 8; i++)
-        #pragma unroll
-        for (int j = 0; j < 4; j++) acc[i][j] = 0.0f;
+    for (int i = 0; i < 4; i++) { c0[i] = (float4)(0.0f); c1[i] = (float4)(0.0f); }
 
     for (int k0 = 0; k0 < K; k0 += BK) {
         if ((M & 3) == 0) {
@@ -283,14 +313,14 @@ __kernel void sgemm_tn(__global const float* A, __global const float* B, __globa
                 int kr = idx4 >> 5;
                 int kc4 = (idx4 & 31) << 2;
                 int gkr = k0 + kr, gmc = by + kc4;
-                if (gkr < K && (gmc + 3) < M) {
-                    float4 v = ldg_f4((const __global float4*)(A + (size_t)gkr * M + gmc));
-                    As[kr][kc4 + 0] = v.x; As[kr][kc4 + 1] = v.y; As[kr][kc4 + 2] = v.z; As[kr][kc4 + 3] = v.w;
-                } else {
-                    #pragma unroll
-                    for (int t = 0; t < 4; t++)
-                        As[kr][kc4 + t] = (gkr < K && (gmc + t) < M) ? ldg_f1(A + (size_t)gkr * M + gmc + t) : 0.0f;
-                }
+                float4 v = (gkr < K && (gmc + 3) < M)
+                    ? ldg_f4((const __global float4*)(A + (size_t)gkr * M + gmc))
+                    : (float4)(
+                        (gkr < K && gmc + 0 < M) ? ldg_f1(A + (size_t)gkr * M + gmc + 0) : 0.0f,
+                        (gkr < K && gmc + 1 < M) ? ldg_f1(A + (size_t)gkr * M + gmc + 1) : 0.0f,
+                        (gkr < K && gmc + 2 < M) ? ldg_f1(A + (size_t)gkr * M + gmc + 2) : 0.0f,
+                        (gkr < K && gmc + 3 < M) ? ldg_f1(A + (size_t)gkr * M + gmc + 3) : 0.0f);
+                As[kr][idx4 & 31] = v;
             }
         } else {
             #pragma unroll
@@ -299,21 +329,21 @@ __kernel void sgemm_tn(__global const float* A, __global const float* B, __globa
                 int kr = idx >> 7;
                 int kc = idx & 127;
                 int gkr = k0 + kr;
-                As[kr][kc] = (gkr < K && (by + kc) < M) ? ldg_f1(A + (size_t)gkr * M + (by + kc)) : 0.0f;
+                As_f[kr * 132 + kc] = (gkr < K && (by + kc) < M) ? ldg_f1(A + (size_t)gkr * M + (by + kc)) : 0.0f;
             }
         }
         if ((N & 3) == 0) {
             int kr = tid >> 4;
             int kc4 = (tid & 15) << 2;
             int gkr = k0 + kr, gnc = bx + kc4;
-            if (gkr < K && (gnc + 3) < N) {
-                float4 v = ldg_f4((const __global float4*)(B + (size_t)gkr * N + gnc));
-                Bs[kr][kc4 + 0] = v.x; Bs[kr][kc4 + 1] = v.y; Bs[kr][kc4 + 2] = v.z; Bs[kr][kc4 + 3] = v.w;
-            } else {
-                #pragma unroll
-                for (int t = 0; t < 4; t++)
-                    Bs[kr][kc4 + t] = (gkr < K && (gnc + t) < N) ? ldg_f1(B + (size_t)gkr * N + gnc + t) : 0.0f;
-            }
+            float4 v = (gkr < K && (gnc + 3) < N)
+                ? ldg_f4((const __global float4*)(B + (size_t)gkr * N + gnc))
+                : (float4)(
+                    (gkr < K && gnc + 0 < N) ? ldg_f1(B + (size_t)gkr * N + gnc + 0) : 0.0f,
+                    (gkr < K && gnc + 1 < N) ? ldg_f1(B + (size_t)gkr * N + gnc + 1) : 0.0f,
+                    (gkr < K && gnc + 2 < N) ? ldg_f1(B + (size_t)gkr * N + gnc + 2) : 0.0f,
+                    (gkr < K && gnc + 3 < N) ? ldg_f1(B + (size_t)gkr * N + gnc + 3) : 0.0f);
+            Bs[kr][tid & 15] = v;
         } else {
             #pragma unroll
             for (int s = 0; s < 4; s++) {
@@ -321,40 +351,30 @@ __kernel void sgemm_tn(__global const float* A, __global const float* B, __globa
                 int kr = idx >> 6;
                 int kc = idx & 63;
                 int gkr = k0 + kr;
-                Bs[kr][kc] = (gkr < K && (bx + kc) < N) ? ldg_f1(B + (size_t)gkr * N + (bx + kc)) : 0.0f;
+                Bs_f[kr * 68 + kc] = (gkr < K && (bx + kc) < N) ? ldg_f1(B + (size_t)gkr * N + (bx + kc)) : 0.0f;
             }
         }
         barrier(CLK_LOCAL_MEM_FENCE);
 
-        #pragma unroll
+        #pragma unroll 4
         for (int k = 0; k < BK; k++) {
-            float b0 = Bs[k][tx + 0], b1 = Bs[k][tx + 16], b2 = Bs[k][tx + 32], b3 = Bs[k][tx + 48];
-            #pragma unroll
-            for (int i = 0; i < 8; i++) {
-                float a = As[k][ty + i * 16];
-                acc[i][0] = ptx_fma(a, b0, acc[i][0]);
-                acc[i][1] = ptx_fma(a, b1, acc[i][1]);
-                acc[i][2] = ptx_fma(a, b2, acc[i][2]);
-                acc[i][3] = ptx_fma(a, b3, acc[i][3]);
-            }
+            float4 av0 = As[k][ty];
+            float4 av1 = As[k][ty + 16];
+            float4 bv  = Bs[k][tx];
+            c0[0] = fma_s4(av0.x, bv, c0[0]); c0[1] = fma_s4(av0.y, bv, c0[1]);
+            c0[2] = fma_s4(av0.z, bv, c0[2]); c0[3] = fma_s4(av0.w, bv, c0[3]);
+            c1[0] = fma_s4(av1.x, bv, c1[0]); c1[1] = fma_s4(av1.y, bv, c1[1]);
+            c1[2] = fma_s4(av1.z, bv, c1[2]); c1[3] = fma_s4(av1.w, bv, c1[3]);
         }
         barrier(CLK_LOCAL_MEM_FENCE);
     }
 
-    for (int i = 0; i < 8; i++) {
-        int r = by + ty + i * 16;
-        if (r >= M) continue;
-        for (int j = 0; j < 4; j++) {
-            int c = bx + tx + j * 16;
-            if (c < N) {
-                size_t off = (size_t)r * N + c;
-                C[off] = (beta == 0.0f) ? acc[i][j] : ptx_fma(beta, C[off], acc[i][j]);
-            }
-        }
-    }
+    int cbase = bx + (tx << 2);
+    sgemm_store_4x4(D, C, M, N, beta, by + (ty << 2),      cbase, c0[0], c0[1], c0[2], c0[3]);
+    sgemm_store_4x4(D, C, M, N, beta, by + (ty << 2) + 64, cbase, c1[0], c1[1], c1[2], c1[3]);
 }
 
-/* ======================== KEPLER 128x128 DOUBLE-BUFFERED 8x8 SGEMM (BK=8) ======================== */
+/* ======================== KEPLER 128x128 DOUBLE-BUFFERED VECTORIZED (LDS.128 / STG.128) SGEMM (BK=8) ======================== */
 inline float4 load_a_tile_nn(__global const float* A, int M, int K, int by, int k0, int tid) {
     int ar = tid >> 1, ac = (tid & 1) << 2;
     int gr = by + ar, gc = k0 + ac;
@@ -381,27 +401,31 @@ inline float4 load_row_tile_k(__global const float* T, int rows, int cols, int r
         (gr < rows && gc + 3 < cols) ? ldg_f1(T + (size_t)gr * cols + gc + 3) : 0.0f);
 }
 
-__kernel void sgemm128_nn(__global const float* A, __global const float* B, __global float* C,
+__kernel void sgemm128_nn(__global const float* A, __global const float* B,
+                          __global const float* D, __global float* C,
                           int M, int N, int K, float beta) {
-    __local float As[2][8][129];
-    __local float Bs[2][8][129];
+    __local float4 As[2][8][33];
+    __local float4 Bs[2][8][33];
+    __local float* As_f = (__local float*)As;
     int tx = get_local_id(0), ty = get_local_id(1);
     int bx = get_group_id(0) * 128, by = get_group_id(1) * 128;
     int tid = ty * 16 + tx;
     int ar = tid >> 1, ac = (tid & 1) << 2;
-    int br = tid >> 5, bc = (tid & 31) << 2;
+    int br = tid >> 5, bs4 = tid & 31;
 
-    float acc[8][8];
+    float4 c00[4], c01[4], c10[4], c11[4];
     #pragma unroll
-    for (int i = 0; i < 8; i++)
-        #pragma unroll
-        for (int j = 0; j < 8; j++) acc[i][j] = 0.0f;
+    for (int i = 0; i < 4; i++) {
+        c00[i] = (float4)(0.0f); c01[i] = (float4)(0.0f);
+        c10[i] = (float4)(0.0f); c11[i] = (float4)(0.0f);
+    }
 
     if (K > 0) {
         float4 a0 = load_a_tile_nn(A, M, K, by, 0, tid);
         float4 b0 = load_row_tile_k(B, K, N, bx, 0, tid);
-        As[0][ac + 0][ar] = a0.x; As[0][ac + 1][ar] = a0.y; As[0][ac + 2][ar] = a0.z; As[0][ac + 3][ar] = a0.w;
-        Bs[0][br][bc + 0] = b0.x; Bs[0][br][bc + 1] = b0.y; Bs[0][br][bc + 2] = b0.z; Bs[0][br][bc + 3] = b0.w;
+        As_f[(ac + 0) * 132 + ar] = a0.x; As_f[(ac + 1) * 132 + ar] = a0.y;
+        As_f[(ac + 2) * 132 + ar] = a0.z; As_f[(ac + 3) * 132 + ar] = a0.w;
+        Bs[0][br][bs4] = b0;
         barrier(CLK_LOCAL_MEM_FENCE);
     }
 
@@ -414,62 +438,75 @@ __kernel void sgemm128_nn(__global const float* A, __global const float* B, __gl
             nb = load_row_tile_k(B, K, N, bx, nk, tid);
         }
 
+        float4 av0 = As[cur][0][ty];
+        float4 av1 = As[cur][0][ty + 16];
+        float4 bv0 = Bs[cur][0][tx];
+        float4 bv1 = Bs[cur][0][tx + 16];
         #pragma unroll
         for (int k = 0; k < 8; k++) {
-            float av[8], bv[8];
-            #pragma unroll
-            for (int i = 0; i < 8; i++) av[i] = As[cur][k][ty + i * 16];
-            #pragma unroll
-            for (int j = 0; j < 8; j++) bv[j] = Bs[cur][k][tx + j * 16];
-            #pragma unroll
-            for (int i = 0; i < 8; i++) {
-                #pragma unroll
-                for (int j = 0; j < 8; j++) acc[i][j] = ptx_fma(av[i], bv[j], acc[i][j]);
+            float4 nav0 = (float4)(0.0f), nav1 = (float4)(0.0f), nbv0 = (float4)(0.0f), nbv1 = (float4)(0.0f);
+            if (k < 7) {
+                nav0 = As[cur][k + 1][ty];
+                nav1 = As[cur][k + 1][ty + 16];
+                nbv0 = Bs[cur][k + 1][tx];
+                nbv1 = Bs[cur][k + 1][tx + 16];
             }
+            c00[0] = fma_s4(av0.x, bv0, c00[0]); c00[1] = fma_s4(av0.y, bv0, c00[1]);
+            c00[2] = fma_s4(av0.z, bv0, c00[2]); c00[3] = fma_s4(av0.w, bv0, c00[3]);
+            c01[0] = fma_s4(av0.x, bv1, c01[0]); c01[1] = fma_s4(av0.y, bv1, c01[1]);
+            c01[2] = fma_s4(av0.z, bv1, c01[2]); c01[3] = fma_s4(av0.w, bv1, c01[3]);
+            c10[0] = fma_s4(av1.x, bv0, c10[0]); c10[1] = fma_s4(av1.y, bv0, c10[1]);
+            c10[2] = fma_s4(av1.z, bv0, c10[2]); c10[3] = fma_s4(av1.w, bv0, c10[3]);
+            c11[0] = fma_s4(av1.x, bv1, c11[0]); c11[1] = fma_s4(av1.y, bv1, c11[1]);
+            c11[2] = fma_s4(av1.z, bv1, c11[2]); c11[3] = fma_s4(av1.w, bv1, c11[3]);
+            av0 = nav0; av1 = nav1; bv0 = nbv0; bv1 = nbv1;
         }
 
         if (nk < K) {
             int nxt = cur ^ 1;
-            As[nxt][ac + 0][ar] = na.x; As[nxt][ac + 1][ar] = na.y; As[nxt][ac + 2][ar] = na.z; As[nxt][ac + 3][ar] = na.w;
-            Bs[nxt][br][bc + 0] = nb.x; Bs[nxt][br][bc + 1] = nb.y; Bs[nxt][br][bc + 2] = nb.z; Bs[nxt][br][bc + 3] = nb.w;
+            int noff = nxt * (8 * 132);
+            As_f[noff + (ac + 0) * 132 + ar] = na.x; As_f[noff + (ac + 1) * 132 + ar] = na.y;
+            As_f[noff + (ac + 2) * 132 + ar] = na.z; As_f[noff + (ac + 3) * 132 + ar] = na.w;
+            Bs[nxt][br][bs4] = nb;
             barrier(CLK_LOCAL_MEM_FENCE);
             cur = nxt;
         }
     }
 
-    for (int i = 0; i < 8; i++) {
-        int r = by + ty + i * 16;
-        if (r >= M) continue;
-        for (int j = 0; j < 8; j++) {
-            int c = bx + tx + j * 16;
-            if (c < N) {
-                size_t off = (size_t)r * N + c;
-                C[off] = (beta == 0.0f) ? acc[i][j] : ptx_fma(beta, C[off], acc[i][j]);
-            }
-        }
-    }
+    int r0 = by + (ty << 2), r1 = r0 + 64;
+    int c0 = bx + (tx << 2), c1 = c0 + 64;
+    sgemm_store_4x4(D, C, M, N, beta, r0, c0, c00[0], c00[1], c00[2], c00[3]);
+    sgemm_store_4x4(D, C, M, N, beta, r0, c1, c01[0], c01[1], c01[2], c01[3]);
+    sgemm_store_4x4(D, C, M, N, beta, r1, c0, c10[0], c10[1], c10[2], c10[3]);
+    sgemm_store_4x4(D, C, M, N, beta, r1, c1, c11[0], c11[1], c11[2], c11[3]);
 }
 
-__kernel void sgemm128_nt(__global const float* A, __global const float* B, __global float* C,
+__kernel void sgemm128_nt(__global const float* A, __global const float* B,
+                          __global const float* D, __global float* C,
                           int M, int N, int K, float beta) {
-    __local float As[2][8][129];
-    __local float Bs[2][8][129];
+    __local float4 As[2][8][33];
+    __local float4 Bs[2][8][33];
+    __local float* As_f = (__local float*)As;
+    __local float* Bs_f = (__local float*)Bs;
     int tx = get_local_id(0), ty = get_local_id(1);
     int bx = get_group_id(0) * 128, by = get_group_id(1) * 128;
     int tid = ty * 16 + tx;
     int ar = tid >> 1, ac = (tid & 1) << 2;
 
-    float acc[8][8];
+    float4 c00[4], c01[4], c10[4], c11[4];
     #pragma unroll
-    for (int i = 0; i < 8; i++)
-        #pragma unroll
-        for (int j = 0; j < 8; j++) acc[i][j] = 0.0f;
+    for (int i = 0; i < 4; i++) {
+        c00[i] = (float4)(0.0f); c01[i] = (float4)(0.0f);
+        c10[i] = (float4)(0.0f); c11[i] = (float4)(0.0f);
+    }
 
     if (K > 0) {
         float4 a0 = load_a_tile_nn(A, M, K, by, 0, tid);
         float4 b0 = load_a_tile_nn(B, N, K, bx, 0, tid);
-        As[0][ac + 0][ar] = a0.x; As[0][ac + 1][ar] = a0.y; As[0][ac + 2][ar] = a0.z; As[0][ac + 3][ar] = a0.w;
-        Bs[0][ac + 0][ar] = b0.x; Bs[0][ac + 1][ar] = b0.y; Bs[0][ac + 2][ar] = b0.z; Bs[0][ac + 3][ar] = b0.w;
+        As_f[(ac + 0) * 132 + ar] = a0.x; As_f[(ac + 1) * 132 + ar] = a0.y;
+        As_f[(ac + 2) * 132 + ar] = a0.z; As_f[(ac + 3) * 132 + ar] = a0.w;
+        Bs_f[(ac + 0) * 132 + ar] = b0.x; Bs_f[(ac + 1) * 132 + ar] = b0.y;
+        Bs_f[(ac + 2) * 132 + ar] = b0.z; Bs_f[(ac + 3) * 132 + ar] = b0.w;
         barrier(CLK_LOCAL_MEM_FENCE);
     }
 
@@ -482,62 +519,72 @@ __kernel void sgemm128_nt(__global const float* A, __global const float* B, __gl
             nb = load_a_tile_nn(B, N, K, bx, nk, tid);
         }
 
+        float4 av0 = As[cur][0][ty];
+        float4 av1 = As[cur][0][ty + 16];
+        float4 bv0 = Bs[cur][0][tx];
+        float4 bv1 = Bs[cur][0][tx + 16];
         #pragma unroll
         for (int k = 0; k < 8; k++) {
-            float av[8], bv[8];
-            #pragma unroll
-            for (int i = 0; i < 8; i++) av[i] = As[cur][k][ty + i * 16];
-            #pragma unroll
-            for (int j = 0; j < 8; j++) bv[j] = Bs[cur][k][tx + j * 16];
-            #pragma unroll
-            for (int i = 0; i < 8; i++) {
-                #pragma unroll
-                for (int j = 0; j < 8; j++) acc[i][j] = ptx_fma(av[i], bv[j], acc[i][j]);
+            float4 nav0 = (float4)(0.0f), nav1 = (float4)(0.0f), nbv0 = (float4)(0.0f), nbv1 = (float4)(0.0f);
+            if (k < 7) {
+                nav0 = As[cur][k + 1][ty];
+                nav1 = As[cur][k + 1][ty + 16];
+                nbv0 = Bs[cur][k + 1][tx];
+                nbv1 = Bs[cur][k + 1][tx + 16];
             }
+            c00[0] = fma_s4(av0.x, bv0, c00[0]); c00[1] = fma_s4(av0.y, bv0, c00[1]);
+            c00[2] = fma_s4(av0.z, bv0, c00[2]); c00[3] = fma_s4(av0.w, bv0, c00[3]);
+            c01[0] = fma_s4(av0.x, bv1, c01[0]); c01[1] = fma_s4(av0.y, bv1, c01[1]);
+            c01[2] = fma_s4(av0.z, bv1, c01[2]); c01[3] = fma_s4(av0.w, bv1, c01[3]);
+            c10[0] = fma_s4(av1.x, bv0, c10[0]); c10[1] = fma_s4(av1.y, bv0, c10[1]);
+            c10[2] = fma_s4(av1.z, bv0, c10[2]); c10[3] = fma_s4(av1.w, bv0, c10[3]);
+            c11[0] = fma_s4(av1.x, bv1, c11[0]); c11[1] = fma_s4(av1.y, bv1, c11[1]);
+            c11[2] = fma_s4(av1.z, bv1, c11[2]); c11[3] = fma_s4(av1.w, bv1, c11[3]);
+            av0 = nav0; av1 = nav1; bv0 = nbv0; bv1 = nbv1;
         }
 
         if (nk < K) {
             int nxt = cur ^ 1;
-            As[nxt][ac + 0][ar] = na.x; As[nxt][ac + 1][ar] = na.y; As[nxt][ac + 2][ar] = na.z; As[nxt][ac + 3][ar] = na.w;
-            Bs[nxt][ac + 0][ar] = nb.x; Bs[nxt][ac + 1][ar] = nb.y; Bs[nxt][ac + 2][ar] = nb.z; Bs[nxt][ac + 3][ar] = nb.w;
+            int noff = nxt * (8 * 132);
+            As_f[noff + (ac + 0) * 132 + ar] = na.x; As_f[noff + (ac + 1) * 132 + ar] = na.y;
+            As_f[noff + (ac + 2) * 132 + ar] = na.z; As_f[noff + (ac + 3) * 132 + ar] = na.w;
+            Bs_f[noff + (ac + 0) * 132 + ar] = nb.x; Bs_f[noff + (ac + 1) * 132 + ar] = nb.y;
+            Bs_f[noff + (ac + 2) * 132 + ar] = nb.z; Bs_f[noff + (ac + 3) * 132 + ar] = nb.w;
             barrier(CLK_LOCAL_MEM_FENCE);
             cur = nxt;
         }
     }
 
-    for (int i = 0; i < 8; i++) {
-        int r = by + ty + i * 16;
-        if (r >= M) continue;
-        for (int j = 0; j < 8; j++) {
-            int c = bx + tx + j * 16;
-            if (c < N) {
-                size_t off = (size_t)r * N + c;
-                C[off] = (beta == 0.0f) ? acc[i][j] : ptx_fma(beta, C[off], acc[i][j]);
-            }
-        }
-    }
+    int r0 = by + (ty << 2), r1 = r0 + 64;
+    int c0 = bx + (tx << 2), c1 = c0 + 64;
+    sgemm_store_4x4(D, C, M, N, beta, r0, c0, c00[0], c00[1], c00[2], c00[3]);
+    sgemm_store_4x4(D, C, M, N, beta, r0, c1, c01[0], c01[1], c01[2], c01[3]);
+    sgemm_store_4x4(D, C, M, N, beta, r1, c0, c10[0], c10[1], c10[2], c10[3]);
+    sgemm_store_4x4(D, C, M, N, beta, r1, c1, c11[0], c11[1], c11[2], c11[3]);
 }
 
-__kernel void sgemm128_tn(__global const float* A, __global const float* B, __global float* C,
+__kernel void sgemm128_tn(__global const float* A, __global const float* B,
+                          __global const float* D, __global float* C,
                           int M, int N, int K, float beta) {
-    __local float As[2][8][129];
-    __local float Bs[2][8][129];
+    __local float4 As[2][8][33];
+    __local float4 Bs[2][8][33];
     int tx = get_local_id(0), ty = get_local_id(1);
     int bx = get_group_id(0) * 128, by = get_group_id(1) * 128;
     int tid = ty * 16 + tx;
-    int kr = tid >> 5, kc = (tid & 31) << 2;
+    int kr = tid >> 5, ks4 = tid & 31;
 
-    float acc[8][8];
+    float4 c00[4], c01[4], c10[4], c11[4];
     #pragma unroll
-    for (int i = 0; i < 8; i++)
-        #pragma unroll
-        for (int j = 0; j < 8; j++) acc[i][j] = 0.0f;
+    for (int i = 0; i < 4; i++) {
+        c00[i] = (float4)(0.0f); c01[i] = (float4)(0.0f);
+        c10[i] = (float4)(0.0f); c11[i] = (float4)(0.0f);
+    }
 
     if (K > 0) {
         float4 a0 = load_row_tile_k(A, K, M, by, 0, tid);
         float4 b0 = load_row_tile_k(B, K, N, bx, 0, tid);
-        As[0][kr][kc + 0] = a0.x; As[0][kr][kc + 1] = a0.y; As[0][kr][kc + 2] = a0.z; As[0][kr][kc + 3] = a0.w;
-        Bs[0][kr][kc + 0] = b0.x; Bs[0][kr][kc + 1] = b0.y; Bs[0][kr][kc + 2] = b0.z; Bs[0][kr][kc + 3] = b0.w;
+        As[0][kr][ks4] = a0;
+        Bs[0][kr][ks4] = b0;
         barrier(CLK_LOCAL_MEM_FENCE);
     }
 
@@ -550,40 +597,45 @@ __kernel void sgemm128_tn(__global const float* A, __global const float* B, __gl
             nb = load_row_tile_k(B, K, N, bx, nk, tid);
         }
 
+        float4 av0 = As[cur][0][ty];
+        float4 av1 = As[cur][0][ty + 16];
+        float4 bv0 = Bs[cur][0][tx];
+        float4 bv1 = Bs[cur][0][tx + 16];
         #pragma unroll
         for (int k = 0; k < 8; k++) {
-            float av[8], bv[8];
-            #pragma unroll
-            for (int i = 0; i < 8; i++) av[i] = As[cur][k][ty + i * 16];
-            #pragma unroll
-            for (int j = 0; j < 8; j++) bv[j] = Bs[cur][k][tx + j * 16];
-            #pragma unroll
-            for (int i = 0; i < 8; i++) {
-                #pragma unroll
-                for (int j = 0; j < 8; j++) acc[i][j] = ptx_fma(av[i], bv[j], acc[i][j]);
+            float4 nav0 = (float4)(0.0f), nav1 = (float4)(0.0f), nbv0 = (float4)(0.0f), nbv1 = (float4)(0.0f);
+            if (k < 7) {
+                nav0 = As[cur][k + 1][ty];
+                nav1 = As[cur][k + 1][ty + 16];
+                nbv0 = Bs[cur][k + 1][tx];
+                nbv1 = Bs[cur][k + 1][tx + 16];
             }
+            c00[0] = fma_s4(av0.x, bv0, c00[0]); c00[1] = fma_s4(av0.y, bv0, c00[1]);
+            c00[2] = fma_s4(av0.z, bv0, c00[2]); c00[3] = fma_s4(av0.w, bv0, c00[3]);
+            c01[0] = fma_s4(av0.x, bv1, c01[0]); c01[1] = fma_s4(av0.y, bv1, c01[1]);
+            c01[2] = fma_s4(av0.z, bv1, c01[2]); c01[3] = fma_s4(av0.w, bv1, c01[3]);
+            c10[0] = fma_s4(av1.x, bv0, c10[0]); c10[1] = fma_s4(av1.y, bv0, c10[1]);
+            c10[2] = fma_s4(av1.z, bv0, c10[2]); c10[3] = fma_s4(av1.w, bv0, c10[3]);
+            c11[0] = fma_s4(av1.x, bv1, c11[0]); c11[1] = fma_s4(av1.y, bv1, c11[1]);
+            c11[2] = fma_s4(av1.z, bv1, c11[2]); c11[3] = fma_s4(av1.w, bv1, c11[3]);
+            av0 = nav0; av1 = nav1; bv0 = nbv0; bv1 = nbv1;
         }
 
         if (nk < K) {
             int nxt = cur ^ 1;
-            As[nxt][kr][kc + 0] = na.x; As[nxt][kr][kc + 1] = na.y; As[nxt][kr][kc + 2] = na.z; As[nxt][kr][kc + 3] = na.w;
-            Bs[nxt][kr][kc + 0] = nb.x; Bs[nxt][kr][kc + 1] = nb.y; Bs[nxt][kr][kc + 2] = nb.z; Bs[nxt][kr][kc + 3] = nb.w;
+            As[nxt][kr][ks4] = na;
+            Bs[nxt][kr][ks4] = nb;
             barrier(CLK_LOCAL_MEM_FENCE);
             cur = nxt;
         }
     }
 
-    for (int i = 0; i < 8; i++) {
-        int r = by + ty + i * 16;
-        if (r >= M) continue;
-        for (int j = 0; j < 8; j++) {
-            int c = bx + tx + j * 16;
-            if (c < N) {
-                size_t off = (size_t)r * N + c;
-                C[off] = (beta == 0.0f) ? acc[i][j] : ptx_fma(beta, C[off], acc[i][j]);
-            }
-        }
-    }
+    int r0 = by + (ty << 2), r1 = r0 + 64;
+    int c0 = bx + (tx << 2), c1 = c0 + 64;
+    sgemm_store_4x4(D, C, M, N, beta, r0, c0, c00[0], c00[1], c00[2], c00[3]);
+    sgemm_store_4x4(D, C, M, N, beta, r0, c1, c01[0], c01[1], c01[2], c01[3]);
+    sgemm_store_4x4(D, C, M, N, beta, r1, c0, c10[0], c10[1], c10[2], c10[3]);
+    sgemm_store_4x4(D, C, M, N, beta, r1, c1, c11[0], c11[1], c11[2], c11[3]);
 }
 
 /* ======================== BITNET b1.58 STE QAT KERNEL ======================== */
@@ -757,13 +809,138 @@ __kernel void rope_fwd_bwd(__global float* X, __global const float* rope_cos, __
     X[base + half_hd] = x0 * sn + x1 * c;
 }
 
-/* Wave-5 Zero-Shuffle 16-Query Tiled Causal GQA Attention Forward (lws=256) */
+/* Wave-5 Zero-Shuffle 16-Query Tiled Causal GQA Attention Forward (lws=256, S<=128, 15 KB SLM) */
 __kernel void attn_fwd(__global const float* Q, __global const float* K, __global const float* V,
-                       __global float* O, __global float* P_probs,
+                       __global float* O, __global float* P_probs, __global const int* doc_ids,
                        int B, int S, int n_heads, int n_kv_heads, int head_dim) {
     __local float sQ[16][33];
     __local float sKV[32][33];
+    __local float s_p[16][129];
+    __local int   s_doc[128];
+    if (head_dim > 32 || S > 128) return;
+    int lid = get_local_id(0);
+
+    int wg = get_group_id(0);
+    int n_qblocks = (S + 15) >> 4;
+    int q_block = wg % n_qblocks;
+    int tmp = wg / n_qblocks;
+    int h = tmp % n_heads;
+    int b = tmp / n_heads;
+    int q_base = q_block << 4;
+    int q_end = q_base + 16;
+    if (q_end > S) q_end = S;
+
+    int kv_mul = n_heads / n_kv_heads;
+    int kvh = h / kv_mul;
+    int q_dim = n_heads * head_dim;
+    int kv_dim = n_kv_heads * head_dim;
+    float inv_sqrt = rsqrt((float)head_dim);
+
+    int ty = lid >> 4;
+    int tx = lid & 15;
+    int q_pos = q_base + ty;
+
+    const __global float* qbase = Q + (size_t)(b * S) * q_dim + h * head_dim;
+    const __global float* kbase = K + (size_t)(b * S) * kv_dim + kvh * head_dim;
+    const __global float* vbase = V + (size_t)(b * S) * kv_dim + kvh * head_dim;
+
+    if (lid < S) s_doc[lid] = doc_ids[b * S + lid];
+
+    int lc = lid & 31;
+    int lr0 = lid >> 5;
+    #pragma unroll
+    for (int k = 0; k < 2; k++) {
+        int r = lr0 + (k << 3);
+        int qp = q_base + r;
+        sQ[r][lc] = (qp < S && lc < head_dim) ? ldg_f1(qbase + (size_t)qp * q_dim + lc) : 0.0f;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    for (int t0 = 0; t0 < q_end; t0 += 32) {
+        #pragma unroll
+        for (int k = 0; k < 4; k++) {
+            int dt = lr0 + (k << 3);
+            int t = t0 + dt;
+            sKV[lc][dt] = (t < q_end && lc < head_dim) ? ldg_f1(kbase + (size_t)t * kv_dim + lc) : 0.0f;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        float s0 = 0.0f, s1 = 0.0f;
+        #pragma unroll 8
+        for (int d = 0; d < head_dim; d++) {
+            float qv = sQ[ty][d];
+            s0 = ptx_fma(qv, sKV[d][tx], s0);
+            s1 = ptx_fma(qv, sKV[d][tx + 16], s1);
+        }
+        s_p[ty][t0 + tx]      = s0 * inv_sqrt;
+        s_p[ty][t0 + tx + 16] = s1 * inv_sqrt;
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+
+    if (q_pos < S) {
+        int my_doc = s_doc[q_pos];
+        float max_s = -1e30f;
+        for (int t = tx; t <= q_pos; t += 16) {
+            float sc = (s_doc[t] == my_doc) ? s_p[ty][t] : -1e30f;
+            s_p[ty][t] = sc;
+            max_s = fmax(max_s, sc);
+        }
+        max_s = halfwarp_reduce_max(max_s);
+
+        float sum_e = 0.0f;
+        for (int t = tx; t <= q_pos; t += 16) {
+            float e = (s_doc[t] == my_doc) ? exp(s_p[ty][t] - max_s) : 0.0f;
+            s_p[ty][t] = e;
+            sum_e += e;
+        }
+        sum_e = halfwarp_reduce_sum(sum_e);
+        float inv_se = 1.0f / sum_e;
+
+        __global float* ph = P_probs + ((size_t)(b * n_heads + h) * S + q_pos) * S;
+        for (int t = tx; t <= q_pos; t += 16) {
+            float p = s_p[ty][t] * inv_se;
+            s_p[ty][t] = p;
+            ph[t] = p;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    float o0 = 0.0f, o1 = 0.0f;
+    for (int t0 = 0; t0 < q_end; t0 += 32) {
+        #pragma unroll
+        for (int k = 0; k < 4; k++) {
+            int dt = lr0 + (k << 3);
+            int t = t0 + dt;
+            sKV[dt][lc] = (t < q_end && lc < head_dim) ? ldg_f1(vbase + (size_t)t * kv_dim + lc) : 0.0f;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        if (q_pos < S) {
+            int dt_lim = q_pos - t0 + 1;
+            if (dt_lim > 32) dt_lim = 32;
+            for (int dt = 0; dt < dt_lim; dt++) {
+                float pv = s_p[ty][t0 + dt];
+                o0 = ptx_fma(pv, sKV[dt][tx], o0);
+                o1 = ptx_fma(pv, sKV[dt][tx + 16], o1);
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (q_pos < S) {
+        __global float* oh = O + (size_t)(b * S + q_pos) * q_dim + h * head_dim;
+        if (tx < head_dim)      oh[tx]      = o0;
+        if (tx + 16 < head_dim) oh[tx + 16] = o1;
+    }
+}
+
+/* S<=256 & general head_dim Causal GQA Attention Forward with doc-boundary mask */
+__kernel void attn_fwd_s256(__global const float* Q, __global const float* K, __global const float* V,
+                            __global float* O, __global float* P_probs, __global const int* doc_ids,
+                            int B, int S, int n_heads, int n_kv_heads, int head_dim) {
+    __local float sQ[16][33];
+    __local float sKV[32][33];
     __local float s_p[16][257];
+    __local int   s_doc[256];
     int lid = get_local_id(0);
 
     if (head_dim <= 32 && S <= 256) {
@@ -790,6 +967,8 @@ __kernel void attn_fwd(__global const float* Q, __global const float* K, __globa
         const __global float* qbase = Q + (size_t)(b * S) * q_dim + h * head_dim;
         const __global float* kbase = K + (size_t)(b * S) * kv_dim + kvh * head_dim;
         const __global float* vbase = V + (size_t)(b * S) * kv_dim + kvh * head_dim;
+
+        if (lid < S) s_doc[lid] = doc_ids[b * S + lid];
 
         /* Cooperatively load sQ[16][32] (2 floats/thread) */
         int lc = lid & 31;
@@ -824,15 +1003,20 @@ __kernel void attn_fwd(__global const float* Q, __global const float* K, __globa
             barrier(CLK_LOCAL_MEM_FENCE);
         }
 
-        /* Phase 2: Half-warp Softmax (16 lanes/row) + coalesced P_probs write */
+        /* Phase 2: Half-warp Softmax (16 lanes/row) + doc-boundary mask + coalesced P_probs write */
         if (q_pos < S) {
+            int my_doc = s_doc[q_pos];
             float max_s = -1e30f;
-            for (int t = tx; t <= q_pos; t += 16) max_s = fmax(max_s, s_p[ty][t]);
+            for (int t = tx; t <= q_pos; t += 16) {
+                float sc = (s_doc[t] == my_doc) ? s_p[ty][t] : -1e30f;
+                s_p[ty][t] = sc;
+                max_s = fmax(max_s, sc);
+            }
             max_s = halfwarp_reduce_max(max_s);
 
             float sum_e = 0.0f;
             for (int t = tx; t <= q_pos; t += 16) {
-                float e = exp(s_p[ty][t] - max_s);
+                float e = (s_doc[t] == my_doc) ? exp(s_p[ty][t] - max_s) : 0.0f;
                 s_p[ty][t] = e;
                 sum_e += e;
             }
@@ -898,6 +1082,7 @@ __kernel void attn_fwd(__global const float* Q, __global const float* K, __globa
         int q_pos = (q_block << 4) + (wid << 1) + qi;
         if (q_pos >= S) continue;
 
+        int my_doc = doc_ids[b * S + q_pos];
         const __global float* qh = Q + (size_t)(b * S + q_pos) * q_dim + h * head_dim;
         __global float* ph = P_probs + ((size_t)(b * n_heads + h) * S + q_pos) * S;
 
@@ -906,6 +1091,10 @@ __kernel void attn_fwd(__global const float* Q, __global const float* K, __globa
 
         float max_s = -1e30f;
         for (int t = 0; t <= q_pos; t++) {
+            if (doc_ids[b * S + t] != my_doc) {
+                if (lane == 0) ph[t] = -1e30f;
+                continue;
+            }
             const __global float* kh = K + (size_t)(b * S + t) * kv_dim + kvh * head_dim;
             float dot = 0.0f;
             if (lane < head_dim)      dot = ptx_fma(q0, ldg_f1(kh + lane), dot);
@@ -921,7 +1110,7 @@ __kernel void attn_fwd(__global const float* Q, __global const float* K, __globa
 
         float sum_e = 0.0f;
         for (int t = lane; t <= q_pos; t += 32) {
-            float e = exp(ph[t] - max_s);
+            float e = (doc_ids[b * S + t] == my_doc) ? exp(ph[t] - max_s) : 0.0f;
             ph[t] = e;
             sum_e += e;
         }
@@ -935,6 +1124,7 @@ __kernel void attn_fwd(__global const float* Q, __global const float* K, __globa
         float o0 = 0.0f, o1 = 0.0f;
         for (int t = 0; t <= q_pos; t++) {
             float p = ph[t];
+            if (p == 0.0f) continue;
             const __global float* vh = V + (size_t)(b * S + t) * kv_dim + kvh * head_dim;
             if (lane < head_dim)      o0 = ptx_fma(p, ldg_f1(vh + lane), o0);
             if (lane + 32 < head_dim) o1 = ptx_fma(p, ldg_f1(vh + lane + 32), o1);
@@ -945,13 +1135,132 @@ __kernel void attn_fwd(__global const float* Q, __global const float* K, __globa
     }
 }
 
-/* Wave-5 Zero-Shuffle 16-Query Tiled Attention Backward dQ (lws=256) */
+/* Wave-5 Zero-Shuffle 16-Query Tiled Attention Backward dQ (lws=256, S<=128, 15 KB SLM) */
 __kernel void attn_bwd_dq(__global const float* dO, __global const float* K, __global const float* V,
                           __global const float* P_probs, __global float* dS_buf, __global float* dQ,
+                          __global const int* doc_ids,
                           int B, int S, int n_heads, int n_kv_heads, int head_dim) {
     __local float sdO[16][33];
     __local float sKV[32][33];
+    __local float s_ds[16][129];
+    __local int   s_doc[128];
+    if (head_dim > 32 || S > 128) return;
+    int lid = get_local_id(0);
+
+    int wg = get_group_id(0);
+    int n_qblocks = (S + 15) >> 4;
+    int q_block = wg % n_qblocks;
+    int tmp = wg / n_qblocks;
+    int h = tmp % n_heads;
+    int b = tmp / n_heads;
+    int q_base = q_block << 4;
+    int q_end = q_base + 16;
+    if (q_end > S) q_end = S;
+
+    int kv_mul = n_heads / n_kv_heads;
+    int kvh = h / kv_mul;
+    int q_dim = n_heads * head_dim;
+    int kv_dim = n_kv_heads * head_dim;
+    float inv_sqrt = rsqrt((float)head_dim);
+
+    int ty = lid >> 4;
+    int tx = lid & 15;
+    int q_pos = q_base + ty;
+
+    const __global float* dobase = dO + (size_t)(b * S) * q_dim + h * head_dim;
+    const __global float* ph     = P_probs + ((size_t)(b * n_heads + h) * S + ((q_pos < S) ? q_pos : q_base)) * S;
+    __global float* dsh          = dS_buf  + ((size_t)(b * n_heads + h) * S + ((q_pos < S) ? q_pos : q_base)) * S;
+    const __global float* kbase  = K + (size_t)(b * S) * kv_dim + kvh * head_dim;
+    const __global float* vbase  = V + (size_t)(b * S) * kv_dim + kvh * head_dim;
+
+    if (lid < S) s_doc[lid] = doc_ids[b * S + lid];
+
+    int lc = lid & 31;
+    int lr0 = lid >> 5;
+    #pragma unroll
+    for (int k = 0; k < 2; k++) {
+        int r = lr0 + (k << 3);
+        int qp = q_base + r;
+        sdO[r][lc] = (qp < S && lc < head_dim) ? ldg_f1(dobase + (size_t)qp * q_dim + lc) : 0.0f;
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    int my_doc = (q_pos < S) ? s_doc[q_pos] : -1;
+    float D_part = 0.0f;
+    for (int t0 = 0; t0 < q_end; t0 += 32) {
+        #pragma unroll
+        for (int k = 0; k < 4; k++) {
+            int dt = lr0 + (k << 3);
+            int t = t0 + dt;
+            sKV[lc][dt] = (t < q_end && lc < head_dim) ? ldg_f1(vbase + (size_t)t * kv_dim + lc) : 0.0f;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        float dp0 = 0.0f, dp1 = 0.0f;
+        #pragma unroll 8
+        for (int d = 0; d < head_dim; d++) {
+            float dov = sdO[ty][d];
+            dp0 = ptx_fma(dov, sKV[d][tx], dp0);
+            dp1 = ptx_fma(dov, sKV[d][tx + 16], dp1);
+        }
+        s_ds[ty][t0 + tx]      = dp0;
+        s_ds[ty][t0 + tx + 16] = dp1;
+        if (q_pos < S) {
+            if (t0 + tx <= q_pos && s_doc[t0 + tx] == my_doc)
+                D_part = ptx_fma(ldg_f1(ph + t0 + tx), dp0, D_part);
+            if (t0 + tx + 16 <= q_pos && s_doc[t0 + tx + 16] == my_doc)
+                D_part = ptx_fma(ldg_f1(ph + t0 + tx + 16), dp1, D_part);
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float D = halfwarp_reduce_sum(D_part);
+
+    if (q_pos < S) {
+        for (int t = tx; t <= q_pos; t += 16) {
+            float ds = (s_doc[t] == my_doc) ? (ldg_f1(ph + t) * (s_ds[ty][t] - D) * inv_sqrt) : 0.0f;
+            s_ds[ty][t] = ds;
+            dsh[t] = ds;
+        }
+    }
+    barrier(CLK_LOCAL_MEM_FENCE);
+
+    float dq0 = 0.0f, dq1 = 0.0f;
+    for (int t0 = 0; t0 < q_end; t0 += 32) {
+        #pragma unroll
+        for (int k = 0; k < 4; k++) {
+            int dt = lr0 + (k << 3);
+            int t = t0 + dt;
+            sKV[dt][lc] = (t < q_end && lc < head_dim) ? ldg_f1(kbase + (size_t)t * kv_dim + lc) : 0.0f;
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+
+        if (q_pos < S) {
+            int dt_lim = q_pos - t0 + 1;
+            if (dt_lim > 32) dt_lim = 32;
+            for (int dt = 0; dt < dt_lim; dt++) {
+                float dsv = s_ds[ty][t0 + dt];
+                dq0 = ptx_fma(dsv, sKV[dt][tx], dq0);
+                dq1 = ptx_fma(dsv, sKV[dt][tx + 16], dq1);
+            }
+        }
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    if (q_pos < S) {
+        __global float* dqh = dQ + (size_t)(b * S + q_pos) * q_dim + h * head_dim;
+        if (tx < head_dim)      dqh[tx]      = dq0;
+        if (tx + 16 < head_dim) dqh[tx + 16] = dq1;
+    }
+}
+
+/* S<=256 & general head_dim Attention Backward dQ with doc-boundary mask */
+__kernel void attn_bwd_dq_s256(__global const float* dO, __global const float* K, __global const float* V,
+                               __global const float* P_probs, __global float* dS_buf, __global float* dQ,
+                               __global const int* doc_ids,
+                               int B, int S, int n_heads, int n_kv_heads, int head_dim) {
+    __local float sdO[16][33];
+    __local float sKV[32][33];
     __local float s_ds[16][257];
+    __local int   s_doc[256];
     int lid = get_local_id(0);
 
     if (head_dim <= 32 && S <= 256) {
@@ -981,6 +1290,8 @@ __kernel void attn_bwd_dq(__global const float* dO, __global const float* K, __g
         const __global float* kbase  = K + (size_t)(b * S) * kv_dim + kvh * head_dim;
         const __global float* vbase  = V + (size_t)(b * S) * kv_dim + kvh * head_dim;
 
+        if (lid < S) s_doc[lid] = doc_ids[b * S + lid];
+
         int lc = lid & 31;
         int lr0 = lid >> 5;
         #pragma unroll
@@ -992,6 +1303,7 @@ __kernel void attn_bwd_dq(__global const float* dO, __global const float* K, __g
         barrier(CLK_LOCAL_MEM_FENCE);
 
         /* Phase 1: dP = dO @ V^T + half-warp sum for D */
+        int my_doc = (q_pos < S) ? s_doc[q_pos] : -1;
         float D_part = 0.0f;
         for (int t0 = 0; t0 < q_end; t0 += 32) {
             #pragma unroll
@@ -1012,8 +1324,10 @@ __kernel void attn_bwd_dq(__global const float* dO, __global const float* K, __g
             s_ds[ty][t0 + tx]      = dp0;
             s_ds[ty][t0 + tx + 16] = dp1;
             if (q_pos < S) {
-                if (t0 + tx <= q_pos)      D_part = ptx_fma(ldg_f1(ph + t0 + tx), dp0, D_part);
-                if (t0 + tx + 16 <= q_pos) D_part = ptx_fma(ldg_f1(ph + t0 + tx + 16), dp1, D_part);
+                if (t0 + tx <= q_pos && s_doc[t0 + tx] == my_doc)
+                    D_part = ptx_fma(ldg_f1(ph + t0 + tx), dp0, D_part);
+                if (t0 + tx + 16 <= q_pos && s_doc[t0 + tx + 16] == my_doc)
+                    D_part = ptx_fma(ldg_f1(ph + t0 + tx + 16), dp1, D_part);
             }
             barrier(CLK_LOCAL_MEM_FENCE);
         }
@@ -1022,7 +1336,7 @@ __kernel void attn_bwd_dq(__global const float* dO, __global const float* K, __g
         /* Phase 2: dS = P * (dP - D) * inv_sqrt */
         if (q_pos < S) {
             for (int t = tx; t <= q_pos; t += 16) {
-                float ds = ldg_f1(ph + t) * (s_ds[ty][t] - D) * inv_sqrt;
+                float ds = (s_doc[t] == my_doc) ? (ldg_f1(ph + t) * (s_ds[ty][t] - D) * inv_sqrt) : 0.0f;
                 s_ds[ty][t] = ds;
                 dsh[t] = ds;
             }
@@ -1079,6 +1393,7 @@ __kernel void attn_bwd_dq(__global const float* dO, __global const float* K, __g
         int q_pos = (q_block << 4) + (wid << 1) + qi;
         if (q_pos >= S) continue;
 
+        int my_doc = doc_ids[b * S + q_pos];
         const __global float* doh = dO + (size_t)(b * S + q_pos) * q_dim + h * head_dim;
         const __global float* ph = P_probs + ((size_t)(b * n_heads + h) * S + q_pos) * S;
         __global float* dsh = dS_buf + ((size_t)(b * n_heads + h) * S + q_pos) * S;
@@ -1088,6 +1403,10 @@ __kernel void attn_bwd_dq(__global const float* dO, __global const float* K, __g
 
         float D = 0.0f;
         for (int t = 0; t <= q_pos; t++) {
+            if (doc_ids[b * S + t] != my_doc) {
+                if (lane == 0) dsh[t] = 0.0f;
+                continue;
+            }
             const __global float* vh = V + (size_t)(b * S + t) * kv_dim + kvh * head_dim;
             float dp = 0.0f;
             if (lane < head_dim)      dp = ptx_fma(do0, ldg_f1(vh + lane), dp);
@@ -1108,6 +1427,10 @@ __kernel void attn_bwd_dq(__global const float* dO, __global const float* K, __g
 
         float dq0 = 0.0f, dq1 = 0.0f;
         for (int t = 0; t <= q_pos; t++) {
+            if (doc_ids[b * S + t] != my_doc) {
+                if (lane == 0) dsh[t] = 0.0f;
+                continue;
+            }
             float ds = ldg_f1(ph + t) * (dsh[t] - D) * inv_sqrt;
             if (lane == 0) dsh[t] = ds;
             const __global float* kh = K + (size_t)(b * S + t) * kv_dim + kvh * head_dim;
@@ -1120,7 +1443,7 @@ __kernel void attn_bwd_dq(__global const float* dO, __global const float* K, __g
     }
 }
 
-/* Wave-5 Coalesced 16-Column Tiled Attention Backward dK/dV (lws=128) */
+/* Wave-5 Coalesced 16-Column Tiled Attention Backward dK/dV (lws=128) — doc mask already in P_probs & dS_buf */
 __kernel void attn_bwd_dkv(__global const float* dO, __global const float* Q,
                            __global const float* P_probs, __global const float* dS_buf,
                            __global float* dK, __global float* dV,
@@ -1158,14 +1481,12 @@ __kernel void attn_bwd_dkv(__global const float* dO, __global const float* Q,
             const __global float* dsbase = dS_buf  + (size_t)(b * n_heads + h) * S * S;
 
             for (int q0 = t_base; q0 < S; q0 += 16) {
-                /* Cooperatively load sQ[16][32] & sdO[16][32] */
                 for (int dq = wid; dq < 16; dq += 4) {
                     int qp = q0 + dq;
                     int ok = (qp < S && lane < head_dim);
                     sQ[dq][lane]  = ok ? ldg_f1(qbase  + (size_t)qp * q_dim + lane) : 0.0f;
                     sdO[dq][lane] = ok ? ldg_f1(dobase + (size_t)qp * q_dim + lane) : 0.0f;
                 }
-                /* Cooperatively load sP[16][16] & sdS[16][16] with 100% coalesced row reads + causal mask */
                 #pragma unroll
                 for (int k = 0; k < 2; k++) {
                     int idx = lid + (k << 7);

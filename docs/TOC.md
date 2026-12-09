@@ -20,7 +20,7 @@
 
 ---
 
-## 2. Chronological Design & Optimization Waves (`docs/01` .. `docs/25`)
+## 2. Chronological Design & Optimization Waves (`docs/01` .. `docs/26`)
 
 - [01 — Hardware Profile](01-hardware-profile.md) — Platform characterization & OpenCL + inline PTX rationale
 - [02 — Format & Tokenizer](02-format-and-tokenizer.md) — Split-SoA `.sil` overview (`Q4_0`, `T158`) & 4096-vocab byte-level BPE
@@ -47,3 +47,4 @@
 - [23 — Wave-18 Industry Small-LLM Shape Benchmarks (`SmolLM2-135M` to `TinyLlama-1.1B`)](23-wave18-industry-llm-shape-benchmarks.md) — Live `--bench-shapes` (`T158` & `Q4_0`) across `SmolLM2-135M` (`212.09 tok/s`), `SmolLM2-360M` (`109.60 tok/s`), `Qwen2.5-0.5B` (`83.18 tok/s`), & **`TinyLlama-1.1B`** (**`47.88 tok/s` CPU INT8 `T158`**, `28.93` 740M `T158`, `21.96` 740M `Q4_0` @ **`99.6%` HW BW**)
 - [24 — Wave-19 Real Pretrained GGUF Inference, Code Split & Intrinsic Layers](24-wave19-gguf-pretrained-llm-inference.md) — Zero-dependency `--import-gguf` (`F32..Q6_K`), `BPE2` (`GPT-2`/`SPM`), `SIL_FLAG_SILU` SwiGLU (**`SmolLM2-135M` @ `60.38 tok/s`**, **`TinyLlama-1.1B` @ `15.79 tok/s`**), `src/{compat,bench,layers}/` split with hardware-intrinsic deferral, benchmark archival, & cross-model quality evaluation
 - [25 — Wave-20 100% Organic Pretraining & SFT, `GenBench (64)`, `MiniCPM5-1B`, & `10 GB` Hygiene](25-wave20-organic-pretraining-sft-and-eval.md) — `SimpleWiki+Gutenberg+BabyLM` (`3M` tok `Shale-13M-Organic-3K` -> **`8.86x` WikiText-103 PPL cut**, `2.025 BPB` vs `1.901` May 2026 `MiniCPM5-1B`), `Dolly+OASST2` human SFT, `O(N log N)` SPM / dynamic `bpe.c`, `Q4_1`/`Q5_1` & `head_dim=128` GK208 fix, `10 GB` cleanup scripts, & 11-model `GenBench (64)` sweep
+- [26 — Wave-21 Fast Kepler (`GK208`) On-Silicon Trainer, Document-Masked Attention & `.siltok` Cache](26-wave21-fast-kepler-trainer.md) — `LDS.128`/`STS.128`/`STG.128` `sgemm128` (**`257.2 GFLOP/s`** `0 B` spill), zero-copy `D` residual fusion, `dw_beta=0` on `ga=0`, split `S<=128` (`15 KB` SLM) / `S<=256` `<|endoftext|>` doc-masked attention (`66.24 ms`), `--grad-accum K` (**`954 tok/s`** `13M Muon`, **`1,276 tok/s`** `13M AdamW`, **`531 tok/s`** `25M S=256`), `--qat-after N`, `.siltok` cache (**`0.006s`**, `45x–80x`), & honest `--profile` timer fix
