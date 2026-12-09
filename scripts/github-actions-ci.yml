@@ -113,7 +113,7 @@ jobs:
       - name: Install Xbox UWP cross-compile toolchain (llvm, lld, xwin, osslsigncode)
         run: brew install llvm lld xwin osslsigncode
       - name: Splat xwin Windows SDK + CRT
-        run: xwin --accept-license --arch x86_64 splat --output "$HOME/.xwin"
+        run: xwin --accept-license --arch x86_64 splat --disable-symlinks --output "$HOME/.xwin"
       - name: Cross-compile & sign Xbox UWP MSIX from macOS ARM64
         run: ./scripts/xbox_uwp/build_xbox.sh
       - name: Upload macOS-built Xbox UWP MSIX artifact

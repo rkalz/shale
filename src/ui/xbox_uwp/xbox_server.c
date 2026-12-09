@@ -671,6 +671,8 @@ static void handle_client(SOCKET cs) {
             int tga = body ? json_int_field(body, "grad_accum", 1) : 1;
             int tdual = body ? json_int_field(body, "dual", 0) : 0;
             int tcpuga = body ? json_int_field(body, "cpu_ga", 0) : 0;
+            int tbatch = body ? json_int_field(body, "batch", 4) : 4;
+            xbox_runner_set_train_batch(tbatch);
             if (xbox_runner_start_train_ex(corpus, bpe, tsz, tsteps, tqat, tga, tdual, tcpuga) == 0) {
                 send_http(cs, 200, "application/json", "{\"ok\":true}", 11);
             } else {

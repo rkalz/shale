@@ -2,7 +2,7 @@
 
 > **Target**: Retail **Xbox One S** (`Durango` / `Edmonton` SoC) in Developer Mode (`UWP` AppContainer, `5120 MB` Game Mode)  
 > **Build Host**: Apple Silicon MacBook Pro (`arm64` macOS) — 100% cross-compiled, packed, and signed on macOS with **zero Windows host**  
-> **Peak Observed Performance**: **`807.22 tok/s`** (`Shale-13M` `T158` `generate`, Jaguar `6T SSSE3 INT8`), **`727.65 tok/s`** (`Shale-13M` `T158` `generate`, GCN 1.1 `d3d12_burst`), **`311.53 tok/s`** (`SmolLM2-135M` `T158` `2-Stream Aggr`), **`138.1 tok/s` prefill / `131.62 tok/s` decode** (`SmolLM2-135M` `Q4_0`), **`30.55 GB/s` (`44.7%` DDR3 BW)** (`Qwen2.5-1.5B` `Q4_0`), **`14.80–14.98 tok/s`** (`Mistral-7B` `T158`), **`532.07 GFLOP/s`** (`1024x1024` `SGEMM` on GCN 1.1 `D3D12`), and **`17,577.2 tok/s`** (`Hybrid 11G+1C` `ga=12`) / **`15,289.6 tok/s`** (`GPU-only ga=4`) on-console `2M QAT` training (**`3,056.0 tok/s`** `13M QAT` 100-step).
+> **Peak Observed Performance**: **`807.22 tok/s`** (`Shale-13M` `T158` `generate`, Jaguar `6T SSSE3 INT8`), **`727.65 tok/s`** (`Shale-13M` `T158` `generate`, GCN 1.1 `d3d12_burst`), **`311.53 tok/s`** (`SmolLM2-135M` `T158` `2-Stream Aggr`), **`138.1 tok/s` prefill / `131.62 tok/s` decode** (`SmolLM2-135M` `Q4_0`), **`30.55 GB/s` (`44.7%` DDR3 BW)** (`Qwen2.5-1.5B` `Q4_0`), **`14.80–14.98 tok/s`** (`Mistral-7B` `T158`), **`532.07–541.20 GFLOP/s`** (`1024x1024` `SGEMM` on GCN 1.1 `D3D12`), and **`17,577.2 tok/s`** (`Hybrid 11G+1C` `ga=12`) / **`15,407.9 tok/s`** (`GPU-only ga=4`) on-console `2M QAT` training (**`3,096.1 tok/s`** `13M QAT` / **`1,504.5 tok/s`** `25M QAT`).
 
 ---
 
@@ -31,6 +31,7 @@
 - [05 — Wave 4: Register-Resident Attention, Prefill & `1.5B–7B` Models](xbox-one-s/05-wave4-gcn1-attention-prefill-and-large-models.md)
 - [06 — Wave 5: DDR3 Bandwidth, Hybrid Benchmarks, OOM Guard & Perf Telemetry](xbox-one-s/06-wave5-ddr3-bandwidth-hybrid-bench-and-perf-telemetry.md)
 - [07 — Wave 6: `128x128` (`8x8`) SGEMM, `64`-Lane `hd=64` Attention, D3D11 UI + Core 0 Isolation, & `Shale-13M` QAT](xbox-one-s/07-wave6-8x8-sgemm-hd64-attn-and-13m-training.md)
+- [08 — Wave 7: `Shale-25M` On-Console QAT, Zero-Sync `dw_beta` Training, `float4` 5-Barrier `Q4_0`, & CI Polish](xbox-one-s/08-wave7-25m-qat-zero-sync-train-and-5barrier-q4.md)
 
 ---
 

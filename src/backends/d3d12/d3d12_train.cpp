@@ -538,7 +538,7 @@ static void DispatchSgemmEx(D3d12TrainCtx* c, int trans_a, int trans_b,
     rc.p0 = M; rc.p1 = N; rc.p2 = K;
     rc.f0 = alpha; rc.f1 = beta;
     uint32_t tiles128 = ((M + 127u) / 128u) * ((N + 127u) / 128u);
-    int use128 = (tiles128 >= 24u && K >= 64u && (M & 3u) == 0u && (N & 3u) == 0u && (K & 7u) == 0u &&
+    int use128 = (tiles128 >= 12u && K >= 64u && (M & 3u) == 0u && (N & 3u) == 0u && (K & 7u) == 0u &&
                   c->pso_sgemm_nn_128 && c->pso_sgemm_nt_128 && c->pso_sgemm_tn_128);
     ID3D12PipelineState* pso = use128 ? c->pso_sgemm_nn_128 : c->pso_sgemm_nn;
     if (trans_a && !trans_b) pso = use128 ? c->pso_sgemm_tn_128 : c->pso_sgemm_tn;
@@ -794,7 +794,6 @@ static void DispatchAdamW(D3d12TrainCtx* c, GpuParam* p, const TrainBuf* adam_pa
     c->list->SetComputeRootUnorderedAccessView(7, p->m.va);
     c->list->SetComputeRootUnorderedAccessView(8, p->v.va);
     c->list->Dispatch((uint32_t)((p->elems + 63) / 64), 1, 1);
-    TUavBarrier(c, p->w.res);
 }
 
 /* =========================================================================
@@ -2307,7 +2306,7 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
             SetEvent(ct->coord_start_ev);
         }
 
-        /* Zero GPU gradients & quantize STE active weights once per step */
+        /* Zero non-linear GPU gradients & quantize STE active weights once per step (linear .dw uses dw_beta=0 on ga==0) */
         double tg0 = sil_now_sec();
         c->alloc->Reset();
         c->list->Reset(c->alloc, nullptr);
@@ -2317,13 +2316,15 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
         for (int32_t l = 0; l < cfg->n_layers; l++) {
             DispatchZero(c, &lp[l].rms_att.dw, lp[l].rms_att.elems);
             DispatchZero(c, &lp[l].rms_ffn.dw, lp[l].rms_ffn.elems);
-            DispatchZero(c, &lp[l].wq.dw, lp[l].wq.elems);
-            DispatchZero(c, &lp[l].wk.dw, lp[l].wk.elems);
-            DispatchZero(c, &lp[l].wv.dw, lp[l].wv.elems);
-            DispatchZero(c, &lp[l].wo.dw, lp[l].wo.elems);
-            DispatchZero(c, &lp[l].w1.dw, lp[l].w1.elems);
-            DispatchZero(c, &lp[l].w3.dw, lp[l].w3.elems);
-            DispatchZero(c, &lp[l].w2.dw, lp[l].w2.elems);
+            if (ga_gpu == 0) {
+                DispatchZero(c, &lp[l].wq.dw, lp[l].wq.elems);
+                DispatchZero(c, &lp[l].wk.dw, lp[l].wk.elems);
+                DispatchZero(c, &lp[l].wv.dw, lp[l].wv.elems);
+                DispatchZero(c, &lp[l].wo.dw, lp[l].wo.elems);
+                DispatchZero(c, &lp[l].w1.dw, lp[l].w1.elems);
+                DispatchZero(c, &lp[l].w3.dw, lp[l].w3.elems);
+                DispatchZero(c, &lp[l].w2.dw, lp[l].w2.elems);
+            }
         }
         auto quant_w = [&](GpuParam& p, int rows, int cols) {
             if (!qat) return;
@@ -2333,7 +2334,6 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
             c->list->SetComputeRootShaderResourceView(1, p.w.va);
             c->list->SetComputeRootUnorderedAccessView(5, p.wq.va);
             c->list->Dispatch((uint32_t)rows, 1, 1);
-            TUavBarrier(c, p.wq.res);
         };
         if (qat) {
             for (int32_t l = 0; l < cfg->n_layers; l++) {
@@ -2350,6 +2350,7 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
 
         double gpu_loss_sum = 0.0;
         for (int ga = 0; ga < ga_gpu; ga++) {
+            const float dw_beta = (ga == 0) ? 0.0f : 1.0f;
             UploadStageSync(c, stage_up, h_in_all + (size_t)ga * N_tok, (size_t)N_tok * sizeof(int32_t), &d_toks);
             UploadStageSync(c, stage_up, h_tgt_all + (size_t)ga * N_tok, (size_t)N_tok * sizeof(int32_t), &d_tgts);
 
@@ -2409,8 +2410,10 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
                 c->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
                 c->list->SetComputeRootUnorderedAccessView(5, la[l].k.va);
                 c->list->Dispatch((uint32_t)((N_tok * cfg->n_kv_heads * half_hd + 63) / 64), 1, 1);
-                TUavBarrier(c, la[l].q.res);
-                TUavBarrier(c, la[l].k.res);
+                {
+                    ID3D12Resource* qk_r[2] = { la[l].q.res, la[l].k.res };
+                    TUavBarrierBatch(c, qk_r, 2);
+                }
 
                 memset(&rc, 0, sizeof(rc));
                 rc.p0 = (uint32_t)B; rc.p1 = (uint32_t)S; rc.p2 = (uint32_t)cfg->n_heads; rc.p3 = (uint32_t)cfg->n_kv_heads; rc.p4 = (uint32_t)cfg->head_dim;
@@ -2532,7 +2535,7 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
                 TrainBuf* w2 = qat ? &lp[l].w2.wq : &lp[l].w2.w;
 
                 DispatchSgemmEx(c, 0, 0, (uint32_t)N_tok, (uint32_t)ff, (uint32_t)d, &dx, w2, &d_glu, 1.0f, 0.0f, false);
-                DispatchSgemmEx(c, 1, 0, (uint32_t)d, (uint32_t)ff, (uint32_t)N_tok, &dx, &la[l].glu, &lp[l].w2.dw, 1.0f, 1.0f, false);
+                DispatchSgemmEx(c, 1, 0, (uint32_t)d, (uint32_t)ff, (uint32_t)N_tok, &dx, &la[l].glu, &lp[l].w2.dw, 1.0f, dw_beta, false);
                 {
                     ID3D12Resource* w2_r[2] = { d_glu.res, lp[l].w2.dw.res };
                     TUavBarrierBatch(c, w2_r, 2);
@@ -2547,13 +2550,15 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
                 c->list->SetComputeRootUnorderedAccessView(5, d_h1.va);
                 c->list->SetComputeRootUnorderedAccessView(6, d_h3.va);
                 c->list->Dispatch((uint32_t)((N_tok * ff + 63) / 64), 1, 1);
-                TUavBarrier(c, d_h1.res);
-                TUavBarrier(c, d_h3.res);
+                {
+                    ID3D12Resource* h_r[2] = { d_h1.res, d_h3.res };
+                    TUavBarrierBatch(c, h_r, 2);
+                }
 
                 DispatchSgemm(c, 0, 0, (uint32_t)N_tok, (uint32_t)d, (uint32_t)ff, &d_h1, w1, &d_tmp, 1.0f, 0.0f);
                 DispatchSgemmEx(c, 0, 0, (uint32_t)N_tok, (uint32_t)d, (uint32_t)ff, &d_h3, w3, &d_tmp, 1.0f, 1.0f, false);
-                DispatchSgemmEx(c, 1, 0, (uint32_t)ff, (uint32_t)d, (uint32_t)N_tok, &d_h1, &la[l].x_ffn, &lp[l].w1.dw, 1.0f, 1.0f, false);
-                DispatchSgemmEx(c, 1, 0, (uint32_t)ff, (uint32_t)d, (uint32_t)N_tok, &d_h3, &la[l].x_ffn, &lp[l].w3.dw, 1.0f, 1.0f, false);
+                DispatchSgemmEx(c, 1, 0, (uint32_t)ff, (uint32_t)d, (uint32_t)N_tok, &d_h1, &la[l].x_ffn, &lp[l].w1.dw, 1.0f, dw_beta, false);
+                DispatchSgemmEx(c, 1, 0, (uint32_t)ff, (uint32_t)d, (uint32_t)N_tok, &d_h3, &la[l].x_ffn, &lp[l].w3.dw, 1.0f, dw_beta, false);
                 {
                     ID3D12Resource* ffn_r[3] = { d_tmp.res, lp[l].w1.dw.res, lp[l].w3.dw.res };
                     TUavBarrierBatch(c, ffn_r, 3);
@@ -2569,7 +2574,6 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
                 c->list->SetComputeRootShaderResourceView(4, la[l].inv_ffn.va);
                 c->list->SetComputeRootUnorderedAccessView(5, dx.va);
                 c->list->Dispatch((uint32_t)N_tok, 1, 1);
-                TUavBarrier(c, dx.res);
 
                 c->list->SetPipelineState(c->pso_rms_dw);
                 c->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
@@ -2578,10 +2582,13 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
                 c->list->SetComputeRootShaderResourceView(3, la[l].inv_ffn.va);
                 c->list->SetComputeRootUnorderedAccessView(5, lp[l].rms_ffn.dw.va);
                 c->list->Dispatch((uint32_t)((d + 63) / 64), 1, 1);
-                TUavBarrier(c, lp[l].rms_ffn.dw.res);
+                {
+                    ID3D12Resource* rms_r[2] = { dx.res, lp[l].rms_ffn.dw.res };
+                    TUavBarrierBatch(c, rms_r, 2);
+                }
 
                 DispatchSgemmEx(c, 0, 0, (uint32_t)N_tok, (uint32_t)q_dim, (uint32_t)d, &dx, wo, &d_h1, 1.0f, 0.0f, false);
-                DispatchSgemmEx(c, 1, 0, (uint32_t)d, (uint32_t)q_dim, (uint32_t)N_tok, &dx, &la[l].att_out, &lp[l].wo.dw, 1.0f, 1.0f, false);
+                DispatchSgemmEx(c, 1, 0, (uint32_t)d, (uint32_t)q_dim, (uint32_t)N_tok, &dx, &la[l].att_out, &lp[l].wo.dw, 1.0f, dw_beta, false);
                 {
                     ID3D12Resource* wo_r[2] = { d_h1.res, lp[l].wo.dw.res };
                     TUavBarrierBatch(c, wo_r, 2);
@@ -2609,7 +2616,10 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
                 c->list->SetComputeRootUnorderedAccessView(6, dk.va);
                 c->list->SetComputeRootUnorderedAccessView(7, dv.va);
                 c->list->Dispatch(use_att64 ? (uint32_t)(N_tok * cfg->n_kv_heads) : (uint32_t)((N_tok * cfg->n_kv_heads + 63) / 64), 1, 1);
-                TUavBarrier(c, dq.res); TUavBarrier(c, dk.res); TUavBarrier(c, dv.res);
+                {
+                    ID3D12Resource* qkv_a[3] = { dq.res, dk.res, dv.res };
+                    TUavBarrierBatch(c, qkv_a, 3);
+                }
 
                 memset(&rc, 0, sizeof(rc));
                 rc.p0 = (uint32_t)N_tok; rc.p1 = (uint32_t)cfg->n_heads; rc.p2 = (uint32_t)cfg->head_dim; rc.p3 = (uint32_t)S; rc.p4 = 1u;
@@ -2623,14 +2633,17 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
                 c->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
                 c->list->SetComputeRootUnorderedAccessView(5, dk.va);
                 c->list->Dispatch((uint32_t)((N_tok * cfg->n_kv_heads * half_hd + 63) / 64), 1, 1);
-                TUavBarrier(c, dq.res); TUavBarrier(c, dk.res);
+                {
+                    ID3D12Resource* qk_b[2] = { dq.res, dk.res };
+                    TUavBarrierBatch(c, qk_b, 2);
+                }
 
                 DispatchSgemm(c, 0, 0, (uint32_t)N_tok, (uint32_t)d, (uint32_t)q_dim,  &dq, wq, &d_tmp, 1.0f, 0.0f);
                 DispatchSgemm(c, 0, 0, (uint32_t)N_tok, (uint32_t)d, (uint32_t)kv_dim, &dk, wk, &d_tmp, 1.0f, 1.0f);
                 DispatchSgemmEx(c, 0, 0, (uint32_t)N_tok, (uint32_t)d, (uint32_t)kv_dim, &dv, wv, &d_tmp, 1.0f, 1.0f, false);
-                DispatchSgemmEx(c, 1, 0, (uint32_t)q_dim,  (uint32_t)d, (uint32_t)N_tok, &dq, &la[l].x_att, &lp[l].wq.dw, 1.0f, 1.0f, false);
-                DispatchSgemmEx(c, 1, 0, (uint32_t)kv_dim, (uint32_t)d, (uint32_t)N_tok, &dk, &la[l].x_att, &lp[l].wk.dw, 1.0f, 1.0f, false);
-                DispatchSgemmEx(c, 1, 0, (uint32_t)kv_dim, (uint32_t)d, (uint32_t)N_tok, &dv, &la[l].x_att, &lp[l].wv.dw, 1.0f, 1.0f, false);
+                DispatchSgemmEx(c, 1, 0, (uint32_t)q_dim,  (uint32_t)d, (uint32_t)N_tok, &dq, &la[l].x_att, &lp[l].wq.dw, 1.0f, dw_beta, false);
+                DispatchSgemmEx(c, 1, 0, (uint32_t)kv_dim, (uint32_t)d, (uint32_t)N_tok, &dk, &la[l].x_att, &lp[l].wk.dw, 1.0f, dw_beta, false);
+                DispatchSgemmEx(c, 1, 0, (uint32_t)kv_dim, (uint32_t)d, (uint32_t)N_tok, &dv, &la[l].x_att, &lp[l].wv.dw, 1.0f, dw_beta, false);
                 {
                     ID3D12Resource* qkv_b[4] = { d_tmp.res, lp[l].wq.dw.res, lp[l].wk.dw.res, lp[l].wv.dw.res };
                     TUavBarrierBatch(c, qkv_b, 4);
@@ -2646,7 +2659,6 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
                 c->list->SetComputeRootShaderResourceView(4, la[l].inv_att.va);
                 c->list->SetComputeRootUnorderedAccessView(5, dx.va);
                 c->list->Dispatch((uint32_t)N_tok, 1, 1);
-                TUavBarrier(c, dx.res);
 
                 c->list->SetPipelineState(c->pso_rms_dw);
                 c->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
@@ -2655,7 +2667,10 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
                 c->list->SetComputeRootShaderResourceView(3, la[l].inv_att.va);
                 c->list->SetComputeRootUnorderedAccessView(5, lp[l].rms_att.dw.va);
                 c->list->Dispatch((uint32_t)((d + 63) / 64), 1, 1);
-                TUavBarrier(c, lp[l].rms_att.dw.res);
+                {
+                    ID3D12Resource* rms_a[2] = { dx.res, lp[l].rms_att.dw.res };
+                    TUavBarrierBatch(c, rms_a, 2);
+                }
             }
 
             /* Embed bwd */
@@ -2736,7 +2751,8 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
 
         int need_rb = (dual_active && ga_cpu > 0 && step < opts->steps && !(cancel_flag && *cancel_flag)) ? 1 : 0;
         if (need_rb) {
-            /* Batch weight CopyBufferRegion into the same merge+AdamW command list (single SyncSubmit) */
+            /* Ensure all AdamW UAV writes complete before batched CopyBufferRegion readback */
+            TUavBarrier(c, nullptr);
             auto q_rb = [&](const TrainBuf* src, size_t elems, size_t byte_off) {
                 c->list->CopyBufferRegion(stage_rb, (UINT64)byte_off, src->res, 0, elems * sizeof(float));
             };
@@ -2804,7 +2820,10 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
             double c_mb = ct->elapsed_ms / (double)ga_cpu;
             ema_gpu_mb = (ema_gpu_mb <= 0.0) ? g_mb : (0.7 * ema_gpu_mb + 0.3 * g_mb);
             ema_cpu_mb = (ema_cpu_mb <= 0.0) ? c_mb : (0.7 * ema_cpu_mb + 0.3 * c_mb);
-            if (step == 2 || (step % 3) == 0) {
+            if (step == 1 && c_mb > g_mb * (double)grad_accum) {
+                ga_cpu = 0;
+                ga_gpu = grad_accum;
+            } else if (step == 2 || (step % 3) == 0) {
                 int best_c = ga_cpu;
                 double best_t = 1e18;
                 for (int ci = 0; ci < grad_accum; ci++) {

@@ -30,6 +30,7 @@ typedef struct {
     int         max_tokens;
     float       chat_temp;
     int         train_size;
+    int         train_batch;
     int         train_steps;
     int         train_qat;
     int         train_grad_accum;
@@ -584,12 +585,26 @@ static int run_gpu_train(const PendingJob* pj, const char* kdir) {
 
     SilConfig cfg = {0};
     cfg.vocab_size = bpe->vocab_size;
-    cfg.d_model    = (pj->train_size == 13) ? 320 : 160;
-    cfg.n_layers   = (pj->train_size == 13) ? 10  : 4;
-    cfg.n_heads    = (pj->train_size == 13) ? 10  : 5;
-    cfg.n_kv_heads = (pj->train_size == 13) ? 2   : 1;
+    if (pj->train_size == 25) {
+        cfg.d_model    = 448;
+        cfg.n_layers   = 12;
+        cfg.n_heads    = 14;
+        cfg.n_kv_heads = 2;
+        cfg.d_ff       = 1280;
+    } else if (pj->train_size == 13) {
+        cfg.d_model    = 320;
+        cfg.n_layers   = 10;
+        cfg.n_heads    = 10;
+        cfg.n_kv_heads = 2;
+        cfg.d_ff       = 960;
+    } else {
+        cfg.d_model    = 160;
+        cfg.n_layers   = 4;
+        cfg.n_heads    = 5;
+        cfg.n_kv_heads = 1;
+        cfg.d_ff       = 480;
+    }
     cfg.head_dim   = 32;
-    cfg.d_ff       = (pj->train_size == 13) ? 960 : 480;
     cfg.max_seq_len = 256;
     cfg.rope_theta = 10000.0f;
     cfg.rms_eps    = 1e-5f;
@@ -597,10 +612,10 @@ static int run_gpu_train(const PendingJob* pj, const char* kdir) {
     cfg.tied_embeddings = 1;
 
     SilTrainOpts opts = {0};
-    opts.batch_size = 4;
+    opts.batch_size = (pj->train_batch >= 1 && pj->train_batch <= 16) ? pj->train_batch : 4;
     opts.seq_len = 128;
     opts.steps = pj->train_steps > 0 ? pj->train_steps : 200;
-    opts.lr = (pj->train_size == 13) ? 8e-4f : 1.5e-3f;
+    opts.lr = (pj->train_size == 25) ? 6e-4f : ((pj->train_size == 13) ? 8e-4f : 1.5e-3f);
     opts.min_lr = 1e-4f;
     opts.weight_decay = 0.01f;
     opts.grad_clip = 1.0f;
@@ -769,6 +784,7 @@ void xbox_runner_init(const char* local_dir, const char* install_dir) {
     g_state.num_threads = 6; /* Xbox One S: 6 Jaguar cores in Game Mode */
     g_state.max_new_tokens = 100;
     g_state.train_size = 2;
+    g_state.train_batch = 4;
     g_state.train_steps = 200;
     g_state.train_qat = 1;
     g_state.train_grad_accum = 1;
@@ -953,7 +969,13 @@ void xbox_runner_set_backend_by_name(const char* name) {
 
 void xbox_runner_cycle_train_size(void) {
     EnterCriticalSection(&g_run_cs);
-    g_state.train_size = (g_state.train_size == 2) ? 13 : 2;
+    g_state.train_size = (g_state.train_size == 2) ? 13 : ((g_state.train_size == 13) ? 25 : 2);
+    LeaveCriticalSection(&g_run_cs);
+}
+
+void xbox_runner_set_train_batch(int batch) {
+    EnterCriticalSection(&g_run_cs);
+    g_state.train_batch = (batch >= 1 && batch <= 16) ? batch : 4;
     LeaveCriticalSection(&g_run_cs);
 }
 
@@ -1147,6 +1169,7 @@ int xbox_runner_start_job(XboxJobType job, const char* custom_model, const char*
     pj.max_tokens = (custom_tokens >= 8 && custom_tokens <= 1024) ? custom_tokens : g_state.max_new_tokens;
     pj.chat_temp = g_state.chat_temp;
     pj.train_size = g_state.train_size;
+    pj.train_batch = g_state.train_batch;
     pj.train_steps = g_state.train_steps;
     pj.train_qat = g_state.train_qat;
     pj.train_grad_accum = g_state.train_grad_accum;
@@ -1184,7 +1207,7 @@ int xbox_runner_start_train_ex(const char* custom_corpus, const char* custom_bpe
                                int grad_accum, int dual_gpu, int cpu_ga) {
     if (!g_run_inited) return -1;
     EnterCriticalSection(&g_run_cs);
-    if (size_m == 2 || size_m == 13) g_state.train_size = size_m;
+    if (size_m == 2 || size_m == 13 || size_m == 25) g_state.train_size = size_m;
     if (steps >= 10 && steps <= 5000) g_state.train_steps = steps;
     if (qat == 0 || qat == 1) g_state.train_qat = qat;
     g_state.train_grad_accum = (grad_accum >= 1 && grad_accum <= 32) ? grad_accum : 1;
