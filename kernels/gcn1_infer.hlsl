@@ -1118,6 +1118,7 @@ void gemm_q4_0_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
 }
 
 groupshared float s_tx_b[8 * 320];
+#pragma warning(disable : 4714)
 [numthreads(256, 1, 1)]
 void gemm_t158_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint lid     = gtid.x;
