@@ -126,8 +126,16 @@ typedef struct {
     int              train_grad_accum;
     int              train_dual;
     int              train_cpu_ga;
+    int              train_opt;   /* 0=AdamW, 1=Muon NS5 */
+    int              train_resume;
+    int              train_profile;
+    int              train_ckpt_every;
+    int              train_eval_every;
     int              train_cur_step;
     float            train_loss;
+    float            train_val_loss;
+    float            train_val_ppl;
+    float            train_best_val;
     int              train_split_gpu;
     int              train_split_cpu;
     double           train_gpu_ms;
@@ -176,6 +184,9 @@ void xbox_runner_cycle_train_steps(int delta);
 void xbox_runner_cycle_train_ga(int delta);
 void xbox_runner_toggle_train_qat(void);
 void xbox_runner_toggle_train_dual(void);
+void xbox_runner_toggle_train_opt(void);
+void xbox_runner_toggle_train_resume(void);
+void xbox_runner_set_train_adv(int opt, int resume, int profile, int ckpt_every, int eval_every);
 
 void xbox_runner_set_prompt(const char* text);
 void xbox_runner_prompt_append_char(char ch);

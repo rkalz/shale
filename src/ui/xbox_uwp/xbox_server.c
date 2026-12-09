@@ -216,36 +216,40 @@ static int json_int_field(const char* json, const char* key, int def_val) {
 static const char* const g_index_parts[] = {
 "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
 "<title>Shale // Xbox One S</title><style>"
-"*{box-sizing:border-box}body{margin:0;background:#0e1117;color:#e6edf3;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px}"
-".top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding:12px 18px;background:#161b22;border-bottom:1px solid #2d3542}"
+"*{box-sizing:border-box}html,body{height:100%;margin:0;overflow:hidden}body{display:flex;flex-direction:column;background:#0e1117;color:#e6edf3;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px}"
+"@media(max-width:1099px){html,body{height:auto;overflow:auto}}"
+".top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding:10px 14px;background:#161b22;border-bottom:1px solid #2d3542;flex-shrink:0}"
 ".brand{font-size:15px;font-weight:700;color:#58a6ff}.sub{color:#8b949e;font-size:12px}"
 ".tabs,.views{display:flex;flex-wrap:wrap;gap:6px;align-items:center}"
 "button,input,select{background:#1c232d;color:#e6edf3;border:1px solid #30363d;border-radius:4px;padding:6px 10px;font-family:inherit;font-size:12px}"
 "button{cursor:pointer}button:hover{border-color:#58a6ff}button.act{background:#1f6feb;border-color:#388bfd;color:#fff}"
 "button.go{background:#238636;border-color:#2ea043}button.stop{background:#da3633;border-color:#f85149}"
-".wrap{max-width:1440px;margin:0 auto;padding:14px 16px;display:flex;flex-direction:column;gap:12px}"
-".tm{display:grid;grid-template-columns:280px 1fr;gap:12px;background:#161b22;border:1px solid #2d3542;border-radius:6px;padding:12px}"
-"@media(max-width:860px){.tm{grid-template-columns:1fr}}"
-".cards{display:flex;flex-direction:column;gap:8px}"
-".card{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;background:#0e1117;border:1px solid #2d3542;border-radius:5px;cursor:pointer}"
+".wrap{width:100%;flex:1;min-height:0;padding:10px 12px;display:grid;grid-template-columns:minmax(600px,1.35fr) minmax(420px,1fr);gap:10px}"
+"@media(max-width:1099px){.wrap{grid-template-columns:1fr;flex:none;height:auto}}"
+".tm{display:grid;grid-template-columns:215px 1fr;gap:10px;background:#161b22;border:1px solid #2d3542;border-radius:6px;padding:10px;min-height:0;overflow-y:auto}"
+"@media(max-width:760px){.tm{grid-template-columns:1fr}}"
+".right-col{display:flex;flex-direction:column;gap:8px;min-height:0}"
+".cards{display:flex;flex-direction:column;gap:6px}"
+".card{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:7px 9px;background:#0e1117;border:1px solid #2d3542;border-radius:5px;cursor:pointer}"
 ".card.sel{border-color:#58a6ff;background:#132032}.card-t{font-weight:700;font-size:12px}.card-s{font-size:11px;color:#8b949e}"
-".spark{width:78px;height:36px;flex-shrink:0}"
-".det{display:flex;flex-direction:column;gap:10px;min-width:0}"
+".spark{width:64px;height:32px;flex-shrink:0}"
+".det{display:flex;flex-direction:column;gap:8px;min-width:0}"
 ".det-hdr{display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px}"
-".det-title{font-size:16px;font-weight:700}.det-sub{color:#8b949e;font-size:12px}"
-".main-cv{width:100%;height:220px;background:#0b0f14;border:1px solid #2d3542;border-radius:4px;display:block}"
-".cores{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}"
+".det-title{font-size:15px;font-weight:700}.det-sub{color:#8b949e;font-size:12px}"
+".main-cv{width:100%;height:205px;background:#0b0f14;border:1px solid #2d3542;border-radius:4px;display:block}"
+".cores{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}"
 "@media(max-width:720px){.cores{grid-template-columns:repeat(2,1fr)}}"
-".core-box{background:#0b0f14;border:1px solid #2d3542;border-radius:4px;padding:6px 8px}"
-".core-lbl{display:flex;justify-content:space-between;font-size:11px;color:#8b949e;margin-bottom:4px}"
-".core-cv{width:100%;height:54px;display:block}"
-".stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:8px}"
-".stat{background:#0e1117;border:1px solid #2d3542;border-radius:4px;padding:7px 9px}"
-".stat-k{font-size:11px;color:#8b949e}.stat-v{font-size:14px;font-weight:700;margin-top:2px}"
-".panel{background:#161b22;border:1px solid #2d3542;border-radius:6px;padding:10px 12px;display:flex;flex-direction:column;gap:8px}"
-".bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between}"
+".core-box{background:#0b0f14;border:1px solid #2d3542;border-radius:4px;padding:5px 7px}"
+".core-lbl{display:flex;justify-content:space-between;font-size:11px;color:#8b949e;margin-bottom:3px}"
+".core-cv{width:100%;height:48px;display:block}"
+".stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:6px}"
+".stat{background:#0e1117;border:1px solid #2d3542;border-radius:4px;padding:6px 8px}"
+".stat-k{font-size:11px;color:#8b949e}.stat-v{font-size:13px;font-weight:700;margin-top:2px}"
+".panel{background:#161b22;border:1px solid #2d3542;border-radius:6px;padding:9px 11px;display:flex;flex-direction:column;gap:7px}"
+".log-panel{flex:1;min-height:0}"
+".bar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;justify-content:space-between}"
 ".row{display:flex;flex-wrap:wrap;gap:6px;align-items:center}"
-"pre#logs{margin:0;background:#0b0f14;border:1px solid #2d3542;border-radius:4px;padding:10px;height:340px;overflow-y:auto;white-space:pre-wrap;word-break:break-word;font-size:12px;line-height:1.4;color:#c9d1d9}"
+"pre#logs{margin:0;background:#0b0f14;border:1px solid #2d3542;border-radius:4px;padding:9px;flex:1;min-height:220px;overflow-y:auto;white-space:pre-wrap;word-break:break-word;font-size:12px;line-height:1.38;color:#c9d1d9}"
 ".hide{display:none!important}"
 "</style></head><body>",
 
@@ -263,7 +267,7 @@ static const char* const g_index_parts[] = {
 "<button onclick=\"setTv('train')\">Train</button>"
 "<button onclick=\"setTv('io')\">I/O</button>"
 "</div></div>"
-"<div class='wrap'>"
+"<div class='wrap' id='wrap'>"
 "<div class='tm' id='tmPanel'>"
 "<div class='cards' id='cards'>"
 "<div class='card sel' id='c_cpu' onclick=\"selMetric('cpu')\"><div><div class='card-t'>CPU</div><div class='card-s' id='cs_cpu'>0%</div></div><canvas class='spark' id='sp_cpu'></canvas></div>"
@@ -279,6 +283,7 @@ static const char* const g_index_parts[] = {
 "<div class='stats' id='statsGrid'></div>"
 "</div></div>",
 
+"<div class='right-col' id='rightCol'>"
 "<div class='panel' id='ctrlPanel'>"
 "<div class='bar'><div class='row'>"
 "<button class='go' onclick=\"runCmd('self-test')\">Self-Test</button>"
@@ -291,10 +296,10 @@ static const char* const g_index_parts[] = {
 "<input type='file' id='uf' multiple><button onclick='upFile()'>Upload</button>"
 "</div></div>"
 "<div class='row'>"
-"<input id='pr' style='flex:1;min-width:220px' value='Once upon a time, there was a little '>"
+"<input id='pr' style='flex:1;min-width:180px' value='Once upon a time, there was a little '>"
 "<button class='go' onclick='runGen()'>Generate</button>"
 "</div></div>"
-"<div class='panel' id='logPanel'>"
+"<div class='panel log-panel' id='logPanel'>"
 "<div class='bar'><div class='row'><strong>Live Console Output</strong><span class='sub' id='logInfo'>seq=0</span></div>"
 "<div class='row'>"
 "<label style='display:flex;align-items:center;gap:4px;cursor:pointer'><input type='checkbox' id='autoScr' checked> Auto-scroll</label>"
@@ -302,7 +307,7 @@ static const char* const g_index_parts[] = {
 "<button onclick='clearLogs()'>Clear</button>"
 "</div></div>"
 "<pre id='logs'></pre>"
-"</div></div>",
+"</div></div></div>",
 
 "<script>"
 "let mode='split',metric='cpu',perf=null,logSeq=null,logBuf='';"
@@ -311,12 +316,13 @@ static const char* const g_index_parts[] = {
 "if(!atBot&&autoEl.checked)autoEl.checked=false;else if(atBot&&!autoEl.checked)autoEl.checked=true;});"
 "function scrollBottom(){autoEl.checked=true;logEl.scrollTop=logEl.scrollHeight;}"
 "function clearLogs(){logBuf='';logEl.textContent='';}"
-"function setMode(m){mode=m;"
+"function setMode(m){mode=m;const w=document.getElementById('wrap');"
 "['split','tm','logs'].forEach(k=>document.getElementById('m_'+k).classList.toggle('act',k===m));"
 "document.getElementById('tmPanel').classList.toggle('hide',m==='logs');"
-"document.getElementById('logPanel').classList.toggle('hide',m==='tm');"
-"document.getElementById('ctrlPanel').classList.toggle('hide',m==='tm');"
-"logEl.style.height=(m==='logs')?'520px':'340px';if(autoEl.checked)scrollBottom();if(perf)drawPerf();}"
+"document.getElementById('rightCol').classList.toggle('hide',m==='tm');"
+"w.style.gridTemplateColumns=(m==='split')?'':'1fr';"
+"if(autoEl.checked)scrollBottom();requestAnimationFrame(()=>{if(perf)drawPerf();});}"
+"window.addEventListener('resize',()=>{if(perf)drawPerf();});"
 "function selMetric(m){metric=m;['cpu','mem','gpu','net','eng'].forEach(k=>document.getElementById('c_'+k).classList.toggle('sel',k===m));if(perf)drawPerf();}"
 "function drawChart(cv,arr,maxV,stroke,fill,grid,arr2,stroke2){"
 "const dpr=window.devicePixelRatio||1,w=cv.clientWidth||300,h=cv.clientHeight||120;"
@@ -567,6 +573,7 @@ static void handle_client(SOCKET cs) {
             "\"mem_limit_mb\":%u,\"gpu_budget_mb\":%u,\"mem_bw_peak\":%.2f,"
             "\"net_peak\":%.2f,\"net_total_mb\":%.2f,"
             "\"train_step\":%d,\"train_steps\":%d,\"train_loss_cur\":%.4f,"
+            "\"train_val_loss\":%.4f,\"train_val_ppl\":%.2f,\"train_opt\":%d,"
             "\"train_split_gpu\":%d,\"train_split_cpu\":%d,"
             "\"io_active_count\":%d,\"io_op\":\"%s\",\"io_name\":\"%s\",",
             snap->busy ? "true" : "false", xbox_job_name(snap->active_job), est, egpu,
@@ -575,6 +582,7 @@ static void handle_client(SOCKET cs) {
             ph->mem_limit_mb, ph->gpu_budget_mb, ph->mem_bw_peak_gbps,
             ph->net_peak_mb_s, ph->net_total_mb,
             snap->train_cur_step, snap->train_steps, snap->train_loss,
+            snap->train_val_loss, snap->train_val_ppl, snap->train_opt,
             snap->train_split_gpu, snap->train_split_cpu,
             act_cnt, first_op, eion);
         pos = append_json_float_arr(resp, pos, cap, "cpu_total", ph->cpu_total_pct, cnt, start, XBOX_PERF_SAMPLES, "%.2f");
@@ -660,7 +668,7 @@ static void handle_client(SOCKET cs) {
                           "\"pad_count\":%ld,\"pad_events\":%ld,\"win_active\":%ld,\"win_visible\":%ld,\"pres_hr\":%ld,"
                           "\"tok_s\":%.3f,\"prefill_tok_s\":%.3f,\"sparsity\":%.4f,\"gen_tokens\":%d,"
                           "\"cpu_pct\":%.1f,\"gpu_pct\":%.1f,\"mem_used_mb\":%.1f,\"mem_limit_mb\":%u,\"gpu_vram_mb\":%.1f,\"mem_bw_gbps\":%.2f,\"net_mb_s\":%.2f,"
-                          "\"train_step\":%d,\"train_loss\":%.4f,\"train_split_gpu\":%d,\"train_split_cpu\":%d,"
+                          "\"train_step\":%d,\"train_loss\":%.4f,\"train_val_loss\":%.4f,\"train_val_ppl\":%.2f,\"train_opt\":\"%s\",\"train_split_gpu\":%d,\"train_split_cpu\":%d,"
                           "\"io_active\":%s,\"io_active_count\":%d,\"io_mb_s\":%.1f,\"io_op\":\"%s\",\"io_name\":\"%s\",\"io_bytes\":%llu,\"io_total\":%llu,"
                           "\"d3d12_hw\":%s,\"gpu\":\"%s\",\"cpu_cores\":%d,\"threads\":%d,"
                           "\"models\":%d,\"bpes\":%d,\"corpora\":%d,\"transcript\":\"%s\"}",
@@ -668,7 +676,8 @@ static void handle_client(SOCKET cs) {
                           pad_cnt, pad_ev, win_act, win_vis, pres_hr,
                           snap->last_tok_s, snap->last_prefill_tok_s, snap->last_sparsity, snap->gen_tokens,
                           cpu_pct, gpu_pct, mem_mb, snap->perf.mem_limit_mb, vram_mb, mbw_gbps, net_mbs,
-                          snap->train_cur_step, snap->train_loss, snap->train_split_gpu, snap->train_split_cpu,
+                          snap->train_cur_step, snap->train_loss, snap->train_val_loss, snap->train_val_ppl,
+                          snap->train_opt ? "muon" : "adamw", snap->train_split_gpu, snap->train_split_cpu,
                           (act_cnt > 0) ? "true" : "false", act_cnt, agg_mb_s, first_op, eion,
                           (unsigned long long)first_done, (unsigned long long)first_tot,
                           snap->hw.d3d12_hw_ok ? "true" : "false", egpu, snap->hw.cpu_cores, snap->num_threads,
@@ -976,7 +985,15 @@ static void handle_client(SOCKET cs) {
             int tdual = body ? json_int_field(body, "dual", 0) : 0;
             int tcpuga = body ? json_int_field(body, "cpu_ga", 0) : 0;
             int tbatch = body ? json_int_field(body, "batch", 4) : 4;
+            int tresume = body ? json_int_field(body, "resume", 0) : 0;
+            int tprof = body ? json_int_field(body, "profile", 0) : 0;
+            int tckpt = body ? json_int_field(body, "ckpt_every", 50) : 50;
+            int teval = body ? json_int_field(body, "eval_every", 25) : 25;
+            char opt_s[32] = {0};
+            if (body) json_str_field(body, "opt", opt_s, sizeof(opt_s));
+            int topt = (strcmp(opt_s, "muon") == 0) ? 1 : 0;
             xbox_runner_set_train_batch(tbatch);
+            xbox_runner_set_train_adv(topt, tresume, tprof, tckpt, teval);
             if (xbox_runner_start_train_ex(corpus, bpe, tsz, tsteps, tqat, tga, tdual, tcpuga) == 0) {
                 send_http(cs, 200, "application/json", "{\"ok\":true}", 11);
             } else {

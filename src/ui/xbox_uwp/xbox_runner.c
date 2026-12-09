@@ -36,6 +36,11 @@ typedef struct {
     int         train_grad_accum;
     int         train_dual;
     int         train_cpu_ga;
+    int         train_opt;
+    int         train_resume;
+    int         train_profile;
+    int         train_ckpt_every;
+    int         train_eval_every;
 } PendingJob;
 
 static CRITICAL_SECTION   g_run_cs;
@@ -530,12 +535,19 @@ static void on_train_progress(int step, int total_steps, float loss, double tok_
     (void)user;
     int sg = 0, sc = 0;
     double gms = 0.0, cms = 0.0;
+    float vloss = 0.0f, vppl = 0.0f, vbest = 0.0f;
 #if SIL_HAVE_D3D12
     sil_d3d12_read_hybrid_stats(&sg, &sc, &gms, &cms);
+    sil_d3d12_read_val_stats(&vloss, &vppl, &vbest);
 #endif
     EnterCriticalSection(&g_run_cs);
     g_state.train_cur_step = step;
     g_state.train_loss = loss;
+    if (vloss > 0.0f) {
+        g_state.train_val_loss = vloss;
+        g_state.train_val_ppl = vppl;
+        g_state.train_best_val = vbest;
+    }
     g_state.last_tok_s = tok_s;
     g_state.train_split_gpu = sg;
     g_state.train_split_cpu = sc;
@@ -611,6 +623,17 @@ static int run_gpu_train(const PendingJob* pj, const char* kdir) {
     cfg.quant_type = SIL_QUANT_FP32;
     cfg.tied_embeddings = 1;
 
+    char ckpt_prefix[512] = {0}, resume_buf[540] = {0};
+    EnterCriticalSection(&g_run_cs);
+    snprintf(ckpt_prefix, sizeof(ckpt_prefix), "%s\\shale_xbox_%dm", g_state.hw.local_dir, pj->train_size);
+    LeaveCriticalSection(&g_run_cs);
+    if (pj->train_resume) {
+        snprintf(resume_buf, sizeof(resume_buf), "%s.silckpt", ckpt_prefix);
+        FILE* tf = fopen(resume_buf, "rb");
+        if (tf) fclose(tf);
+        else resume_buf[0] = '\0';
+    }
+
     SilTrainOpts opts = {0};
     opts.batch_size = (pj->train_batch >= 1 && pj->train_batch <= 16) ? pj->train_batch : 4;
     opts.seq_len = 128;
@@ -623,16 +646,38 @@ static int run_gpu_train(const PendingJob* pj, const char* kdir) {
     opts.grad_accum = (pj->train_grad_accum > 1) ? pj->train_grad_accum : 1;
     opts.dual_gpu = pj->train_dual ? 1 : 0;
     opts.hd4000_ga = pj->train_cpu_ga;
+    opts.use_muon = pj->train_opt ? 1 : 0;
+    opts.profile_gpu = pj->train_profile ? 1 : 0;
+    opts.ckpt_every = pj->train_ckpt_every;
+    opts.eval_every = pj->train_eval_every;
+    opts.out_prefix = ckpt_prefix;
+    opts.resume_path = resume_buf[0] ? resume_buf : NULL;
     opts.eot_id = -1;
     opts.seed = 2026u;
 
     EnterCriticalSection(&g_run_cs);
     g_state.train_cur_step = 0;
     g_state.train_loss_count = 0;
+    g_state.train_val_loss = 0.0f;
+    g_state.train_val_ppl = 0.0f;
+    g_state.train_best_val = 0.0f;
     LeaveCriticalSection(&g_run_cs);
 
     SilModel* fp32 = d3d12_train_model(&cfg, toks, n_toks, &opts, kdir,
                                        &g_state.cancel_requested, on_train_progress, NULL);
+#if SIL_HAVE_D3D12
+    {
+        float vl = 0.0f, vp = 0.0f, vb = 0.0f;
+        sil_d3d12_read_val_stats(&vl, &vp, &vb);
+        if (vl > 0.0f) {
+            EnterCriticalSection(&g_run_cs);
+            g_state.train_val_loss = vl;
+            g_state.train_val_ppl = vp;
+            g_state.train_best_val = vb;
+            LeaveCriticalSection(&g_run_cs);
+        }
+    }
+#endif
     free(toks);
     bpe_free(bpe);
     if (!fp32) {
@@ -790,6 +835,11 @@ void xbox_runner_init(const char* local_dir, const char* install_dir) {
     g_state.train_grad_accum = 1;
     g_state.train_dual = 0;
     g_state.train_cpu_ga = 0;
+    g_state.train_opt = 0;
+    g_state.train_resume = 0;
+    g_state.train_profile = 0;
+    g_state.train_ckpt_every = 50;
+    g_state.train_eval_every = 25;
     snprintf(g_state.prompt, sizeof(g_state.prompt), "Once upon a time, there was a little ");
     snprintf(g_state.status_text, sizeof(g_state.status_text), "Ready (Xbox One S Jaguar 6C + GCN 1.1 D3D12)");
     if (local_dir) {
@@ -1002,6 +1052,28 @@ void xbox_runner_toggle_train_dual(void) {
     LeaveCriticalSection(&g_run_cs);
 }
 
+void xbox_runner_toggle_train_opt(void) {
+    EnterCriticalSection(&g_run_cs);
+    g_state.train_opt = !g_state.train_opt;
+    LeaveCriticalSection(&g_run_cs);
+}
+
+void xbox_runner_toggle_train_resume(void) {
+    EnterCriticalSection(&g_run_cs);
+    g_state.train_resume = !g_state.train_resume;
+    LeaveCriticalSection(&g_run_cs);
+}
+
+void xbox_runner_set_train_adv(int opt, int resume, int profile, int ckpt_every, int eval_every) {
+    EnterCriticalSection(&g_run_cs);
+    g_state.train_opt = opt ? 1 : 0;
+    g_state.train_resume = resume ? 1 : 0;
+    g_state.train_profile = profile ? 1 : 0;
+    g_state.train_ckpt_every = (ckpt_every >= 0) ? ckpt_every : 50;
+    g_state.train_eval_every = (eval_every >= 0) ? eval_every : 25;
+    LeaveCriticalSection(&g_run_cs);
+}
+
 void xbox_runner_cycle_train_ga(int delta) {
     static const int k_gas[5] = { 1, 4, 6, 8, 12 };
     EnterCriticalSection(&g_run_cs);
@@ -1175,6 +1247,11 @@ int xbox_runner_start_job(XboxJobType job, const char* custom_model, const char*
     pj.train_grad_accum = g_state.train_grad_accum;
     pj.train_dual = g_state.train_dual;
     pj.train_cpu_ga = g_state.train_cpu_ga;
+    pj.train_opt = g_state.train_opt;
+    pj.train_resume = g_state.train_resume;
+    pj.train_profile = g_state.train_profile;
+    pj.train_ckpt_every = g_state.train_ckpt_every;
+    pj.train_eval_every = g_state.train_eval_every;
 
     g_pending = pj;
     g_state.busy = 1;

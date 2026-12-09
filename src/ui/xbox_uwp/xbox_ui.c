@@ -829,8 +829,14 @@ void xbox_ui_render(uint32_t* fb, int w, int h, int frame_idx) {
         for (int i = 0; i < g_ui_snap.train_loss_count; i++) {
             if (g_ui_snap.train_loss_hist[i] > max_l) max_l = g_ui_snap.train_loss_hist[i] * 1.1f;
         }
-        snprintf(tline, sizeof(tline), "step %d/%d | loss %.4f | %.0f tok/s",
-                 g_ui_snap.train_cur_step, g_ui_snap.train_steps, g_ui_snap.train_loss, g_ui_snap.last_tok_s);
+        if (g_ui_snap.train_val_loss > 0.0f) {
+            snprintf(tline, sizeof(tline), "step %d/%d | loss %.4f | val %.4f (PPL %.1f) | %.0f tok/s",
+                     g_ui_snap.train_cur_step, g_ui_snap.train_steps, g_ui_snap.train_loss,
+                     g_ui_snap.train_val_loss, g_ui_snap.train_val_ppl, g_ui_snap.last_tok_s);
+        } else {
+            snprintf(tline, sizeof(tline), "step %d/%d | loss %.4f | %.0f tok/s",
+                     g_ui_snap.train_cur_step, g_ui_snap.train_steps, g_ui_snap.train_loss, g_ui_snap.last_tok_s);
+        }
         int lhead = (g_ui_snap.train_loss_count < XBOX_PERF_SAMPLES) ? g_ui_snap.train_loss_count : 0;
         draw_tm_graph(fb, w, h, 560, 166, 640, 310, g_ui_snap.train_loss_hist, lhead, g_ui_snap.train_loss_count,
                       max_l, TM_SHALE_LINE, TM_SHALE_FILL, "Training Cross-Entropy Loss (GCN 1.1 D3D12)", tline);

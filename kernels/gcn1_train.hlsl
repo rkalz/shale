@@ -1565,3 +1565,71 @@ void adamw_step_gcn(uint3 tid : SV_DispatchThreadID) {
     w_f32(uav2, i, m);
     w_f32(uav3, i, v);
 }
+
+/* 11. Muon (NS5) Optimizer Kernels */
+[numthreads(64, 1, 1)]
+void muon_nesterov_prep_gcn(uint3 tid : SV_DispatchThreadID) {
+    uint i = tid.x;
+    if (i >= p0) return;
+    float g = r_f32(srv0, i);
+    float m = f0 * rw_f32(uav0, i) + g;
+    w_f32(uav0, i, m);
+    w_f32(uav1, i, g + f0 * m);
+}
+
+[numthreads(256, 1, 1)]
+void muon_frob_partial_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+    uint lid = gtid.x;
+    uint idx = gid.x * 256u + lid;
+    uint stride = max(p1, 1u) * 256u;
+    float ss = 0.0f;
+    for (uint i = idx; i < p0; i += stride) {
+        float x = r_f32(srv0, i);
+        ss += x * x;
+    }
+    s_red256[lid] = ss;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (lid < s) s_red256[lid] += s_red256[lid + s];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (lid == 0u) w_f32(uav0, gid.x, s_red256[0]);
+}
+
+groupshared float s_red64_m[64];
+[numthreads(64, 1, 1)]
+void muon_frob_inv_gcn(uint3 gtid : SV_GroupThreadID) {
+    uint lid = gtid.x;
+    float ss = 0.0f;
+    for (uint i = lid; i < p0; i += 64u) ss += r_f32(srv0, i);
+    s_red64_m[lid] = ss;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (lid < s) s_red64_m[lid] += s_red64_m[lid + s];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (lid == 0u) w_f32(uav0, 0u, 1.0f / (sqrt(s_red64_m[0]) + 1e-7f));
+}
+
+[numthreads(64, 1, 1)]
+void muon_scale_buf_gcn(uint3 tid : SV_DispatchThreadID) {
+    uint i = tid.x;
+    if (i >= p0) return;
+    w_f32(uav0, i, rw_f32(uav0, i) * r_f32(srv0, 0u));
+}
+
+[numthreads(64, 1, 1)]
+void muon_axpby_gcn(uint3 tid : SV_DispatchThreadID) {
+    uint i = tid.x;
+    if (i >= p0) return;
+    float a = (p1 != 0u) ? rw_f32(uav0, i) : r_f32(srv0, i);
+    float b = r_f32(srv1, i);
+    w_f32(uav0, i, f0 * a + f1 * b);
+}
+
+[numthreads(64, 1, 1)]
+void muon_apply_gcn(uint3 tid : SV_DispatchThreadID) {
+    uint i = tid.x;
+    if (i >= p0) return;
+    w_f32(uav0, i, rw_f32(uav0, i) * f1 - f0 * r_f32(srv0, i));
+}
