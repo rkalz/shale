@@ -38,6 +38,7 @@
 - [12 — Wave 11: De-Spilled `Q4_0`/`T158` GEMM, GPU `argmax` & Async SSD Speculative Decoding](xbox-one-s/12-wave11-batched-q4-gpu-argmax-and-async-ssd.md)
 - [13 — Wave 12: 4-Way `float4` Attention, 100-Step `Shale-25M` QAT & Fresh `v3` Server Evals](xbox-one-s/13-wave12-4way-attn-sgemm-and-25m-training.md)
 - [14 — Wave 13: Full 4-Tab Web UI Control Panel & LAN Resource Server Browser](xbox-one-s/14-wave13-full-web-control-panel.md)
+- [15 — Wave 14: Batched `gemm_t158_gcn` / `gemm_q4_0_gcn` & `rmsnorm` / `ffn_act` Dispatch Fusion](xbox-one-s/15-wave14-batched-gemm-prefill-and-spec-decode.md)
 
 ---
 

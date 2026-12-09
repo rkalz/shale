@@ -1729,7 +1729,6 @@ int d3d12_prefill_tokens(SilD3d12State* g, const int32_t* tokens, int n_tokens, 
     UINT64 xs_b = (UINT64)g->px_stride * 4ull;
     UINT64 qs_b = (UINT64)g->pq_stride * 4ull;
     UINT64 ks_b = (UINT64)g->pk_stride * 4ull;
-    UINT64 hs_b = (UINT64)g->phb_stride * 4ull;
 
     int done = 0;
     while (done < n_tokens) {
@@ -1760,15 +1759,13 @@ int d3d12_prefill_tokens(SilD3d12State* g, const int32_t* tokens, int n_tokens, 
             RootConsts rc = {};
 
             /* RMSNorm att */
-            rc.p0 = (uint32_t)c->d_model; rc.f0 = c->rms_eps;
+            rc.p0 = (uint32_t)c->d_model; rc.p1 = g->px_stride; rc.f0 = c->rms_eps;
             g->list->SetPipelineState(g->pso_rmsnorm);
             g->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
+            g->list->SetComputeRootShaderResourceView(1, g->px.va);
             g->list->SetComputeRootShaderResourceView(2, gl->rms_att.va);
-            for (int t = 0; t < chunk; t++) {
-                g->list->SetComputeRootShaderResourceView(1, g->px.va + (UINT64)t * xs_b);
-                g->list->SetComputeRootUnorderedAccessView(6, g->pxb.va + (UINT64)t * xs_b);
-                g->list->Dispatch(1, 1, 1);
-            }
+            g->list->SetComputeRootUnorderedAccessView(6, g->pxb.va);
+            g->list->Dispatch((UINT)chunk, 1, 1);
             UavBarrier(g->list, g->pxb.res);
 
             DispatchGemmPrefill(g, &gl->wq, &g->pxb, &g->pq, 0, (uint32_t)chunk, g->px_stride, g->pq_stride, 0);
@@ -1830,15 +1827,13 @@ int d3d12_prefill_tokens(SilD3d12State* g, const int32_t* tokens, int n_tokens, 
 
             /* RMSNorm ffn */
             memset(&rc, 0, sizeof(rc));
-            rc.p0 = (uint32_t)c->d_model; rc.f0 = c->rms_eps;
+            rc.p0 = (uint32_t)c->d_model; rc.p1 = g->px_stride; rc.f0 = c->rms_eps;
             g->list->SetPipelineState(g->pso_rmsnorm);
             g->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
+            g->list->SetComputeRootShaderResourceView(1, g->px.va);
             g->list->SetComputeRootShaderResourceView(2, gl->rms_ffn.va);
-            for (int t = 0; t < chunk; t++) {
-                g->list->SetComputeRootShaderResourceView(1, g->px.va + (UINT64)t * xs_b);
-                g->list->SetComputeRootUnorderedAccessView(6, g->pxb.va + (UINT64)t * xs_b);
-                g->list->Dispatch(1, 1, 1);
-            }
+            g->list->SetComputeRootUnorderedAccessView(6, g->pxb.va);
+            g->list->Dispatch((UINT)chunk, 1, 1);
             UavBarrier(g->list, g->pxb.res);
 
             DispatchGemmPrefill(g, &gl->w1, &g->pxb, &g->phb,  0, (uint32_t)chunk, g->px_stride, g->phb_stride, 0);
@@ -1849,14 +1844,12 @@ int d3d12_prefill_tokens(SilD3d12State* g, const int32_t* tokens, int n_tokens, 
             }
 
             memset(&rc, 0, sizeof(rc));
-            rc.p0 = (uint32_t)c->d_ff; rc.p1 = (uint32_t)use_silu;
+            rc.p0 = (uint32_t)c->d_ff; rc.p1 = (uint32_t)use_silu; rc.p2 = g->phb_stride;
             g->list->SetPipelineState(g->pso_ffn_act);
             g->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
-            for (int t = 0; t < chunk; t++) {
-                g->list->SetComputeRootShaderResourceView(1, g->phb2.va + (UINT64)t * hs_b);
-                g->list->SetComputeRootUnorderedAccessView(6, g->phb.va + (UINT64)t * hs_b);
-                g->list->Dispatch((UINT)((c->d_ff + 63) / 64), 1, 1);
-            }
+            g->list->SetComputeRootShaderResourceView(1, g->phb2.va);
+            g->list->SetComputeRootUnorderedAccessView(6, g->phb.va);
+            g->list->Dispatch((UINT)((c->d_ff + 63) / 64), (UINT)chunk, 1);
             UavBarrier(g->list, g->phb.res);
 
             DispatchGemmPrefill(g, &gl->w2, &g->phb, &g->px, 1, (uint32_t)chunk, g->phb_stride, g->px_stride, 1);
@@ -1892,7 +1885,6 @@ static int RecordBatchForward(SilD3d12State* g, const int32_t* tokens, int n_tok
     UINT64 xs_b = (UINT64)g->px_stride * 4ull;
     UINT64 qs_b = (UINT64)g->pq_stride * 4ull;
     UINT64 ks_b = (UINT64)g->pk_stride * 4ull;
-    UINT64 hs_b = (UINT64)g->phb_stride * 4ull;
     UINT64 ls_b = (UINT64)g->plogits_stride * 4ull;
 
     g->alloc->Reset();
@@ -1916,15 +1908,13 @@ static int RecordBatchForward(SilD3d12State* g, const int32_t* tokens, int n_tok
         GpuLayer* gl = &g->layers[l];
         RootConsts rc = {};
 
-        rc.p0 = (uint32_t)c->d_model; rc.f0 = c->rms_eps;
+        rc.p0 = (uint32_t)c->d_model; rc.p1 = g->px_stride; rc.f0 = c->rms_eps;
         g->list->SetPipelineState(g->pso_rmsnorm);
         g->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
+        g->list->SetComputeRootShaderResourceView(1, g->px.va);
         g->list->SetComputeRootShaderResourceView(2, gl->rms_att.va);
-        for (int t = 0; t < n_tokens; t++) {
-            g->list->SetComputeRootShaderResourceView(1, g->px.va + (UINT64)t * xs_b);
-            g->list->SetComputeRootUnorderedAccessView(6, g->pxb.va + (UINT64)t * xs_b);
-            g->list->Dispatch(1, 1, 1);
-        }
+        g->list->SetComputeRootUnorderedAccessView(6, g->pxb.va);
+        g->list->Dispatch((UINT)n_tokens, 1, 1);
         UavBarrier(g->list, g->pxb.res);
 
         DispatchGemmPrefill(g, &gl->wq, &g->pxb, &g->pq, 0, (uint32_t)n_tokens, g->px_stride, g->pq_stride, 0);
@@ -1983,15 +1973,13 @@ static int RecordBatchForward(SilD3d12State* g, const int32_t* tokens, int n_tok
         DispatchGemmPrefill(g, &gl->wo, &g->pxb2, &g->px, 1, (uint32_t)n_tokens, g->pq_stride, g->px_stride, 1);
 
         memset(&rc, 0, sizeof(rc));
-        rc.p0 = (uint32_t)c->d_model; rc.f0 = c->rms_eps;
+        rc.p0 = (uint32_t)c->d_model; rc.p1 = g->px_stride; rc.f0 = c->rms_eps;
         g->list->SetPipelineState(g->pso_rmsnorm);
         g->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
+        g->list->SetComputeRootShaderResourceView(1, g->px.va);
         g->list->SetComputeRootShaderResourceView(2, gl->rms_ffn.va);
-        for (int t = 0; t < n_tokens; t++) {
-            g->list->SetComputeRootShaderResourceView(1, g->px.va + (UINT64)t * xs_b);
-            g->list->SetComputeRootUnorderedAccessView(6, g->pxb.va + (UINT64)t * xs_b);
-            g->list->Dispatch(1, 1, 1);
-        }
+        g->list->SetComputeRootUnorderedAccessView(6, g->pxb.va);
+        g->list->Dispatch((UINT)n_tokens, 1, 1);
         UavBarrier(g->list, g->pxb.res);
 
         DispatchGemmPrefill(g, &gl->w1, &g->pxb, &g->phb,  0, (uint32_t)n_tokens, g->px_stride, g->phb_stride, 0);
@@ -2002,14 +1990,12 @@ static int RecordBatchForward(SilD3d12State* g, const int32_t* tokens, int n_tok
         }
 
         memset(&rc, 0, sizeof(rc));
-        rc.p0 = (uint32_t)c->d_ff; rc.p1 = (uint32_t)use_silu;
+        rc.p0 = (uint32_t)c->d_ff; rc.p1 = (uint32_t)use_silu; rc.p2 = g->phb_stride;
         g->list->SetPipelineState(g->pso_ffn_act);
         g->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
-        for (int t = 0; t < n_tokens; t++) {
-            g->list->SetComputeRootShaderResourceView(1, g->phb2.va + (UINT64)t * hs_b);
-            g->list->SetComputeRootUnorderedAccessView(6, g->phb.va + (UINT64)t * hs_b);
-            g->list->Dispatch((UINT)((c->d_ff + 63) / 64), 1, 1);
-        }
+        g->list->SetComputeRootShaderResourceView(1, g->phb2.va);
+        g->list->SetComputeRootUnorderedAccessView(6, g->phb.va);
+        g->list->Dispatch((UINT)((c->d_ff + 63) / 64), (UINT)n_tokens, 1);
         UavBarrier(g->list, g->phb.res);
 
         DispatchGemmPrefill(g, &gl->w2, &g->phb, &g->px, 1, (uint32_t)n_tokens, g->phb_stride, g->px_stride, 1);
@@ -2018,15 +2004,13 @@ static int RecordBatchForward(SilD3d12State* g, const int32_t* tokens, int n_tok
     /* Final RMSNorm across n_tokens */
     {
         RootConsts rc = {};
-        rc.p0 = (uint32_t)c->d_model; rc.f0 = c->rms_eps;
+        rc.p0 = (uint32_t)c->d_model; rc.p1 = g->px_stride; rc.f0 = c->rms_eps;
         g->list->SetPipelineState(g->pso_rmsnorm);
         g->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
+        g->list->SetComputeRootShaderResourceView(1, g->px.va);
         g->list->SetComputeRootShaderResourceView(2, g->rms_final.va);
-        for (int t = 0; t < n_tokens; t++) {
-            g->list->SetComputeRootShaderResourceView(1, g->px.va + (UINT64)t * xs_b);
-            g->list->SetComputeRootUnorderedAccessView(6, g->pxb.va + (UINT64)t * xs_b);
-            g->list->Dispatch(1, 1, 1);
-        }
+        g->list->SetComputeRootUnorderedAccessView(6, g->pxb.va);
+        g->list->Dispatch((UINT)n_tokens, 1, 1);
         UavBarrier(g->list, g->pxb.res);
     }
 
