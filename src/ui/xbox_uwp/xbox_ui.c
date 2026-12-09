@@ -391,8 +391,8 @@ void xbox_ui_handle_pad(const XboxPadEvents* pad) {
         if (pad->y)     xbox_runner_clear_transcript();
         if (pad->start) xbox_runner_start_job(XBOX_JOB_GENERATE, NULL, NULL, NULL, NULL, NULL, 0, 0);
     } else if (g_tab == 3) {
-        if (pad->up)   g_train_focus = (g_train_focus + 6) % 7;
-        if (pad->down) g_train_focus = (g_train_focus + 1) % 7;
+        if (pad->up)   g_train_focus = (g_train_focus + 7) % 8;
+        if (pad->down) g_train_focus = (g_train_focus + 1) % 8;
         if (pad->left || pad->right) {
             int d = pad->right ? 1 : -1;
             if (g_train_focus == 0)      xbox_runner_select_corpus(g_ui_snap.sel_corpus + d);
@@ -400,14 +400,16 @@ void xbox_ui_handle_pad(const XboxPadEvents* pad) {
             else if (g_train_focus == 2) xbox_runner_cycle_train_size();
             else if (g_train_focus == 3) xbox_runner_cycle_train_steps(d * 50);
             else if (g_train_focus == 4) xbox_runner_toggle_train_qat();
+            else if (g_train_focus == 5) xbox_runner_toggle_train_dual();
         }
         if (pad->a) {
             if (g_train_focus == 2) xbox_runner_cycle_train_size();
             else if (g_train_focus == 4) xbox_runner_toggle_train_qat();
-            else if (g_train_focus == 5) xbox_runner_start_job(XBOX_JOB_TRAIN_CHECK, NULL, NULL, NULL, NULL, NULL, 0, 0);
-            else if (g_train_focus == 6) xbox_runner_start_train(NULL, NULL, g_ui_snap.train_size, g_ui_snap.train_steps, g_ui_snap.train_qat);
+            else if (g_train_focus == 5) xbox_runner_toggle_train_dual();
+            else if (g_train_focus == 6) xbox_runner_start_job(XBOX_JOB_TRAIN_CHECK, NULL, NULL, NULL, NULL, NULL, 0, 0);
+            else if (g_train_focus == 7) xbox_runner_start_train_ex(NULL, NULL, g_ui_snap.train_size, g_ui_snap.train_steps, g_ui_snap.train_qat, g_ui_snap.train_grad_accum, g_ui_snap.train_dual, 0);
         }
-        if (pad->start) xbox_runner_start_train(NULL, NULL, g_ui_snap.train_size, g_ui_snap.train_steps, g_ui_snap.train_qat);
+        if (pad->start) xbox_runner_start_train_ex(NULL, NULL, g_ui_snap.train_size, g_ui_snap.train_steps, g_ui_snap.train_qat, g_ui_snap.train_grad_accum, g_ui_snap.train_dual, 0);
     } else if (g_tab == 4) {
         if (pad->up)   g_log_scroll += 5;
         if (pad->down) { g_log_scroll -= 5; if (g_log_scroll < 0) g_log_scroll = 0; }
@@ -651,11 +653,23 @@ void xbox_ui_render(uint32_t* fb, int w, int h, int frame_idx) {
             draw_text(fb, w, h, 84, 192, "Model: (none in LocalFolder)", COL_AMBER);
         }
 
+        int bpe_mismatch = (g_ui_snap.sel_model >= 0 && g_ui_snap.sel_model < g_ui_snap.n_models &&
+                            g_ui_snap.sel_bpe >= 0 && g_ui_snap.sel_bpe < g_ui_snap.n_bpes &&
+                            g_ui_snap.models[g_ui_snap.sel_model].vocab_size > 0 &&
+                            g_ui_snap.bpes[g_ui_snap.sel_bpe].vocab_size > 0 &&
+                            g_ui_snap.models[g_ui_snap.sel_model].vocab_size != g_ui_snap.bpes[g_ui_snap.sel_bpe].vocab_size);
         fill_rect(fb, w, h, 76, 238, 396, 40, (g_chat_focus == 1) ? COL_SEL_BG : COL_PANEL);
-        draw_border(fb, w, h, 76, 238, 396, 40, (g_chat_focus == 1) ? COL_ACCENT_HI : COL_BORDER);
+        draw_border(fb, w, h, 76, 238, 396, 40, bpe_mismatch ? COL_RED : ((g_chat_focus == 1) ? COL_ACCENT_HI : COL_BORDER));
         if (g_ui_snap.sel_bpe >= 0 && g_ui_snap.sel_bpe < g_ui_snap.n_bpes) {
-            snprintf(row_txt, sizeof(row_txt), "Tokenizer: %.32s", g_ui_snap.bpes[g_ui_snap.sel_bpe].name);
-            draw_text(fb, w, h, 84, 250, row_txt, COL_TEXT);
+            const XboxFileEntry* be = &g_ui_snap.bpes[g_ui_snap.sel_bpe];
+            if (bpe_mismatch) {
+                snprintf(row_txt, sizeof(row_txt), "BPE(V=%d!=%d): %.20s",
+                         be->vocab_size, g_ui_snap.models[g_ui_snap.sel_model].vocab_size, be->name);
+                draw_text(fb, w, h, 84, 250, row_txt, COL_RED);
+            } else {
+                snprintf(row_txt, sizeof(row_txt), "BPE(V=%d): %.28s", be->vocab_size, be->name);
+                draw_text(fb, w, h, 84, 250, row_txt, COL_TEXT);
+            }
         } else {
             draw_text(fb, w, h, 84, 250, "Tokenizer: (none .silbpe)", COL_AMBER);
         }
@@ -705,21 +719,22 @@ void xbox_ui_render(uint32_t* fb, int w, int h, int frame_idx) {
         /* Left config list */
         const char* c_name = (g_ui_snap.sel_corpus >= 0 && g_ui_snap.sel_corpus < g_ui_snap.n_corpora) ? g_ui_snap.corpora[g_ui_snap.sel_corpus].name : "(none .txt)";
         const char* b_name = (g_ui_snap.sel_bpe >= 0 && g_ui_snap.sel_bpe < g_ui_snap.n_bpes) ? g_ui_snap.bpes[g_ui_snap.sel_bpe].name : "(none .silbpe)";
-        char labels[7][96];
+        char labels[8][96];
         snprintf(labels[0], 96, "Corpus    : < %.34s >", c_name);
         snprintf(labels[1], 96, "Tokenizer : < %.34s >", b_name);
         snprintf(labels[2], 96, "Model Size: < Shale-%dM >", g_ui_snap.train_size);
         snprintf(labels[3], 96, "Steps     : < %d >", g_ui_snap.train_steps);
         snprintf(labels[4], 96, "Quantize  : < %s >", g_ui_snap.train_qat ? "BitNet T158 STE QAT" : "FP32");
-        snprintf(labels[5], 96, "Run GCN 1.1 Train-Check (SGEMM GFLOP/s)");
-        snprintf(labels[6], 96, "Start On-Console GPU Training");
+        snprintf(labels[5], 96, "Hybrid    : < %s >", g_ui_snap.train_dual ? "GPU + Jaguar 6C (ga=6)" : "GPU Only");
+        snprintf(labels[6], 96, "Run GCN 1.1 Train-Check (SGEMM GFLOP/s)");
+        snprintf(labels[7], 96, "Start On-Console GPU Training");
 
-        for (int i = 0; i < 7; i++) {
-            int ty = 166 + i * 44;
+        for (int i = 0; i < 8; i++) {
+            int ty = 162 + i * 40;
             int sel = (g_train_focus == i);
-            fill_rect(fb, w, h, 72, ty, 460, 36, (i >= 5 && sel) ? COL_ACCENT : (sel ? COL_SEL_BG : COL_PANEL_ALT));
-            draw_border(fb, w, h, 72, ty, 460, 36, sel ? COL_ACCENT_HI : COL_BORDER);
-            draw_text(fb, w, h, 84, ty + 10, labels[i], sel ? COL_TEXT : COL_MUTED);
+            fill_rect(fb, w, h, 72, ty, 460, 34, (i >= 6 && sel) ? COL_ACCENT : (sel ? COL_SEL_BG : COL_PANEL_ALT));
+            draw_border(fb, w, h, 72, ty, 460, 34, sel ? COL_ACCENT_HI : COL_BORDER);
+            draw_text(fb, w, h, 84, ty + 9, labels[i], sel ? COL_TEXT : COL_MUTED);
         }
 
         /* Right training loss chart */
@@ -727,15 +742,27 @@ void xbox_ui_render(uint32_t* fb, int w, int h, int frame_idx) {
         for (int i = 0; i < g_ui_snap.train_loss_count; i++) {
             if (g_ui_snap.train_loss_hist[i] > max_l) max_l = g_ui_snap.train_loss_hist[i] * 1.1f;
         }
-        snprintf(tline, sizeof(tline), "step %d/%d | loss %.4f", g_ui_snap.train_cur_step, g_ui_snap.train_steps, g_ui_snap.train_loss);
-        draw_tm_graph(fb, w, h, 560, 166, 640, 320, g_ui_snap.train_loss_hist, 0, g_ui_snap.train_loss_count,
+        snprintf(tline, sizeof(tline), "step %d/%d | loss %.4f | %.0f tok/s",
+                 g_ui_snap.train_cur_step, g_ui_snap.train_steps, g_ui_snap.train_loss, g_ui_snap.last_tok_s);
+        int lhead = (g_ui_snap.train_loss_count < XBOX_PERF_SAMPLES) ? g_ui_snap.train_loss_count : 0;
+        draw_tm_graph(fb, w, h, 560, 166, 640, 320, g_ui_snap.train_loss_hist, lhead, g_ui_snap.train_loss_count,
                       max_l, TM_SHALE_LINE, TM_SHALE_FILL, "Training Cross-Entropy Loss (GCN 1.1 D3D12)", tline);
         draw_text(fb, w, h, 560, 504, "Exports shale_xbox_{2m,13m}_{fp32,q4,t158}.sil into LocalFolder!", COL_MUTED);
     } else {
         draw_text(fb, w, h, 64, 128, "LIVE SHALE CONSOLE (stdout / stderr)", COL_CYAN);
         static char log_buf[32768];
         int total_lines = 0;
-        xbox_log_copy_lines(log_buf, sizeof(log_buf), 26 + g_log_scroll, &total_lines);
+        size_t llen = xbox_log_copy_lines(log_buf, sizeof(log_buf), 26 + g_log_scroll, &total_lines);
+        if (g_log_scroll > 0 && llen > 0) {
+            int trimmed = 0;
+            size_t end = llen;
+            while (end > 0 && trimmed < g_log_scroll) {
+                end--;
+                if (log_buf[end] == '\n') trimmed++;
+            }
+            if (end > 0) log_buf[end] = '\0';
+            else g_log_scroll = 0;
+        }
         draw_text_wrapped(fb, w, h, 64, 154, 142, 26, log_buf, COL_TEXT);
     }
 
@@ -744,7 +771,7 @@ void xbox_ui_render(uint32_t* fb, int w, int h, int frame_idx) {
     draw_border(fb, w, h, 48, 658, 1184, 38, COL_BORDER);
     const char* spin[4] = { "|", "/", "-", "\\" };
     char st_line[256];
-    snprintf(st_line, sizeof(st_line), "[%s] %s",
+    snprintf(st_line, sizeof(st_line), "[%s] %.78s",
              g_ui_snap.busy ? spin[(frame_idx / 6) & 3] : "*", g_ui_snap.status_text);
     draw_text(fb, w, h, 64, 669, st_line, g_ui_snap.busy ? COL_AMBER : COL_ACCENT_HI);
     draw_text(fb, w, h, 740, 669, "LB/RB:Tabs | D-Pad:Nav | A:Run | X:Keys | B:Stop", COL_MUTED);

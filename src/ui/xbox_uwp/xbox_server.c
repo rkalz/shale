@@ -354,9 +354,10 @@ static void handle_client(SOCKET cs) {
             char en[256];
             json_escape(snap->models[i].name, en, sizeof(en));
             pos += (size_t)snprintf(resp + pos, 16384 - pos,
-                                    "%s{\"name\":\"%s\",\"d_model\":%d,\"n_layers\":%d,\"quant\":\"%s\",\"bytes\":%llu}",
+                                    "%s{\"name\":\"%s\",\"d_model\":%d,\"n_layers\":%d,\"vocab_size\":%d,\"quant\":\"%s\",\"bytes\":%llu}",
                                     i ? "," : "", en, snap->models[i].d_model, snap->models[i].n_layers,
-                                    snap->models[i].quant_name, (unsigned long long)snap->models[i].size_bytes);
+                                    snap->models[i].vocab_size, snap->models[i].quant_name,
+                                    (unsigned long long)snap->models[i].size_bytes);
         }
         pos += (size_t)snprintf(resp + pos, 16384 - pos, "],\"bpes\":[");
         for (int i = 0; i < snap->n_bpes && pos + 256 < 16384; i++) {
@@ -513,7 +514,10 @@ static void handle_client(SOCKET cs) {
             int tsz = body ? json_int_field(body, "size", 2) : 2;
             int tsteps = body ? json_int_field(body, "steps", 200) : 200;
             int tqat = body ? json_int_field(body, "qat", 1) : 1;
-            if (xbox_runner_start_train(corpus, bpe, tsz, tsteps, tqat) == 0) {
+            int tga = body ? json_int_field(body, "grad_accum", 1) : 1;
+            int tdual = body ? json_int_field(body, "dual", 0) : 0;
+            int tcpuga = body ? json_int_field(body, "cpu_ga", 0) : 0;
+            if (xbox_runner_start_train_ex(corpus, bpe, tsz, tsteps, tqat, tga, tdual, tcpuga) == 0) {
                 send_http(cs, 200, "application/json", "{\"ok\":true}", 11);
             } else {
                 send_http(cs, 409, "application/json", "{\"error\":\"runner busy\"}", 23);

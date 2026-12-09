@@ -2,7 +2,7 @@
 
 > **Target**: Retail **Xbox One S** (`Durango` / `Edmonton` SoC) in Developer Mode (`UWP` AppContainer, `5120 MB` Game Mode)  
 > **Build Host**: Apple Silicon MacBook Pro (`arm64` macOS) — 100% cross-compiled, packed, and signed on macOS with **zero Windows host**  
-> **Peak Observed Performance**: **`807.22 tok/s`** (`Shale-13M` `T158` `generate`, Jaguar `6T SSSE3 INT8`), **`727.65 tok/s`** (`Shale-13M` `T158` `generate`, GCN 1.1 `d3d12_burst`), **`597.13 tok/s`** (`Shale-13M` `T158` `bench` `16-tok Burst`), **`115.28 tok/s`** (`SmolLM2-135M` `Q4_0` `generate`, `d3d12_burst`), **`352.40–372.90 GFLOP/s`** (`512x512` `SGEMM` on GCN 1.1 `D3D12`), and **`2,281.0 tok/s`** on-console `QAT` GPU training (`B=4, S=128, d=160, L=4`).
+> **Peak Observed Performance**: **`807.22 tok/s`** (`Shale-13M` `T158` `generate`, Jaguar `6T SSSE3 INT8`), **`727.65 tok/s`** (`Shale-13M` `T158` `generate`, GCN 1.1 `d3d12_burst`), **`131.62 tok/s`** (`SmolLM2-135M` `Q4_0` warm Chat in `0.52s`), **`352.40–372.90 GFLOP/s`** (`512x512` `SGEMM` on GCN 1.1 `D3D12`), and **`2,433.9 tok/s`** (`Hybrid 5G+1C`) / **`2,326.6 tok/s`** (`GPU-only`) on-console `QAT` training.
 
 ---
 
@@ -27,6 +27,7 @@
 - [01 — Wave 0: UWP Bring-Up, macOS Cross-Compile Pipeline & Baselines](xbox-one-s/01-uwp-bringup-and-baselines.md) — Hardware profile, `xwin` + `clang-cl -march=btver2` + `makemsix` pipeline, 9 AppContainer/UWP/`Q4_0`/Async Compute fixes, and verified baselines.
 - [02 — Wave 1: GCN 1.1 `T2+T3` GEMV, `O(S^2)` `attn_bwd_dkv`, Zero-Reupload Workflow & Zero-Warning CI](xbox-one-s/02-wave1-gcn1-gemv-and-attn-bwd.md) — `64-row/TG` `T2+T3` LUT, `8 KB` LDS `Q4_0`, `UavBarrierBatch`, `O(S^2)` attention backward (**`14.57x`** training), in-place MSIX + HLSL hot-reload + `POST /fetch`, and `fxc /WX` CI.
 - [03 — Wave 2: Fused GLU Kernels, `16-Tok` GPU Decode Burst, Multi-Core Setup & `--view` Launch Parameter](xbox-one-s/03-wave2-fused-glu-and-decode-burst.md) — Fused `W1+W3+Act` GLU, `16-tok` `d3d12_decode_burst` (**`727.65 tok/s`** `13M`, **`115.28 tok/s`** `135M`), `Load4`/`Store4` SGEMM (**`352.40–372.90 GFLOP/s`**), parallel CPU init + telemetry, and `--view` / `shale://` / `POST /view` UI routing.
+- [04 — Wave 3: Hybrid GCN 1.1 + Jaguar 6C Training, UMA `L0` Shared Buffers, Parallel DXBC Cache & Instant Chat](xbox-one-s/04-wave3-hybrid-cpu-gpu-training.md) — Merged `origin/main`, simultaneous `5G+1C` GPU+CPU training (`2,433.9 tok/s` peak, bit-exact `8.3048 -> 6.6430` parity), `UMA=1:CC` zero-copy buffers, parallel 6-thread `D3DCompile` + DXBC cache, `0.52s` warm Chat (`130.45 tok/s`), `.silbpe` vocab guard, and `BackRequested` B-button fix.
 
 ---
 

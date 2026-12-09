@@ -684,6 +684,30 @@ public:
         window_->add_CharacterReceived(char_cb, &tok);
         char_cb->Release();
 
+        /* Prevent Xbox B-button / Back from exiting the UWP app to Home */
+        {
+            HSTRING ncls = nullptr;
+            MakeHString(L"Windows.UI.Core.SystemNavigationManager", &ncls);
+            UICore::ISystemNavigationManagerStatics* nstat = nullptr;
+            if (SUCCEEDED(RoGetActivationFactory(ncls, __uuidof(UICore::ISystemNavigationManagerStatics), (void**)&nstat)) && nstat) {
+                UICore::ISystemNavigationManager* nav = nullptr;
+                if (SUCCEEDED(nstat->GetForCurrentView(&nav)) && nav) {
+                    auto* back_cb = MakeTypedHandler<
+                        Found::IEventHandler<UICore::BackRequestedEventArgs*>,
+                        IInspectable, UICore::IBackRequestedEventArgs>(
+                        [](IInspectable*, UICore::IBackRequestedEventArgs* args) -> HRESULT {
+                            if (args) args->put_Handled(TRUE);
+                            return S_OK;
+                        });
+                    nav->add_BackRequested(back_cb, &tok);
+                    back_cb->Release();
+                    nav->Release();
+                }
+                nstat->Release();
+            }
+            if (ncls) WindowsDeleteString(ncls);
+        }
+
         IUnknown* unk = nullptr;
         window_->QueryInterface(__uuidof(IUnknown), (void**)&unk);
         xbox_log_printf("[BOOT] SetWindow calling presenter_.Init\n");

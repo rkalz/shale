@@ -1,5 +1,8 @@
 #include "backends/d3d12/d3d12_engine.h"
 #include "core/platform.h"
+#if SIL_HAVE_JAGUAR
+#include "backends/cpu/cpu_jaguar.h"
+#endif
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -299,32 +302,211 @@ extern "C" void* sil_d3d12_get_compile_fn(void) {
     return (void*)fn;
 }
 
-static bool CompileComputePSO(ID3D12Device* dev, ID3D12RootSignature* rs,
-                              const char* src, size_t src_len, const char* entry,
-                              ID3D12PipelineState** out_pso) {
-    auto fn_compile = (PFN_ShaleD3DCompile)sil_d3d12_get_compile_fn();
-    if (!fn_compile) return false;
-    ID3DBlob* cs = nullptr;
-    ID3DBlob* err = nullptr;
-    HRESULT hr = fn_compile(src, src_len, "gcn1_infer.hlsl", nullptr, nullptr, entry, "cs_5_1",
-                            D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &cs, &err);
-    if (FAILED(hr)) {
-        if (err) {
-            fprintf(stderr, "[D3D12] Shader '%s' compile error:\n%s\n", entry, (const char*)err->GetBufferPointer());
-            err->Release();
-        }
-        SafeRel(cs);
-        return false;
-    }
-    if (err) err->Release();
+struct CachedDxbcEntry {
+    char     key[128];
+    uint64_t src_hash;
+    uint8_t* data;
+    size_t   size;
+};
+static volatile LONG    g_dxbc_lock = 0;
+static CachedDxbcEntry  g_dxbc_cache[64];
+static int              g_dxbc_count = 0;
 
+static uint64_t fnv1a_64(const char* p, size_t n) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < n; i++) {
+        h ^= (uint8_t)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+struct BatchCompileTask {
+    PFN_ShaleD3DCompile fn_compile;
+    const char*         src;
+    size_t              src_len;
+    const char*         file_tag;
+    const char* const*  entries;
+    const int*          miss_idx;
+    int                 n_miss;
+    uint8_t**           miss_data;
+    size_t*             miss_size;
+    volatile LONG       next_item;
+    int                 tid;
+};
+
+static SilThreadRet SIL_THREAD_CALL batch_compile_worker(void* arg) {
+    BatchCompileTask* t = (BatchCompileTask*)arg;
+#if SIL_HAVE_JAGUAR
+    SIL_JAGUAR_TIME_BEGIN();
+#endif
+    for (;;) {
+        LONG idx = InterlockedIncrement(&t->next_item) - 1;
+        if (idx >= t->n_miss) break;
+        int ei = t->miss_idx[idx];
+        ID3DBlob* cs = nullptr;
+        ID3DBlob* err = nullptr;
+        HRESULT hr = t->fn_compile(t->src, t->src_len, t->file_tag, nullptr, nullptr,
+                                   t->entries[ei], "cs_5_1", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &cs, &err);
+        if (FAILED(hr) || !cs) {
+            if (err) {
+                fprintf(stderr, "[D3D12] Shader '%s' compile failed:\n%s\n",
+                        t->entries[ei], (const char*)err->GetBufferPointer());
+                err->Release();
+            }
+            SafeRel(cs);
+        } else {
+            if (err) err->Release();
+            size_t bsz = cs->GetBufferSize();
+            uint8_t* buf = (uint8_t*)malloc(bsz);
+            if (buf) {
+                memcpy(buf, cs->GetBufferPointer(), bsz);
+                t->miss_data[idx] = buf;
+                t->miss_size[idx] = bsz;
+            }
+            cs->Release();
+        }
+    }
+#if SIL_HAVE_JAGUAR
+    SIL_JAGUAR_TIME_END(t->tid);
+#endif
+    return (SilThreadRet)0;
+}
+
+extern "C" int sil_d3d12_compile_batch(const char* src, size_t src_len, const char* file_tag,
+                                       const char* const* entries, int n_entries,
+                                       const uint8_t** out_ptrs, size_t* out_sizes) {
+    if (!src || !entries || n_entries <= 0 || n_entries > 64 || !out_ptrs || !out_sizes) return 0;
+    auto fn_compile = (PFN_ShaleD3DCompile)sil_d3d12_get_compile_fn();
+    if (!fn_compile) return 0;
+
+    uint64_t shash = fnv1a_64(src, src_len);
+    int miss_idx[64];
+    int n_miss = 0;
+
+    while (InterlockedCompareExchange(&g_dxbc_lock, 1, 0) != 0) {}
+    for (int i = 0; i < n_entries; i++) {
+        char k[128];
+        snprintf(k, sizeof(k), "%s:%s", file_tag ? file_tag : "hlsl", entries[i]);
+        out_ptrs[i] = nullptr;
+        out_sizes[i] = 0;
+        for (int c = 0; c < g_dxbc_count; c++) {
+            if (g_dxbc_cache[c].src_hash == shash && strcmp(g_dxbc_cache[c].key, k) == 0) {
+                out_ptrs[i] = g_dxbc_cache[c].data;
+                out_sizes[i] = g_dxbc_cache[c].size;
+                break;
+            }
+        }
+        if (!out_ptrs[i]) miss_idx[n_miss++] = i;
+    }
+    InterlockedExchange(&g_dxbc_lock, 0);
+
+    if (n_miss == 0) return 1;
+
+    uint8_t* miss_data[64] = {};
+    size_t   miss_size[64] = {};
+    BatchCompileTask task = { fn_compile, src, src_len, file_tag ? file_tag : "hlsl",
+                              entries, miss_idx, n_miss, miss_data, miss_size, 0, 0 };
+    int n_threads = (n_miss < 6) ? n_miss : 6;
+    SilThread ths[6];
+    BatchCompileTask wtasks[6];
+    for (int t = 1; t < n_threads; t++) {
+        wtasks[t] = task;
+        wtasks[t].tid = t;
+        /* share next_item via pointer? No, use a single task pointer! */
+    }
+    (void)wtasks;
+    struct WorkerWrap { BatchCompileTask* t; int tid; } wraps[6];
+    auto worker_fn = [](void* p) -> SilThreadRet {
+        WorkerWrap* w = (WorkerWrap*)p;
+        BatchCompileTask* bt = w->t;
+#if SIL_HAVE_JAGUAR
+        SIL_JAGUAR_TIME_BEGIN();
+#endif
+        for (;;) {
+            LONG idx = InterlockedIncrement(&bt->next_item) - 1;
+            if (idx >= bt->n_miss) break;
+            int ei = bt->miss_idx[idx];
+            ID3DBlob* cs = nullptr;
+            ID3DBlob* err = nullptr;
+            HRESULT hr = bt->fn_compile(bt->src, bt->src_len, bt->file_tag, nullptr, nullptr,
+                                        bt->entries[ei], "cs_5_1", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &cs, &err);
+            if (FAILED(hr) || !cs) {
+                if (err) {
+                    fprintf(stderr, "[D3D12] Shader '%s' compile failed:\n%s\n",
+                            bt->entries[ei], (const char*)err->GetBufferPointer());
+                    err->Release();
+                }
+                SafeRel(cs);
+            } else {
+                if (err) err->Release();
+                size_t bsz = cs->GetBufferSize();
+                uint8_t* buf = (uint8_t*)malloc(bsz);
+                if (buf) {
+                    memcpy(buf, cs->GetBufferPointer(), bsz);
+                    bt->miss_data[idx] = buf;
+                    bt->miss_size[idx] = bsz;
+                }
+                cs->Release();
+            }
+        }
+#if SIL_HAVE_JAGUAR
+        SIL_JAGUAR_TIME_END(w->tid);
+#endif
+        return (SilThreadRet)0;
+    };
+    (void)batch_compile_worker;
+    for (int t = 1; t < n_threads; t++) {
+        wraps[t].t = &task;
+        wraps[t].tid = t;
+        ths[t] = sil_thread_create(+worker_fn, &wraps[t]);
+        sil_thread_pin_and_boost(ths[t], t);
+    }
+    wraps[0].t = &task;
+    wraps[0].tid = 0;
+    worker_fn(&wraps[0]);
+    for (int t = 1; t < n_threads; t++) sil_thread_join(ths[t]);
+
+    int all_ok = 1;
+    while (InterlockedCompareExchange(&g_dxbc_lock, 1, 0) != 0) {}
+    for (int m = 0; m < n_miss; m++) {
+        int ei = miss_idx[m];
+        if (!miss_data[m] || miss_size[m] == 0) {
+            all_ok = 0;
+            continue;
+        }
+        char k[128];
+        snprintf(k, sizeof(k), "%s:%s", file_tag ? file_tag : "hlsl", entries[ei]);
+        int slot = -1;
+        for (int c = 0; c < g_dxbc_count; c++) {
+            if (strcmp(g_dxbc_cache[c].key, k) == 0) { slot = c; break; }
+        }
+        if (slot < 0 && g_dxbc_count < 64) slot = g_dxbc_count++;
+        if (slot >= 0) {
+            free(g_dxbc_cache[slot].data);
+            snprintf(g_dxbc_cache[slot].key, sizeof(g_dxbc_cache[slot].key), "%s", k);
+            g_dxbc_cache[slot].src_hash = shash;
+            g_dxbc_cache[slot].data = miss_data[m];
+            g_dxbc_cache[slot].size = miss_size[m];
+            out_ptrs[ei] = miss_data[m];
+            out_sizes[ei] = miss_size[m];
+        } else {
+            out_ptrs[ei] = miss_data[m];
+            out_sizes[ei] = miss_size[m];
+        }
+    }
+    InterlockedExchange(&g_dxbc_lock, 0);
+    return all_ok;
+}
+
+static bool CreatePsoFromBytecode(ID3D12Device* dev, ID3D12RootSignature* rs,
+                                  const uint8_t* bc, size_t sz, ID3D12PipelineState** out_pso) {
+    if (!bc || sz == 0) return false;
     D3D12_COMPUTE_PIPELINE_STATE_DESC desc = {};
     desc.pRootSignature = rs;
-    desc.CS.pShaderBytecode = cs->GetBufferPointer();
-    desc.CS.BytecodeLength = cs->GetBufferSize();
-    hr = dev->CreateComputePipelineState(&desc, __uuidof(ID3D12PipelineState), (void**)out_pso);
-    cs->Release();
-    return SUCCEEDED(hr);
+    desc.CS.pShaderBytecode = bc;
+    desc.CS.BytecodeLength = sz;
+    return SUCCEEDED(dev->CreateComputePipelineState(&desc, __uuidof(ID3D12PipelineState), (void**)out_pso));
 }
 
 static bool UploadToBuf(SilD3d12State* g, const void* data, size_t bytes, GpuBuf* dst, D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE) {
@@ -521,20 +703,28 @@ SilD3d12State* d3d12_state_create_kv(const SilModel* m, SilKvType kv_type, const
         return nullptr;
     }
 
-    bool ok =
-        CompileComputePSO(dev, g->rs, src, src_len, "embed_lookup",       &g->pso_embed) &&
-        CompileComputePSO(dev, g->rs, src, src_len, "rmsnorm_gcn",        &g->pso_rmsnorm) &&
-        CompileComputePSO(dev, g->rs, src, src_len, "gemv_fp32_gcn",      &g->pso_gemv_fp32) &&
-        CompileComputePSO(dev, g->rs, src, src_len, "gemv_q4_0_gcn",      &g->pso_gemv_q4) &&
-        CompileComputePSO(dev, g->rs, src, src_len, "gemv_q4_0_glu_gcn",  &g->pso_gemv_q4_glu) &&
-        CompileComputePSO(dev, g->rs, src, src_len, "gemv_t158_gcn",      &g->pso_gemv_t158) &&
-        CompileComputePSO(dev, g->rs, src, src_len, "gemv_t158_glu_gcn",  &g->pso_gemv_t158_glu) &&
-        CompileComputePSO(dev, g->rs, src, src_len, "rope_kv_write_gcn",  &g->pso_rope_kv) &&
-        CompileComputePSO(dev, g->rs, src, src_len, "gqa_attn_gcn",       &g->pso_gqa_attn) &&
-        CompileComputePSO(dev, g->rs, src, src_len, "ffn_act_gcn",        &g->pso_ffn_act) &&
-        CompileComputePSO(dev, g->rs, src, src_len, "softcap_logits_gcn", &g->pso_softcap) &&
-        CompileComputePSO(dev, g->rs, src, src_len, "argmax_gcn",         &g->pso_argmax);
+    static const char* const k_infer_entries[12] = {
+        "embed_lookup", "rmsnorm_gcn", "gemv_fp32_gcn", "gemv_q4_0_gcn",
+        "gemv_q4_0_glu_gcn", "gemv_t158_gcn", "gemv_t158_glu_gcn", "rope_kv_write_gcn",
+        "gqa_attn_gcn", "ffn_act_gcn", "softcap_logits_gcn", "argmax_gcn"
+    };
+    const uint8_t* bc_ptrs[12] = {};
+    size_t         bc_sizes[12] = {};
+    bool ok = sil_d3d12_compile_batch(src, src_len, "gcn1_infer.hlsl", k_infer_entries, 12, bc_ptrs, bc_sizes) != 0;
     free(src);
+    if (ok) {
+        ID3D12PipelineState** psos[12] = {
+            &g->pso_embed, &g->pso_rmsnorm, &g->pso_gemv_fp32, &g->pso_gemv_q4,
+            &g->pso_gemv_q4_glu, &g->pso_gemv_t158, &g->pso_gemv_t158_glu, &g->pso_rope_kv,
+            &g->pso_gqa_attn, &g->pso_ffn_act, &g->pso_softcap, &g->pso_argmax
+        };
+        for (int i = 0; i < 12; i++) {
+            if (!CreatePsoFromBytecode(dev, g->rs, bc_ptrs[i], bc_sizes[i], psos[i])) {
+                ok = false;
+                break;
+            }
+        }
+    }
     if (!ok) {
         d3d12_state_free(g);
         return nullptr;

@@ -95,6 +95,9 @@ typedef struct {
     int              train_size;  /* 2 or 13 */
     int              train_steps; /* e.g. 200 */
     int              train_qat;   /* 1=T158 QAT, 0=FP32 */
+    int              train_grad_accum;
+    int              train_dual;
+    int              train_cpu_ga;
     int              train_cur_step;
     float            train_loss;
     float            train_loss_hist[XBOX_PERF_SAMPLES];
@@ -125,6 +128,7 @@ void xbox_runner_set_max_tokens(int n);
 void xbox_runner_cycle_train_size(void);
 void xbox_runner_cycle_train_steps(int delta);
 void xbox_runner_toggle_train_qat(void);
+void xbox_runner_toggle_train_dual(void);
 
 void xbox_runner_set_prompt(const char* text);
 void xbox_runner_prompt_append_char(char ch);
@@ -136,6 +140,8 @@ int  xbox_runner_start_job(XboxJobType job, const char* custom_model, const char
                            const char* custom_corpus, const char* custom_prompt,
                            const char* custom_backend, int custom_threads, int custom_tokens);
 int  xbox_runner_start_train(const char* custom_corpus, const char* custom_bpe, int size_m, int steps, int qat);
+int  xbox_runner_start_train_ex(const char* custom_corpus, const char* custom_bpe, int size_m, int steps, int qat,
+                                int grad_accum, int dual_gpu, int cpu_ga);
 void xbox_runner_request_stop(void);
 const char* xbox_job_name(XboxJobType job);
 

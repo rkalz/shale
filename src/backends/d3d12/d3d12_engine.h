@@ -34,6 +34,9 @@ char*          sil_d3d12_read_hlsl(const char* kernel_dir, const char* filename,
 void*          sil_d3d12_get_create_device_fn(void);
 void*          sil_d3d12_get_serialize_root_sig_fn(void);
 void*          sil_d3d12_get_compile_fn(void);
+int            sil_d3d12_compile_batch(const char* src, size_t src_len, const char* file_tag,
+                                       const char* const* entries, int n_entries,
+                                       const uint8_t** out_ptrs, size_t* out_sizes);
 
 /* D3D12 GCN 1.1 Training */
 typedef void (*SilD3d12TrainProgressFn)(int step, int total_steps, float loss, double tok_s, void* user);
