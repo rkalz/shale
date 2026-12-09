@@ -71,6 +71,9 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1
 
 # Import & run external Hugging Face GGUF models (full steps in EXTERNAL-MODELS.md)
 .\build\shale.exe --import-gguf models\tinyllama-1.1b-chat-v1.0.Q4_0.gguf models\tinyllama_1b_q4.sil models\tinyllama_1b.silbpe --quant q4_0 --ctx 512
+
+# Share models/ and data/ with other Shale devices on your LAN (read-only HTTP + Range resume)
+powershell -ExecutionPolicy Bypass -File .\scripts\serve_files.ps1 -Port 8080
 ```
 
 ---
