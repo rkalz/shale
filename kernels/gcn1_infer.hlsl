@@ -1029,6 +1029,7 @@ void gemm_fp32_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             if (p2 & 1u) val += rw_read_f32(uav0, y_idx);
             rw_write_f32(uav0, y_idx, val);
         }
+        GroupMemoryBarrierWithGroupSync();
     }
 }
 
@@ -1104,6 +1105,7 @@ void gemm_q4_0_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             if (p2 & 1u) val += rw_read_f32(uav0, y_idx);
             rw_write_f32(uav0, y_idx, val);
         }
+        GroupMemoryBarrierWithGroupSync();
     }
 }
 
@@ -1172,5 +1174,6 @@ void gemm_t158_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             if (p2 & 1u) val += rw_read_f32(uav0, y_idx);
             rw_write_f32(uav0, y_idx, val);
         }
+        GroupMemoryBarrierWithGroupSync();
     }
 }

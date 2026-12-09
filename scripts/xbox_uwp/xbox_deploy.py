@@ -143,7 +143,7 @@ def cmd_launch(args) -> int:
             break
         except urllib.error.HTTPError as e:
             err_body = e.read().decode("utf-8", "replace")
-            if e.code == 400 and "-2147021830" in err_body and attempt < 4:
+            if e.code == 400 and ("-2147021830" in err_body or "-2147009280" in err_body) and attempt < 4:
                 time.sleep(2.0)
                 continue
             print(f"[WDP] Launch failed (HTTP {e.code}): {err_body}", file=sys.stderr)
@@ -388,7 +388,7 @@ def cmd_pull_cso(args) -> int:
 
 def cmd_run(args, cmd_name: str) -> int:
     payload = {"cmd": cmd_name}
-    for attr in ("model", "bpe", "corpus", "prompt", "backend", "threads", "tokens"):
+    for attr in ("model", "bpe", "corpus", "prompt", "backend", "threads", "tokens", "draft", "draft_dev", "k", "verify"):
         val = getattr(args, attr, None)
         if val is not None:
             payload[attr] = val
@@ -463,7 +463,7 @@ def main() -> int:
     p_cso.add_argument("--out", default="build/xbox/cso", help="Output directory (default: build/xbox/cso)")
     p_cso.add_argument("--all", action="store_true", help="Pull all .cso files regardless of HLSL hash")
 
-    for cname in ("self-test", "bench-shapes", "bench", "verify", "generate", "stop"):
+    for cname in ("self-test", "bench-shapes", "bench", "verify", "eval", "generate", "spec", "stop"):
         pc = sub.add_parser(cname, help=f"Trigger '{cname}' on Xbox")
         add_lan_args(pc)
         pc.add_argument("--model", default=None)
@@ -473,6 +473,10 @@ def main() -> int:
         pc.add_argument("--backend", default=None)
         pc.add_argument("--threads", type=int, default=None)
         pc.add_argument("--tokens", type=int, default=None)
+        pc.add_argument("--draft", default=None)
+        pc.add_argument("--draft-dev", dest="draft_dev", default=None)
+        pc.add_argument("--k", type=int, default=None)
+        pc.add_argument("--verify", type=int, default=None)
         pc.add_argument("--follow", action="store_true")
 
     args = ap.parse_args()

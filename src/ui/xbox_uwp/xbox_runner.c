@@ -7,6 +7,7 @@
 #include "backends/d3d12/d3d12_engine.h"
 #include "bench/bench.h"
 #include "eval/eval.h"
+#include "runtime/speculative.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -41,6 +42,9 @@ typedef struct {
     int         train_profile;
     int         train_ckpt_every;
     int         train_eval_every;
+    char        draft_path[512];
+    int         spec_k;
+    int         spec_verify;
 } PendingJob;
 
 static CRITICAL_SECTION   g_run_cs;
@@ -64,6 +68,7 @@ const char* xbox_job_name(XboxJobType job) {
         case XBOX_JOB_VERIFY:       return "VERIFY";
         case XBOX_JOB_EVAL:         return "EVAL";
         case XBOX_JOB_GENERATE:     return "GENERATE";
+        case XBOX_JOB_SPEC:         return "SPEC";
         case XBOX_JOB_TRAIN_CHECK:  return "TRAIN-CHECK";
         case XBOX_JOB_TRAIN:        return "TRAIN-GPU";
         default:                    return "UNKNOWN";
@@ -775,13 +780,83 @@ static DWORD WINAPI worker_proc(LPVOID param) {
                         xbox_runner_push_toast(3, 2, "Eval Tokenizer Mismatch", dtl);
                         rc = 1;
                     } else {
-                        int fast_int8 = (strcmp(pj.backend, "jaguar_int8") == 0) ? 1 : 0;
-                        rc = eval_run_suite_cpu(pj.model_path, pj.bpe_path, pj.corpus_path, fast_int8);
+                        if (pj.backend[0] == '\0' || strcmp(pj.backend, "d3d12") == 0) {
+                            rc = eval_run_suite_d3d12(pj.model_path, pj.bpe_path, pj.corpus_path, kdir);
+                        } else {
+                            int fast_int8 = (strcmp(pj.backend, "jaguar_int8") == 0) ? 1 : 0;
+                            rc = eval_run_suite_cpu(pj.model_path, pj.bpe_path, pj.corpus_path, fast_int8);
+                        }
                     }
                 }
                 break;
             case XBOX_JOB_GENERATE:
                 rc = run_interactive_generate(&pj);
+                break;
+            case XBOX_JOB_SPEC:
+                rc = 1;
+                {
+                    SilModel* target = sil_model_load(pj.model_path);
+                    SilModel* draft  = sil_model_load(pj.draft_path);
+                    SilBpe*   bpe    = bpe_load(pj.bpe_path);
+                    if (!target || !draft || !bpe) {
+                        xbox_log_printf("[SPEC] Failed to load target/draft/bpe.\n");
+                    } else if (target->cfg.vocab_size != draft->cfg.vocab_size ||
+                               (bpe->vocab_size > 0 && bpe->vocab_size != target->cfg.vocab_size)) {
+                        xbox_log_printf("[SPEC] Vocab mismatch: target=%d draft=%d bpe=%d\n",
+                                        target->cfg.vocab_size, draft->cfg.vocab_size, bpe->vocab_size);
+                    } else {
+                        SpecXboxDraftDevice ddev = (strcmp(pj.backend, "d3d12") == 0)
+                                                   ? SPEC_XBOX_DRAFT_D3D12 : SPEC_XBOX_DRAFT_JAGUAR;
+                        int k = (pj.spec_k >= 1 && pj.spec_k <= 7) ? pj.spec_k : 4;
+                        int max_new = (pj.max_tokens >= 8 && pj.max_tokens <= 512) ? pj.max_tokens : 64;
+                        int32_t ptoks[512];
+                        ptoks[0] = (bpe->mode == BPE_MODE_SHALE) ? BPE_EOS_ID
+                                   : ((bpe->bos_id >= 0) ? bpe->bos_id : ((bpe->eos_id >= 0) ? bpe->eos_id : 0));
+                        int32_t np = bpe_encode(bpe, pj.prompt, strlen(pj.prompt), ptoks + 1, 500);
+                        int plen = 1 + np;
+                        D3d12SpecEngine* se = d3d12_spec_create(target, draft, ddev, k, pj.threads, kdir);
+                        int32_t* spec_out = (int32_t*)calloc((size_t)max_new, sizeof(int32_t));
+                        if (se && spec_out) {
+                            int n_gen = d3d12_spec_generate(se, ptoks, plen, max_new, spec_out);
+                            double spec_ts = (se->elapsed_sec > 1e-6) ? ((double)n_gen / se->elapsed_sec) : 0.0;
+                            double acc_pct = se->total_drafted ? (100.0 * se->total_accepted / (double)se->total_drafted) : 0.0;
+                            double tgt_ts = 0.0, speedup = 0.0;
+                            int match = -1, matched = 0;
+                            EnterCriticalSection(&g_run_cs);
+                            g_state.last_tok_s = spec_ts;
+                            LeaveCriticalSection(&g_run_cs);
+                            if (pj.spec_verify && n_gen > 0) {
+                                SilD3d12State* tg = se->target_d3d12;
+                                d3d12_state_reset_kv(tg);
+                                double t0 = sil_now_sec();
+                                if (plen > 1) d3d12_prefill_tokens(tg, ptoks, plen - 1, 0);
+                                int32_t cur = ptoks[plen - 1];
+                                match = 1;
+                                for (int i = 0; i < n_gen; i++) {
+                                    int32_t nxt = d3d12_forward_token(tg, cur, (plen - 1) + i, NULL);
+                                    if (nxt == spec_out[i]) matched++;
+                                    else match = 0;
+                                    cur = nxt;
+                                }
+                                double tel = sil_now_sec() - t0;
+                                tgt_ts = (tel > 1e-6) ? ((double)n_gen / tel) : 0.0;
+                                speedup = (tgt_ts > 1e-6) ? (spec_ts / tgt_ts) : 0.0;
+                            }
+                            xbox_log_printf("[SPEC] draft=%s (%s) k=%d | gen=%d | accepted=%d/%d (%.1f%%) | spec=%.2f tok/s | target=%.2f tok/s (%.2fx) | greedy=%d/%d (%s)\n",
+                                            pj.draft_path, (ddev == SPEC_XBOX_DRAFT_D3D12) ? "GCN-D3D12" : "Jaguar-INT8",
+                                            k, n_gen, se->total_accepted, se->total_drafted, acc_pct,
+                                            spec_ts, tgt_ts, speedup,
+                                            (match >= 0) ? matched : n_gen, n_gen,
+                                            (match < 0) ? "UNCHECKED" : (match ? "100% EXACT" : "MISMATCH"));
+                            if (match != 0) rc = 0;
+                        }
+                        free(spec_out);
+                        d3d12_spec_free(se);
+                    }
+                    if (bpe) bpe_free(bpe);
+                    if (draft) sil_model_free(draft);
+                    if (target) sil_model_free(target);
+                }
                 break;
             case XBOX_JOB_TRAIN_CHECK:
                 rc = d3d12_train_sanity_check(kdir);
@@ -1296,6 +1371,42 @@ int xbox_runner_start_train_ex(const char* custom_corpus, const char* custom_bpe
 
 int xbox_runner_start_train(const char* custom_corpus, const char* custom_bpe, int size_m, int steps, int qat) {
     return xbox_runner_start_train_ex(custom_corpus, custom_bpe, size_m, steps, qat, 1, 0, 0);
+}
+
+int xbox_runner_start_spec(const char* model, const char* draft, const char* bpe,
+                           const char* draft_dev, int k, int tokens,
+                           const char* prompt, int verify) {
+    if (!g_run_inited) return -1;
+    EnterCriticalSection(&g_run_cs);
+    if (g_state.busy) {
+        LeaveCriticalSection(&g_run_cs);
+        return -1;
+    }
+    PendingJob pj;
+    memset(&pj, 0, sizeof(pj));
+    pj.job = XBOX_JOB_SPEC;
+    if (model && model[0]) resolve_local_or_path(&g_state, model, pj.model_path, sizeof(pj.model_path));
+    else if (g_state.sel_model >= 0 && g_state.sel_model < g_state.n_models)
+        snprintf(pj.model_path, sizeof(pj.model_path), "%s", g_state.models[g_state.sel_model].full_path);
+    if (draft && draft[0]) resolve_local_or_path(&g_state, draft, pj.draft_path, sizeof(pj.draft_path));
+    if (bpe && bpe[0]) resolve_local_or_path(&g_state, bpe, pj.bpe_path, sizeof(pj.bpe_path));
+    else if (g_state.sel_bpe >= 0 && g_state.sel_bpe < g_state.n_bpes)
+        snprintf(pj.bpe_path, sizeof(pj.bpe_path), "%s", g_state.bpes[g_state.sel_bpe].full_path);
+    snprintf(pj.prompt, sizeof(pj.prompt), "%s", (prompt && prompt[0]) ? prompt : "The history of science shows that ");
+    snprintf(pj.backend, sizeof(pj.backend), "%s", (draft_dev && draft_dev[0]) ? draft_dev : "jaguar");
+    pj.threads = g_state.num_threads;
+    pj.max_tokens = (tokens >= 8 && tokens <= 512) ? tokens : 64;
+    pj.spec_k = (k >= 1 && k <= 7) ? k : 4;
+    pj.spec_verify = verify ? 1 : 0;
+
+    g_pending = pj;
+    g_state.busy = 1;
+    g_state.cancel_requested = 0;
+    g_state.active_job = XBOX_JOB_SPEC;
+    snprintf(g_state.status_text, sizeof(g_state.status_text), "Running SPEC...");
+    LeaveCriticalSection(&g_run_cs);
+    SetEvent(g_job_event);
+    return 0;
 }
 
 void xbox_runner_request_stop(void) {

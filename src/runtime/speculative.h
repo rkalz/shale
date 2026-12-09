@@ -4,6 +4,12 @@
 #include "core/silicon_format.h"
 #include "backends/cpu/cpu_avx1.h"
 #include "backends/opencl/gpu_engine.h"
+#if SIL_HAVE_D3D12
+#include "backends/d3d12/d3d12_engine.h"
+#endif
+#if SIL_HAVE_JAGUAR
+#include "backends/cpu/cpu_jaguar.h"
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -42,6 +48,39 @@ void        spec_engine_free(SpecEngine* se);
  * out_tokens receives generated tokens (excluding prompt). Returns count generated. */
 int spec_generate(SpecEngine* se, const int32_t* prompt_toks, int prompt_len,
                   int max_new_tokens, int32_t* out_tokens);
+
+#if SIL_HAVE_D3D12
+typedef enum {
+    SPEC_XBOX_DRAFT_JAGUAR = 0,
+    SPEC_XBOX_DRAFT_D3D12  = 1
+} SpecXboxDraftDevice;
+
+typedef struct {
+    const SilModel*     target_model;
+    const SilModel*     draft_model;
+    SilD3d12State*      target_d3d12;
+#if SIL_HAVE_JAGUAR
+    SilJaguarState*     draft_jaguar;
+#else
+    void*               draft_jaguar;
+#endif
+    SilD3d12State*      draft_d3d12;
+    SpecXboxDraftDevice draft_dev;
+    int                 draft_k;       /* 1..7 (verify batch k+1 <= 8) */
+    float*              logits_buf;    /* [8 * target_vocab_size] */
+    int                 total_drafted;
+    int                 total_accepted;
+    int                 total_generated;
+    double              elapsed_sec;
+} D3d12SpecEngine;
+
+D3d12SpecEngine* d3d12_spec_create(const SilModel* target, const SilModel* draft,
+                                   SpecXboxDraftDevice draft_dev, int draft_k,
+                                   int cpu_threads, const char* kernel_dir);
+void             d3d12_spec_free(D3d12SpecEngine* se);
+int              d3d12_spec_generate(D3d12SpecEngine* se, const int32_t* prompt_toks,
+                                     int prompt_len, int max_new_tokens, int32_t* out_tokens);
+#endif
 
 #ifdef __cplusplus
 }

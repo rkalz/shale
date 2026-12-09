@@ -78,6 +78,16 @@ static void send_http_ex(SOCKET s, int code, const char* ctype, const char* extr
                         "Access-Control-Allow-Origin: *\r\n"
                         "Connection: close\r\n\r\n",
                         code, msg, ctype, body_len, extra_hdr ? extra_hdr : "");
+    if (hlen > 0 && body && body_len > 0 && (size_t)hlen + body_len <= 131072u) {
+        char* pkt = (char*)malloc((size_t)hlen + body_len);
+        if (pkt) {
+            memcpy(pkt, hdr, (size_t)hlen);
+            memcpy(pkt + hlen, body, body_len);
+            send_all(s, pkt, (size_t)hlen + body_len);
+            free(pkt);
+            return;
+        }
+    }
     send_all(s, hdr, (size_t)hlen);
     if (body && body_len > 0) send_all(s, body, body_len);
 }
@@ -97,6 +107,23 @@ static void send_http_parts(SOCKET s, int code, const char* ctype, const char* c
                         "Access-Control-Allow-Origin: *\r\n"
                         "Connection: close\r\n\r\n",
                         code, http_status_text(code), ctype, total_len);
+    if (hlen > 0 && (size_t)hlen + total_len <= 131072u) {
+        char* pkt = (char*)malloc((size_t)hlen + total_len);
+        if (pkt) {
+            size_t pos = (size_t)hlen;
+            memcpy(pkt, hdr, pos);
+            for (size_t i = 0; i < count; i++) {
+                size_t plen = strlen(parts[i]);
+                if (plen > 0) {
+                    memcpy(pkt + pos, parts[i], plen);
+                    pos += plen;
+                }
+            }
+            send_all(s, pkt, pos);
+            free(pkt);
+            return;
+        }
+    }
     send_all(s, hdr, (size_t)hlen);
     for (size_t i = 0; i < count; i++) {
         size_t plen = strlen(parts[i]);
@@ -379,30 +406,39 @@ static const char* const g_index_parts[] = {
 "const engStats=[['Decode',`${(p.tok_s_cur||0).toFixed(2)} tok/s`],['Prefill',`${(p.prefill_tok_s||0).toFixed(1)} tok/s`],['Train Step',`${p.train_step}/${p.train_steps}`],['Train Loss',`${(p.train_loss_cur||0).toFixed(4)}`]];"
 "if(p.train_val_loss>0){engStats.push(['ValLoss',p.train_val_loss.toFixed(4)],['ValPPL',p.train_val_ppl.toFixed(2)]);}"
 "sg.innerHTML=statHtml(engStats);}}"
+"let lastSg='',lastSb='';"
+"const setH=(el,h,prev)=>{if(el&&h!==prev){el.innerHTML=h;return h;}return prev;};"
+"lastSg=setH(sg,sg.innerHTML,lastSg);"
 "const sb=document.getElementById('sysBox');if(sb){const trStr=p.train_steps>0?`${p.train_step}/${p.train_steps} (${p.train_loss_cur.toFixed(3)})`:'Idle';"
 "const valStr=p.train_val_loss>0?`${p.train_val_loss.toFixed(3)} / ${p.train_val_ppl.toFixed(1)}`:'-';"
 "const ioStr=p.io_active_count?`${p.io_op}: ${p.io_name}`:'None';"
-"sb.innerHTML=`<div class='sys-h'>Xbox One S Overview</div>`"
+"const sh=`<div class='sys-h'>Xbox One S Overview</div>`"
 "+[['HW','Jaguar 6C / GCN 1.1 12CU'],['Job',p.job],['Engine',`${p.tok_s_cur.toFixed(1)} / ${(p.prefill_tok_s||0).toFixed(0)} tok/s`],"
 "['Train',trStr],['ValLoss/PPL',valStr],['DDR3 Peak',`${(p.mem_bw_peak||0).toFixed(2)} GB/s`],['Active I/O',ioStr]]"
-".map(([k,v])=>`<div class='sys-r'><span class='sys-k'>${k}</span><span class='sys-v'>${v}</span></div>`).join('');}}",
+".map(([k,v])=>`<div class='sys-r'><span class='sys-k'>${k}</span><span class='sys-v'>${v}</span></div>`).join('');"
+"lastSb=setH(sb,sh,lastSb);}}",
 
-"async function pollPerf(){try{perf=await(await fetch('/perf')).json();"
+"async function fetchT(u,opt){const c=new AbortController();const t=setTimeout(()=>c.abort(),4000);"
+"try{return await fetch(u,{...(opt||{}),signal:c.signal});}finally{clearTimeout(t);}}"
+"let perfBusy=false,logsBusy=false;"
+"async function pollPerf(){if(perfBusy)return;perfBusy=true;try{const r=await fetchT('/perf');perf=await r.json();"
 "document.getElementById('st').textContent=`Job: ${perf.job} | ${perf.status} | CPU:${last(perf.cpu_total).toFixed(0)}% GPU:${last(perf.gpu_pct).toFixed(0)}% RAM:${last(perf.mem_mb).toFixed(0)}/${perf.mem_limit_mb}MB | ${perf.tok_s_cur.toFixed(1)} tok/s`;"
-"drawPerf();}catch(e){}}"
-"async function pollLogs(){try{const q=(logSeq===null)?'/logs':'/logs?since='+logSeq;const r=await fetch(q);"
+"drawPerf();}catch(e){}finally{perfBusy=false;}}"
+"async function pollLogs(){if(logsBusy)return;logsBusy=true;try{const q=(logSeq===null)?'/logs':'/logs?since='+logSeq;const r=await fetchT(q);"
 "const nxt=r.headers.get('x-log-next');const txt=await r.text();"
 "if(nxt!==null){const nv=parseInt(nxt,10);if(logSeq!==null&&nv<logSeq){logBuf='';logEl.textContent='';}logSeq=nv;}"
 "else if(logSeq===null)logSeq=0;"
 "if(txt){logBuf+=txt;if(logBuf.length>200000)logBuf=logBuf.slice(-160000);logEl.textContent=logBuf;"
 "if(autoEl.checked)logEl.scrollTop=logEl.scrollHeight;}"
-"document.getElementById('logInfo').textContent=`seq=${logSeq}`;}catch(e){}}"
-"async function runCmd(c){await fetch('/run',{method:'POST',body:JSON.stringify({cmd:c})});pollPerf();pollLogs();}"
-"async function runGen(){await fetch('/run',{method:'POST',body:JSON.stringify({cmd:'generate',prompt:document.getElementById('pr').value})});pollPerf();pollLogs();}"
-"async function setTv(v){await fetch('/view',{method:'POST',body:JSON.stringify({view:v})});}"
+"document.getElementById('logInfo').textContent=`seq=${logSeq}`;}catch(e){}finally{logsBusy=false;}}"
+"async function runCmd(c){await fetchT('/run',{method:'POST',body:JSON.stringify({cmd:c})});pollPerf();pollLogs();}"
+"async function runGen(){await fetchT('/run',{method:'POST',body:JSON.stringify({cmd:'generate',prompt:document.getElementById('pr').value})});pollPerf();pollLogs();}"
+"async function setTv(v){await fetchT('/view',{method:'POST',body:JSON.stringify({view:v})});}"
 "async function upFile(){const fs=[...document.getElementById('uf').files];if(!fs.length)return;"
 "await Promise.all(fs.map(f=>fetch('/upload?name='+encodeURIComponent(f.name),{method:'POST',body:f})));pollPerf();pollLogs();}"
-"setInterval(pollPerf,500);setInterval(pollLogs,750);pollPerf();pollLogs();"
+"async function perfLoop(){for(;;){if(!document.hidden)await pollPerf();await new Promise(r=>setTimeout(r,900));}}"
+"async function logsLoop(){for(;;){if(!document.hidden)await pollLogs();await new Promise(r=>setTimeout(r,1000));}}"
+"perfLoop();logsLoop();"
 "</script></body></html>"
 };
 
@@ -419,6 +455,13 @@ static size_t append_json_float_arr(char* dst, size_t pos, size_t cap, const cha
 }
 
 static void handle_client(SOCKET cs) {
+    {
+        int nodelay = 1;
+        DWORD tv = 15000;
+        setsockopt(cs, IPPROTO_TCP, TCP_NODELAY, (const char*)&nodelay, sizeof(nodelay));
+        setsockopt(cs, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
+        setsockopt(cs, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv, sizeof(tv));
+    }
     char hdr[8192];
     int total = 0;
     int hdr_end = -1;
@@ -873,6 +916,13 @@ static void handle_client(SOCKET cs) {
             free(body); closesocket(cs); return;
         }
         SOCKET ds = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+        {
+            DWORD dtv = 30000;
+            if (ds != INVALID_SOCKET) {
+                setsockopt(ds, SOL_SOCKET, SO_RCVTIMEO, (const char*)&dtv, sizeof(dtv));
+                setsockopt(ds, SOL_SOCKET, SO_SNDTIMEO, (const char*)&dtv, sizeof(dtv));
+            }
+        }
         if (ds == INVALID_SOCKET || connect(ds, res->ai_addr, (int)res->ai_addrlen) != 0) {
             if (ds != INVALID_SOCKET) closesocket(ds);
             freeaddrinfo(res);
@@ -993,6 +1043,20 @@ static void handle_client(SOCKET cs) {
         if (strcmp(cmd, "stop") == 0) {
             xbox_runner_request_stop();
             send_http(cs, 200, "application/json", "{\"ok\":true}", 11);
+        } else if (strcmp(cmd, "spec") == 0) {
+            char draft[256] = {0}, draft_dev[32] = {0};
+            int k = body ? json_int_field(body, "k", 4) : 4;
+            int verify = body ? json_int_field(body, "verify", 1) : 1;
+            if (body) {
+                json_str_field(body, "draft", draft, sizeof(draft));
+                json_str_field(body, "draft_dev", draft_dev, sizeof(draft_dev));
+            }
+            if (!draft_dev[0] && backend[0]) snprintf(draft_dev, sizeof(draft_dev), "%s", backend);
+            if (xbox_runner_start_spec(model, draft, bpe, draft_dev, k, tokens, prompt, verify) == 0) {
+                send_http(cs, 200, "application/json", "{\"ok\":true}", 11);
+            } else {
+                send_http(cs, 409, "application/json", "{\"error\":\"runner busy\"}", 23);
+            }
         } else if (strcmp(cmd, "train") == 0) {
             int tsz = body ? json_int_field(body, "size", 2) : 2;
             int tsteps = body ? json_int_field(body, "steps", 200) : 200;

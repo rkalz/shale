@@ -23,6 +23,7 @@ typedef enum {
     XBOX_JOB_VERIFY,
     XBOX_JOB_EVAL,
     XBOX_JOB_GENERATE,
+    XBOX_JOB_SPEC,
     XBOX_JOB_TRAIN_CHECK,
     XBOX_JOB_TRAIN
 } XboxJobType;
@@ -197,6 +198,9 @@ void xbox_runner_clear_transcript(void);
 int  xbox_runner_start_job(XboxJobType job, const char* custom_model, const char* custom_bpe,
                            const char* custom_corpus, const char* custom_prompt,
                            const char* custom_backend, int custom_threads, int custom_tokens);
+int  xbox_runner_start_spec(const char* model, const char* draft, const char* bpe,
+                            const char* draft_dev, int k, int tokens,
+                            const char* prompt, int verify);
 int  xbox_runner_start_train(const char* custom_corpus, const char* custom_bpe, int size_m, int steps, int qat);
 int  xbox_runner_start_train_ex(const char* custom_corpus, const char* custom_bpe, int size_m, int steps, int qat,
                                 int grad_accum, int dual_gpu, int cpu_ga);

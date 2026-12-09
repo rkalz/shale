@@ -228,6 +228,40 @@ int cmd_verify(const char* model_path, const char* draft_path) {
                        "Hybrid CPU+GPU (LM-Head Split)", hdiff, hmatch ? "100% EXACT" : "MISMATCH");
                 if (!hmatch || hdiff > dtols[di] * 2.0f) failures++;
             }
+            if (di == 1) {
+                int32_t pre_seq[16];
+                for (int i = 0; i < 4; i++) pre_seq[i] = prompt[i];
+                for (int i = 4; i < N_TEST; i++) pre_seq[i] = ref_toks[i - 1];
+                float* b_logits = (float*)malloc((size_t)4 * (size_t)m->cfg.vocab_size * sizeof(float));
+                if (b_logits) {
+                    d3d12_state_reset_kv(dg);
+                    d3d12_prefill_tokens(dg, pre_seq, N_TEST - 4, 0);
+                    d3d12_forward_batch_tokens(dg, pre_seq + (N_TEST - 4), 4, N_TEST - 4, b_logits);
+                    int b_arg_ok = 0;
+                    for (int k = 0; k < 4; k++) {
+                        const float* row = b_logits + (size_t)k * (size_t)m->cfg.vocab_size;
+                        int32_t best = 0;
+                        float bv = row[0];
+                        for (int v = 1; v < m->cfg.vocab_size; v++) {
+                            if (row[v] > bv) { bv = row[v]; best = v; }
+                        }
+                        if (best == ref_toks[(N_TEST - 4) + k]) b_arg_ok++;
+                    }
+                    const float* last_row = b_logits + (size_t)3 * (size_t)m->cfg.vocab_size;
+                    float bdiff = 0.0f;
+                    for (int v = 0; v < m->cfg.vocab_size; v++) {
+                        float d = fabsf(last_row[v] - ref_logits[v]);
+                        if (d > bdiff) bdiff = d;
+                    }
+                    int bok = (b_arg_ok == 4 && bdiff <= dtols[di]);
+                    printf("  [%s] %-26s | max_logit_err=%.6f | argmax=%d/4 (%s)\n",
+                           bok ? "PASS" : "FAIL",
+                           "GCN 1.1 D3D12 Batch Verify (4-tok)", bdiff, b_arg_ok,
+                           (b_arg_ok == 4) ? "100% EXACT" : "MISMATCH");
+                    if (!bok) failures++;
+                    free(b_logits);
+                }
+            }
             d3d12_state_free(dg);
         }
     }

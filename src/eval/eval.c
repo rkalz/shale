@@ -2,6 +2,9 @@
 #include "core/platform.h"
 #include "backends/opencl/gpu_engine.h"
 #include "backends/cpu/cpu_avx1.h"
+#if SIL_HAVE_D3D12
+#include "backends/d3d12/d3d12_engine.h"
+#endif
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -438,6 +441,162 @@ int eval_run_suite_cpu(const char* model_path, const char* bpe_path, const char*
     sil_model_free(m);
     return rc;
 }
+
+#if SIL_HAVE_D3D12
+static double score_sequence_logprob_d3d12(SilD3d12State* dg, const SilBpe* bpe, const char* text, float* logits, int32_t V) {
+    int32_t toks[256];
+    toks[0] = eval_bos_id(bpe);
+    int32_t n = bpe_encode(bpe, text, strlen(text), toks + 1, 250);
+    int32_t total = 1 + n;
+    if (total < 2) return 0.0;
+
+    d3d12_state_reset_kv(dg);
+    double lp = 0.0;
+    int32_t off = 0;
+    while (off < total - 1) {
+        int32_t k = (total - 1) - off;
+        if (k > 8) k = 8;
+        d3d12_forward_batch_tokens(dg, toks + off, k, off, logits);
+        for (int32_t j = 0; j < k; j++) {
+            lp += compute_logprob_and_ranks(logits + (size_t)j * (size_t)V, V, toks[off + j + 1], NULL, NULL);
+        }
+        off += k;
+    }
+    return lp;
+}
+
+static int eval_pairs_suite_d3d12(SilD3d12State* dg, const SilBpe* bpe,
+                                  const GrammarPair* gp, int n_gp,
+                                  const ClozeItem* ci, int n_ci,
+                                  float* logits, int32_t V) {
+    int ok = 0;
+    for (int i = 0; i < n_gp; i++) {
+        double lg = score_sequence_logprob_d3d12(dg, bpe, gp[i].good, logits, V);
+        double lb = score_sequence_logprob_d3d12(dg, bpe, gp[i].bad, logits, V);
+        if (lg > lb) ok++;
+    }
+    char buf_g[384], buf_b[384];
+    for (int i = 0; i < n_ci; i++) {
+        snprintf(buf_g, sizeof(buf_g), "%s%s", ci[i].ctx, ci[i].good);
+        snprintf(buf_b, sizeof(buf_b), "%s%s", ci[i].ctx, ci[i].bad);
+        double lg = score_sequence_logprob_d3d12(dg, bpe, buf_g, logits, V);
+        double lb = score_sequence_logprob_d3d12(dg, bpe, buf_b, logits, V);
+        if (lg > lb) ok++;
+    }
+    return ok;
+}
+
+int eval_model_d3d12_ex(const SilModel* m, const SilBpe* bpe, const char* corpus_path, const char* kernel_dir, SilEvalResult* out) {
+    if (!m || !bpe || !corpus_path || !out) return 1;
+    memset(out, 0, sizeof(*out));
+    out->blimp_total = 24;
+    out->cloze_total = 24;
+    out->gen64_total = 64;
+
+    SilD3d12State* dg = d3d12_state_create_kv(m, SIL_KV_FP16, kernel_dir ? kernel_dir : "kernels");
+    if (!dg) return 1;
+
+    int32_t V = m->cfg.vocab_size;
+    float* logits = (float*)malloc((size_t)8 * (size_t)V * sizeof(float));
+    if (!logits) {
+        d3d12_state_free(dg);
+        return 1;
+    }
+
+    FILE* f = fopen(corpus_path, "rb");
+    double val_loss = 0.0, ppl = 0.0, bpb = 0.0;
+    int val_toks = 0, top1_hits = 0, top5_hits = 0;
+    size_t val_bytes = 0;
+    if (f) {
+        fseek(f, 0, SEEK_END);
+        long fsz = ftell(f);
+        long seek_off = (fsz > 16L * 1024L * 1024L) ? (15L * 1024L * 1024L) : (fsz / 2L);
+        fseek(f, seek_off, SEEK_SET);
+        size_t chunk_bytes = 64u * 1024u;
+        char* buf = (char*)malloc(chunk_bytes + 1);
+        size_t nr = fread(buf, 1, chunk_bytes, f);
+        buf[nr] = '\0';
+        fclose(f);
+
+        int32_t* enc = (int32_t*)malloc((nr + 16) * sizeof(int32_t));
+        int32_t n_enc = bpe_encode(bpe, buf, nr, enc, (int32_t)(nr + 16));
+        free(buf);
+
+        int win_len = 128;
+        int max_eval = 2048;
+        if (n_enc < max_eval) max_eval = n_enc;
+
+        double sum_nll = 0.0;
+        for (int start = 0; start + win_len <= max_eval; start += win_len) {
+            d3d12_state_reset_kv(dg);
+            for (int off = 0; off < win_len - 1; off += 8) {
+                int K = (win_len - 1) - off;
+                if (K > 8) K = 8;
+                d3d12_forward_batch_tokens(dg, enc + start + off, K, off, logits);
+                for (int j = 0; j < K; j++) {
+                    int t1 = 0, t5 = 0;
+                    int32_t tgt = enc[start + off + j + 1];
+                    float lp = compute_logprob_and_ranks(logits + (size_t)j * (size_t)V, V, tgt, &t1, &t5);
+                    int32_t tlen = 0;
+                    bpe_decode_token(bpe, tgt, &tlen);
+                    if (tlen > 0) val_bytes += (size_t)tlen;
+                    sum_nll -= (double)lp;
+                    top1_hits += t1;
+                    top5_hits += t5;
+                    val_toks++;
+                }
+            }
+        }
+        free(enc);
+        if (val_toks > 0) {
+            val_loss = sum_nll / (double)val_toks;
+            ppl = exp(val_loss);
+            if (val_bytes > 0) bpb = sum_nll / ((double)val_bytes * log(2.0));
+        }
+    }
+
+    int blimp_ok = eval_pairs_suite_d3d12(dg, bpe, BLIMP_PAIRS, 24, NULL, 0, logits, V);
+    int cloze_ok = eval_pairs_suite_d3d12(dg, bpe, NULL, 0, CLOZE_ITEMS, 24, logits, V);
+    int gen64_ok = eval_pairs_suite_d3d12(dg, bpe, GEN_SYNTAX_PAIRS, 32, GEN_FACT_ITEMS, 32, logits, V);
+
+    out->val_loss = val_loss;
+    out->ppl      = ppl;
+    out->bpb      = bpb;
+    out->top1_pct = val_toks ? (100.0 * top1_hits / val_toks) : 0.0;
+    out->top5_pct = val_toks ? (100.0 * top5_hits / val_toks) : 0.0;
+    out->blimp_ok = blimp_ok;
+    out->cloze_ok = cloze_ok;
+    out->gen64_ok = gen64_ok;
+
+    free(logits);
+    d3d12_state_free(dg);
+    return 0;
+}
+
+int eval_run_suite_d3d12(const char* model_path, const char* bpe_path, const char* corpus_path, const char* kernel_dir) {
+    SilModel* m = sil_model_load(model_path);
+    SilBpe* bpe = bpe_load(bpe_path);
+    if (!m || !bpe) {
+        fprintf(stderr, "[EVAL] Failed to load model or BPE!\n");
+        if (m) sil_model_free(m);
+        if (bpe) bpe_free(bpe);
+        return 1;
+    }
+    SilEvalResult res;
+    int rc = eval_model_d3d12_ex(m, bpe, corpus_path, kernel_dir, &res);
+    if (rc == 0) {
+        printf("[EVAL] %-32s (D3D12-GCN) | ValLoss=%.4f | PPL=%7.2f | BPB=%5.3f | Top1=%5.1f%% | Top5=%5.1f%% | BLiMP=%2d/24 (%4.1f%%) | Cloze=%2d/24 (%4.1f%%) | Gen64=%2d/64 (%4.1f%%)\n",
+               model_path,
+               res.val_loss, res.ppl, res.bpb, res.top1_pct, res.top5_pct,
+               res.blimp_ok, 100.0 * res.blimp_ok / 24.0,
+               res.cloze_ok, 100.0 * res.cloze_ok / 24.0,
+               res.gen64_ok, 100.0 * res.gen64_ok / 64.0);
+    }
+    bpe_free(bpe);
+    sil_model_free(m);
+    return rc;
+}
+#endif
 
 /* ---------- Frozen Post-Hoc Anti-Overfit & General Usefulness Suite (--eval-useful) ---------- */
 
