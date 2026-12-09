@@ -108,12 +108,35 @@ static inline uint32_t sil_seed_from_clock(void) {
 }
 
 /* -------------------------------------------------------------------------
- * Page-Aligned Memory Allocation & Atomic File Replace
+ * Page-Aligned Memory Allocation, Runtime OOM Guard & Atomic File Replace
  * ------------------------------------------------------------------------- */
+#if defined(SIL_XBOX_UWP)
+#ifdef __cplusplus
+extern "C" {
+#endif
+int sil_xbox_mem_query(uint64_t* out_used, uint64_t* out_limit);
+int sil_xbox_mem_can_alloc(size_t need_bytes, const char* tag);
+#ifdef __cplusplus
+}
+#endif
+static inline int sil_os_mem_can_alloc(size_t need_bytes, const char* tag) {
+    return sil_xbox_mem_can_alloc(need_bytes, tag);
+}
+#else
+static inline int sil_os_mem_can_alloc(size_t need_bytes, const char* tag) {
+    (void)need_bytes;
+    (void)tag;
+    return 1;
+}
+#endif
+
 static inline void* sil_os_alloc_aligned(size_t size, size_t align) {
     if (size == 0) size = 64;
     if (align < 64) align = 64;
     size_t sz = (size + 63u) & ~(size_t)63u;
+#if defined(SIL_XBOX_UWP)
+    if (sz >= (1024u * 1024u) && !sil_xbox_mem_can_alloc(sz, "aligned_alloc")) return NULL;
+#endif
 #if defined(_WIN32)
     void* p = _aligned_malloc(sz, align);
     if (p) memset(p, 0, sz);

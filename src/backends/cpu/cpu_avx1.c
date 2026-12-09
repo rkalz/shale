@@ -1,6 +1,9 @@
 #include "backends/cpu/cpu_avx1.h"
 #include "backends/cpu/cpu_jaguar.h"
 #include "core/platform.h"
+#if defined(SIL_XBOX_UWP)
+#include "ui/xbox_uwp/xbox_runner.h"
+#endif
 #include "backends/cpu/cpu_scalar.h"
 #include "layers/norm.h"
 #include "layers/rope.h"
@@ -204,6 +207,7 @@ static void w2_col_unpack_worker(void* vctx, int tid, int nthreads) {
         const SilMatrix* w2 = &m->layers[l].w2;
         size_t col_bytes = (size_t)c->d_ff * (size_t)st->w2_col_stride;
         int8_t* wt = (int8_t*)sil_alloc_aligned(col_bytes);
+        if (!wt) continue;
         memset(wt, 0, col_bytes);
         int32_t ng = w2->padded_cols / 5;
         for (int32_t r = 0; r < c->d_model; r++) {
@@ -252,10 +256,18 @@ SilCpuState* cpu_state_create_opts(const SilModel* m, int num_threads, int fast_
     if (num_threads > MAX_CPU_WORKERS) num_threads = MAX_CPU_WORKERS;
 
     SilCpuState* st = (SilCpuState*)sil_alloc_aligned(sizeof(SilCpuState));
+    if (!st) return NULL;
     st->m = m;
     st->num_threads = num_threads;
     st->fast_int8 = (fast_int8 && m->cfg.quant_type == SIL_QUANT_T158) ? 1 : 0;
     st->kv_type = kv_type;
+    if (st->fast_int8) {
+        size_t est_repack = sil_model_active_bytes(m) * 3u;
+        if (!sil_os_mem_can_alloc(est_repack, "cpu_int8_repack")) {
+            sil_free_aligned(st);
+            return NULL;
+        }
+    }
     cpu_init_os_tuning(num_threads);
 
     const SilConfig* c = &m->cfg;
@@ -280,19 +292,28 @@ SilCpuState* cpu_state_create_opts(const SilModel* m, int num_threads, int fast_
     int32_t max_pcols = ((max_in + 79) / 80) * 80;
     st->t158_lut = (float*)sil_alloc_aligned((size_t)(max_pcols / 5) * 256u * sizeof(float));
 
+    if (!st->x || !st->xb || !st->xb2 || !st->hb || !st->hb2 || !st->q || !st->k || !st->v ||
+        !st->v0_cur || !st->att || !st->logits || !st->t158_lut) {
+        cpu_state_free(st);
+        return NULL;
+    }
+
     size_t kv_elems = (size_t)c->n_layers * c->max_seq_len * kv_dim;
     if (kv_type == SIL_KV_FP16) {
         st->k_cache_f16 = (uint16_t*)sil_alloc_aligned(kv_elems * sizeof(uint16_t));
         st->v_cache_f16 = (uint16_t*)sil_alloc_aligned(kv_elems * sizeof(uint16_t));
+        if (!st->k_cache_f16 || !st->v_cache_f16) { cpu_state_free(st); return NULL; }
     } else if (kv_type == SIL_KV_INT8) {
         size_t s_elems = (size_t)c->n_layers * c->max_seq_len * c->n_kv_heads;
         st->k_cache_i8 = (int8_t*)sil_alloc_aligned(kv_elems * sizeof(int8_t));
         st->v_cache_i8 = (int8_t*)sil_alloc_aligned(kv_elems * sizeof(int8_t));
         st->k_scales   = (float*)sil_alloc_aligned(s_elems * sizeof(float));
         st->v_scales   = (float*)sil_alloc_aligned(s_elems * sizeof(float));
+        if (!st->k_cache_i8 || !st->v_cache_i8 || !st->k_scales || !st->v_scales) { cpu_state_free(st); return NULL; }
     } else {
         st->k_cache = (float*)sil_alloc_aligned(kv_elems * sizeof(float));
         st->v_cache = (float*)sil_alloc_aligned(kv_elems * sizeof(float));
+        if (!st->k_cache || !st->v_cache) { cpu_state_free(st); return NULL; }
     }
 
     for (int t = 1; t < num_threads; t++) {
@@ -307,22 +328,42 @@ SilCpuState* cpu_state_create_opts(const SilModel* m, int num_threads, int fast_
     st->nz_val = (float*)sil_alloc_aligned((size_t)c->d_ff * sizeof(float));
     if (c->quant_type == SIL_QUANT_T158) {
         st->w2_col_stride = (c->d_model + 7) & ~7;
-        st->w2_col_t158 = (int8_t**)calloc((size_t)c->n_layers, sizeof(int8_t*));
-        cpu_parallel_for(st, w2_col_unpack_worker, &ictx);
+        size_t w2_total = (size_t)c->n_layers * (size_t)c->d_ff * (size_t)st->w2_col_stride;
+        if (sil_os_mem_can_alloc(w2_total, "cpu_w2_colmajor")) {
+            st->w2_col_t158 = (int8_t**)calloc((size_t)c->n_layers, sizeof(int8_t*));
+            if (st->w2_col_t158) {
+                cpu_parallel_for(st, w2_col_unpack_worker, &ictx);
+                int w2_ok = 1;
+                for (int32_t l = 0; l < c->n_layers; l++) {
+                    if (!st->w2_col_t158[l]) { w2_ok = 0; break; }
+                }
+                if (!w2_ok) {
+                    for (int32_t j = 0; j < c->n_layers; j++) sil_free_aligned(st->w2_col_t158[j]);
+                    free(st->w2_col_t158);
+                    st->w2_col_t158 = NULL;
+                }
+            }
+        }
     }
 
     if (st->fast_int8) {
         st->t158_lut_u8     = (uint8_t*)sil_alloc_aligned((size_t)(max_pcols / 80) * 640u);
         st->t158_act_scales = (float*)sil_alloc_aligned((size_t)(max_pcols / 80) * sizeof(float));
         st->p_layers        = (SilT158Int8Mat*)calloc((size_t)c->n_layers * 7u, sizeof(SilT158Int8Mat));
+        if (!st->t158_lut_u8 || !st->t158_act_scales || !st->p_layers) { cpu_state_free(st); return NULL; }
         cpu_parallel_for(st, pack_layers_int8_worker, &ictx);
         pack_t158_int8_init(&m->lm_head, &st->p_lm_head);
+        if (!st->p_lm_head.qs) { cpu_state_free(st); return NULL; }
+        for (int32_t l = 0; l < c->n_layers * 7; l++) {
+            if (!st->p_layers[l].qs) { cpu_state_free(st); return NULL; }
+        }
         cpu_parallel_for(st, pack_lm_head_int8_worker, &ictx);
     }
 
     int32_t half_hd = c->head_dim / 2;
     st->rope_cos = (float*)sil_alloc_aligned((size_t)c->max_seq_len * half_hd * sizeof(float));
     st->rope_sin = (float*)sil_alloc_aligned((size_t)c->max_seq_len * half_hd * sizeof(float));
+    if (!st->rope_cos || !st->rope_sin) { cpu_state_free(st); return NULL; }
     sil_layer_rope_build_tables(st->rope_cos, st->rope_sin, c->max_seq_len, c->head_dim, c->rope_theta);
 
     return st;
@@ -1897,7 +1938,11 @@ static int32_t cpu_forward_token_internal(SilCpuState* st, int32_t token, int32_
     } else {
         cpu_gemv(st, &m->lm_head, st->xb, st->logits);
     }
-    return sil_layer_softcap_and_argmax(st->logits, c->vocab_size, c->arch_flags, out_logits);
+    int32_t tok_out = sil_layer_softcap_and_argmax(st->logits, c->vocab_size, c->arch_flags, out_logits);
+#if defined(SIL_XBOX_UWP)
+    xbox_telemetry_add_mem_bytes((uint64_t)sil_model_active_bytes(m));
+#endif
+    return tok_out;
 }
 
 int32_t cpu_forward_token(SilCpuState* st, int32_t token, int32_t pos, float* out_logits) {

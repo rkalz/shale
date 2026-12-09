@@ -39,6 +39,10 @@
 #define TM_GPU_FILL    0xFF112D1Du
 #define TM_SHALE_LINE  0xFFF59E0Bu
 #define TM_SHALE_FILL  0xFF36250Eu
+#define TM_BW_LINE     0xFFF472B6u
+#define TM_BW_FILL     0xFF3B182Eu
+#define TM_NET_LINE    0xFF2DD4BFu
+#define TM_NET_FILL    0xFF103330u
 
 static int g_tab = 0; /* 0=Dashboard, 1=Performance, 2=Models&Chat, 3=Train, 4=Logs, 5=File I/O */
 static int g_dash_row = 0;
@@ -301,11 +305,17 @@ int xbox_ui_set_view(const char* name) {
     if (str_eq_ci(buf, "perf-mem") || str_eq_ci(buf, "memory") || str_eq_ci(buf, "mem")) {
         xbox_ui_set_tab(1, 1); return 0;
     }
-    if (str_eq_ci(buf, "perf-gpu") || str_eq_ci(buf, "gpu")) {
+    if (str_eq_ci(buf, "perf-membw") || str_eq_ci(buf, "membw") || str_eq_ci(buf, "bw")) {
         xbox_ui_set_tab(1, 2); return 0;
     }
-    if (str_eq_ci(buf, "perf-shale") || str_eq_ci(buf, "shale")) {
+    if (str_eq_ci(buf, "perf-gpu") || str_eq_ci(buf, "gpu")) {
         xbox_ui_set_tab(1, 3); return 0;
+    }
+    if (str_eq_ci(buf, "perf-net") || str_eq_ci(buf, "net") || str_eq_ci(buf, "network")) {
+        xbox_ui_set_tab(1, 4); return 0;
+    }
+    if (str_eq_ci(buf, "perf-shale") || str_eq_ci(buf, "shale")) {
+        xbox_ui_set_tab(1, 5); return 0;
     }
     if (str_eq_ci(buf, "chat") || str_eq_ci(buf, "models") || str_eq_ci(buf, "2")) {
         xbox_ui_set_tab(2, -1); return 0;
@@ -381,8 +391,8 @@ void xbox_ui_handle_pad(const XboxPadEvents* pad) {
         }
         if (pad->start) xbox_runner_start_job(XBOX_JOB_SELF_TEST, NULL, NULL, NULL, NULL, NULL, 0, 0);
     } else if (g_tab == 1) {
-        if (pad->up)   g_perf_sel = (g_perf_sel + 3) % 4;
-        if (pad->down) g_perf_sel = (g_perf_sel + 1) % 4;
+        if (pad->up)   g_perf_sel = (g_perf_sel + 5) % 6;
+        if (pad->down) g_perf_sel = (g_perf_sel + 1) % 6;
     } else if (g_tab == 2) {
         if (pad->up)   g_chat_focus = (g_chat_focus + 7) % 8;
         if (pad->down) g_chat_focus = (g_chat_focus + 1) % 8;
@@ -486,37 +496,43 @@ static void render_performance_tab(uint32_t* fb, int w, int h, const XboxRunnerS
     const XboxPerfHistory* ph = &snap->perf;
     float cur_cpu = latest_sample(ph->cpu_total_pct, ph->hist_head, ph->hist_count);
     float cur_mem = latest_sample(ph->mem_used_mb, ph->hist_head, ph->hist_count);
+    float cur_bw  = latest_sample(ph->mem_bw_gbps, ph->hist_head, ph->hist_count);
     float cur_gpu = latest_sample(ph->gpu_compute_pct, ph->hist_head, ph->hist_count);
     float cur_vram = latest_sample(ph->gpu_vram_mb, ph->hist_head, ph->hist_count);
+    float cur_net = latest_sample(ph->net_mb_s, ph->hist_head, ph->hist_count);
     float cur_tps = latest_sample(ph->tok_s_hist, ph->hist_head, ph->hist_count);
     float mem_lim = (ph->mem_limit_mb > 0) ? (float)ph->mem_limit_mb : 5120.0f;
 
-    /* Left Resource List (Win11 Task Manager style) */
-    const char* rnames[4] = { "CPU (Jaguar 6C)", "Memory (DDR3)", "GPU 0 (GCN 1.1)", "Shale Engine" };
-    uint32_t rcols[4]  = { TM_CPU_LINE, TM_MEM_LINE, TM_GPU_LINE, TM_SHALE_LINE };
-    uint32_t rfills[4] = { TM_CPU_FILL, TM_MEM_FILL, TM_GPU_FILL, TM_SHALE_FILL };
-    const float* rarrs[4] = { ph->cpu_total_pct, ph->mem_used_mb, ph->gpu_compute_pct, ph->tok_s_hist };
-    float rmaxs[4] = { 100.0f, mem_lim, 100.0f, 100.0f };
+    /* Left Resource List (Win11 Task Manager style - 6 resources) */
+    const char* rnames[6] = { "CPU (Jaguar 6C)", "Memory (DDR3)", "Mem BW (68.3GB/s)", "GPU 0 (GCN 1.1)", "Network (LAN)", "Shale Engine" };
+    uint32_t rcols[6]  = { TM_CPU_LINE, TM_MEM_LINE, TM_BW_LINE, TM_GPU_LINE, TM_NET_LINE, TM_SHALE_LINE };
+    uint32_t rfills[6] = { TM_CPU_FILL, TM_MEM_FILL, TM_BW_FILL, TM_GPU_FILL, TM_NET_FILL, TM_SHALE_FILL };
+    const float* rarrs[6] = { ph->cpu_total_pct, ph->mem_used_mb, ph->mem_bw_gbps, ph->gpu_compute_pct, ph->net_mb_s, ph->tok_s_hist };
+    float rmaxs[6] = { 100.0f, mem_lim, 68.3f, 100.0f, 10.0f, 100.0f };
     for (int i = 0; i < ph->hist_count; i++) {
+        float nv = ph->net_mb_s[i];
         float tv = ph->tok_s_hist[i];
-        if (tv > rmaxs[3]) rmaxs[3] = tv * 1.2f;
+        if (nv > rmaxs[4]) rmaxs[4] = nv * 1.2f;
+        if (tv > rmaxs[5]) rmaxs[5] = tv * 1.2f;
     }
 
-    char rsubs[4][64];
+    char rsubs[6][64];
     snprintf(rsubs[0], 64, "%.1f%% | 1.75 GHz", cur_cpu);
     snprintf(rsubs[1], 64, "%.0f / %.0f MB", cur_mem, mem_lim);
-    snprintf(rsubs[2], 64, "%.1f%% | %.0f MB", cur_gpu, cur_vram);
-    snprintf(rsubs[3], 64, "%.1f tok/s", cur_tps);
+    snprintf(rsubs[2], 64, "%.1f GB/s (%.0f%%)", cur_bw, (cur_bw / 68.3f) * 100.0f);
+    snprintf(rsubs[3], 64, "%.1f%% | %.0f MB", cur_gpu, cur_vram);
+    snprintf(rsubs[4], 64, "%.2f MB/s | %d act", cur_net, snap->io_active_count);
+    snprintf(rsubs[5], 64, "%.1f tok/s", cur_tps);
 
-    for (int i = 0; i < 4; i++) {
-        int cy = 128 + i * 124;
+    for (int i = 0; i < 6; i++) {
+        int cy = 126 + i * 85;
         int sel = (g_perf_sel == i);
-        fill_rect(fb, w, h, 64, cy, 300, 114, sel ? COL_PANEL_ALT : COL_PANEL);
-        draw_border(fb, w, h, 64, cy, 300, 114, sel ? rcols[i] : COL_BORDER);
-        draw_tm_graph(fb, w, h, 72, cy + 36, 92, 68, rarrs[i], ph->hist_head, ph->hist_count,
+        fill_rect(fb, w, h, 64, cy, 300, 80, sel ? COL_PANEL_ALT : COL_PANEL);
+        draw_border(fb, w, h, 64, cy, 300, 80, sel ? rcols[i] : COL_BORDER);
+        draw_tm_graph(fb, w, h, 70, cy + 16, 86, 56, rarrs[i], ph->hist_head, ph->hist_count,
                       rmaxs[i], rcols[i], rfills[i], "", "");
-        draw_text(fb, w, h, 174, cy + 38, rnames[i], sel ? COL_TEXT : COL_MUTED);
-        draw_text(fb, w, h, 174, cy + 62, rsubs[i], rcols[i]);
+        draw_text(fb, w, h, 166, cy + 18, rnames[i], sel ? COL_TEXT : COL_MUTED);
+        draw_text(fb, w, h, 166, cy + 42, rsubs[i], rcols[i]);
     }
 
     /* Right Detail Pane */
@@ -545,7 +561,7 @@ static void render_performance_tab(uint32_t* fb, int w, int h, const XboxRunnerS
         draw_text(fb, w, h, dx + 16, dy + 378, "Cluster 0 (Cores 0-3): Exclusive UWP Game Cores (Shared 2MB L2)", COL_MUTED);
         draw_text(fb, w, h, dx + 16, dy + 400, "Cluster 1 (Cores 4-5): Shared Game Cores (64B L2-padded barrier active)", COL_MUTED);
     } else if (g_perf_sel == 1) {
-        draw_text(fb, w, h, dx + 16, dy + 14, "Memory: Unified DDR3 (Xbox One S 68.3 GB/s)", TM_MEM_LINE);
+        draw_text(fb, w, h, dx + 16, dy + 14, "Memory: Unified DDR3 (Xbox One S 5120 MB Game Mode)", TM_MEM_LINE);
         snprintf(info, sizeof(info), "%.0f / %.0f MB", cur_mem, mem_lim);
         draw_tm_graph(fb, w, h, dx + 16, dy + 48, dw - 32, 300, ph->mem_used_mb, ph->hist_head, ph->hist_count,
                       mem_lim, TM_MEM_LINE, TM_MEM_FILL, "AppMemoryUsage (Windows.System.MemoryManager)", info);
@@ -553,6 +569,16 @@ static void render_performance_tab(uint32_t* fb, int w, int h, const XboxRunnerS
                  cur_mem, ph->mem_limit_mb, (ph->mem_limit_mb >= 3000u) ? "Game Mode 5GB" : "App Mode Restricted");
         draw_text(fb, w, h, dx + 16, dy + 372, info, COL_TEXT);
     } else if (g_perf_sel == 2) {
+        draw_text(fb, w, h, dx + 16, dy + 14, "Memory Bandwidth: Unified DDR3-2133 Bus (68.3 GB/s Peak)", TM_BW_LINE);
+        char bsub[48];
+        snprintf(bsub, sizeof(bsub), "%.2f / 68.3 GB/s", cur_bw);
+        draw_tm_graph(fb, w, h, dx + 16, dy + 48, dw - 32, 300, ph->mem_bw_gbps, ph->hist_head, ph->hist_count,
+                      68.3f, TM_BW_LINE, TM_BW_FILL, "Active Weight + KV + Training DDR3 Traffic (GB/s)", bsub);
+        snprintf(info, sizeof(info), "Current: %.2f GB/s (%.1f%% of 68.3 GB/s) | Session Peak: %.2f GB/s (%.1f%%)",
+                 cur_bw, (cur_bw / 68.3f) * 100.0f, ph->mem_bw_peak_gbps, (ph->mem_bw_peak_gbps / 68.3f) * 100.0f);
+        draw_text(fb, w, h, dx + 16, dy + 372, info, COL_TEXT);
+        draw_text(fb, w, h, dx + 16, dy + 398, "Aggregates GCN 1.1 D3D12 + Jaguar 6C active inference and training memory traffic.", COL_MUTED);
+    } else if (g_perf_sel == 3) {
         draw_text(fb, w, h, dx + 16, dy + 14, "GPU 0: AMD GCN 1.1 Durango (12 CUs / 768 Shaders @ 914 MHz)", TM_GPU_LINE);
         char gsub[32], vsub[32];
         snprintf(gsub, sizeof(gsub), "%.1f%%", cur_gpu);
@@ -565,12 +591,25 @@ static void render_performance_tab(uint32_t* fb, int w, int h, const XboxRunnerS
         snprintf(info, sizeof(info), "Adapter: %s | D3D12 HW: %s | Compute: SM 5.1 Wave64",
                  snap->hw.gpu_name, snap->hw.d3d12_hw_ok ? "ACTIVE" : "OFF (App Mode)");
         draw_text(fb, w, h, dx + 16, dy + 410, info, COL_TEXT);
+    } else if (g_perf_sel == 4) {
+        draw_text(fb, w, h, dx + 16, dy + 14, "Network: LAN HTTP Control & Parallel Transfer Throughput", TM_NET_LINE);
+        char nsub[48];
+        snprintf(nsub, sizeof(nsub), "%.2f MB/s", cur_net);
+        draw_tm_graph(fb, w, h, dx + 16, dy + 48, dw - 32, 300, ph->net_mb_s, ph->hist_head, ph->hist_count,
+                      rmaxs[4], TM_NET_LINE, TM_NET_FILL, "LAN Receive Throughput (/upload & /fetch MB/s)", nsub);
+        snprintf(info, sizeof(info), "Current: %.2f MB/s | Peak: %.2f MB/s | Active Transfers: %d/4 | Total Rx: %.1f MB",
+                 cur_net, ph->net_peak_mb_s, snap->io_active_count, ph->net_total_mb);
+        draw_text(fb, w, h, dx + 16, dy + 372, info, COL_TEXT);
+        snprintf(info, sizeof(info), "LAN Endpoint: http://%s:%d/ (Multithreaded max=16)",
+                 snap->hw.lan_ip[0] ? snap->hw.lan_ip : "0.0.0.0",
+                 snap->hw.http_port > 0 ? snap->hw.http_port : 8080);
+        draw_text(fb, w, h, dx + 16, dy + 398, info, COL_CYAN);
     } else {
         draw_text(fb, w, h, dx + 16, dy + 14, "Shale Runtime Throughput & Sparsity", TM_SHALE_LINE);
         char ssub[32];
         snprintf(ssub, sizeof(ssub), "%.2f tok/s", cur_tps);
         draw_tm_graph(fb, w, h, dx + 16, dy + 48, dw - 32, 300, ph->tok_s_hist, ph->hist_head, ph->hist_count,
-                      rmaxs[3], TM_SHALE_LINE, TM_SHALE_FILL, "Tokens / Second", ssub);
+                      rmaxs[5], TM_SHALE_LINE, TM_SHALE_FILL, "Tokens / Second", ssub);
         snprintf(info, sizeof(info), "Job: %s | Last Speed: %.2f tok/s | FFN Sparsity: %.1f%% | Gen Tokens: %d",
                  xbox_job_name(snap->active_job), snap->last_tok_s, snap->last_sparsity * 100.0, snap->gen_tokens);
         draw_text(fb, w, h, dx + 16, dy + 372, info, COL_TEXT);

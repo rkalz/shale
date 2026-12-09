@@ -292,6 +292,7 @@ static void handle_client(SOCKET cs) {
             if (wr > 0) {
                 fwrite(hdr + hdr_end, 1, wr, f);
                 up_done += (uint64_t)wr;
+                xbox_telemetry_add_net_bytes((uint64_t)wr);
             }
         }
         long long rem = (content_len > (long long)up_done) ? (content_len - (long long)up_done) : 0;
@@ -302,6 +303,7 @@ static void handle_client(SOCKET cs) {
             fwrite(buf, 1, (size_t)n, f);
             rem -= n;
             up_done += (uint64_t)n;
+            xbox_telemetry_add_net_bytes((uint64_t)n);
             if ((up_done & 0x3FFFFu) < 65536u) {
                 double el = sil_now_sec() - up_t0;
                 xbox_runner_io_progress(io_slot, up_done, (el > 1e-6) ? ((double)up_done / (1024.0 * 1024.0) / el) : 0.0);
@@ -377,6 +379,8 @@ static void handle_client(SOCKET cs) {
         float gpu_pct = (snap->perf.hist_count > 0) ? snap->perf.gpu_compute_pct[lidx] : 0.0f;
         float mem_mb  = (snap->perf.hist_count > 0) ? snap->perf.mem_used_mb[lidx] : 0.0f;
         float vram_mb = (snap->perf.hist_count > 0) ? snap->perf.gpu_vram_mb[lidx] : 0.0f;
+        float mbw_gbps = (snap->perf.hist_count > 0) ? snap->perf.mem_bw_gbps[lidx] : 0.0f;
+        float net_mbs  = (snap->perf.hist_count > 0) ? snap->perf.net_mb_s[lidx] : 0.0f;
         char eion[256] = {0};
         const char* first_op = "";
         uint64_t first_done = 0, first_tot = 0;
@@ -397,14 +401,14 @@ static void handle_client(SOCKET cs) {
         int rn = snprintf(resp, 4096,
                           "{\"busy\":%s,\"job\":\"%s\",\"status\":\"%s\",\"rc\":%d,"
                           "\"tok_s\":%.3f,\"prefill_tok_s\":%.3f,\"sparsity\":%.4f,\"gen_tokens\":%d,"
-                          "\"cpu_pct\":%.1f,\"gpu_pct\":%.1f,\"mem_used_mb\":%.1f,\"mem_limit_mb\":%u,\"gpu_vram_mb\":%.1f,"
+                          "\"cpu_pct\":%.1f,\"gpu_pct\":%.1f,\"mem_used_mb\":%.1f,\"mem_limit_mb\":%u,\"gpu_vram_mb\":%.1f,\"mem_bw_gbps\":%.2f,\"net_mb_s\":%.2f,"
                           "\"train_step\":%d,\"train_loss\":%.4f,\"train_split_gpu\":%d,\"train_split_cpu\":%d,"
                           "\"io_active\":%s,\"io_active_count\":%d,\"io_mb_s\":%.1f,\"io_op\":\"%s\",\"io_name\":\"%s\",\"io_bytes\":%llu,\"io_total\":%llu,"
                           "\"d3d12_hw\":%s,\"gpu\":\"%s\",\"cpu_cores\":%d,\"threads\":%d,"
                           "\"models\":%d,\"bpes\":%d,\"corpora\":%d,\"transcript\":\"%s\"}",
                           snap->busy ? "true" : "false", xbox_job_name(snap->active_job), est, snap->last_rc,
                           snap->last_tok_s, snap->last_prefill_tok_s, snap->last_sparsity, snap->gen_tokens,
-                          cpu_pct, gpu_pct, mem_mb, snap->perf.mem_limit_mb, vram_mb,
+                          cpu_pct, gpu_pct, mem_mb, snap->perf.mem_limit_mb, vram_mb, mbw_gbps, net_mbs,
                           snap->train_cur_step, snap->train_loss, snap->train_split_gpu, snap->train_split_cpu,
                           (act_cnt > 0) ? "true" : "false", act_cnt, agg_mb_s, first_op, eion,
                           (unsigned long long)first_done, (unsigned long long)first_tot,
@@ -583,12 +587,13 @@ static void handle_client(SOCKET cs) {
                     io_slot = xbox_runner_io_begin("FETCH", safe_name, hostport, fetch_total);
                     int hlen = (int)(hend - hbuf) + 4;
                     int extra = hpos - hlen;
-                    if (extra > 0) { fwrite(hbuf + hlen, 1, (size_t)extra, f); total_bytes += (size_t)extra; }
-                    if (n > cp) { fwrite(rbuf + cp, 1, (size_t)(n - cp), f); total_bytes += (size_t)(n - cp); }
+                    if (extra > 0) { fwrite(hbuf + hlen, 1, (size_t)extra, f); total_bytes += (size_t)extra; xbox_telemetry_add_net_bytes((uint64_t)extra); }
+                    if (n > cp) { fwrite(rbuf + cp, 1, (size_t)(n - cp), f); total_bytes += (size_t)(n - cp); xbox_telemetry_add_net_bytes((uint64_t)(n - cp)); }
                 }
             } else {
                 fwrite(rbuf, 1, (size_t)n, f);
                 total_bytes += (size_t)n;
+                xbox_telemetry_add_net_bytes((uint64_t)n);
                 if (total_bytes - last_prog >= 262144u) {
                     last_prog = total_bytes;
                     double el = sil_now_sec() - ft0;

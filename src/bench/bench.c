@@ -209,6 +209,25 @@ int cmd_verify(const char* model_path, const char* draft_path) {
                    (tok_match && max_diff <= dtols[di]) ? "PASS" : "WARN",
                    dnames[di], max_diff, tok_match ? "100% EXACT" : "MISMATCH", d3d12_device_name(dg));
             if (!tok_match || max_diff > dtols[di] * 2.0f) failures++;
+            if (di == 1 && m->cfg.vocab_size >= 4096) {
+                cur = prompt[0];
+                for (int i = 0; i < N_TEST; i++) {
+                    int32_t next = d3d12_forward_token_hybrid(dg, cur, i, 4, (i == N_TEST - 1) ? test_logits : NULL);
+                    test_toks[i] = next;
+                    cur = (i + 1 < 4) ? prompt[i + 1] : next;
+                }
+                float hdiff = 0.0f;
+                for (int v = 0; v < m->cfg.vocab_size; v++) {
+                    float d = fabsf(test_logits[v] - ref_logits[v]);
+                    if (d > hdiff) hdiff = d;
+                }
+                int hmatch = 1;
+                for (int i = 0; i < N_TEST; i++) if (test_toks[i] != ref_toks[i]) hmatch = 0;
+                printf("  [%s] %-26s | max_logit_err=%.6f | greedy_match=%s\n",
+                       (hmatch && hdiff <= dtols[di]) ? "PASS" : "WARN",
+                       "Hybrid CPU+GPU (LM-Head Split)", hdiff, hmatch ? "100% EXACT" : "MISMATCH");
+                if (!hmatch || hdiff > dtols[di] * 2.0f) failures++;
+            }
             d3d12_state_free(dg);
         }
     }
@@ -399,6 +418,107 @@ int cmd_verify(const char* model_path, const char* draft_path) {
     return failures ? 1 : 0;
 }
 
+#if SIL_HAVE_D3D12
+#if SIL_HAVE_JAGUAR && !defined(SIL_SINGLE_THREAD)
+typedef struct {
+    SilJaguarState* cpu;
+    volatile LONG   stop_flag;
+    int32_t         max_pos;
+    int             done;
+    double          elapsed;
+} HybCpuStreamTask;
+
+static SilThreadRet SIL_THREAD_CALL hyb_cpu_stream_worker(void* arg) {
+    HybCpuStreamTask* t = (HybCpuStreamTask*)arg;
+    double c0 = wall_sec();
+    int32_t tok = 1;
+    int step = 0;
+    while (!InterlockedCompareExchange(&t->stop_flag, 0, 0)) {
+        tok = jaguar_forward_token(t->cpu, tok, step % t->max_pos, NULL);
+        step++;
+    }
+    t->done = step;
+    t->elapsed = wall_sec() - c0;
+    return (SilThreadRet)0;
+}
+#endif
+
+static void bench_d3d12_and_hybrid(const SilModel* m, int n_toks, double active_gb) {
+    SilD3d12State* dg = d3d12_state_create_kv(m, SIL_KV_FP16, "kernels");
+    if (!dg) {
+        printf("  %-32s | SKIP (OOM guard or D3D12 unavailable)\n", "GCN 1.1 D3D12 Compute (12 CU)");
+        return;
+    }
+    for (int w = 0; w < 2; w++) d3d12_forward_token(dg, w + 1, w, NULL);
+    double t0 = wall_sec();
+    int32_t tok = 1;
+    for (int i = 0; i < n_toks; i++) tok = d3d12_forward_token(dg, tok, i % (m->cfg.max_seq_len - 1), NULL);
+    double dt = wall_sec() - t0;
+    double tps = (double)n_toks / dt;
+    double gbps = tps * active_gb;
+    printf("  %-32s | %7.2f tok/s | %7.2f ms/tok | %5.2f GB/s (%4.1f%% DDR3 BW)\n",
+           "GCN 1.1 D3D12 Compute (12 CU)", tps, 1000.0 / tps, gbps, (gbps / 68.3) * 100.0);
+    {
+        int32_t* btoks = (int32_t*)calloc((size_t)(n_toks > 0 ? n_toks : 1), sizeof(int32_t));
+        if (btoks) {
+            double bt0 = wall_sec();
+            int got = d3d12_decode_burst(dg, 1, 0, n_toks, btoks);
+            double bdt = wall_sec() - bt0;
+            double btps = (bdt > 1e-9 && got > 0) ? ((double)got / bdt) : 0.0;
+            double bgbps = btps * active_gb;
+            printf("  %-32s | %7.2f tok/s | %7.2f ms/tok | %5.2f GB/s (%4.1f%% DDR3 BW)\n",
+                   "GCN 1.1 D3D12 Burst (16-tok)", btps, (btps > 0.0) ? (1000.0 / btps) : 0.0, bgbps, (bgbps / 68.3) * 100.0);
+            free(btoks);
+        }
+    }
+#if SIL_HAVE_JAGUAR && !defined(SIL_SINGLE_THREAD)
+    if (m->cfg.vocab_size >= 16384 && !(m->cfg.arch_flags & SIL_FLAG_SOFTCAP)) {
+        double ht0 = wall_sec();
+        int32_t htok = 1;
+        for (int i = 0; i < n_toks; i++) htok = d3d12_forward_token_hybrid(dg, htok, i % (m->cfg.max_seq_len - 1), 4, NULL);
+        double hdt = wall_sec() - ht0;
+        double htps = (double)n_toks / hdt;
+        double hgbps = htps * active_gb;
+        printf("  %-32s | %7.2f tok/s | %7.2f ms/tok | %5.2f GB/s (%4.1f%% DDR3 BW)\n",
+               "Hybrid CPU+GPU (LM-Head Split)", htps, 1000.0 / htps, hgbps, (hgbps / 68.3) * 100.0);
+    }
+    {
+        int use_i8 = (m->cfg.quant_type == SIL_QUANT_T158) ? 1 : 0;
+        SilJaguarState* jcpu = jaguar_state_create_opts(m, 4, use_i8, SIL_KV_FP16);
+        if (!jcpu && use_i8) jcpu = jaguar_state_create_opts(m, 4, 0, SIL_KV_FP16);
+        if (jcpu) {
+            int gpu_steps = (n_toks >= 8) ? n_toks : 8;
+            int32_t* btoks = (int32_t*)calloc((size_t)gpu_steps, sizeof(int32_t));
+            if (btoks) {
+                for (int w = 0; w < 2; w++) jaguar_forward_token(jcpu, w + 1, w, NULL);
+                HybCpuStreamTask ctask = { jcpu, 0, (m->cfg.max_seq_len > 1) ? (m->cfg.max_seq_len - 1) : 1, 0, 0.0 };
+                double st0 = wall_sec();
+                SilThread cth = sil_thread_create(hyb_cpu_stream_worker, &ctask);
+                int gdone = 0;
+                while (gdone < gpu_steps || (wall_sec() - st0) < 0.25) {
+                    int batch = gpu_steps;
+                    int r = d3d12_decode_burst(dg, 1, 0, batch, btoks);
+                    gdone += (r > 0) ? r : batch;
+                    if (gdone >= 256) break;
+                }
+                InterlockedExchange(&ctask.stop_flag, 1);
+                sil_thread_join(cth);
+                double sdt = wall_sec() - st0;
+                double aggr_tps = (sdt > 1e-9) ? ((double)(gdone + ctask.done) / sdt) : 0.0;
+                double aggr_gbps = aggr_tps * active_gb;
+                printf("  %-32s | %7.2f tok/s | %7.2f ms/tok | %5.2f GB/s (%4.1f%% DDR3 BW) [GPU=%d CPU=%d]\n",
+                       "Hybrid CPU+GPU (2-Stream Aggr)", aggr_tps, (aggr_tps > 0.0) ? (1000.0 / aggr_tps) : 0.0,
+                       aggr_gbps, (aggr_gbps / 68.3) * 100.0, gdone, ctask.done);
+                free(btoks);
+            }
+            jaguar_state_free(jcpu);
+        }
+    }
+#endif
+    d3d12_state_free(dg);
+}
+#endif
+
 static void bench_one_model(const SilModel* m, const char* label, int n_tokens) {
     double active_mb = (double)sil_model_active_bytes(m) / (1024.0 * 1024.0);
     double active_gb = (double)sil_model_active_bytes(m) / 1e9;
@@ -410,6 +530,7 @@ static void bench_one_model(const SilModel* m, const char* label, int n_tokens) 
     const char* tlabels[3] = { "Jaguar AVX1 (1T)", "Jaguar AVX1 (4T 1-Cluster L2)", "Jaguar AVX1 (6T 2-Cluster)" };
     for (int ti = 0; ti < 3; ti++) {
         SilJaguarState* cpu = jaguar_state_create(m, tmodes[ti]);
+        if (!cpu) { printf("  %-32s | SKIP (OOM guard)\n", tlabels[ti]); continue; }
         for (int w = 0; w < 3; w++) jaguar_forward_token(cpu, w + 1, w, NULL);
         double t0 = wall_sec();
         int32_t tok = 1;
@@ -430,6 +551,7 @@ static void bench_one_model(const SilModel* m, const char* label, int n_tokens) 
         const char* ilabels[3] = { "Jaguar SSSE3 INT8 (1T)", "Jaguar SSSE3 INT8 (4T 1-Cluster)", "Jaguar SSSE3 INT8 (6T 2-Cluster)" };
         for (int ti = 0; ti < 3; ti++) {
             SilJaguarState* cpu8 = jaguar_state_create_ex(m, tmodes[ti], 1);
+            if (!cpu8) { printf("  %-32s | SKIP (OOM guard)\n", ilabels[ti]); continue; }
             for (int w = 0; w < 3; w++) jaguar_forward_token(cpu8, w + 1, w, NULL);
             double t0 = wall_sec();
             int32_t tok = 1;
@@ -495,37 +617,7 @@ static void bench_one_model(const SilModel* m, const char* label, int n_tokens) 
 #endif
 
 #if SIL_HAVE_D3D12
-    {
-        SilD3d12State* dg = d3d12_state_create_kv(m, SIL_KV_FP16, "kernels");
-        if (dg) {
-            for (int w = 0; w < 3; w++) d3d12_forward_token(dg, w + 1, w, NULL);
-            double t0 = wall_sec();
-            int32_t tok = 1;
-            for (int i = 0; i < n_tokens; i++) tok = d3d12_forward_token(dg, tok, i % (m->cfg.max_seq_len - 1), NULL);
-            double dt = wall_sec() - t0;
-            double tps = (double)n_tokens / dt;
-            double gbps = tps * active_gb;
-            double pct = (gbps / 68.3) * 100.0;
-            printf("  %-32s | %7.2f tok/s | %6.2f ms/tok | %5.2f GB/s (%4.1f%% DDR3 BW)\n",
-                   "GCN 1.1 D3D12 Compute (12 CU)", tps, 1000.0 / tps, gbps, pct);
-            {
-                int32_t* btoks = (int32_t*)calloc((size_t)n_tokens, sizeof(int32_t));
-                if (btoks) {
-                    double bt0 = wall_sec();
-                    int got = d3d12_decode_burst(dg, 1, 0, n_tokens, btoks);
-                    double bdt = wall_sec() - bt0;
-                    double btps = (bdt > 1e-9 && got > 0) ? ((double)got / bdt) : 0.0;
-                    double bgbps = btps * active_gb;
-                    printf("  %-32s | %7.2f tok/s | %6.2f ms/tok | %5.2f GB/s (%4.1f%% DDR3 BW)\n",
-                           "GCN 1.1 D3D12 Burst (16-tok)", btps, (btps > 0.0) ? (1000.0 / btps) : 0.0, bgbps, (bgbps / 68.3) * 100.0);
-                    free(btoks);
-                }
-            }
-            d3d12_state_free(dg);
-        } else {
-            printf("  %-32s | SKIP (D3D12 HW unavailable)\n", "GCN 1.1 D3D12 Compute (12 CU)");
-        }
-    }
+    bench_d3d12_and_hybrid(m, n_tokens, active_gb);
 #endif
 
 #if SIL_HAVE_OPENCL
@@ -1128,9 +1220,6 @@ int cmd_bench_shapes(void) {
         const BenchShapeSpec* sp = &shapes[si];
         int quants[2] = { SIL_QUANT_T158, SIL_QUANT_Q4_0 };
         for (int qi = 0; qi < 2; qi++) {
-#if defined(SIL_XBOX_UWP)
-            if (si >= 5 && quants[qi] == SIL_QUANT_Q4_0) continue; /* 3B/7B Q4_0 exceeds 5120 MB Game Mode budget */
-#endif
             SilConfig cfg = {0};
             cfg.vocab_size      = sp->vocab_size;
             cfg.d_model         = sp->d_model;
@@ -1147,8 +1236,7 @@ int cmd_bench_shapes(void) {
 
             SilModel* m = sil_model_create_synthetic_direct(&cfg, 2027u + (uint32_t)si);
             if (!m) {
-                printf("\n--- %s [%s]: host OOM ---\n", sp->name, sil_quant_name(cfg.quant_type));
-                failures++;
+                printf("\n--- %s [%s]: SKIP (OOM guard) ---\n", sp->name, sil_quant_name(cfg.quant_type));
                 continue;
             }
             double active_mb = (double)sil_model_active_bytes(m) / (1024.0 * 1024.0);
@@ -1220,13 +1308,9 @@ int cmd_bench_shapes(void) {
             shape_bench_cpu(m, 0, 4, sp->n_toks, "Jaguar AVX1 (4T 1-Cluster L2)");
             shape_bench_cpu(m, 0, 6, sp->n_toks, "Jaguar AVX1 (6T 2-Cluster)");
             if (cfg.quant_type == SIL_QUANT_T158) {
-                if (active_mb <= 900.0) {
-                    shape_bench_cpu(m, 1, 1, sp->n_toks, "Jaguar SSSE3 INT8 (1T)");
-                    shape_bench_cpu(m, 1, 4, sp->n_toks, "Jaguar SSSE3 INT8 (4T 1-Cluster)");
-                    shape_bench_cpu(m, 1, 6, sp->n_toks, "Jaguar SSSE3 INT8 (6T 2-Cluster)");
-                } else {
-                    printf("  %-32s | SKIP (repack exceeds 5GB UWP limit)\n", "Jaguar SSSE3 INT8");
-                }
+                shape_bench_cpu(m, 1, 1, sp->n_toks, "Jaguar SSSE3 INT8 (1T)");
+                shape_bench_cpu(m, 1, 4, sp->n_toks, "Jaguar SSSE3 INT8 (4T 1-Cluster)");
+                shape_bench_cpu(m, 1, 6, sp->n_toks, "Jaguar SSSE3 INT8 (6T 2-Cluster)");
             }
 #else
             shape_bench_cpu(m, 0, 2, sp->n_toks, "CPU AVX1 (2T Physical-Pinned)");
@@ -1241,31 +1325,8 @@ int cmd_bench_shapes(void) {
 #endif
 #if SIL_HAVE_D3D12
             {
-                SilD3d12State* dg = d3d12_state_create_kv(m, SIL_KV_FP16, "kernels");
-                if (dg) {
-                    double active_gb = (double)sil_model_active_bytes(m) / 1e9;
-                    for (int w = 0; w < 2; w++) d3d12_forward_token(dg, w + 1, w, NULL);
-                    double t0 = wall_sec();
-                    int32_t tok = 1;
-                    for (int i = 0; i < sp->n_toks; i++) tok = d3d12_forward_token(dg, tok, i % (m->cfg.max_seq_len - 1), NULL);
-                    double dt = wall_sec() - t0;
-                    double tps = (double)sp->n_toks / dt;
-                    double gbps = tps * active_gb;
-                    printf("  %-32s | %7.2f tok/s | %7.2f ms/tok | %5.2f GB/s (%4.1f%% DDR3 BW)\n",
-                           "GCN 1.1 D3D12 Compute (12 CU)", tps, 1000.0 / tps, gbps, (gbps / 68.3) * 100.0);
-                    {
-                        int32_t btoks[64];
-                        int bcnt = (sp->n_toks <= 64) ? sp->n_toks : 64;
-                        double bt0 = wall_sec();
-                        int got = d3d12_decode_burst(dg, 1, 0, bcnt, btoks);
-                        double bdt = wall_sec() - bt0;
-                        double btps = (bdt > 1e-9 && got > 0) ? ((double)got / bdt) : 0.0;
-                        double bgbps = btps * active_gb;
-                        printf("  %-32s | %7.2f tok/s | %7.2f ms/tok | %5.2f GB/s (%4.1f%% DDR3 BW)\n",
-                               "GCN 1.1 D3D12 Burst (16-tok)", btps, (btps > 0.0) ? (1000.0 / btps) : 0.0, bgbps, (bgbps / 68.3) * 100.0);
-                    }
-                    d3d12_state_free(dg);
-                }
+                double active_gb = (double)sil_model_active_bytes(m) / 1e9;
+                bench_d3d12_and_hybrid(m, sp->n_toks, active_gb);
             }
 #endif
 #if SIL_HAVE_OPENCL

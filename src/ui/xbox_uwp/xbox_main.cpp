@@ -746,6 +746,8 @@ public:
             RoGetActivationFactory(mcls, __uuidof(Sys::IMemoryManagerStatics), (void**)&mem_stat);
             if (mcls) WindowsDeleteString(mcls);
         }
+        extern void sil_xbox_set_mem_stat(Sys::IMemoryManagerStatics* ms);
+        sil_xbox_set_mem_stat(mem_stat);
 
         int64_t prev_qpc[8] = {0}, prev_gpu_qpc = 0;
         LARGE_INTEGER qpc_freq = {}, prev_wall = {}, cur_wall = {};
@@ -868,6 +870,21 @@ public:
 
                 xbox_runner_push_telemetry(cpu_total, core_pct, mem_used_mb, mem_limit_mb,
                                            gpu_vram_mb, gpu_budget_mb, (float)gpct);
+
+                static int oom_tripped = 0;
+                if (mem_limit_mb > 0 && mem_used_mb >= (float)mem_limit_mb - 192.0f) {
+                    if (!oom_tripped) {
+                        oom_tripped = 1;
+                        xbox_runner_request_stop();
+                        xbox_log_printf("[OOM-WATCHDOG] Critical memory pressure (%.1f / %u MB) - aborting active job!\n",
+                                        mem_used_mb, mem_limit_mb);
+                        char odtl[128];
+                        snprintf(odtl, sizeof(odtl), "%.0f / %u MB used; stopping job", mem_used_mb, mem_limit_mb);
+                        xbox_runner_push_toast(1, 2, "OOM Watchdog Active", odtl);
+                    }
+                } else if (mem_limit_mb > 0 && mem_used_mb < (float)mem_limit_mb - 320.0f) {
+                    oom_tripped = 0;
+                }
             }
 
             if (fb_) {
@@ -877,6 +894,7 @@ public:
             }
             Sleep(16);
         }
+        sil_xbox_set_mem_stat(nullptr);
         SafeRelease(mem_stat);
         SafeRelease(disp);
         return S_OK;
@@ -894,6 +912,41 @@ public:
         return S_OK;
     }
 };
+
+static Sys::IMemoryManagerStatics* g_mem_stat_ref = nullptr;
+
+void sil_xbox_set_mem_stat(Sys::IMemoryManagerStatics* ms) {
+    g_mem_stat_ref = ms;
+}
+
+extern "C" int sil_xbox_mem_query(uint64_t* out_used, uint64_t* out_limit) {
+    if (!g_mem_stat_ref) return 0;
+    UINT64 mu = 0, ml = 0;
+    if (FAILED(g_mem_stat_ref->get_AppMemoryUsage(&mu))) return 0;
+    if (FAILED(g_mem_stat_ref->get_AppMemoryUsageLimit(&ml))) return 0;
+    if (out_used) *out_used = (uint64_t)mu;
+    if (out_limit) *out_limit = (uint64_t)ml;
+    return 1;
+}
+
+extern "C" int sil_xbox_mem_can_alloc(size_t need_bytes, const char* tag) {
+    uint64_t used = 0, limit = 0;
+    if (!sil_xbox_mem_query(&used, &limit) || limit == 0) return 1;
+    uint64_t reserve = (limit <= 1024ull * 1024ull * 1024ull) ? (128ull * 1024ull * 1024ull) : (384ull * 1024ull * 1024ull);
+    if (used + (uint64_t)need_bytes + reserve > limit) {
+        xbox_log_printf("[OOM-GUARD] Refused %.1f MB (%s): used=%.1f / limit=%.1f MB (reserve=%.0f MB)\n",
+                        (double)need_bytes / (1024.0 * 1024.0), tag ? tag : "alloc",
+                        (double)used / (1024.0 * 1024.0), (double)limit / (1024.0 * 1024.0),
+                        (double)reserve / (1024.0 * 1024.0));
+        char dtl[128];
+        snprintf(dtl, sizeof(dtl), "%.1f MB (%s) exceeds %.0f MB",
+                 (double)need_bytes / (1024.0 * 1024.0), tag ? tag : "alloc",
+                 (double)limit / (1024.0 * 1024.0));
+        xbox_runner_push_toast(1, 2, "OOM Guard Blocked Alloc", dtl);
+        return 0;
+    }
+    return 1;
+}
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmdLine, int) {
     if (cmdLine && cmdLine[0]) {

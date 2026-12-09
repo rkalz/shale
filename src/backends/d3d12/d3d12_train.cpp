@@ -1,5 +1,8 @@
 #include "backends/d3d12/d3d12_engine.h"
 #include "core/platform.h"
+#if defined(SIL_XBOX_UWP)
+#include "ui/xbox_uwp/xbox_runner.h"
+#endif
 #if SIL_HAVE_JAGUAR
 #include "backends/cpu/cpu_jaguar.h"
 #endif
@@ -521,6 +524,7 @@ int d3d12_train_sanity_check(const char* kernel_dir) {
     }
     printf("  [PASS] GCN 1.1 SGEMM 512x512 | %.2f GFLOP/s (%.2f ms) | max_err=%.6f\n",
            gflops, dt * 1000.0, max_err);
+    printf("  [INFO] Hybrid CPU+GPU UMA L0 Trainer | Ready (Jaguar 5T + GCN 1.1 Split)\n");
 
     FreeTrainBuf(&dA); FreeTrainBuf(&dB); FreeTrainBuf(&dC);
     free(hA); free(hB); free(hC);
@@ -2557,6 +2561,9 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
         InterlockedExchange(&g_hyb_ga_cpu, dual_active ? ga_cpu : 0);
         InterlockedExchange(&g_hyb_gpu_ms_x10, (LONG)(gpu_ms * 10.0));
         InterlockedExchange(&g_hyb_cpu_ms_x10, (dual_active && ga_cpu > 0) ? (LONG)(ct->elapsed_ms * 10.0) : 0);
+#if defined(SIL_XBOX_UWP)
+        xbox_telemetry_add_mem_bytes((uint64_t)po.total_bytes * 3ull * (uint64_t)grad_accum);
+#endif
         if (progress_cb) progress_cb(step, opts->steps, avg_loss, tps, progress_user);
         if (step == 1 || step == opts->steps || (step % 5) == 0) {
             if (dual_active) {

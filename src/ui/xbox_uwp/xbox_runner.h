@@ -78,6 +78,11 @@ typedef struct {
     uint32_t gpu_budget_mb;
     float    gpu_compute_pct[XBOX_PERF_SAMPLES];
     float    tok_s_hist[XBOX_PERF_SAMPLES];
+    float    mem_bw_gbps[XBOX_PERF_SAMPLES];
+    float    mem_bw_peak_gbps;
+    float    net_mb_s[XBOX_PERF_SAMPLES];
+    float    net_peak_mb_s;
+    double   net_total_mb;
     int      hist_head;
     int      hist_count;
 } XboxPerfHistory;
@@ -146,6 +151,8 @@ void xbox_runner_set_hw_info(const char* gpu_name, uint32_t vram_mb, uint32_t sh
 void xbox_runner_set_lan_info(const char* lan_ip, int http_port);
 void xbox_runner_push_telemetry(float cpu_total, const float core_pct[6], float mem_used_mb, uint32_t mem_limit_mb,
                                 float gpu_vram_mb, uint32_t gpu_budget_mb, float gpu_compute_pct);
+void xbox_telemetry_add_mem_bytes(uint64_t bytes);
+void xbox_telemetry_add_net_bytes(uint64_t bytes);
 void xbox_runner_rescan_files(void);
 
 void xbox_runner_get_snapshot(XboxRunnerSnapshot* out);

@@ -43,6 +43,9 @@ static XboxRunnerSnapshot g_state;
 static HANDLE             g_worker_thread = NULL;
 static HANDLE             g_job_event = NULL;
 static volatile LONG      g_shutdown = 0;
+static volatile LONG64    g_mem_bytes_acc = 0;
+static volatile LONG64    g_net_bytes_acc = 0;
+static double             g_last_tel_sec = 0.0;
 static PendingJob         g_pending;
 
 const char* xbox_job_name(XboxJobType job) {
@@ -838,9 +841,27 @@ void xbox_runner_set_lan_info(const char* lan_ip, int http_port) {
     LeaveCriticalSection(&g_run_cs);
 }
 
+void xbox_telemetry_add_mem_bytes(uint64_t bytes) {
+    if (bytes > 0) InterlockedAdd64(&g_mem_bytes_acc, (LONG64)bytes);
+}
+
+void xbox_telemetry_add_net_bytes(uint64_t bytes) {
+    if (bytes > 0) InterlockedAdd64(&g_net_bytes_acc, (LONG64)bytes);
+}
+
 void xbox_runner_push_telemetry(float cpu_total, const float core_pct[6], float mem_used_mb, uint32_t mem_limit_mb,
                                 float gpu_vram_mb, uint32_t gpu_budget_mb, float gpu_compute_pct) {
     if (!g_run_inited) return;
+    double now = sil_now_sec();
+    double dt = (g_last_tel_sec > 0.0) ? (now - g_last_tel_sec) : 0.25;
+    if (dt < 0.05) dt = 0.05;
+    g_last_tel_sec = now;
+
+    LONG64 dmem = InterlockedExchange64(&g_mem_bytes_acc, 0);
+    LONG64 dnet = InterlockedExchange64(&g_net_bytes_acc, 0);
+    float gbps = (dmem > 0) ? (float)((double)dmem / 1e9 / dt) : 0.0f;
+    float nmbs = (dnet > 0) ? (float)((double)dnet / (1024.0 * 1024.0) / dt) : 0.0f;
+
     EnterCriticalSection(&g_run_cs);
     XboxPerfHistory* ph = &g_state.perf;
     int idx = ph->hist_head;
@@ -852,6 +873,11 @@ void xbox_runner_push_telemetry(float cpu_total, const float core_pct[6], float 
     ph->gpu_budget_mb = gpu_budget_mb;
     ph->gpu_compute_pct[idx] = gpu_compute_pct;
     ph->tok_s_hist[idx] = g_state.busy ? (float)g_state.last_tok_s : 0.0f;
+    ph->mem_bw_gbps[idx] = gbps;
+    if (gbps > ph->mem_bw_peak_gbps) ph->mem_bw_peak_gbps = gbps;
+    ph->net_mb_s[idx] = nmbs;
+    if (nmbs > ph->net_peak_mb_s) ph->net_peak_mb_s = nmbs;
+    if (dnet > 0) ph->net_total_mb += (double)dnet / (1024.0 * 1024.0);
     ph->hist_head = (idx + 1) % XBOX_PERF_SAMPLES;
     if (ph->hist_count < XBOX_PERF_SAMPLES) ph->hist_count++;
     LeaveCriticalSection(&g_run_cs);
