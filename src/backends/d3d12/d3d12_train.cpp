@@ -546,11 +546,41 @@ static void DispatchAdamW(D3d12TrainCtx* c, GpuParam* p, const TrainBuf* adam_pa
 }
 
 /* =========================================================================
- * 6-Core Jaguar AVX1 CPU Microbatch Trainer (Hybrid GPU+CPU Data Parallel)
+ * Multi-Core Jaguar AVX1 CPU Microbatch Trainer (Hybrid GPU+CPU Data Parallel)
  * ========================================================================= */
-#define CPU_TRAIN_MAX_THREADS 6
+#define CPU_TRAIN_MAX_THREADS 5
 
 typedef void (*CpuTrainFn)(void* ctx, int tid, int nthreads);
+
+struct LayerParamOffs { size_t ra, rf, wq, wk, wv, wo, w1, w3, w2; };
+struct ParamOffs {
+    size_t emb, rms_f, total_bytes;
+    LayerParamOffs L[64];
+};
+
+static void ComputeParamOffs(const SilConfig* cfg, ParamOffs* po) {
+    int d = cfg->d_model, ff = cfg->d_ff, qd = cfg->n_heads * cfg->head_dim, kvd = cfg->n_kv_heads * cfg->head_dim;
+    size_t off = 0;
+    auto add_off = [&](size_t elems) -> size_t {
+        size_t cur = off;
+        off += (elems * sizeof(float) + 255u) & ~255u;
+        return cur;
+    };
+    po->emb = add_off((size_t)cfg->vocab_size * d);
+    po->rms_f = add_off((size_t)d);
+    for (int32_t l = 0; l < cfg->n_layers; l++) {
+        po->L[l].ra = add_off((size_t)d);
+        po->L[l].rf = add_off((size_t)d);
+        po->L[l].wq = add_off((size_t)qd * d);
+        po->L[l].wk = add_off((size_t)kvd * d);
+        po->L[l].wv = add_off((size_t)kvd * d);
+        po->L[l].wo = add_off((size_t)d * qd);
+        po->L[l].w1 = add_off((size_t)ff * d);
+        po->L[l].w3 = add_off((size_t)ff * d);
+        po->L[l].w2 = add_off((size_t)d * ff);
+    }
+    po->total_bytes = off;
+}
 
 struct CpuTrainLayer {
     float *rms_att_w, *rms_att_dw;
@@ -569,7 +599,11 @@ struct CpuTrainCtx {
     const SilConfig* cfg;
     int B, S, N_tok, qat, grad_accum;
     int n_threads;
+    SilThread    coord_th;
     SilThread    workers[CPU_TRAIN_MAX_THREADS];
+    HANDLE       coord_start_ev;
+    HANDLE       coord_done_ev;
+    HANDLE       worker_wake_ev;
     SilAtomic32  job_seq;
     SilAtomic32  shutdown;
     CpuTrainFn   cur_fn;
@@ -578,14 +612,20 @@ struct CpuTrainCtx {
     SilAtomic32  done_count;
     uint8_t      _pad1[64];
 
+    ParamOffs    po;
+    uint8_t*     w_base;
+    uint8_t*     dw_base;
+    int          dw_is_external;
+
     float *rcos, *rsin;
     float *emb_w, *emb_dw;
     float *rms_f_w, *rms_f_dw;
+    float *dw_scratch; /* CPU_TRAIN_MAX_THREADS * d for lock-free rmsnorm_bwd */
     CpuTrainLayer* L;
     float *x_final, *x_norm, *inv_final, *logits, *losses;
     float *dx, *d_tmp, *dq, *dk, *dv, *d_attn_dot, *d_h1, *d_h3, *d_glu;
 
-    /* Per-step microbatch slice */
+    /* Per-step microbatch slice & sub-timers */
     const int32_t* h_in_all;
     const int32_t* h_tgt_all;
     int    ga_start;
@@ -593,6 +633,10 @@ struct CpuTrainCtx {
     int    step_qat;
     double loss_sum;
     double elapsed_ms;
+    double t_sgemm_ms;
+    double t_ce_ms;
+    double t_attn_ms;
+    double t_other_ms;
 };
 
 static SilThreadRet SIL_THREAD_CALL cpu_train_worker_proc(void* param) {
@@ -604,12 +648,12 @@ static SilThreadRet SIL_THREAD_CALL cpu_train_worker_proc(void* param) {
         int spin = 0;
         while (sil_atomic_load(&ct->job_seq) == last_seq) {
             if (sil_atomic_load(&ct->shutdown)) return (SilThreadRet)0;
-            sil_cpu_pause();
-#if defined(SIL_XBOX_UWP)
-            if ((++spin & 4095) == 0) Sleep(0);
-#else
-            (void)spin;
-#endif
+            if (spin < 2048) {
+                sil_cpu_pause();
+                spin++;
+            } else {
+                WaitForSingleObject(ct->worker_wake_ev, 1);
+            }
         }
         if (sil_atomic_load(&ct->shutdown)) return (SilThreadRet)0;
         last_seq = sil_atomic_load(&ct->job_seq);
@@ -648,10 +692,47 @@ static void cpu_train_par(CpuTrainCtx* ct, CpuTrainFn fn, void* ctx) {
     SIL_JAGUAR_TIME_END(0);
 #endif
     int32_t target = (int32_t)(ct->n_threads - 1);
+    int spin = 0;
     while (sil_atomic_load(&ct->done_count) < target) {
         sil_cpu_pause();
+        if ((++spin & 4095) == 0) Sleep(0);
     }
 }
+
+#if SIL_HAVE_X86_AVX1
+static inline float hsum256_ps(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    lo = _mm_add_ps(lo, hi);
+    lo = _mm_hadd_ps(lo, lo);
+    lo = _mm_hadd_ps(lo, lo);
+    return _mm_cvtss_f32(lo);
+}
+
+static inline __m256 fast_exp256_avx1(__m256 x) {
+    x = _mm256_max_ps(_mm256_set1_ps(-88.0f), _mm256_min_ps(_mm256_set1_ps(88.0f), x));
+    __m256 z = _mm256_round_ps(_mm256_mul_ps(x, _mm256_set1_ps(1.4426950408889634f)),
+                             _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m256 r = _mm256_sub_ps(x, _mm256_mul_ps(z, _mm256_set1_ps(0.693145751953125f)));
+    r = _mm256_sub_ps(r, _mm256_mul_ps(z, _mm256_set1_ps(1.4286068203094172e-6f)));
+    __m256 p = _mm256_set1_ps(1.9875691500e-4f);
+    p = _mm256_add_ps(_mm256_mul_ps(p, r), _mm256_set1_ps(1.3981999507e-3f));
+    p = _mm256_add_ps(_mm256_mul_ps(p, r), _mm256_set1_ps(8.3334519073e-3f));
+    p = _mm256_add_ps(_mm256_mul_ps(p, r), _mm256_set1_ps(4.1665795894e-2f));
+    p = _mm256_add_ps(_mm256_mul_ps(p, r), _mm256_set1_ps(1.6666665459e-1f));
+    p = _mm256_add_ps(_mm256_mul_ps(p, r), _mm256_set1_ps(5.0000001201e-1f));
+    __m256 r2 = _mm256_mul_ps(r, r);
+    __m256 poly = _mm256_add_ps(_mm256_set1_ps(1.0f), _mm256_add_ps(r, _mm256_mul_ps(p, r2)));
+    __m256i ki = _mm256_cvttps_epi32(z);
+    __m128i k_lo = _mm256_castsi256_si128(ki);
+    __m128i k_hi = _mm256_extractf128_si256(ki, 1);
+    __m128i bias = _mm_set1_epi32(127);
+    k_lo = _mm_slli_epi32(_mm_add_epi32(k_lo, bias), 23);
+    k_hi = _mm_slli_epi32(_mm_add_epi32(k_hi, bias), 23);
+    __m256i pow2 = _mm256_insertf128_si256(_mm256_castsi128_si256(k_lo), k_hi, 1);
+    return _mm256_mul_ps(poly, _mm256_castsi256_ps(pow2));
+}
+#endif
 
 struct CpuSgemmTask {
     int ta, tb;
@@ -661,6 +742,20 @@ struct CpuSgemmTask {
     float alpha, beta;
 };
 
+static inline void store_acc8(float* dst, __m256 acc, float alpha, float beta) {
+#if SIL_HAVE_X86_AVX1
+    __m256 v = _mm256_mul_ps(acc, _mm256_set1_ps(alpha));
+    if (beta == 1.0f) {
+        v = _mm256_add_ps(_mm256_loadu_ps(dst), v);
+    } else if (beta != 0.0f) {
+        v = _mm256_add_ps(_mm256_mul_ps(_mm256_loadu_ps(dst), _mm256_set1_ps(beta)), v);
+    }
+    _mm256_storeu_ps(dst, v);
+#else
+    (void)dst; (void)acc; (void)alpha; (void)beta;
+#endif
+}
+
 static void cpu_sgemm_worker(void* vctx, int tid, int nthreads) {
     CpuSgemmTask* p = (CpuSgemmTask*)vctx;
     int M = p->M, N = p->N, K = p->K;
@@ -669,79 +764,323 @@ static void cpu_sgemm_worker(void* vctx, int tid, int nthreads) {
     int m1 = (M * (tid + 1)) / nthreads;
 
     if (!p->ta && p->tb) {
-        /* NT: C[m,n] = beta*C[m,n] + alpha * dot(A[m,:], B[n,:]) */
-        for (int m = m0; m < m1; m++) {
-            const float* arow = p->A + (size_t)m * K;
-            float* crow = p->C + (size_t)m * N;
-            for (int n = 0; n < N; n++) {
-                const float* brow = p->B + (size_t)n * K;
-                float sum = 0.0f;
-                int k = 0;
+        /* NT: L2-blocked (NB=64) + 4x2 register-blocked AVX1 (4x less DDR3 reads of B) */
+        const int NB = 64;
+        for (int nb = 0; nb < N; nb += NB) {
+            int n_end = (nb + NB < N) ? (nb + NB) : N;
+            int m = m0;
 #if SIL_HAVE_X86_AVX1
-                __m256 vsum = _mm256_setzero_ps();
-                for (; k + 8 <= K; k += 8) {
-                    __m256 va = _mm256_loadu_ps(arow + k);
-                    __m256 vb = _mm256_loadu_ps(brow + k);
-                    vsum = _mm256_add_ps(vsum, _mm256_mul_ps(va, vb));
+            for (; m + 4 <= m1; m += 4) {
+                const float* a0 = p->A + (size_t)m * K;
+                const float* a1 = a0 + K;
+                const float* a2 = a1 + K;
+                const float* a3 = a2 + K;
+                float* c0 = p->C + (size_t)m * N;
+                float* c1 = c0 + N;
+                float* c2 = c1 + N;
+                float* c3 = c2 + N;
+                int n = nb;
+                for (; n + 2 <= n_end; n += 2) {
+                    const float* b0 = p->B + (size_t)n * K;
+                    const float* b1 = b0 + K;
+                    __m256 s00 = _mm256_setzero_ps(), s01 = _mm256_setzero_ps();
+                    __m256 s10 = _mm256_setzero_ps(), s11 = _mm256_setzero_ps();
+                    __m256 s20 = _mm256_setzero_ps(), s21 = _mm256_setzero_ps();
+                    __m256 s30 = _mm256_setzero_ps(), s31 = _mm256_setzero_ps();
+                    int k = 0;
+                    for (; k + 8 <= K; k += 8) {
+                        __m256 vb0 = _mm256_loadu_ps(b0 + k);
+                        __m256 vb1 = _mm256_loadu_ps(b1 + k);
+                        __m256 va0 = _mm256_loadu_ps(a0 + k);
+                        s00 = _mm256_add_ps(s00, _mm256_mul_ps(va0, vb0));
+                        s01 = _mm256_add_ps(s01, _mm256_mul_ps(va0, vb1));
+                        __m256 va1 = _mm256_loadu_ps(a1 + k);
+                        s10 = _mm256_add_ps(s10, _mm256_mul_ps(va1, vb0));
+                        s11 = _mm256_add_ps(s11, _mm256_mul_ps(va1, vb1));
+                        __m256 va2 = _mm256_loadu_ps(a2 + k);
+                        s20 = _mm256_add_ps(s20, _mm256_mul_ps(va2, vb0));
+                        s21 = _mm256_add_ps(s21, _mm256_mul_ps(va2, vb1));
+                        __m256 va3 = _mm256_loadu_ps(a3 + k);
+                        s30 = _mm256_add_ps(s30, _mm256_mul_ps(va3, vb0));
+                        s31 = _mm256_add_ps(s31, _mm256_mul_ps(va3, vb1));
+                    }
+                    float r00 = hsum256_ps(s00), r01 = hsum256_ps(s01);
+                    float r10 = hsum256_ps(s10), r11 = hsum256_ps(s11);
+                    float r20 = hsum256_ps(s20), r21 = hsum256_ps(s21);
+                    float r30 = hsum256_ps(s30), r31 = hsum256_ps(s31);
+                    for (; k < K; k++) {
+                        float bv0 = b0[k], bv1 = b1[k];
+                        r00 += a0[k] * bv0; r01 += a0[k] * bv1;
+                        r10 += a1[k] * bv0; r11 += a1[k] * bv1;
+                        r20 += a2[k] * bv0; r21 += a2[k] * bv1;
+                        r30 += a3[k] * bv0; r31 += a3[k] * bv1;
+                    }
+                    if (beta != 0.0f) {
+                        c0[n] = beta * c0[n] + alpha * r00; c0[n+1] = beta * c0[n+1] + alpha * r01;
+                        c1[n] = beta * c1[n] + alpha * r10; c1[n+1] = beta * c1[n+1] + alpha * r11;
+                        c2[n] = beta * c2[n] + alpha * r20; c2[n+1] = beta * c2[n+1] + alpha * r21;
+                        c3[n] = beta * c3[n] + alpha * r30; c3[n+1] = beta * c3[n+1] + alpha * r31;
+                    } else {
+                        c0[n] = alpha * r00; c0[n+1] = alpha * r01;
+                        c1[n] = alpha * r10; c1[n+1] = alpha * r11;
+                        c2[n] = alpha * r20; c2[n+1] = alpha * r21;
+                        c3[n] = alpha * r30; c3[n+1] = alpha * r31;
+                    }
                 }
-                __m128 vlow = _mm256_castps256_ps128(vsum);
-                __m128 vhigh = _mm256_extractf128_ps(vsum, 1);
-                vlow = _mm_add_ps(vlow, vhigh);
-                vlow = _mm_hadd_ps(vlow, vlow);
-                vlow = _mm_hadd_ps(vlow, vlow);
-                sum = _mm_cvtss_f32(vlow);
+                for (; n < n_end; n++) {
+                    const float* b0 = p->B + (size_t)n * K;
+                    __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps();
+                    __m256 s2 = _mm256_setzero_ps(), s3 = _mm256_setzero_ps();
+                    int k = 0;
+                    for (; k + 8 <= K; k += 8) {
+                        __m256 vb = _mm256_loadu_ps(b0 + k);
+                        s0 = _mm256_add_ps(s0, _mm256_mul_ps(_mm256_loadu_ps(a0 + k), vb));
+                        s1 = _mm256_add_ps(s1, _mm256_mul_ps(_mm256_loadu_ps(a1 + k), vb));
+                        s2 = _mm256_add_ps(s2, _mm256_mul_ps(_mm256_loadu_ps(a2 + k), vb));
+                        s3 = _mm256_add_ps(s3, _mm256_mul_ps(_mm256_loadu_ps(a3 + k), vb));
+                    }
+                    float r0 = hsum256_ps(s0), r1 = hsum256_ps(s1), r2 = hsum256_ps(s2), r3 = hsum256_ps(s3);
+                    for (; k < K; k++) {
+                        float bv = b0[k];
+                        r0 += a0[k] * bv; r1 += a1[k] * bv; r2 += a2[k] * bv; r3 += a3[k] * bv;
+                    }
+                    if (beta != 0.0f) {
+                        c0[n] = beta * c0[n] + alpha * r0; c1[n] = beta * c1[n] + alpha * r1;
+                        c2[n] = beta * c2[n] + alpha * r2; c3[n] = beta * c3[n] + alpha * r3;
+                    } else {
+                        c0[n] = alpha * r0; c1[n] = alpha * r1; c2[n] = alpha * r2; c3[n] = alpha * r3;
+                    }
+                }
+            }
 #endif
-                for (; k < K; k++) sum += arow[k] * brow[k];
-                crow[n] = (beta != 0.0f) ? (beta * crow[n] + alpha * sum) : (alpha * sum);
+            for (; m < m1; m++) {
+                const float* arow = p->A + (size_t)m * K;
+                float* crow = p->C + (size_t)m * N;
+                for (int n = nb; n < n_end; n++) {
+                    const float* brow = p->B + (size_t)n * K;
+                    float sum = 0.0f;
+                    int k = 0;
+#if SIL_HAVE_X86_AVX1
+                    __m256 vsum = _mm256_setzero_ps();
+                    for (; k + 8 <= K; k += 8) {
+                        vsum = _mm256_add_ps(vsum, _mm256_mul_ps(_mm256_loadu_ps(arow + k), _mm256_loadu_ps(brow + k)));
+                    }
+                    sum = hsum256_ps(vsum);
+#endif
+                    for (; k < K; k++) sum += arow[k] * brow[k];
+                    crow[n] = (beta != 0.0f) ? (beta * crow[n] + alpha * sum) : (alpha * sum);
+                }
             }
         }
     } else if (!p->ta && !p->tb) {
-        /* NN: C[m,n] = beta*C[m,n] + alpha * sum_k A[m,k] * B[k,n] */
-        for (int m = m0; m < m1; m++) {
+        /* NN: 4x16 register-blocked AVX1 keeping 8 accumulators across K (zero C reloads) */
+        int m = m0;
+#if SIL_HAVE_X86_AVX1
+        for (; m + 4 <= m1; m += 4) {
+            const float* a0 = p->A + (size_t)m * K;
+            const float* a1 = a0 + K;
+            const float* a2 = a1 + K;
+            const float* a3 = a2 + K;
+            float* c0 = p->C + (size_t)m * N;
+            float* c1 = c0 + N;
+            float* c2 = c1 + N;
+            float* c3 = c2 + N;
+            int n = 0;
+            for (; n + 16 <= N; n += 16) {
+                __m256 c00 = _mm256_setzero_ps(), c01 = _mm256_setzero_ps();
+                __m256 c10 = _mm256_setzero_ps(), c11 = _mm256_setzero_ps();
+                __m256 c20 = _mm256_setzero_ps(), c21 = _mm256_setzero_ps();
+                __m256 c30 = _mm256_setzero_ps(), c31 = _mm256_setzero_ps();
+                for (int k = 0; k < K; k++) {
+                    const float* brow = p->B + (size_t)k * N + n;
+                    __m256 vb0 = _mm256_loadu_ps(brow);
+                    __m256 vb1 = _mm256_loadu_ps(brow + 8);
+                    __m256 va0 = _mm256_set1_ps(a0[k]);
+                    c00 = _mm256_add_ps(c00, _mm256_mul_ps(va0, vb0));
+                    c01 = _mm256_add_ps(c01, _mm256_mul_ps(va0, vb1));
+                    __m256 va1 = _mm256_set1_ps(a1[k]);
+                    c10 = _mm256_add_ps(c10, _mm256_mul_ps(va1, vb0));
+                    c11 = _mm256_add_ps(c11, _mm256_mul_ps(va1, vb1));
+                    __m256 va2 = _mm256_set1_ps(a2[k]);
+                    c20 = _mm256_add_ps(c20, _mm256_mul_ps(va2, vb0));
+                    c21 = _mm256_add_ps(c21, _mm256_mul_ps(va2, vb1));
+                    __m256 va3 = _mm256_set1_ps(a3[k]);
+                    c30 = _mm256_add_ps(c30, _mm256_mul_ps(va3, vb0));
+                    c31 = _mm256_add_ps(c31, _mm256_mul_ps(va3, vb1));
+                }
+                store_acc8(c0 + n, c00, alpha, beta); store_acc8(c0 + n + 8, c01, alpha, beta);
+                store_acc8(c1 + n, c10, alpha, beta); store_acc8(c1 + n + 8, c11, alpha, beta);
+                store_acc8(c2 + n, c20, alpha, beta); store_acc8(c2 + n + 8, c21, alpha, beta);
+                store_acc8(c3 + n, c30, alpha, beta); store_acc8(c3 + n + 8, c31, alpha, beta);
+            }
+            for (; n + 8 <= N; n += 8) {
+                __m256 c00 = _mm256_setzero_ps(), c10 = _mm256_setzero_ps();
+                __m256 c20 = _mm256_setzero_ps(), c30 = _mm256_setzero_ps();
+                for (int k = 0; k < K; k++) {
+                    __m256 vb0 = _mm256_loadu_ps(p->B + (size_t)k * N + n);
+                    c00 = _mm256_add_ps(c00, _mm256_mul_ps(_mm256_set1_ps(a0[k]), vb0));
+                    c10 = _mm256_add_ps(c10, _mm256_mul_ps(_mm256_set1_ps(a1[k]), vb0));
+                    c20 = _mm256_add_ps(c20, _mm256_mul_ps(_mm256_set1_ps(a2[k]), vb0));
+                    c30 = _mm256_add_ps(c30, _mm256_mul_ps(_mm256_set1_ps(a3[k]), vb0));
+                }
+                store_acc8(c0 + n, c00, alpha, beta); store_acc8(c1 + n, c10, alpha, beta);
+                store_acc8(c2 + n, c20, alpha, beta); store_acc8(c3 + n, c30, alpha, beta);
+            }
+            for (; n < N; n++) {
+                float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+                for (int k = 0; k < K; k++) {
+                    float bv = p->B[(size_t)k * N + n];
+                    s0 += a0[k] * bv; s1 += a1[k] * bv; s2 += a2[k] * bv; s3 += a3[k] * bv;
+                }
+                c0[n] = (beta != 0.0f) ? (beta * c0[n] + alpha * s0) : (alpha * s0);
+                c1[n] = (beta != 0.0f) ? (beta * c1[n] + alpha * s1) : (alpha * s1);
+                c2[n] = (beta != 0.0f) ? (beta * c2[n] + alpha * s2) : (alpha * s2);
+                c3[n] = (beta != 0.0f) ? (beta * c3[n] + alpha * s3) : (alpha * s3);
+            }
+        }
+#endif
+        for (; m < m1; m++) {
             const float* arow = p->A + (size_t)m * K;
             float* crow = p->C + (size_t)m * N;
-            if (beta == 0.0f) {
-                memset(crow, 0, (size_t)N * sizeof(float));
-            } else if (beta != 1.0f) {
-                for (int n = 0; n < N; n++) crow[n] *= beta;
-            }
-            for (int k = 0; k < K; k++) {
-                float av = alpha * arow[k];
-                const float* brow = p->B + (size_t)k * N;
-                int n = 0;
+            int n = 0;
 #if SIL_HAVE_X86_AVX1
-                __m256 va = _mm256_set1_ps(av);
-                for (; n + 8 <= N; n += 8) {
-                    __m256 vc = _mm256_loadu_ps(crow + n);
-                    __m256 vb = _mm256_loadu_ps(brow + n);
-                    _mm256_storeu_ps(crow + n, _mm256_add_ps(vc, _mm256_mul_ps(va, vb)));
+            for (; n + 16 <= N; n += 16) {
+                __m256 c00 = _mm256_setzero_ps(), c01 = _mm256_setzero_ps();
+                for (int k = 0; k < K; k++) {
+                    __m256 va = _mm256_set1_ps(arow[k]);
+                    const float* brow = p->B + (size_t)k * N + n;
+                    c00 = _mm256_add_ps(c00, _mm256_mul_ps(va, _mm256_loadu_ps(brow)));
+                    c01 = _mm256_add_ps(c01, _mm256_mul_ps(va, _mm256_loadu_ps(brow + 8)));
                 }
+                store_acc8(crow + n, c00, alpha, beta);
+                store_acc8(crow + n + 8, c01, alpha, beta);
+            }
+            for (; n + 8 <= N; n += 8) {
+                __m256 c00 = _mm256_setzero_ps();
+                for (int k = 0; k < K; k++) {
+                    c00 = _mm256_add_ps(c00, _mm256_mul_ps(_mm256_set1_ps(arow[k]), _mm256_loadu_ps(p->B + (size_t)k * N + n)));
+                }
+                store_acc8(crow + n, c00, alpha, beta);
+            }
 #endif
-                for (; n < N; n++) crow[n] += av * brow[n];
+            for (; n < N; n++) {
+                float s = 0.0f;
+                for (int k = 0; k < K; k++) s += arow[k] * p->B[(size_t)k * N + n];
+                crow[n] = (beta != 0.0f) ? (beta * crow[n] + alpha * s) : (alpha * s);
             }
         }
     } else {
-        /* TN: C[m,n] = beta*C[m,n] + alpha * sum_k A[k,m] * B[k,n] */
-        for (int m = m0; m < m1; m++) {
-            float* crow = p->C + (size_t)m * N;
-            if (beta == 0.0f) {
-                memset(crow, 0, (size_t)N * sizeof(float));
-            } else if (beta != 1.0f) {
-                for (int n = 0; n < N; n++) crow[n] *= beta;
+        /* TN: K-blocked (KB=256) A-panel pack (eliminates 16KB L1D stride misses) + 4x16 register-blocked AVX1 */
+        const int KB = 256;
+        int m = m0;
+#if SIL_HAVE_X86_AVX1
+        for (; m + 4 <= m1; m += 4) {
+            float* c0 = p->C + (size_t)m * N;
+            float* c1 = c0 + N;
+            float* c2 = c1 + N;
+            float* c3 = c2 + N;
+            for (int kb = 0; kb < K; kb += KB) {
+                int klen = (kb + KB <= K) ? KB : (K - kb);
+                float apack[256 * 4];
+                for (int kk = 0; kk < klen; kk++) {
+                    const float* ar = p->A + (size_t)(kb + kk) * M + m;
+                    apack[kk * 4 + 0] = ar[0];
+                    apack[kk * 4 + 1] = ar[1];
+                    apack[kk * 4 + 2] = ar[2];
+                    apack[kk * 4 + 3] = ar[3];
+                }
+                float beta_eff = (kb == 0) ? beta : 1.0f;
+                int n = 0;
+                for (; n + 16 <= N; n += 16) {
+                    __m256 c00 = _mm256_setzero_ps(), c01 = _mm256_setzero_ps();
+                    __m256 c10 = _mm256_setzero_ps(), c11 = _mm256_setzero_ps();
+                    __m256 c20 = _mm256_setzero_ps(), c21 = _mm256_setzero_ps();
+                    __m256 c30 = _mm256_setzero_ps(), c31 = _mm256_setzero_ps();
+                    for (int kk = 0; kk < klen; kk++) {
+                        const float* brow = p->B + (size_t)(kb + kk) * N + n;
+                        __m256 vb0 = _mm256_loadu_ps(brow);
+                        __m256 vb1 = _mm256_loadu_ps(brow + 8);
+                        const float* ap = apack + kk * 4;
+                        __m256 va0 = _mm256_set1_ps(ap[0]);
+                        c00 = _mm256_add_ps(c00, _mm256_mul_ps(va0, vb0));
+                        c01 = _mm256_add_ps(c01, _mm256_mul_ps(va0, vb1));
+                        __m256 va1 = _mm256_set1_ps(ap[1]);
+                        c10 = _mm256_add_ps(c10, _mm256_mul_ps(va1, vb0));
+                        c11 = _mm256_add_ps(c11, _mm256_mul_ps(va1, vb1));
+                        __m256 va2 = _mm256_set1_ps(ap[2]);
+                        c20 = _mm256_add_ps(c20, _mm256_mul_ps(va2, vb0));
+                        c21 = _mm256_add_ps(c21, _mm256_mul_ps(va2, vb1));
+                        __m256 va3 = _mm256_set1_ps(ap[3]);
+                        c30 = _mm256_add_ps(c30, _mm256_mul_ps(va3, vb0));
+                        c31 = _mm256_add_ps(c31, _mm256_mul_ps(va3, vb1));
+                    }
+                    store_acc8(c0 + n, c00, alpha, beta_eff); store_acc8(c0 + n + 8, c01, alpha, beta_eff);
+                    store_acc8(c1 + n, c10, alpha, beta_eff); store_acc8(c1 + n + 8, c11, alpha, beta_eff);
+                    store_acc8(c2 + n, c20, alpha, beta_eff); store_acc8(c2 + n + 8, c21, alpha, beta_eff);
+                    store_acc8(c3 + n, c30, alpha, beta_eff); store_acc8(c3 + n + 8, c31, alpha, beta_eff);
+                }
+                for (; n + 8 <= N; n += 8) {
+                    __m256 c00 = _mm256_setzero_ps(), c10 = _mm256_setzero_ps();
+                    __m256 c20 = _mm256_setzero_ps(), c30 = _mm256_setzero_ps();
+                    for (int kk = 0; kk < klen; kk++) {
+                        __m256 vb0 = _mm256_loadu_ps(p->B + (size_t)(kb + kk) * N + n);
+                        const float* ap = apack + kk * 4;
+                        c00 = _mm256_add_ps(c00, _mm256_mul_ps(_mm256_set1_ps(ap[0]), vb0));
+                        c10 = _mm256_add_ps(c10, _mm256_mul_ps(_mm256_set1_ps(ap[1]), vb0));
+                        c20 = _mm256_add_ps(c20, _mm256_mul_ps(_mm256_set1_ps(ap[2]), vb0));
+                        c30 = _mm256_add_ps(c30, _mm256_mul_ps(_mm256_set1_ps(ap[3]), vb0));
+                    }
+                    store_acc8(c0 + n, c00, alpha, beta_eff); store_acc8(c1 + n, c10, alpha, beta_eff);
+                    store_acc8(c2 + n, c20, alpha, beta_eff); store_acc8(c3 + n, c30, alpha, beta_eff);
+                }
+                for (; n < N; n++) {
+                    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+                    for (int kk = 0; kk < klen; kk++) {
+                        float bv = p->B[(size_t)(kb + kk) * N + n];
+                        const float* ap = apack + kk * 4;
+                        s0 += ap[0] * bv; s1 += ap[1] * bv; s2 += ap[2] * bv; s3 += ap[3] * bv;
+                    }
+                    c0[n] = (beta_eff != 0.0f) ? (beta_eff * c0[n] + alpha * s0) : (alpha * s0);
+                    c1[n] = (beta_eff != 0.0f) ? (beta_eff * c1[n] + alpha * s1) : (alpha * s1);
+                    c2[n] = (beta_eff != 0.0f) ? (beta_eff * c2[n] + alpha * s2) : (alpha * s2);
+                    c3[n] = (beta_eff != 0.0f) ? (beta_eff * c3[n] + alpha * s3) : (alpha * s3);
+                }
             }
-            for (int k = 0; k < K; k++) {
-                float av = alpha * p->A[(size_t)k * M + m];
-                const float* brow = p->B + (size_t)k * N;
+        }
+#endif
+        for (; m < m1; m++) {
+            float* crow = p->C + (size_t)m * N;
+            for (int kb = 0; kb < K; kb += KB) {
+                int klen = (kb + KB <= K) ? KB : (K - kb);
+                float apack[256];
+                for (int kk = 0; kk < klen; kk++) apack[kk] = p->A[(size_t)(kb + kk) * M + m];
+                float beta_eff = (kb == 0) ? beta : 1.0f;
                 int n = 0;
 #if SIL_HAVE_X86_AVX1
-                __m256 va = _mm256_set1_ps(av);
+                for (; n + 16 <= N; n += 16) {
+                    __m256 c00 = _mm256_setzero_ps(), c01 = _mm256_setzero_ps();
+                    for (int kk = 0; kk < klen; kk++) {
+                        __m256 va = _mm256_set1_ps(apack[kk]);
+                        const float* brow = p->B + (size_t)(kb + kk) * N + n;
+                        c00 = _mm256_add_ps(c00, _mm256_mul_ps(va, _mm256_loadu_ps(brow)));
+                        c01 = _mm256_add_ps(c01, _mm256_mul_ps(va, _mm256_loadu_ps(brow + 8)));
+                    }
+                    store_acc8(crow + n, c00, alpha, beta_eff);
+                    store_acc8(crow + n + 8, c01, alpha, beta_eff);
+                }
                 for (; n + 8 <= N; n += 8) {
-                    __m256 vc = _mm256_loadu_ps(crow + n);
-                    __m256 vb = _mm256_loadu_ps(brow + n);
-                    _mm256_storeu_ps(crow + n, _mm256_add_ps(vc, _mm256_mul_ps(va, vb)));
+                    __m256 c00 = _mm256_setzero_ps();
+                    for (int kk = 0; kk < klen; kk++) {
+                        c00 = _mm256_add_ps(c00, _mm256_mul_ps(_mm256_set1_ps(apack[kk]), _mm256_loadu_ps(p->B + (size_t)(kb + kk) * N + n)));
+                    }
+                    store_acc8(crow + n, c00, alpha, beta_eff);
                 }
 #endif
-                for (; n < N; n++) crow[n] += av * brow[n];
+                for (; n < N; n++) {
+                    float s = 0.0f;
+                    for (int kk = 0; kk < klen; kk++) s += apack[kk] * p->B[(size_t)(kb + kk) * N + n];
+                    crow[n] = (beta_eff != 0.0f) ? (beta_eff * crow[n] + alpha * s) : (alpha * s);
+                }
             }
         }
     }
@@ -749,8 +1088,10 @@ static void cpu_sgemm_worker(void* vctx, int tid, int nthreads) {
 
 static void cpu_sgemm(CpuTrainCtx* ct, int ta, int tb, int M, int N, int K,
                       const float* A, const float* B, float* C, float alpha, float beta) {
+    double t0 = sil_now_sec();
     CpuSgemmTask t = { ta, tb, M, N, K, A, B, C, alpha, beta };
     cpu_train_par(ct, cpu_sgemm_worker, &t);
+    ct->t_sgemm_ms += (sil_now_sec() - t0) * 1000.0;
 }
 
 struct CpuSteTask { const float* w; float* wq; int rows, cols; };
@@ -776,51 +1117,256 @@ static void cpu_quant_ste(CpuTrainCtx* ct, const float* w, float* wq, int rows, 
     cpu_train_par(ct, cpu_ste_worker, &t);
 }
 
-static void cpu_rmsnorm_fwd(const float* x, const float* w, float* y, float* inv_out, int N, int d, float eps) {
-    for (int t = 0; t < N; t++) {
-        const float* xr = x + (size_t)t * d;
-        float* yr = y + (size_t)t * d;
-        float ss = 0.0f;
-        for (int i = 0; i < d; i++) ss += xr[i] * xr[i];
-        float inv = 1.0f / sqrtf(ss / (float)d + eps);
-        inv_out[t] = inv;
-        for (int i = 0; i < d; i++) yr[i] = xr[i] * inv * w[i];
+struct CpuZeroTask { uint8_t* ptr; size_t bytes; };
+static void cpu_zero_worker(void* vctx, int tid, int nthreads) {
+    CpuZeroTask* p = (CpuZeroTask*)vctx;
+    size_t b0 = (p->bytes * (size_t)tid) / (size_t)nthreads;
+    size_t b1 = (p->bytes * (size_t)(tid + 1)) / (size_t)nthreads;
+    if (b1 > b0) memset(p->ptr + b0, 0, b1 - b0);
+}
+
+struct CpuCopyTask { uint8_t* dst; const uint8_t* src; size_t bytes; };
+static void cpu_copy_worker(void* vctx, int tid, int nthreads) {
+    CpuCopyTask* p = (CpuCopyTask*)vctx;
+    size_t b0 = (p->bytes * (size_t)tid) / (size_t)nthreads;
+    size_t b1 = (p->bytes * (size_t)(tid + 1)) / (size_t)nthreads;
+    if (b1 > b0) memcpy(p->dst + b0, p->src + b0, b1 - b0);
+}
+
+struct CpuEmbedFwdTask { const int32_t* toks; const float* emb_w; float* dst; int N, d, V; };
+static void cpu_embed_fwd_worker(void* vctx, int tid, int nthreads) {
+    CpuEmbedFwdTask* p = (CpuEmbedFwdTask*)vctx;
+    for (int t = tid; t < p->N; t += nthreads) {
+        int tok = p->toks[t];
+        float* drow = p->dst + (size_t)t * p->d;
+        if (tok >= 0 && tok < p->V) memcpy(drow, p->emb_w + (size_t)tok * p->d, (size_t)p->d * sizeof(float));
+        else memset(drow, 0, (size_t)p->d * sizeof(float));
     }
 }
 
-static void cpu_rmsnorm_bwd(const float* dy, const float* x, const float* w, const float* inv_r,
-                            float* dx, float* dw, int N, int d) {
-    for (int t = 0; t < N; t++) {
-        const float* dyr = dy + (size_t)t * d;
-        const float* xr = x + (size_t)t * d;
-        float* dxr = dx + (size_t)t * d;
-        float inv = inv_r[t];
+struct CpuRmsFwdTask { const float* x; const float* w; float* y; float* inv_out; int N, d; float eps; };
+static void cpu_rmsnorm_fwd_worker(void* vctx, int tid, int nthreads) {
+    CpuRmsFwdTask* p = (CpuRmsFwdTask*)vctx;
+    int d = p->d;
+    for (int t = tid; t < p->N; t += nthreads) {
+        const float* xr = p->x + (size_t)t * d;
+        float* yr = p->y + (size_t)t * d;
+        float ss = 0.0f;
+        int i = 0;
+#if SIL_HAVE_X86_AVX1
+        __m256 vss = _mm256_setzero_ps();
+        for (; i + 8 <= d; i += 8) {
+            __m256 vx = _mm256_loadu_ps(xr + i);
+            vss = _mm256_add_ps(vss, _mm256_mul_ps(vx, vx));
+        }
+        ss = hsum256_ps(vss);
+#endif
+        for (; i < d; i++) ss += xr[i] * xr[i];
+        float inv = 1.0f / sqrtf(ss / (float)d + p->eps);
+        p->inv_out[t] = inv;
+        i = 0;
+#if SIL_HAVE_X86_AVX1
+        __m256 vinv = _mm256_set1_ps(inv);
+        for (; i + 8 <= d; i += 8) {
+            __m256 vx = _mm256_loadu_ps(xr + i);
+            __m256 vw = _mm256_loadu_ps(p->w + i);
+            _mm256_storeu_ps(yr + i, _mm256_mul_ps(_mm256_mul_ps(vx, vinv), vw));
+        }
+#endif
+        for (; i < d; i++) yr[i] = xr[i] * inv * p->w[i];
+    }
+}
+static void cpu_rmsnorm_fwd(CpuTrainCtx* ct, const float* x, const float* w, float* y, float* inv_out, int N, int d, float eps) {
+    CpuRmsFwdTask t = { x, w, y, inv_out, N, d, eps };
+    cpu_train_par(ct, cpu_rmsnorm_fwd_worker, &t);
+}
+
+struct CpuRmsBwdTask { const float* dy; const float* x; const float* w; const float* inv_r; float* dx; float* dw_scratch; int N, d; };
+static void cpu_rmsnorm_bwd_worker(void* vctx, int tid, int nthreads) {
+    CpuRmsBwdTask* p = (CpuRmsBwdTask*)vctx;
+    int d = p->d;
+    float* dw_loc = p->dw_scratch + (size_t)tid * d;
+    memset(dw_loc, 0, (size_t)d * sizeof(float));
+    int t0 = (p->N * tid) / nthreads;
+    int t1 = (p->N * (tid + 1)) / nthreads;
+    for (int t = t0; t < t1; t++) {
+        const float* dyr = p->dy + (size_t)t * d;
+        const float* xr = p->x + (size_t)t * d;
+        float* dxr = p->dx + (size_t)t * d;
+        float inv = p->inv_r[t];
         float dot = 0.0f;
-        for (int i = 0; i < d; i++) dot += dyr[i] * w[i] * xr[i];
+        int i = 0;
+#if SIL_HAVE_X86_AVX1
+        __m256 vdot = _mm256_setzero_ps();
+        for (; i + 8 <= d; i += 8) {
+            __m256 vdy = _mm256_loadu_ps(dyr + i);
+            __m256 vw = _mm256_loadu_ps(p->w + i);
+            __m256 vx = _mm256_loadu_ps(xr + i);
+            vdot = _mm256_add_ps(vdot, _mm256_mul_ps(_mm256_mul_ps(vdy, vw), vx));
+        }
+        dot = hsum256_ps(vdot);
+#endif
+        for (; i < d; i++) dot += dyr[i] * p->w[i] * xr[i];
         float coeff = (dot * inv * inv) / (float)d;
-        for (int i = 0; i < d; i++) {
-            dxr[i] += inv * (dyr[i] * w[i] - xr[i] * coeff);
-            dw[i] += dyr[i] * xr[i] * inv;
+        i = 0;
+#if SIL_HAVE_X86_AVX1
+        __m256 vinv = _mm256_set1_ps(inv);
+        __m256 vcoeff = _mm256_set1_ps(coeff);
+        for (; i + 8 <= d; i += 8) {
+            __m256 vdy = _mm256_loadu_ps(dyr + i);
+            __m256 vw = _mm256_loadu_ps(p->w + i);
+            __m256 vx = _mm256_loadu_ps(xr + i);
+            __m256 vdx = _mm256_loadu_ps(dxr + i);
+            __m256 term = _mm256_sub_ps(_mm256_mul_ps(vdy, vw), _mm256_mul_ps(vx, vcoeff));
+            _mm256_storeu_ps(dxr + i, _mm256_add_ps(vdx, _mm256_mul_ps(vinv, term)));
+            __m256 vdw = _mm256_loadu_ps(dw_loc + i);
+            _mm256_storeu_ps(dw_loc + i, _mm256_add_ps(vdw, _mm256_mul_ps(_mm256_mul_ps(vdy, vx), vinv)));
+        }
+#endif
+        for (; i < d; i++) {
+            dxr[i] += inv * (dyr[i] * p->w[i] - xr[i] * coeff);
+            dw_loc[i] += dyr[i] * xr[i] * inv;
         }
     }
 }
+static void cpu_rmsnorm_bwd(CpuTrainCtx* ct, const float* dy, const float* x, const float* w, const float* inv_r,
+                            float* dx, float* dw, int N, int d) {
+    CpuRmsBwdTask t = { dy, x, w, inv_r, dx, ct->dw_scratch, N, d };
+    cpu_train_par(ct, cpu_rmsnorm_bwd_worker, &t);
+    for (int tid = 0; tid < ct->n_threads; tid++) {
+        const float* src = ct->dw_scratch + (size_t)tid * d;
+        for (int i = 0; i < d; i++) dw[i] += src[i];
+    }
+}
 
-static void cpu_rope_fwd_bwd(float* vec, const float* rcos, const float* rsin,
-                             int N, int n_heads, int hd, int S, int is_bwd) {
-    int half = hd / 2;
-    for (int t = 0; t < N; t++) {
-        int s = t % S;
-        const float* c = rcos + (size_t)s * half;
-        const float* sn = rsin + (size_t)s * half;
-        for (int h = 0; h < n_heads; h++) {
-            float* v = vec + ((size_t)t * n_heads + h) * hd;
+struct CpuRopeTask { float* vec; const float* rcos; const float* rsin; int N, n_heads, hd, S, is_bwd; };
+static void cpu_rope_worker(void* vctx, int tid, int nthreads) {
+    CpuRopeTask* p = (CpuRopeTask*)vctx;
+    int half = p->hd / 2;
+    for (int t = tid; t < p->N; t += nthreads) {
+        int s = t % p->S;
+        const float* c = p->rcos + (size_t)s * half;
+        const float* sn = p->rsin + (size_t)s * half;
+        for (int h = 0; h < p->n_heads; h++) {
+            float* v = p->vec + ((size_t)t * p->n_heads + h) * p->hd;
             for (int j = 0; j < half; j++) {
                 float x0 = v[j], x1 = v[j + half];
-                float cv = c[j], sv = is_bwd ? -sn[j] : sn[j];
+                float cv = c[j], sv = p->is_bwd ? -sn[j] : sn[j];
                 v[j]        = x0 * cv - x1 * sv;
                 v[j + half] = x0 * sv + x1 * cv;
             }
         }
+    }
+}
+static void cpu_rope_fwd_bwd(CpuTrainCtx* ct, float* vec, const float* rcos, const float* rsin,
+                             int N, int n_heads, int hd, int S, int is_bwd) {
+    CpuRopeTask t = { vec, rcos, rsin, N, n_heads, hd, S, is_bwd };
+    cpu_train_par(ct, cpu_rope_worker, &t);
+}
+
+struct CpuGluFwdTask { const float* h1; const float* h3; float* glu; int total; };
+static void cpu_glu_fwd_worker(void* vctx, int tid, int nthreads) {
+    CpuGluFwdTask* p = (CpuGluFwdTask*)vctx;
+    int i0 = (p->total * tid) / nthreads;
+    int i1 = (p->total * (tid + 1)) / nthreads;
+    int i = i0;
+#if SIL_HAVE_X86_AVX1
+    __m256 vzero = _mm256_setzero_ps();
+    for (; i + 8 <= i1; i += 8) {
+        __m256 vh1 = _mm256_max_ps(vzero, _mm256_loadu_ps(p->h1 + i));
+        __m256 vh3 = _mm256_loadu_ps(p->h3 + i);
+        _mm256_storeu_ps(p->glu + i, _mm256_mul_ps(_mm256_mul_ps(vh1, vh1), vh3));
+    }
+#endif
+    for (; i < i1; i++) {
+        float h1v = p->h1[i];
+        float a = (h1v > 0.0f) ? (h1v * h1v) : 0.0f;
+        p->glu[i] = a * p->h3[i];
+    }
+}
+
+struct CpuGluBwdTask { const float* h1; const float* h3; const float* d_glu; float* d_h1; float* d_h3; int total; };
+static void cpu_glu_bwd_worker(void* vctx, int tid, int nthreads) {
+    CpuGluBwdTask* p = (CpuGluBwdTask*)vctx;
+    int i0 = (p->total * tid) / nthreads;
+    int i1 = (p->total * (tid + 1)) / nthreads;
+    int i = i0;
+#if SIL_HAVE_X86_AVX1
+    __m256 vzero = _mm256_setzero_ps();
+    __m256 vtwo = _mm256_set1_ps(2.0f);
+    for (; i + 8 <= i1; i += 8) {
+        __m256 vh1 = _mm256_max_ps(vzero, _mm256_loadu_ps(p->h1 + i));
+        __m256 vh3 = _mm256_loadu_ps(p->h3 + i);
+        __m256 vdg = _mm256_loadu_ps(p->d_glu + i);
+        __m256 va = _mm256_mul_ps(vh1, vh1);
+        __m256 vda = _mm256_mul_ps(vtwo, vh1);
+        _mm256_storeu_ps(p->d_h1 + i, _mm256_mul_ps(_mm256_mul_ps(vdg, vh3), vda));
+        _mm256_storeu_ps(p->d_h3 + i, _mm256_mul_ps(vdg, va));
+    }
+#endif
+    for (; i < i1; i++) {
+        float h1v = p->h1[i], h3v = p->h3[i], dg = p->d_glu[i];
+        float a = (h1v > 0.0f) ? (h1v * h1v) : 0.0f;
+        float da = (h1v > 0.0f) ? (2.0f * h1v) : 0.0f;
+        p->d_h1[i] = dg * h3v * da;
+        p->d_h3[i] = dg * a;
+    }
+}
+
+struct CpuCeTask { float* logits; const int32_t* tgts; float* losses; int N, V; float inv_N; };
+static void cpu_ce_worker(void* vctx, int tid, int nthreads) {
+    CpuCeTask* p = (CpuCeTask*)vctx;
+    int V = p->V;
+    float inv_N = p->inv_N;
+    for (int t = tid; t < p->N; t += nthreads) {
+        int tgt = p->tgts[t];
+        float* row = p->logits + (size_t)t * V;
+        if (tgt < 0 || tgt >= V) {
+            memset(row, 0, (size_t)V * sizeof(float));
+            p->losses[t] = 0.0f;
+            continue;
+        }
+        float orig_tgt = row[tgt];
+        float mx = -1e30f;
+        int v = 0;
+#if SIL_HAVE_X86_AVX1
+        __m256 vmx = _mm256_set1_ps(-1e30f);
+        for (; v + 8 <= V; v += 8) vmx = _mm256_max_ps(vmx, _mm256_loadu_ps(row + v));
+        float m8[8];
+        _mm256_storeu_ps(m8, vmx);
+        for (int j = 0; j < 8; j++) if (m8[j] > mx) mx = m8[j];
+#endif
+        for (; v < V; v++) if (row[v] > mx) mx = row[v];
+
+        float sum = 0.0f;
+        v = 0;
+#if SIL_HAVE_X86_AVX1
+        __m256 vsum = _mm256_setzero_ps();
+        __m256 vmx_b = _mm256_set1_ps(mx);
+        for (; v + 8 <= V; v += 8) {
+            __m256 ve = fast_exp256_avx1(_mm256_sub_ps(_mm256_loadu_ps(row + v), vmx_b));
+            _mm256_storeu_ps(row + v, ve);
+            vsum = _mm256_add_ps(vsum, ve);
+        }
+        sum = hsum256_ps(vsum);
+#endif
+        for (; v < V; v++) {
+            float e = expf(row[v] - mx);
+            row[v] = e;
+            sum += e;
+        }
+        float lsum = (sum > 1e-12f) ? sum : 1e-12f;
+        float scale = inv_N / lsum;
+        p->losses[t] = -(orig_tgt - mx - logf(lsum));
+        v = 0;
+#if SIL_HAVE_X86_AVX1
+        __m256 vsc = _mm256_set1_ps(scale);
+        for (; v + 8 <= V; v += 8) {
+            _mm256_storeu_ps(row + v, _mm256_mul_ps(_mm256_loadu_ps(row + v), vsc));
+        }
+#endif
+        for (; v < V; v++) row[v] *= scale;
+        row[tgt] -= inv_N;
     }
 }
 
@@ -830,6 +1376,31 @@ struct CpuAttnTask {
     int B, S, n_heads, n_kv, hd;
     float scale;
 };
+
+static inline float dot_avx1(const float* a, const float* b, int n) {
+    float sum = 0.0f;
+    int i = 0;
+#if SIL_HAVE_X86_AVX1
+    __m256 v = _mm256_setzero_ps();
+    for (; i + 8 <= n; i += 8) {
+        v = _mm256_add_ps(v, _mm256_mul_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i)));
+    }
+    sum = hsum256_ps(v);
+#endif
+    for (; i < n; i++) sum += a[i] * b[i];
+    return sum;
+}
+
+static inline void axpy_avx1(float* dst, const float* src, float alpha, int n) {
+    int i = 0;
+#if SIL_HAVE_X86_AVX1
+    __m256 va = _mm256_set1_ps(alpha);
+    for (; i + 8 <= n; i += 8) {
+        _mm256_storeu_ps(dst + i, _mm256_add_ps(_mm256_loadu_ps(dst + i), _mm256_mul_ps(va, _mm256_loadu_ps(src + i))));
+    }
+#endif
+    for (; i < n; i++) dst[i] += alpha * src[i];
+}
 
 static void cpu_attn_fwd_worker(void* vctx, int tid, int nthreads) {
     CpuAttnTask* p = (CpuAttnTask*)vctx;
@@ -848,9 +1419,7 @@ static void cpu_attn_fwd_worker(void* vctx, int tid, int nthreads) {
         float mx = -1e30f;
         for (int s2 = 0; s2 <= s; s2++) {
             const float* k = ly->k + (size_t)(b * S + s2) * kvd + kvh * hd;
-            float dot = 0.0f;
-            for (int i = 0; i < hd; i++) dot += q[i] * k[i];
-            float sc = dot * p->scale;
+            float sc = dot_avx1(q, k, hd) * p->scale;
             pr[s2] = sc;
             if (sc > mx) mx = sc;
         }
@@ -865,12 +1434,9 @@ static void cpu_attn_fwd_worker(void* vctx, int tid, int nthreads) {
         for (int s2 = s + 1; s2 < S; s2++) pr[s2] = 0.0f;
 
         float* out = ly->att_out + (size_t)t * qd + h * hd;
-        for (int i = 0; i < hd; i++) {
-            float acc = 0.0f;
-            for (int s2 = 0; s2 <= s; s2++) {
-                acc += pr[s2] * ly->v[(size_t)(b * S + s2) * kvd + kvh * hd + i];
-            }
-            out[i] = acc;
+        memset(out, 0, (size_t)hd * sizeof(float));
+        for (int s2 = 0; s2 <= s; s2++) {
+            axpy_avx1(out, ly->v + (size_t)(b * S + s2) * kvd + kvh * hd, pr[s2], hd);
         }
     }
 }
@@ -882,6 +1448,8 @@ static void cpu_attn_dq_worker(void* vctx, int tid, int nthreads) {
     int B = p->B, S = p->S, nh = p->n_heads, nkv = p->n_kv, hd = p->hd;
     int qd = nh * hd, kvd = nkv * hd, kv_mul = nh / nkv;
     int total = B * S * nh;
+    float dp_stack[512];
+    float* dp_buf = (S <= 512) ? dp_stack : (float*)malloc((size_t)S * sizeof(float));
     for (int idx = tid; idx < total; idx += nthreads) {
         int h = idx % nh;
         int t = idx / nh;
@@ -893,25 +1461,20 @@ static void cpu_attn_dq_worker(void* vctx, int tid, int nthreads) {
         float ddot = 0.0f;
         for (int s2 = 0; s2 <= s; s2++) {
             const float* v = ly->v + (size_t)(b * S + s2) * kvd + kvh * hd;
-            float dp = 0.0f;
-            for (int i = 0; i < hd; i++) dp += da[i] * v[i];
+            float dp = dot_avx1(da, v, hd);
+            dp_buf[s2] = dp;
             ddot += pr[s2] * dp;
         }
         ct->d_attn_dot[(size_t)t * nh + h] = ddot;
         float* dq = ct->dq + (size_t)t * qd + h * hd;
-        for (int i = 0; i < hd; i++) {
-            float acc = 0.0f;
-            for (int s2 = 0; s2 <= s; s2++) {
-                const float* k = ly->k + (size_t)(b * S + s2) * kvd + kvh * hd;
-                const float* v = ly->v + (size_t)(b * S + s2) * kvd + kvh * hd;
-                float dp = 0.0f;
-                for (int j = 0; j < hd; j++) dp += da[j] * v[j];
-                float ds = pr[s2] * (dp - ddot) * p->scale;
-                acc += ds * k[i];
-            }
-            dq[i] = acc;
+        memset(dq, 0, (size_t)hd * sizeof(float));
+        for (int s2 = 0; s2 <= s; s2++) {
+            const float* k = ly->k + (size_t)(b * S + s2) * kvd + kvh * hd;
+            float ds = pr[s2] * (dp_buf[s2] - ddot) * p->scale;
+            axpy_avx1(dq, k, ds, hd);
         }
     }
+    if (dp_buf != dp_stack) free(dp_buf);
 }
 
 static void cpu_attn_dkv_worker(void* vctx, int tid, int nthreads) {
@@ -928,7 +1491,8 @@ static void cpu_attn_dkv_worker(void* vctx, int tid, int nthreads) {
         int s2 = t % S;
         float* dk = ct->dk + (size_t)t * kvd + kvh * hd;
         float* dv = ct->dv + (size_t)t * kvd + kvh * hd;
-        for (int i = 0; i < hd; i++) { dk[i] = 0.0f; dv[i] = 0.0f; }
+        memset(dk, 0, (size_t)hd * sizeof(float));
+        memset(dv, 0, (size_t)hd * sizeof(float));
         const float* v = ly->v + (size_t)t * kvd + kvh * hd;
         for (int s = s2; s < S; s++) {
             int tq = b * S + s;
@@ -937,24 +1501,25 @@ static void cpu_attn_dkv_worker(void* vctx, int tid, int nthreads) {
                 float pr = ly->probs[((size_t)tq * nh + h) * S + s2];
                 const float* da = ct->d_h1 + (size_t)tq * qd + h * hd;
                 const float* q = ly->q + (size_t)tq * qd + h * hd;
-                float dp = 0.0f;
-                for (int j = 0; j < hd; j++) dp += da[j] * v[j];
+                float dp = dot_avx1(da, v, hd);
                 float ds = pr * (dp - ct->d_attn_dot[(size_t)tq * nh + h]) * p->scale;
-                for (int i = 0; i < hd; i++) {
-                    dv[i] += pr * da[i];
-                    dk[i] += ds * q[i];
-                }
+                axpy_avx1(dv, da, pr, hd);
+                axpy_avx1(dk, q, ds, hd);
             }
         }
     }
 }
 
+static SilThreadRet SIL_THREAD_CALL cpu_microbatch_coord_loop(void* arg);
+
 static CpuTrainCtx* AllocCpuTrainCtx(const SilConfig* cfg, int B, int S, int qat, int grad_accum,
-                                     const float* rcos, const float* rsin) {
+                                     const float* rcos, const float* rsin,
+                                     const ParamOffs* po, uint8_t* external_dw_base) {
     CpuTrainCtx* ct = (CpuTrainCtx*)calloc(1, sizeof(CpuTrainCtx));
     ct->cfg = cfg;
     ct->B = B; ct->S = S; ct->N_tok = B * S; ct->qat = qat; ct->grad_accum = grad_accum;
     ct->n_threads = CPU_TRAIN_MAX_THREADS;
+    ct->po = *po;
     int d = cfg->d_model, ff = cfg->d_ff, qd = cfg->n_heads * cfg->head_dim, kvd = cfg->n_kv_heads * cfg->head_dim;
     int N = ct->N_tok, V = cfg->vocab_size;
 
@@ -963,30 +1528,45 @@ static CpuTrainCtx* AllocCpuTrainCtx(const SilConfig* cfg, int B, int S, int qat
     memcpy(ct->rcos, rcos, (size_t)S * (cfg->head_dim / 2) * sizeof(float));
     memcpy(ct->rsin, rsin, (size_t)S * (cfg->head_dim / 2) * sizeof(float));
 
-    ct->emb_w = (float*)malloc((size_t)V * d * sizeof(float));
-    ct->emb_dw = (float*)calloc((size_t)V * d, sizeof(float));
-    ct->rms_f_w = (float*)malloc((size_t)d * sizeof(float));
-    ct->rms_f_dw = (float*)calloc((size_t)d, sizeof(float));
+    ct->w_base = (uint8_t*)sil_os_alloc_aligned(po->total_bytes, 64);
+    if (external_dw_base) {
+        ct->dw_base = external_dw_base;
+        ct->dw_is_external = 1;
+    } else {
+        ct->dw_base = (uint8_t*)sil_os_alloc_aligned(po->total_bytes, 64);
+        ct->dw_is_external = 0;
+    }
+
+    ct->emb_w = (float*)(ct->w_base + po->emb);
+    ct->emb_dw = (float*)(ct->dw_base + po->emb);
+    ct->rms_f_w = (float*)(ct->w_base + po->rms_f);
+    ct->rms_f_dw = (float*)(ct->dw_base + po->rms_f);
+    ct->dw_scratch = (float*)calloc((size_t)CPU_TRAIN_MAX_THREADS * d, sizeof(float));
 
     ct->L = (CpuTrainLayer*)calloc((size_t)cfg->n_layers, sizeof(CpuTrainLayer));
     for (int l = 0; l < cfg->n_layers; l++) {
         CpuTrainLayer* ly = &ct->L[l];
-        ly->rms_att_w = (float*)malloc((size_t)d * sizeof(float));
-        ly->rms_att_dw = (float*)calloc((size_t)d, sizeof(float));
-        ly->rms_ffn_w = (float*)malloc((size_t)d * sizeof(float));
-        ly->rms_ffn_dw = (float*)calloc((size_t)d, sizeof(float));
-        auto ap = [&](float** w, float** q, float** dw, size_t n) {
-            *w = (float*)malloc(n * sizeof(float));
-            *q = qat ? (float*)malloc(n * sizeof(float)) : nullptr;
-            *dw = (float*)calloc(n, sizeof(float));
-        };
-        ap(&ly->wq_w, &ly->wq_q, &ly->wq_dw, (size_t)qd * d);
-        ap(&ly->wk_w, &ly->wk_q, &ly->wk_dw, (size_t)kvd * d);
-        ap(&ly->wv_w, &ly->wv_q, &ly->wv_dw, (size_t)kvd * d);
-        ap(&ly->wo_w, &ly->wo_q, &ly->wo_dw, (size_t)d * qd);
-        ap(&ly->w1_w, &ly->w1_q, &ly->w1_dw, (size_t)ff * d);
-        ap(&ly->w3_w, &ly->w3_q, &ly->w3_dw, (size_t)ff * d);
-        ap(&ly->w2_w, &ly->w2_q, &ly->w2_dw, (size_t)d * ff);
+        const LayerParamOffs* lo = &po->L[l];
+        ly->rms_att_w  = (float*)(ct->w_base + lo->ra);
+        ly->rms_att_dw = (float*)(ct->dw_base + lo->ra);
+        ly->rms_ffn_w  = (float*)(ct->w_base + lo->rf);
+        ly->rms_ffn_dw = (float*)(ct->dw_base + lo->rf);
+        ly->wq_w  = (float*)(ct->w_base + lo->wq); ly->wq_dw = (float*)(ct->dw_base + lo->wq);
+        ly->wk_w  = (float*)(ct->w_base + lo->wk); ly->wk_dw = (float*)(ct->dw_base + lo->wk);
+        ly->wv_w  = (float*)(ct->w_base + lo->wv); ly->wv_dw = (float*)(ct->dw_base + lo->wv);
+        ly->wo_w  = (float*)(ct->w_base + lo->wo); ly->wo_dw = (float*)(ct->dw_base + lo->wo);
+        ly->w1_w  = (float*)(ct->w_base + lo->w1); ly->w1_dw = (float*)(ct->dw_base + lo->w1);
+        ly->w3_w  = (float*)(ct->w_base + lo->w3); ly->w3_dw = (float*)(ct->dw_base + lo->w3);
+        ly->w2_w  = (float*)(ct->w_base + lo->w2); ly->w2_dw = (float*)(ct->dw_base + lo->w2);
+        if (qat) {
+            ly->wq_q = (float*)malloc((size_t)qd * d * sizeof(float));
+            ly->wk_q = (float*)malloc((size_t)kvd * d * sizeof(float));
+            ly->wv_q = (float*)malloc((size_t)kvd * d * sizeof(float));
+            ly->wo_q = (float*)malloc((size_t)d * qd * sizeof(float));
+            ly->w1_q = (float*)malloc((size_t)ff * d * sizeof(float));
+            ly->w3_q = (float*)malloc((size_t)ff * d * sizeof(float));
+            ly->w2_q = (float*)malloc((size_t)d * ff * sizeof(float));
+        }
 
         ly->x_in = (float*)malloc((size_t)N * d * 4u);
         ly->x_att = (float*)malloc((size_t)N * d * 4u);
@@ -1018,6 +1598,10 @@ static CpuTrainCtx* AllocCpuTrainCtx(const SilConfig* cfg, int B, int S, int qat
     ct->d_h3 = (float*)malloc((size_t)N * ff * 4u);
     ct->d_glu = (float*)malloc((size_t)N * ff * 4u);
 
+    ct->coord_start_ev = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+    ct->coord_done_ev = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+    ct->worker_wake_ev = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+
     static struct { CpuTrainCtx* owner; int tid; } wargs[CPU_TRAIN_MAX_THREADS];
     for (int t = 1; t < ct->n_threads; t++) {
         wargs[t].owner = ct;
@@ -1025,6 +1609,8 @@ static CpuTrainCtx* AllocCpuTrainCtx(const SilConfig* cfg, int B, int S, int qat
         ct->workers[t] = sil_thread_create(cpu_train_worker_proc, &wargs[t]);
         sil_thread_pin_and_boost(ct->workers[t], t);
     }
+    ct->coord_th = sil_thread_create(cpu_microbatch_coord_loop, ct);
+    sil_thread_pin_and_boost(ct->coord_th, 0);
     return ct;
 }
 
@@ -1033,23 +1619,24 @@ static void FreeCpuTrainCtx(CpuTrainCtx* ct) {
     sil_atomic_store(&ct->shutdown, 1);
     sil_mem_barrier();
     sil_atomic_inc(&ct->job_seq);
+    if (ct->worker_wake_ev) SetEvent(ct->worker_wake_ev);
+    if (ct->coord_start_ev) SetEvent(ct->coord_start_ev);
+    if (ct->coord_th) sil_thread_join(ct->coord_th);
     for (int t = 1; t < ct->n_threads; t++) {
         sil_thread_join(ct->workers[t]);
     }
+    if (ct->coord_start_ev) CloseHandle(ct->coord_start_ev);
+    if (ct->coord_done_ev) CloseHandle(ct->coord_done_ev);
+    if (ct->worker_wake_ev) CloseHandle(ct->worker_wake_ev);
+
     free(ct->rcos); free(ct->rsin);
-    free(ct->emb_w); free(ct->emb_dw);
-    free(ct->rms_f_w); free(ct->rms_f_dw);
+    free(ct->dw_scratch);
+    sil_os_free_aligned(ct->w_base);
+    if (!ct->dw_is_external) sil_os_free_aligned(ct->dw_base);
     for (int l = 0; l < ct->cfg->n_layers; l++) {
         CpuTrainLayer* ly = &ct->L[l];
-        free(ly->rms_att_w); free(ly->rms_att_dw);
-        free(ly->rms_ffn_w); free(ly->rms_ffn_dw);
-        free(ly->wq_w); free(ly->wq_q); free(ly->wq_dw);
-        free(ly->wk_w); free(ly->wk_q); free(ly->wk_dw);
-        free(ly->wv_w); free(ly->wv_q); free(ly->wv_dw);
-        free(ly->wo_w); free(ly->wo_q); free(ly->wo_dw);
-        free(ly->w1_w); free(ly->w1_q); free(ly->w1_dw);
-        free(ly->w3_w); free(ly->w3_q); free(ly->w3_dw);
-        free(ly->w2_w); free(ly->w2_q); free(ly->w2_dw);
+        free(ly->wq_q); free(ly->wk_q); free(ly->wv_q); free(ly->wo_q);
+        free(ly->w1_q); free(ly->w3_q); free(ly->w2_q);
         free(ly->x_in); free(ly->x_att); free(ly->inv_att);
         free(ly->q); free(ly->k); free(ly->v);
         free(ly->probs); free(ly->att_out); free(ly->x_mid);
@@ -1063,29 +1650,26 @@ static void FreeCpuTrainCtx(CpuTrainCtx* ct) {
     free(ct);
 }
 
-static SilThreadRet SIL_THREAD_CALL cpu_microbatch_coord(void* arg) {
-    CpuTrainCtx* ct = (CpuTrainCtx*)arg;
+static void cpu_microbatch_run(CpuTrainCtx* ct) {
     double t0 = sil_now_sec();
+    ct->t_sgemm_ms = 0.0;
+    ct->t_ce_ms = 0.0;
+    ct->t_attn_ms = 0.0;
+    ct->t_other_ms = 0.0;
+
     const SilConfig* cfg = ct->cfg;
     int B = ct->B, S = ct->S, N = ct->N_tok;
     int d = cfg->d_model, ff = cfg->d_ff, qd = cfg->n_heads * cfg->head_dim, kvd = cfg->n_kv_heads * cfg->head_dim;
     int V = cfg->vocab_size;
 
-    /* Zero CPU dw buffers */
-    memset(ct->emb_dw, 0, (size_t)V * d * sizeof(float));
-    memset(ct->rms_f_dw, 0, (size_t)d * sizeof(float));
-    for (int l = 0; l < cfg->n_layers; l++) {
-        CpuTrainLayer* ly = &ct->L[l];
-        memset(ly->rms_att_dw, 0, (size_t)d * sizeof(float));
-        memset(ly->rms_ffn_dw, 0, (size_t)d * sizeof(float));
-        memset(ly->wq_dw, 0, (size_t)qd * d * sizeof(float));
-        memset(ly->wk_dw, 0, (size_t)kvd * d * sizeof(float));
-        memset(ly->wv_dw, 0, (size_t)kvd * d * sizeof(float));
-        memset(ly->wo_dw, 0, (size_t)d * qd * sizeof(float));
-        memset(ly->w1_dw, 0, (size_t)ff * d * sizeof(float));
-        memset(ly->w3_dw, 0, (size_t)ff * d * sizeof(float));
-        memset(ly->w2_dw, 0, (size_t)d * ff * sizeof(float));
-        if (ct->step_qat) {
+    /* Parallel zero of contiguous CPU dw buffer */
+    {
+        CpuZeroTask zt = { ct->dw_base, ct->po.total_bytes };
+        cpu_train_par(ct, cpu_zero_worker, &zt);
+    }
+    if (ct->step_qat) {
+        for (int l = 0; l < cfg->n_layers; l++) {
+            CpuTrainLayer* ly = &ct->L[l];
             cpu_quant_ste(ct, ly->wq_w, ly->wq_q, qd, d);
             cpu_quant_ste(ct, ly->wk_w, ly->wk_q, kvd, d);
             cpu_quant_ste(ct, ly->wv_w, ly->wv_q, kvd, d);
@@ -1105,12 +1689,10 @@ static SilThreadRet SIL_THREAD_CALL cpu_microbatch_coord(void* arg) {
         const int32_t* toks = ct->h_in_all + (size_t)ga * N;
         const int32_t* tgts = ct->h_tgt_all + (size_t)ga * N;
 
-        /* Embed fwd */
-        for (int t = 0; t < N; t++) {
-            int tok = toks[t];
-            float* dst = ct->L[0].x_in + (size_t)t * d;
-            if (tok >= 0 && tok < V) memcpy(dst, ct->emb_w + (size_t)tok * d, (size_t)d * sizeof(float));
-            else memset(dst, 0, (size_t)d * sizeof(float));
+        /* Embed fwd (parallel) */
+        {
+            CpuEmbedFwdTask et = { toks, ct->emb_w, ct->L[0].x_in, N, d, V };
+            cpu_train_par(ct, cpu_embed_fwd_worker, &et);
         }
 
         /* Forward layers */
@@ -1125,61 +1707,58 @@ static SilThreadRet SIL_THREAD_CALL cpu_microbatch_coord(void* arg) {
             const float* w3 = ct->step_qat ? ly->w3_q : ly->w3_w;
             const float* w2 = ct->step_qat ? ly->w2_q : ly->w2_w;
 
-            cpu_rmsnorm_fwd(ly->x_in, ly->rms_att_w, ly->x_att, ly->inv_att, N, d, cfg->rms_eps);
+            cpu_rmsnorm_fwd(ct, ly->x_in, ly->rms_att_w, ly->x_att, ly->inv_att, N, d, cfg->rms_eps);
             cpu_sgemm(ct, 0, 1, N, qd, d, ly->x_att, wq, ly->q, 1.0f, 0.0f);
             cpu_sgemm(ct, 0, 1, N, kvd, d, ly->x_att, wk, ly->k, 1.0f, 0.0f);
             cpu_sgemm(ct, 0, 1, N, kvd, d, ly->x_att, wv, ly->v, 1.0f, 0.0f);
-            cpu_rope_fwd_bwd(ly->q, ct->rcos, ct->rsin, N, cfg->n_heads, cfg->head_dim, S, 0);
-            cpu_rope_fwd_bwd(ly->k, ct->rcos, ct->rsin, N, cfg->n_kv_heads, cfg->head_dim, S, 0);
+            cpu_rope_fwd_bwd(ct, ly->q, ct->rcos, ct->rsin, N, cfg->n_heads, cfg->head_dim, S, 0);
+            cpu_rope_fwd_bwd(ct, ly->k, ct->rcos, ct->rsin, N, cfg->n_kv_heads, cfg->head_dim, S, 0);
 
-            CpuAttnTask at = { ct, ly, B, S, cfg->n_heads, cfg->n_kv_heads, cfg->head_dim, attn_sc };
-            cpu_train_par(ct, cpu_attn_fwd_worker, &at);
+            {
+                double ta0 = sil_now_sec();
+                CpuAttnTask at = { ct, ly, B, S, cfg->n_heads, cfg->n_kv_heads, cfg->head_dim, attn_sc };
+                cpu_train_par(ct, cpu_attn_fwd_worker, &at);
+                ct->t_attn_ms += (sil_now_sec() - ta0) * 1000.0;
+            }
 
-            memcpy(ly->x_mid, ly->x_in, (size_t)N * d * sizeof(float));
+            {
+                CpuCopyTask cp = { (uint8_t*)ly->x_mid, (const uint8_t*)ly->x_in, (size_t)N * d * sizeof(float) };
+                cpu_train_par(ct, cpu_copy_worker, &cp);
+            }
             cpu_sgemm(ct, 0, 1, N, d, qd, ly->att_out, wo, ly->x_mid, 1.0f, 1.0f);
-            cpu_rmsnorm_fwd(ly->x_mid, ly->rms_ffn_w, ly->x_ffn, ly->inv_ffn, N, d, cfg->rms_eps);
+            cpu_rmsnorm_fwd(ct, ly->x_mid, ly->rms_ffn_w, ly->x_ffn, ly->inv_ffn, N, d, cfg->rms_eps);
             cpu_sgemm(ct, 0, 1, N, ff, d, ly->x_ffn, w1, ly->h1, 1.0f, 0.0f);
             cpu_sgemm(ct, 0, 1, N, ff, d, ly->x_ffn, w3, ly->h3, 1.0f, 0.0f);
-            for (int i = 0; i < N * ff; i++) {
-                float h1v = ly->h1[i];
-                float a = (h1v > 0.0f) ? (h1v * h1v) : 0.0f;
-                ly->glu[i] = a * ly->h3[i];
+            {
+                CpuGluFwdTask gt = { ly->h1, ly->h3, ly->glu, N * ff };
+                cpu_train_par(ct, cpu_glu_fwd_worker, &gt);
             }
-            memcpy(x_nxt, ly->x_mid, (size_t)N * d * sizeof(float));
+            {
+                CpuCopyTask cp = { (uint8_t*)x_nxt, (const uint8_t*)ly->x_mid, (size_t)N * d * sizeof(float) };
+                cpu_train_par(ct, cpu_copy_worker, &cp);
+            }
             cpu_sgemm(ct, 0, 1, N, d, ff, ly->glu, w2, x_nxt, 1.0f, 1.0f);
         }
 
-        /* Final RMSNorm + tied lm_head + CrossEntropy */
-        cpu_rmsnorm_fwd(ct->x_final, ct->rms_f_w, ct->x_norm, ct->inv_final, N, d, cfg->rms_eps);
+        /* Final RMSNorm + tied lm_head + Parallel AVX1 CrossEntropy */
+        cpu_rmsnorm_fwd(ct, ct->x_final, ct->rms_f_w, ct->x_norm, ct->inv_final, N, d, cfg->rms_eps);
         cpu_sgemm(ct, 0, 1, N, V, d, ct->x_norm, ct->emb_w, ct->logits, 1.0f, 0.0f);
 
-        double mloss = 0.0;
-        for (int t = 0; t < N; t++) {
-            int tgt = tgts[t];
-            float* row = ct->logits + (size_t)t * V;
-            if (tgt < 0 || tgt >= V) {
-                memset(row, 0, (size_t)V * sizeof(float));
-                continue;
-            }
-            float mx = -1e30f;
-            for (int v = 0; v < V; v++) if (row[v] > mx) mx = row[v];
-            float sum = 0.0f;
-            for (int v = 0; v < V; v++) sum += expf(row[v] - mx);
-            float lsum = (sum > 1e-12f) ? sum : 1e-12f;
-            float inv_l = 1.0f / lsum;
-            mloss += -(double)(row[tgt] - mx - logf(lsum));
-            for (int v = 0; v < V; v++) {
-                float pr = expf(row[v] - mx) * inv_l;
-                row[v] = (pr - ((v == tgt) ? 1.0f : 0.0f)) * inv_N;
-            }
+        {
+            double tc0 = sil_now_sec();
+            CpuCeTask cet = { ct->logits, tgts, ct->losses, N, V, inv_N };
+            cpu_train_par(ct, cpu_ce_worker, &cet);
+            double mloss = 0.0;
+            for (int t = 0; t < N; t++) mloss += (double)ct->losses[t];
+            ct->loss_sum += mloss / (double)N;
+            ct->t_ce_ms += (sil_now_sec() - tc0) * 1000.0;
         }
-        ct->loss_sum += mloss / (double)N;
 
         /* Backward: lm_head + final RMSNorm */
         cpu_sgemm(ct, 0, 0, N, d, V, ct->logits, ct->emb_w, ct->d_tmp, 1.0f, 0.0f);
         cpu_sgemm(ct, 1, 0, V, d, N, ct->logits, ct->x_norm, ct->emb_dw, 1.0f, 1.0f);
         memset(ct->dx, 0, (size_t)N * d * sizeof(float));
-        cpu_rmsnorm_bwd(ct->d_tmp, ct->x_final, ct->rms_f_w, ct->inv_final, ct->dx, ct->rms_f_dw, N, d);
+        cpu_rmsnorm_bwd(ct, ct->d_tmp, ct->x_final, ct->rms_f_w, ct->inv_final, ct->dx, ct->rms_f_dw, N, d);
 
         /* Backward layers */
         for (int l = cfg->n_layers - 1; l >= 0; l--) {
@@ -1194,27 +1773,28 @@ static SilThreadRet SIL_THREAD_CALL cpu_microbatch_coord(void* arg) {
 
             cpu_sgemm(ct, 0, 0, N, ff, d, ct->dx, w2, ct->d_glu, 1.0f, 0.0f);
             cpu_sgemm(ct, 1, 0, d, ff, N, ct->dx, ly->glu, ly->w2_dw, 1.0f, 1.0f);
-            for (int i = 0; i < N * ff; i++) {
-                float h1v = ly->h1[i], h3v = ly->h3[i], dg = ct->d_glu[i];
-                float a = (h1v > 0.0f) ? (h1v * h1v) : 0.0f;
-                float da = (h1v > 0.0f) ? (2.0f * h1v) : 0.0f;
-                ct->d_h1[i] = dg * h3v * da;
-                ct->d_h3[i] = dg * a;
+            {
+                CpuGluBwdTask gb = { ly->h1, ly->h3, ct->d_glu, ct->d_h1, ct->d_h3, N * ff };
+                cpu_train_par(ct, cpu_glu_bwd_worker, &gb);
             }
             cpu_sgemm(ct, 0, 0, N, d, ff, ct->d_h1, w1, ct->d_tmp, 1.0f, 0.0f);
             cpu_sgemm(ct, 0, 0, N, d, ff, ct->d_h3, w3, ct->d_tmp, 1.0f, 1.0f);
             cpu_sgemm(ct, 1, 0, ff, d, N, ct->d_h1, ly->x_ffn, ly->w1_dw, 1.0f, 1.0f);
             cpu_sgemm(ct, 1, 0, ff, d, N, ct->d_h3, ly->x_ffn, ly->w3_dw, 1.0f, 1.0f);
-            cpu_rmsnorm_bwd(ct->d_tmp, ly->x_mid, ly->rms_ffn_w, ly->inv_ffn, ct->dx, ly->rms_ffn_dw, N, d);
+            cpu_rmsnorm_bwd(ct, ct->d_tmp, ly->x_mid, ly->rms_ffn_w, ly->inv_ffn, ct->dx, ly->rms_ffn_dw, N, d);
 
             cpu_sgemm(ct, 0, 0, N, qd, d, ct->dx, wo, ct->d_h1, 1.0f, 0.0f);
             cpu_sgemm(ct, 1, 0, d, qd, N, ct->dx, ly->att_out, ly->wo_dw, 1.0f, 1.0f);
 
-            CpuAttnTask at = { ct, ly, B, S, cfg->n_heads, cfg->n_kv_heads, cfg->head_dim, attn_sc };
-            cpu_train_par(ct, cpu_attn_dq_worker, &at);
-            cpu_train_par(ct, cpu_attn_dkv_worker, &at);
-            cpu_rope_fwd_bwd(ct->dq, ct->rcos, ct->rsin, N, cfg->n_heads, cfg->head_dim, S, 1);
-            cpu_rope_fwd_bwd(ct->dk, ct->rcos, ct->rsin, N, cfg->n_kv_heads, cfg->head_dim, S, 1);
+            {
+                double ta0 = sil_now_sec();
+                CpuAttnTask at = { ct, ly, B, S, cfg->n_heads, cfg->n_kv_heads, cfg->head_dim, attn_sc };
+                cpu_train_par(ct, cpu_attn_dq_worker, &at);
+                cpu_train_par(ct, cpu_attn_dkv_worker, &at);
+                ct->t_attn_ms += (sil_now_sec() - ta0) * 1000.0;
+            }
+            cpu_rope_fwd_bwd(ct, ct->dq, ct->rcos, ct->rsin, N, cfg->n_heads, cfg->head_dim, S, 1);
+            cpu_rope_fwd_bwd(ct, ct->dk, ct->rcos, ct->rsin, N, cfg->n_kv_heads, cfg->head_dim, S, 1);
 
             cpu_sgemm(ct, 0, 0, N, d, qd, ct->dq, wq, ct->d_tmp, 1.0f, 0.0f);
             cpu_sgemm(ct, 0, 0, N, d, kvd, ct->dk, wk, ct->d_tmp, 1.0f, 1.0f);
@@ -1222,20 +1802,32 @@ static SilThreadRet SIL_THREAD_CALL cpu_microbatch_coord(void* arg) {
             cpu_sgemm(ct, 1, 0, qd, d, N, ct->dq, ly->x_att, ly->wq_dw, 1.0f, 1.0f);
             cpu_sgemm(ct, 1, 0, kvd, d, N, ct->dk, ly->x_att, ly->wk_dw, 1.0f, 1.0f);
             cpu_sgemm(ct, 1, 0, kvd, d, N, ct->dv, ly->x_att, ly->wv_dw, 1.0f, 1.0f);
-            cpu_rmsnorm_bwd(ct->d_tmp, ly->x_in, ly->rms_att_w, ly->inv_att, ct->dx, ly->rms_att_dw, N, d);
+            cpu_rmsnorm_bwd(ct, ct->d_tmp, ly->x_in, ly->rms_att_w, ly->inv_att, ct->dx, ly->rms_att_dw, N, d);
         }
 
         /* Embed bwd */
         for (int t = 0; t < N; t++) {
             int tok = toks[t];
             if (tok >= 0 && tok < V) {
-                const float* dxr = ct->dx + (size_t)t * d;
-                float* edw = ct->emb_dw + (size_t)tok * d;
-                for (int i = 0; i < d; i++) edw[i] += dxr[i];
+                axpy_avx1(ct->emb_dw + (size_t)tok * d, ct->dx + (size_t)t * d, 1.0f, d);
             }
         }
     }
     ct->elapsed_ms = (sil_now_sec() - t0) * 1000.0;
+    ct->t_other_ms = ct->elapsed_ms - ct->t_sgemm_ms - ct->t_ce_ms - ct->t_attn_ms;
+    if (ct->t_other_ms < 0.0) ct->t_other_ms = 0.0;
+}
+
+static SilThreadRet SIL_THREAD_CALL cpu_microbatch_coord_loop(void* arg) {
+    CpuTrainCtx* ct = (CpuTrainCtx*)arg;
+    for (;;) {
+        WaitForSingleObject(ct->coord_start_ev, INFINITE);
+        if (sil_atomic_load(&ct->shutdown)) break;
+        if (ct->worker_wake_ev) SetEvent(ct->worker_wake_ev);
+        cpu_microbatch_run(ct);
+        if (ct->worker_wake_ev) ResetEvent(ct->worker_wake_ev);
+        if (ct->coord_done_ev) SetEvent(ct->coord_done_ev);
+    }
     return (SilThreadRet)0;
 }
 
@@ -1375,10 +1967,10 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
         ga_gpu = grad_accum - ga_cpu;
     }
 
-    /* Compute total dw byte footprint (256B-aligned per tensor) for single-submit CPU->GPU merge */
+    /* Compute total dw byte footprint (256B-aligned per tensor) for single-submit CPU<->GPU sync */
+    ParamOffs po = {};
+    ComputeParamOffs(cfg, &po);
     size_t max_single_bytes = (size_t)cfg->vocab_size * d * sizeof(float);
-    size_t total_dw_aligned = ((size_t)cfg->vocab_size * d * 4u + 255u) & ~255u;
-    total_dw_aligned += ((size_t)d * 4u + 255u) & ~255u;
     for (int32_t l = 0; l < cfg->n_layers; l++) {
         size_t szs[9] = {
             (size_t)d * 4u, (size_t)d * 4u,
@@ -1386,10 +1978,10 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
             (size_t)ff * d * 4u, (size_t)ff * d * 4u, (size_t)d * ff * 4u
         };
         for (int k = 0; k < 9; k++) {
-            total_dw_aligned += (szs[k] + 255u) & ~255u;
             if (szs[k] > max_single_bytes) max_single_bytes = szs[k];
         }
     }
+    size_t total_dw_aligned = po.total_bytes;
     size_t stage_up_bytes = dual_active ? total_dw_aligned : max_single_bytes;
     if ((size_t)N_tok * sizeof(int32_t) > stage_up_bytes) stage_up_bytes = (size_t)N_tok * sizeof(int32_t);
     if (stage_up_bytes < 256u) stage_up_bytes = 256u;
@@ -1398,12 +1990,20 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
 
     ID3D12Resource* stage_up = AllocStageBuf(c, stage_up_bytes, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
     ID3D12Resource* stage_rb = AllocStageBuf(c, stage_rb_bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+    uint8_t* rb_ptr = nullptr;
     TrainBuf d_cpu_dw_all;
     CpuTrainCtx* ct = nullptr;
     uint8_t* h_dw_pack = nullptr;
+    int prev_prio = GetThreadPriority(GetCurrentThread());
     if (dual_active) {
         AllocSharedTrainBuf(c, total_dw_aligned, &d_cpu_dw_all);
-        h_dw_pack = (uint8_t*)calloc(1, total_dw_aligned);
+        if (!d_cpu_dw_all.cpu_ptr) {
+            h_dw_pack = (uint8_t*)sil_os_alloc_aligned(total_dw_aligned, 64);
+        }
+        if (c->uma && losses.cpu_ptr) {
+            void* p_rb = nullptr;
+            if (SUCCEEDED(stage_rb->Map(0, nullptr, &p_rb)) && p_rb) rb_ptr = (uint8_t*)p_rb;
+        }
         int32_t half_hd2 = cfg->head_dim / 2;
         float* rcos2 = (float*)malloc((size_t)S * half_hd2 * sizeof(float));
         float* rsin2 = (float*)malloc((size_t)S * half_hd2 * sizeof(float));
@@ -1414,7 +2014,7 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
                 rsin2[p * half_hd2 + j] = sinf((float)p * fr);
             }
         }
-        ct = AllocCpuTrainCtx(cfg, B, S, qat, grad_accum, rcos2, rsin2);
+        ct = AllocCpuTrainCtx(cfg, B, S, qat, grad_accum, rcos2, rsin2, &po, (uint8_t*)d_cpu_dw_all.cpu_ptr);
         free(rcos2); free(rsin2);
         memcpy(ct->emb_w, model->token_emb, (size_t)cfg->vocab_size * d * sizeof(float));
         memcpy(ct->rms_f_w, model->rms_final, (size_t)d * sizeof(float));
@@ -1431,6 +2031,9 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
             memcpy(CL->w3_w, SL->w3.f32, (size_t)ff * d * sizeof(float));
             memcpy(CL->w2_w, SL->w2.f32, (size_t)d * ff * sizeof(float));
         }
+        if (prev_prio < THREAD_PRIORITY_NORMAL) {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+        }
     }
 
     double ema_gpu_mb = 0.0, ema_cpu_mb = 0.0;
@@ -1438,8 +2041,8 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
            opts->steps, B, S, grad_accum, dual_active ? " [HYBRID GPU+CPU]" : "", d, cfg->n_layers, qat,
            c->uma ? 1 : 0, c->cache_coherent_uma ? ":CC" : "", c->dev_name);
     if (dual_active) {
-        printf("[HYBRID-GPU+CPU] Initial split: GCN 1.1=%d microbatches, Jaguar 6C=%d microbatches (%s)\n",
-               ga_gpu, ga_cpu, dual_auto_bal ? "auto-rebalance" : "fixed");
+        printf("[HYBRID-GPU+CPU] Initial split: GCN 1.1=%d microbatches, Jaguar %dT=%d microbatches (%s, zero_copy_dw=%d)\n",
+               ga_gpu, ct->n_threads, ga_cpu, dual_auto_bal ? "auto-rebalance" : "fixed", d_cpu_dw_all.cpu_ptr ? 1 : 0);
     }
 
     for (int step = 1; step <= opts->steps; step++) {
@@ -1465,15 +2068,15 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
         float ap[8] = { lr, opts->weight_decay, b1, b2, 1e-8f, 1.0f - powf(b1, (float)step), 1.0f - powf(b2, (float)step), 1.0f };
         UploadStageSync(c, stage_up, ap, sizeof(ap), &d_adam);
 
-        /* Launch CPU microbatch coordinator in parallel on [ga_gpu .. grad_accum - 1] */
-        SilThread cpu_th = {};
+        /* Wake persistent CPU microbatch coordinator in parallel on [ga_gpu .. grad_accum - 1] */
         if (dual_active) {
             ct->h_in_all = h_in_all;
             ct->h_tgt_all = h_tgt_all;
             ct->ga_start = ga_gpu;
             ct->ga_count = ga_cpu;
             ct->step_qat = qat;
-            cpu_th = sil_thread_create(cpu_microbatch_coord, ct);
+            ResetEvent(ct->coord_done_ev);
+            SetEvent(ct->coord_start_ev);
         }
 
         /* Zero GPU gradients & quantize STE active weights once per step */
@@ -1819,34 +2422,13 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
         }
         double gpu_ms = (sil_now_sec() - tg0) * 1000.0;
 
+        double merge_ms = 0.0, rb_ms = 0.0;
         if (dual_active) {
-            sil_thread_join(cpu_th);
-            /* Pack all CPU dw buffers into h_dw_pack, upload once, and merge via vec_add_gcn */
-            size_t off = 0;
-            auto pack_dw = [&](const float* src, size_t elems) -> size_t {
-                size_t bytes = elems * sizeof(float);
-                memcpy(h_dw_pack + off, src, bytes);
-                size_t cur = off;
-                off += (bytes + 255u) & ~255u;
-                return cur;
-            };
-            size_t o_emb = pack_dw(ct->emb_dw, (size_t)cfg->vocab_size * d);
-            size_t o_rmsf = pack_dw(ct->rms_f_dw, (size_t)d);
-            struct LOff { size_t ra, rf, wq, wk, wv, wo, w1, w3, w2; };
-            LOff loff[64];
-            for (int32_t l = 0; l < cfg->n_layers; l++) {
-                const CpuTrainLayer* CL = &ct->L[l];
-                loff[l].ra = pack_dw(CL->rms_att_dw, (size_t)d);
-                loff[l].rf = pack_dw(CL->rms_ffn_dw, (size_t)d);
-                loff[l].wq = pack_dw(CL->wq_dw, (size_t)q_dim * d);
-                loff[l].wk = pack_dw(CL->wk_dw, (size_t)kv_dim * d);
-                loff[l].wv = pack_dw(CL->wv_dw, (size_t)kv_dim * d);
-                loff[l].wo = pack_dw(CL->wo_dw, (size_t)d * q_dim);
-                loff[l].w1 = pack_dw(CL->w1_dw, (size_t)ff * d);
-                loff[l].w3 = pack_dw(CL->w3_dw, (size_t)ff * d);
-                loff[l].w2 = pack_dw(CL->w2_dw, (size_t)d * ff);
+            WaitForSingleObject(ct->coord_done_ev, INFINITE);
+            double tm0 = sil_now_sec();
+            if (!d_cpu_dw_all.cpu_ptr) {
+                UploadStageSync(c, stage_up, ct->dw_base, po.total_bytes, &d_cpu_dw_all);
             }
-            UploadStageSync(c, stage_up, h_dw_pack, off, &d_cpu_dw_all);
 
             c->alloc->Reset();
             c->list->Reset(c->alloc, nullptr);
@@ -1860,19 +2442,20 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
                 c->list->Dispatch((uint32_t)((p.elems + 63u) / 64u), 1, 1);
                 TUavBarrier(c, p.dw.res);
             };
-            merge_dw(p_emb, o_emb);
-            merge_dw(p_rms_f, o_rmsf);
+            merge_dw(p_emb, po.emb);
+            merge_dw(p_rms_f, po.rms_f);
             for (int32_t l = 0; l < cfg->n_layers; l++) {
-                merge_dw(lp[l].rms_att, loff[l].ra);
-                merge_dw(lp[l].rms_ffn, loff[l].rf);
-                merge_dw(lp[l].wq, loff[l].wq);
-                merge_dw(lp[l].wk, loff[l].wk);
-                merge_dw(lp[l].wv, loff[l].wv);
-                merge_dw(lp[l].wo, loff[l].wo);
-                merge_dw(lp[l].w1, loff[l].w1);
-                merge_dw(lp[l].w3, loff[l].w3);
-                merge_dw(lp[l].w2, loff[l].w2);
+                merge_dw(lp[l].rms_att, po.L[l].ra);
+                merge_dw(lp[l].rms_ffn, po.L[l].rf);
+                merge_dw(lp[l].wq, po.L[l].wq);
+                merge_dw(lp[l].wk, po.L[l].wk);
+                merge_dw(lp[l].wv, po.L[l].wv);
+                merge_dw(lp[l].wo, po.L[l].wo);
+                merge_dw(lp[l].w1, po.L[l].w1);
+                merge_dw(lp[l].w3, po.L[l].w3);
+                merge_dw(lp[l].w2, po.L[l].w2);
             }
+            merge_ms = (sil_now_sec() - tm0) * 1000.0;
         } else {
             c->alloc->Reset();
             c->list->Reset(c->alloc, nullptr);
@@ -1880,6 +2463,7 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
         }
 
         /* AdamW update */
+        double tm1 = sil_now_sec();
         DispatchAdamW(c, &p_emb, &d_adam);
         DispatchAdamW(c, &p_rms_f, &d_adam);
         for (int32_t l = 0; l < cfg->n_layers; l++) {
@@ -1893,54 +2477,46 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
             DispatchAdamW(c, &lp[l].w3, &d_adam);
             DispatchAdamW(c, &lp[l].w2, &d_adam);
         }
-        SyncSubmit(c);
 
-        if (dual_active && step < opts->steps && !(cancel_flag && *cancel_flag)) {
-            /* Single-submit batched readback of all updated FP32 weights into CPU copy */
-            size_t roff = 0;
-            c->alloc->Reset();
-            c->list->Reset(c->alloc, nullptr);
-            auto q_rb = [&](const TrainBuf* src, size_t elems) -> size_t {
-                size_t bytes = elems * sizeof(float);
-                c->list->CopyBufferRegion(stage_rb, (UINT64)roff, src->res, 0, bytes);
-                size_t cur = roff;
-                roff += (bytes + 255u) & ~255u;
-                return cur;
+        int need_rb = (dual_active && step < opts->steps && !(cancel_flag && *cancel_flag)) ? 1 : 0;
+        if (need_rb) {
+            /* Batch weight CopyBufferRegion into the same merge+AdamW command list (single SyncSubmit) */
+            auto q_rb = [&](const TrainBuf* src, size_t elems, size_t byte_off) {
+                c->list->CopyBufferRegion(stage_rb, (UINT64)byte_off, src->res, 0, elems * sizeof(float));
             };
-            size_t r_emb = q_rb(&p_emb.w, (size_t)cfg->vocab_size * d);
-            size_t r_rmsf = q_rb(&p_rms_f.w, (size_t)d);
-            struct ROff { size_t ra, rf, wq, wk, wv, wo, w1, w3, w2; } ro[64];
+            q_rb(&p_emb.w, (size_t)cfg->vocab_size * d, po.emb);
+            q_rb(&p_rms_f.w, (size_t)d, po.rms_f);
             for (int32_t l = 0; l < cfg->n_layers; l++) {
-                ro[l].ra = q_rb(&lp[l].rms_att.w, (size_t)d);
-                ro[l].rf = q_rb(&lp[l].rms_ffn.w, (size_t)d);
-                ro[l].wq = q_rb(&lp[l].wq.w, (size_t)q_dim * d);
-                ro[l].wk = q_rb(&lp[l].wk.w, (size_t)kv_dim * d);
-                ro[l].wv = q_rb(&lp[l].wv.w, (size_t)kv_dim * d);
-                ro[l].wo = q_rb(&lp[l].wo.w, (size_t)d * q_dim);
-                ro[l].w1 = q_rb(&lp[l].w1.w, (size_t)ff * d);
-                ro[l].w3 = q_rb(&lp[l].w3.w, (size_t)ff * d);
-                ro[l].w2 = q_rb(&lp[l].w2.w, (size_t)d * ff);
+                q_rb(&lp[l].rms_att.w, (size_t)d, po.L[l].ra);
+                q_rb(&lp[l].rms_ffn.w, (size_t)d, po.L[l].rf);
+                q_rb(&lp[l].wq.w, (size_t)q_dim * d, po.L[l].wq);
+                q_rb(&lp[l].wk.w, (size_t)kv_dim * d, po.L[l].wk);
+                q_rb(&lp[l].wv.w, (size_t)kv_dim * d, po.L[l].wv);
+                q_rb(&lp[l].wo.w, (size_t)d * q_dim, po.L[l].wo);
+                q_rb(&lp[l].w1.w, (size_t)ff * d, po.L[l].w1);
+                q_rb(&lp[l].w3.w, (size_t)ff * d, po.L[l].w3);
+                q_rb(&lp[l].w2.w, (size_t)d * ff, po.L[l].w2);
             }
-            SyncSubmit(c);
-            uint8_t* mp = nullptr;
-            if (SUCCEEDED(stage_rb->Map(0, nullptr, (void**)&mp)) && mp) {
-                memcpy(ct->emb_w, mp + r_emb, (size_t)cfg->vocab_size * d * sizeof(float));
-                memcpy(ct->rms_f_w, mp + r_rmsf, (size_t)d * sizeof(float));
-                for (int32_t l = 0; l < cfg->n_layers; l++) {
-                    CpuTrainLayer* CL = &ct->L[l];
-                    memcpy(CL->rms_att_w, mp + ro[l].ra, (size_t)d * sizeof(float));
-                    memcpy(CL->rms_ffn_w, mp + ro[l].rf, (size_t)d * sizeof(float));
-                    memcpy(CL->wq_w, mp + ro[l].wq, (size_t)q_dim * d * sizeof(float));
-                    memcpy(CL->wk_w, mp + ro[l].wk, (size_t)kv_dim * d * sizeof(float));
-                    memcpy(CL->wv_w, mp + ro[l].wv, (size_t)kv_dim * d * sizeof(float));
-                    memcpy(CL->wo_w, mp + ro[l].wo, (size_t)d * q_dim * sizeof(float));
-                    memcpy(CL->w1_w, mp + ro[l].w1, (size_t)ff * d * sizeof(float));
-                    memcpy(CL->w3_w, mp + ro[l].w3, (size_t)ff * d * sizeof(float));
-                    memcpy(CL->w2_w, mp + ro[l].w2, (size_t)d * ff * sizeof(float));
+        }
+        SyncSubmit(c);
+        merge_ms += (sil_now_sec() - tm1) * 1000.0;
+
+        if (need_rb) {
+            double tr0 = sil_now_sec();
+            uint8_t* mp = rb_ptr;
+            int mapped_temp = 0;
+            if (!mp && SUCCEEDED(stage_rb->Map(0, nullptr, (void**)&mp)) && mp) mapped_temp = 1;
+            if (mp) {
+                if (ct->worker_wake_ev) SetEvent(ct->worker_wake_ev);
+                CpuCopyTask cp = { ct->w_base, mp, po.total_bytes };
+                cpu_train_par(ct, cpu_copy_worker, &cp);
+                if (ct->worker_wake_ev) ResetEvent(ct->worker_wake_ev);
+                if (mapped_temp) {
+                    D3D12_RANGE empty = { 0, 0 };
+                    stage_rb->Unmap(0, &empty);
                 }
-                D3D12_RANGE empty = { 0, 0 };
-                stage_rb->Unmap(0, &empty);
             }
+            rb_ms = (sil_now_sec() - tr0) * 1000.0;
         }
 
         float avg_loss = (float)((gpu_loss_sum + (dual_active ? ct->loss_sum : 0.0)) / (double)grad_accum);
@@ -1950,8 +2526,10 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
         if (progress_cb) progress_cb(step, opts->steps, avg_loss, tps, progress_user);
         if (step == 1 || step == opts->steps || (step % 5) == 0) {
             if (dual_active) {
-                printf("[HYBRID-GPU+CPU] step %4d/%d | loss=%.4f | lr=%.5f | %.1f tok/s | split=%dG+%dC (gpu=%.0fms cpu=%.0fms)\n",
-                       step, opts->steps, avg_loss, lr, tps, ga_gpu, ga_cpu, gpu_ms, ct->elapsed_ms);
+                printf("[HYBRID-GPU+CPU] step %4d/%d | loss=%.4f | lr=%.5f | %.1f tok/s | split=%dG+%dC (gpu=%.0fms cpu=%.0fms merge=%.0fms rb=%.0fms | sgemm=%.0f ce=%.0f attn=%.0f)\n",
+                       step, opts->steps, avg_loss, lr, tps, ga_gpu, ga_cpu,
+                       gpu_ms, ct->elapsed_ms, merge_ms, rb_ms,
+                       ct->t_sgemm_ms, ct->t_ce_ms, ct->t_attn_ms);
             } else {
                 printf("[D3D12-TRAIN] step %4d/%d | loss=%.4f | lr=%.5f | %.1f tok/s\n",
                        step, opts->steps, avg_loss, lr, tps);
@@ -1963,7 +2541,7 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
             double c_mb = ct->elapsed_ms / (double)ga_cpu;
             ema_gpu_mb = (ema_gpu_mb <= 0.0) ? g_mb : (0.7 * ema_gpu_mb + 0.3 * g_mb);
             ema_cpu_mb = (ema_cpu_mb <= 0.0) ? c_mb : (0.7 * ema_cpu_mb + 0.3 * c_mb);
-            if ((step % 3) == 0) {
+            if (step == 2 || (step % 3) == 0) {
                 int best_c = ga_cpu;
                 double best_t = 1e18;
                 for (int ci = 1; ci < grad_accum; ci++) {
@@ -1999,9 +2577,15 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
     }
 
     if (dual_active) {
+        SetThreadPriority(GetCurrentThread(), prev_prio);
+        if (rb_ptr) {
+            D3D12_RANGE empty = { 0, 0 };
+            stage_rb->Unmap(0, &empty);
+            rb_ptr = nullptr;
+        }
         FreeCpuTrainCtx(ct);
         FreeTrainBuf(&d_cpu_dw_all);
-        free(h_dw_pack);
+        if (h_dw_pack) sil_os_free_aligned(h_dw_pack);
     }
     SafeRelT(stage_up);
     SafeRelT(stage_rb);
