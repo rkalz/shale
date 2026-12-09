@@ -23,8 +23,8 @@ Ongoing native **Shale** (`T158` + `ReLU^2`) benchmarks tracked from Wave 1 (or 
 | **`Stress-110M` CPU (`SSSE3 INT8 4T`)** | `41.39 tok/s` *(W1 AVX1 4T)* | **`447.87 tok/s`** *(W14 peak)* | `2.23 ms/tok` | **`10.82x`** |
 | **`Stress-110M` GT 740M (`Mega Burst` / `1-Step`)** | `61.04 tok/s` *(W1 Fused)* | **`349.17` / `300.80 tok/s`** *(W14 `352.25`)* | **`38.6%` HW BW** (`4.95 GB/s`) | **`5.72x` (`5.77x` peak)** |
 | **`Stress-110M` Intel HD 4000 (`1-WG Burst`)** | `3.08 tok/s` *(W1 SLM)* | **`110.99 tok/s`** | `9.01 ms/tok` | **`36.04x`** |
-| **`13M` QAT Training (`GT 740M`, `AdamW` / `Muon ga=8`)** | `542 tok/s` *(W1)* | **`1,276` / `954 tok/s`** *(W21 honest)* | **`561.51 ms`** (`257.2 GFLOP/s`) | **`2.35x` (`1.69x` Muon)** |
-| **`25M` QAT Training (`GT 740M`, `S=128` / `S=256 ga=4`)** | *new in W20/W21* | **`600` / `531 tok/s`** *(W21)* | **`1,511.47 ms`** (`S=256` fits `2 GB`) | `211.9 -> 257.2 GFLOP/s` |
+| **`13M` QAT Training (`AdamW` / `Muon ga=8`)** | `542 tok/s` *(W1 `740M`)* | **`1,721` (`QAT Dual 5+3`) / `1,218–1,351` (`Dual PWM`)** / `954 tok/s` | **`561.51 ms`** (`740M`) + **`71.0 GFLOP/s`** (`HD4K`) | **`3.18x` burst / `2.34x` sustained** |
+| **`25M` QAT Training (`S=128` \| `S=256` Dual)** | *new in W20/W21* | **`709` (`4+2`) / `645–698 tok/s` (`Dual PWM`, `S=256 ga=8`)** | `600` (`S=128`) / `506` (`S=256` 1-GPU) | **`+40.1%` (`4+2`) / `+28%–38%` sustained** |
 
 ```mermaid
 xychart-beta
@@ -36,7 +36,7 @@ xychart-beta
 ```
 *Bars (left to right): **Bar 1** = Wave 1 initial baseline, **Bar 2** = Latest measured peak (`Shale T158`).*
 
-> **Wave 21 Kepler Trainer Speedup (`docs/26`)**: Vectorized `LDS.128`/`STG.128` `sgemm128` (`257.2 GFLOP/s` at `512^3`, `+21.4%` vs `211.9`, `0 B` spill), zero-copy `D` residual fusion (`-20` copies/step), `dw_beta=0` (`ga=0`), and split `S<=128` (`15 KB` SLM) / `S<=256` `<|endoftext|>` document-masked attention cut `13M` GPU step kernels `-5.6%` (`594.69 -> 561.51 ms`, `Attn 69.64 -> 66.24 ms`) and `25M` `-5.0%` (`1590.38 -> 1511.47 ms`), reaching **`1,276 tok/s`** (`13M AdamW`), **`954 tok/s`** (`13M Muon ga=8`, `1.69x` vs `566`), **`600 tok/s`** (`25M`), **`531 tok/s`** (`25M S=256 B=4 ga=4` in `2 GB` VRAM), and **`0.006s`** warm `.siltok` loads (`45x–80x` vs BPE encode) under honest unskewed `--profile` wall timing.
+> **Wave 22 Dual-GPU + Thermal Auto-Rebalancing Speedup (`docs/27`)**: Runs `GT 740M` PTX + `Intel HD 4000` OpenCL 1.2 (`-DSIL_PORTABLE_CL`, `priv_spill = 0 B`, `60.4–71.0 GFLOP/s`, `max_err = 0.000000` on `--train-check-dual`) concurrently on asymmetric `grad_accum` microbatches with **bit-exact** `loss`/`gnorm` parity, fixed `WaitForSingleObject(INFINITE)` join, and EMA thermal PWM auto-rebalancing (`5+3 <-> 4+4`): **`1,470 tok/s`** FP32 / **`1,721 tok/s`** QAT burst (**`+27.9%`**) and **`1,218–1,351 tok/s`** sustained (`13M`), plus **`709 tok/s`** (`+40.1%`) / **`645–698 tok/s`** sustained (`25M` `S=256`).
 
 ---
 
