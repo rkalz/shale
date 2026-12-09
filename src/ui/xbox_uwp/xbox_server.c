@@ -1,6 +1,6 @@
-#include "ui/xbox/xbox_server.h"
-#include "ui/xbox/xbox_runner.h"
-#include "ui/xbox/xbox_log.h"
+#include "ui/xbox_uwp/xbox_server.h"
+#include "ui/xbox_uwp/xbox_runner.h"
+#include "ui/xbox_uwp/xbox_log.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -69,7 +69,8 @@ static void json_escape(const char* src, char* dst, size_t dst_sz) {
         else if (c == '\n') { dst[j++] = '\\'; dst[j++] = 'n'; }
         else if (c == '\r') { dst[j++] = '\\'; dst[j++] = 'r'; }
         else if (c == '\t') { dst[j++] = '\\'; dst[j++] = 't'; }
-        else if (c >= 32) { dst[j++] = (char)c; }
+        else if (c >= 32 && c < 127) { dst[j++] = (char)c; }
+        else if (c >= 0x80) { dst[j++] = '?'; }
     }
     dst[j] = '\0';
 }
@@ -306,6 +307,7 @@ static void handle_client(SOCKET cs) {
         json_escape(snap->hw.gpu_name, egpu, sizeof(egpu));
         size_t tlen = strlen(snap->transcript);
         const char* ttail = (tlen > 900) ? (snap->transcript + tlen - 900) : snap->transcript;
+        while (*ttail && (((unsigned char)*ttail & 0xC0u) == 0x80u)) ttail++;
         json_escape(ttail, etr, sizeof(etr));
         char* resp = (char*)malloc(4096);
         int lidx = (snap->perf.hist_head + XBOX_PERF_SAMPLES - 1) % XBOX_PERF_SAMPLES;

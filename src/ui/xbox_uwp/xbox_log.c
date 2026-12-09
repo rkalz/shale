@@ -1,9 +1,12 @@
-#include "ui/xbox/xbox_log.h"
+#include "ui/xbox_uwp/xbox_log.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <fcntl.h>
+#include <io.h>
+#include <share.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -86,13 +89,15 @@ static void tail_one_file(const char* path, long long* off) {
     if (!path || !path[0]) return;
     wchar_t wpath[540];
     if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, 540) <= 0) return;
-    HANDLE h = CreateFileW(wpath, GENERIC_READ,
+    HANDLE h = CreateFile2(wpath, GENERIC_READ,
                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+                           OPEN_EXISTING, NULL);
     if (h == INVALID_HANDLE_VALUE) return;
-    LARGE_INTEGER fsz = {};
+    LARGE_INTEGER fsz;
+    memset(&fsz, 0, sizeof(fsz));
     if (GetFileSizeEx(h, &fsz) && fsz.QuadPart > *off) {
-        LARGE_INTEGER pos = {};
+        LARGE_INTEGER pos;
+        memset(&pos, 0, sizeof(pos));
         pos.QuadPart = *off;
         if (SetFilePointerEx(h, pos, NULL, FILE_BEGIN)) {
             char buf[1024];
@@ -136,16 +141,44 @@ void xbox_log_init(void) {
     xbox_log_printf("[XBOX] Shale log subsystem initialized.\n");
 }
 
+static int redirect_stream_shared(FILE* stream, const char* path) {
+    if (!stream || !path || !path[0]) return 0;
+    FILE* nul = NULL;
+    freopen_s(&nul, "NUL", "w", stream);
+    wchar_t wpath[540];
+    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, 540) <= 0) return 0;
+    HANDLE h = CreateFile2(wpath, GENERIC_WRITE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           CREATE_ALWAYS, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    int fd = _open_osfhandle((intptr_t)h, _O_WRONLY | _O_TEXT);
+    if (fd < 0) {
+        CloseHandle(h);
+        return 0;
+    }
+    int sfd = _fileno(stream);
+    if (sfd >= 0) {
+        _dup2(fd, sfd);
+        _close(fd);
+        setvbuf(stream, NULL, _IONBF, 0);
+        return 1;
+    }
+    _close(fd);
+    return 0;
+}
+
 void xbox_log_redirect_stdio(const char* dir_path) {
     if (!g_log_inited || !dir_path || !dir_path[0]) return;
     snprintf(g_stdout_path, sizeof(g_stdout_path), "%s\\shale_stdout.log", dir_path);
     snprintf(g_stderr_path, sizeof(g_stderr_path), "%s\\shale_stderr.log", dir_path);
-    FILE* f_out = NULL;
-    FILE* f_err = NULL;
-    freopen_s(&f_out, g_stdout_path, "w", stdout);
-    freopen_s(&f_err, g_stderr_path, "w", stderr);
-    if (f_out) setvbuf(stdout, NULL, _IONBF, 0);
-    if (f_err) setvbuf(stderr, NULL, _IONBF, 0);
+    int ok_out = redirect_stream_shared(stdout, g_stdout_path);
+    int ok_err = redirect_stream_shared(stderr, g_stderr_path);
+    if (ok_out) {
+        printf("[XBOX] stdio redirected to %s (err=%d)\n", g_stdout_path, ok_err);
+        fflush(stdout);
+    } else {
+        xbox_log_printf("[XBOX] stdio redirect failed for %s\n", g_stdout_path);
+    }
     if (!g_log_thread) {
         g_log_thread = CreateThread(NULL, 0, log_reader_proc, NULL, 0, NULL);
     }
@@ -158,7 +191,7 @@ void xbox_log_set_file(const char* path) {
         fclose(g_log_file);
         g_log_file = NULL;
     }
-    g_log_file = fopen(path, "w");
+    g_log_file = _fsopen(path, "w", _SH_DENYNO);
     if (g_log_file) {
         for (int i = 0; i < g_log_count; i++) {
             int idx = (g_log_head + i) % XBOX_LOG_MAX_LINES;

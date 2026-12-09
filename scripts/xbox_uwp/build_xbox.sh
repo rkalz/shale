@@ -24,7 +24,7 @@ rm -rf "$OBJ_DIR" "$STAGE_DIR"
 mkdir -p "$OBJ_DIR" "$STAGE_DIR/Assets"
 
 echo "[1/5] Generating UWP tile assets..."
-python3 "$ROOT_DIR/scripts/xbox/gen_assets.py"
+python3 "$ROOT_DIR/scripts/xbox_uwp/gen_assets.py"
 
 COMMON_FLAGS=(
   --target=x86_64-pc-windows-msvc
@@ -57,10 +57,10 @@ C_SRCS=(
   "$ROOT_DIR/src/eval/eval.c"
   "$ROOT_DIR/src/bench/bench.c"
   "$ROOT_DIR/src/train/train.c"
-  "$ROOT_DIR/src/ui/xbox/xbox_log.c"
-  "$ROOT_DIR/src/ui/xbox/xbox_runner.c"
-  "$ROOT_DIR/src/ui/xbox/xbox_ui.c"
-  "$ROOT_DIR/src/ui/xbox/xbox_server.c"
+  "$ROOT_DIR/src/ui/xbox_uwp/xbox_log.c"
+  "$ROOT_DIR/src/ui/xbox_uwp/xbox_runner.c"
+  "$ROOT_DIR/src/ui/xbox_uwp/xbox_ui.c"
+  "$ROOT_DIR/src/ui/xbox_uwp/xbox_server.c"
 )
 
 echo "[2/5] Cross-compiling C & C++ sources for AMD Jaguar + GCN 1.1 D3D12..."
@@ -72,7 +72,7 @@ done
 CPP_SRCS=(
   "$ROOT_DIR/src/backends/d3d12/d3d12_engine.cpp"
   "$ROOT_DIR/src/backends/d3d12/d3d12_train.cpp"
-  "$ROOT_DIR/src/ui/xbox/xbox_main.cpp"
+  "$ROOT_DIR/src/ui/xbox_uwp/xbox_main.cpp"
 )
 for src in "${CPP_SRCS[@]}"; do
   obj="$OBJ_DIR/$(basename "${src%.cpp}").obj"
@@ -140,7 +140,7 @@ osslsigncode sign \
   -in "$BUILD_DIR/shale_xbox.exe" \
   -out "$STAGE_DIR/shale_xbox.exe"
 
-python3 "$ROOT_DIR/scripts/xbox/gen_code_integrity_cat.py" "$STAGE_DIR/shale_xbox.exe" "$BUILD_DIR/CodeIntegrity_unsigned.cat"
+python3 "$ROOT_DIR/scripts/xbox_uwp/gen_code_integrity_cat.py" "$STAGE_DIR/shale_xbox.exe" "$BUILD_DIR/CodeIntegrity_unsigned.cat"
 osslsigncode sign \
   -pkcs12 "$CERT_PFX" \
   -pass "shale" \
@@ -149,8 +149,8 @@ osslsigncode sign \
   -out "$STAGE_DIR/AppxMetadata/CodeIntegrity.cat"
 osslsigncode verify -CAfile "$CERT_PEM" -in "$STAGE_DIR/AppxMetadata/CodeIntegrity.cat"
 
-cp "$ROOT_DIR/src/ui/xbox/AppxManifest.xml" "$STAGE_DIR/AppxManifest.xml"
-cp "$ROOT_DIR/src/ui/xbox/Assets/"*.png "$STAGE_DIR/Assets/"
+cp "$ROOT_DIR/src/ui/xbox_uwp/AppxManifest.xml" "$STAGE_DIR/AppxManifest.xml"
+cp "$ROOT_DIR/src/ui/xbox_uwp/Assets/"*.png "$STAGE_DIR/Assets/"
 cp "$ROOT_DIR/kernels/gcn1_infer.hlsl" "$STAGE_DIR/kernels/"
 cp "$ROOT_DIR/kernels/gcn1_train.hlsl" "$STAGE_DIR/kernels/"
 
@@ -165,7 +165,7 @@ if [ -n "$MAKEMSIX_BIN" ]; then
   echo "[MSIX] Packing with official makemsix: $MAKEMSIX_BIN"
   "$MAKEMSIX_BIN" pack -d "$STAGE_DIR" -p "$UNSIGNED_MSIX"
 else
-  python3 "$ROOT_DIR/scripts/xbox/pack_msix.py" "$STAGE_DIR" "$UNSIGNED_MSIX"
+  python3 "$ROOT_DIR/scripts/xbox_uwp/pack_msix.py" "$STAGE_DIR" "$UNSIGNED_MSIX"
 fi
 
 echo "[5/5] Signing MSIX with self-signed dev certificate..."

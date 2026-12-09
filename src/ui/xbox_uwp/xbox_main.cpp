@@ -27,10 +27,10 @@
 
 #include "backends/cpu/cpu_jaguar.h"
 #include "backends/d3d12/d3d12_engine.h"
-#include "ui/xbox/xbox_log.h"
-#include "ui/xbox/xbox_runner.h"
-#include "ui/xbox/xbox_server.h"
-#include "ui/xbox/xbox_ui.h"
+#include "ui/xbox_uwp/xbox_log.h"
+#include "ui/xbox_uwp/xbox_runner.h"
+#include "ui/xbox_uwp/xbox_server.h"
+#include "ui/xbox_uwp/xbox_ui.h"
 
 namespace CoreApp = ABI::Windows::ApplicationModel::Core;
 namespace AppModel = ABI::Windows::ApplicationModel;
@@ -208,7 +208,12 @@ struct XboxPresenter {
 
         D3D12_COMMAND_QUEUE_DESC qd = {};
         qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        qd.Priority = D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
         hr = d3d12_dev->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), (void**)&d3d12_queue);
+        if (FAILED(hr)) {
+            qd.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+            hr = d3d12_dev->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), (void**)&d3d12_queue);
+        }
         if (FAILED(hr)) {
             xbox_log_printf("[XBOX] CreateCommandQueue failed hr=0x%08lX\n", (unsigned long)hr);
             SafeRelease(d3d12_dev);
@@ -659,10 +664,28 @@ public:
         }
 
         int64_t prev_qpc[8] = {0}, prev_gpu_qpc = 0;
-        LARGE_INTEGER prev_wall = {}, cur_wall = {};
+        LARGE_INTEGER qpc_freq = {}, prev_wall = {}, cur_wall = {};
+        QueryPerformanceFrequency(&qpc_freq);
+        if (qpc_freq.QuadPart <= 0) qpc_freq.QuadPart = 1;
         QueryPerformanceCounter(&prev_wall);
         sil_jaguar_read_core_qpc(prev_qpc, nullptr);
         sil_d3d12_read_gpu_qpc(&prev_gpu_qpc, nullptr);
+
+        typedef BOOL (WINAPI *PFN_GetProcessTimes)(HANDLE, LPFILETIME, LPFILETIME, LPFILETIME, LPFILETIME);
+        PFN_GetProcessTimes fn_get_proc_times = nullptr;
+        if (HMODULE hp = LoadLibraryExW(L"api-ms-win-core-processthreads-l1-1-0.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) {
+            fn_get_proc_times = (PFN_GetProcessTimes)GetProcAddress(hp, "GetProcessTimes");
+        }
+        auto read_proc_cpu_100ns = [fn_get_proc_times]() -> uint64_t {
+            if (!fn_get_proc_times) return 0;
+            FILETIME ft_c = {}, ft_e = {}, ft_k = {}, ft_u = {};
+            if (!fn_get_proc_times(GetCurrentProcess(), &ft_c, &ft_e, &ft_k, &ft_u)) return 0;
+            ULARGE_INTEGER uk, uu;
+            uk.LowPart = ft_k.dwLowDateTime; uk.HighPart = ft_k.dwHighDateTime;
+            uu.LowPart = ft_u.dwLowDateTime; uu.HighPart = ft_u.dwHighDateTime;
+            return uk.QuadPart + uu.QuadPart;
+        };
+        uint64_t prev_proc_100ns = read_proc_cpu_100ns();
 
         int frame = 0;
         while (!closed_) {
@@ -677,6 +700,8 @@ public:
                 QueryPerformanceCounter(&cur_wall);
                 double wall_dt = (double)(cur_wall.QuadPart - prev_wall.QuadPart);
                 if (wall_dt < 1.0) wall_dt = 1.0;
+                double wall_sec = wall_dt / (double)qpc_freq.QuadPart;
+                if (wall_sec < 1e-6) wall_sec = 1e-6;
 
                 int64_t cur_qpc[8] = {0}, cur_gpu_qpc = 0;
                 sil_jaguar_read_core_qpc(cur_qpc, nullptr);
@@ -693,6 +718,28 @@ public:
                     prev_qpc[ci] = cur_qpc[ci];
                 }
                 float cpu_total = cpu_sum / 6.0f;
+
+                uint64_t cur_proc_100ns = read_proc_cpu_100ns();
+                if (cur_proc_100ns >= prev_proc_100ns && prev_proc_100ns > 0) {
+                    double proc_cpu_sec = (double)(cur_proc_100ns - prev_proc_100ns) * 1e-7;
+                    double os_cores_active = proc_cpu_sec / wall_sec;
+                    if (os_cores_active < 0.0) os_cores_active = 0.0;
+                    if (os_cores_active > 6.0) os_cores_active = 6.0;
+                    float os_total_pct = (float)(os_cores_active / 6.0 * 100.0);
+                    if (os_total_pct > cpu_total) {
+                        cpu_total = os_total_pct;
+                        float rem = (float)(os_cores_active * 100.0) - cpu_sum;
+                        for (int ci = 0; ci < 6 && rem > 0.0f; ci++) {
+                            float room = 100.0f - core_pct[ci];
+                            if (room > 0.0f) {
+                                float add = (rem < room) ? rem : room;
+                                core_pct[ci] += add;
+                                rem -= add;
+                            }
+                        }
+                    }
+                }
+                prev_proc_100ns = cur_proc_100ns;
 
                 double gpct = 100.0 * (double)(cur_gpu_qpc - prev_gpu_qpc) / wall_dt;
                 if (gpct < 0.0) gpct = 0.0;

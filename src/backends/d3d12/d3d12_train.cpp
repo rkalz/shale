@@ -70,7 +70,7 @@ struct D3d12TrainCtx {
 
 static char* ReadTrainHlsl(const char* kernel_dir, size_t* out_len) {
     char path[512];
-    snprintf(path, sizeof(path), "%s\\gcn1_train.hlsl", (kernel_dir && kernel_dir[0]) ? kernel_dir : "kernels");
+    snprintf(path, sizeof(path), "%s\\gcn1_train.hlsl", sil_d3d12_resolve_kernel_dir(kernel_dir));
     FILE* f = fopen(path, "rb");
     if (!f) return nullptr;
     fseek(f, 0, SEEK_END);
@@ -147,6 +147,8 @@ static void FreeTrainBuf(TrainBuf* b) {
 static void SyncSubmit(D3d12TrainCtx* c) {
     c->list->Close();
     ID3D12CommandList* lists[] = { c->list };
+    LARGE_INTEGER t0 = {}, t1 = {};
+    QueryPerformanceCounter(&t0);
     c->queue->ExecuteCommandLists(1, lists);
     c->fence_val++;
     c->queue->Signal(c->fence, c->fence_val);
@@ -154,6 +156,8 @@ static void SyncSubmit(D3d12TrainCtx* c) {
         c->fence->SetEventOnCompletion(c->fence_val, c->fence_ev);
         WaitForSingleObject(c->fence_ev, 10000);
     }
+    QueryPerformanceCounter(&t1);
+    sil_d3d12_record_gpu_qpc((int64_t)(t1.QuadPart - t0.QuadPart));
 }
 
 static bool UploadTrainBytes(D3d12TrainCtx* c, const void* src, uint64_t bytes, TrainBuf* dst) {
@@ -249,12 +253,22 @@ static D3d12TrainCtx* CreateTrainCtx(const char* kernel_dir) {
     c->dev = dev;
     snprintf(c->dev_name, sizeof(c->dev_name), "%s", dev_name);
 
+    D3D12_COMMAND_LIST_TYPE qtype = D3D12_COMMAND_LIST_TYPE_COMPUTE;
     D3D12_COMMAND_QUEUE_DESC qd = {};
-    qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    qd.Type = qtype;
     if (FAILED(dev->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), (void**)&c->queue)) ||
-        FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), (void**)&c->alloc)) ||
-        FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, c->alloc, nullptr, __uuidof(ID3D12GraphicsCommandList), (void**)&c->list)) ||
-        FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void**)&c->fence))) {
+        FAILED(dev->CreateCommandAllocator(qtype, __uuidof(ID3D12CommandAllocator), (void**)&c->alloc)) ||
+        FAILED(dev->CreateCommandList(0, qtype, c->alloc, nullptr, __uuidof(ID3D12GraphicsCommandList), (void**)&c->list))) {
+        SafeRelT(c->list); SafeRelT(c->alloc); SafeRelT(c->queue);
+        qtype = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        qd.Type = qtype;
+        if (FAILED(dev->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), (void**)&c->queue)) ||
+            FAILED(dev->CreateCommandAllocator(qtype, __uuidof(ID3D12CommandAllocator), (void**)&c->alloc)) ||
+            FAILED(dev->CreateCommandList(0, qtype, c->alloc, nullptr, __uuidof(ID3D12GraphicsCommandList), (void**)&c->list))) {
+            return nullptr;
+        }
+    }
+    if (FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void**)&c->fence))) {
         return nullptr;
     }
     c->list->Close();
@@ -952,6 +966,7 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
             printf("[D3D12-TRAIN] step %4d/%d | loss=%.4f | lr=%.5f | %.1f tok/s\n",
                    step, opts->steps, avg_loss, lr, tps);
         }
+        Sleep(4);
     }
 
     /* Copy trained FP32 weights back to SilModel */

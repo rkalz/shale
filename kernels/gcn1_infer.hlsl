@@ -112,7 +112,7 @@ void gemv_fp32_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
 }
 
 /* 4. Q4_0 Split-SoA GEMV: p0=rows, p1=padded_cols, p2=flags (bit0: residual add)
- *    srv0=qs (16 bytes per 32 weights), srv1=scales (FP16 per row), srv2=x, uav0=y */
+ *    srv0=qs (16 bytes per 32 weights), srv1=scales (FP16 per 32-weight block), srv2=x, uav0=y */
 [numthreads(64, 1, 1)]
 void gemv_q4_0_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint row = gid.x;
@@ -136,12 +136,11 @@ void gemv_q4_0_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
                 uint byte_v = (word >> (j * 8u)) & 0xFFu;
                 float q0 = (float)((int)(byte_v & 0xFu) - 8);
                 float q1 = (float)((int)(byte_v >> 4u) - 8);
-                uint c0 = xbase + w * 4u + j;
-                uint c1 = c0 + 16u;
-                bsum += q0 * read_f32(srv2, c0) + q1 * read_f32(srv2, c1);
+                uint c0 = xbase + (w * 4u + j) * 2u;
+                bsum += q0 * read_f32(srv2, c0) + q1 * read_f32(srv2, c0 + 1u);
             }
         }
-        acc += bsum;
+        acc += bsum * read_f16(srv1, row * n_blocks + blk);
     }
     s_gemv64[lid] = acc;
     GroupMemoryBarrierWithGroupSync();
@@ -150,8 +149,7 @@ void gemv_q4_0_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         GroupMemoryBarrierWithGroupSync();
     }
     if (lid == 0u) {
-        float sc = read_f16(srv1, row);
-        float val = s_gemv64[0] * sc;
+        float val = s_gemv64[0];
         if (p2 & 1u) val += rw_read_f32(uav0, row);
         rw_write_f32(uav0, row, val);
     }

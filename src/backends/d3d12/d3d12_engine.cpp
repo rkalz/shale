@@ -18,12 +18,33 @@
 #include <string.h>
 
 static volatile LONG64 g_d3d12_gpu_qpc = 0;
+static char g_d3d12_default_kernel_dir[512] = {0};
 
 void sil_d3d12_read_gpu_qpc(int64_t* out_qpc, int64_t* out_freq) {
     LARGE_INTEGER freq;
     QueryPerformanceFrequency(&freq);
     if (out_freq) *out_freq = (int64_t)freq.QuadPart;
     if (out_qpc) *out_qpc = (int64_t)InterlockedCompareExchange64(&g_d3d12_gpu_qpc, 0, 0);
+}
+
+void sil_d3d12_record_gpu_qpc(int64_t dt_qpc) {
+    if (dt_qpc > 0) {
+        InterlockedAdd64(&g_d3d12_gpu_qpc, dt_qpc);
+    }
+}
+
+void sil_d3d12_set_default_kernel_dir(const char* dir) {
+    if (dir && dir[0]) {
+        snprintf(g_d3d12_default_kernel_dir, sizeof(g_d3d12_default_kernel_dir), "%s", dir);
+    }
+}
+
+const char* sil_d3d12_resolve_kernel_dir(const char* kernel_dir) {
+    if (g_d3d12_default_kernel_dir[0] &&
+        (!kernel_dir || !kernel_dir[0] || strcmp(kernel_dir, "kernels") == 0)) {
+        return g_d3d12_default_kernel_dir;
+    }
+    return (kernel_dir && kernel_dir[0]) ? kernel_dir : "kernels";
 }
 
 static void record_gpu_qpc(LARGE_INTEGER t0, LARGE_INTEGER t1) {
@@ -282,8 +303,8 @@ static bool UploadMatrix(SilD3d12State* g, const SilMatrix* wm, GpuMatrix* dst) 
     if (wm->quant_type == SIL_QUANT_FP32) {
         return UploadToBuf(g, wm->f32, (size_t)wm->rows * (size_t)wm->padded_cols * sizeof(float), &dst->qs);
     } else if (wm->quant_type == SIL_QUANT_Q4_0) {
-        size_t qbytes = (size_t)wm->rows * (size_t)(wm->padded_cols / 32) * 16u;
-        size_t sbytes = (size_t)wm->rows * sizeof(uint16_t);
+        size_t qbytes = (size_t)wm->rows * (size_t)(wm->padded_cols / 2);
+        size_t sbytes = (size_t)wm->rows * (size_t)(wm->padded_cols / 32) * sizeof(uint16_t);
         return UploadToBuf(g, wm->qs, qbytes, &dst->qs) && UploadToBuf(g, wm->scales, sbytes, &dst->scales);
     } else {
         size_t qbytes = (size_t)wm->rows * (size_t)(wm->padded_cols / 5);
@@ -368,12 +389,23 @@ SilD3d12State* d3d12_state_create_kv(const SilModel* m, SilKvType kv_type, const
     g->dev = dev;
     snprintf(g->dev_name, sizeof(g->dev_name), "%s", dev_name);
 
+    D3D12_COMMAND_LIST_TYPE qtype = D3D12_COMMAND_LIST_TYPE_COMPUTE;
     D3D12_COMMAND_QUEUE_DESC qd = {};
-    qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    qd.Type = qtype;
     if (FAILED(dev->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), (void**)&g->queue)) ||
-        FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), (void**)&g->alloc)) ||
-        FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g->alloc, nullptr, __uuidof(ID3D12GraphicsCommandList), (void**)&g->list)) ||
-        FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void**)&g->fence))) {
+        FAILED(dev->CreateCommandAllocator(qtype, __uuidof(ID3D12CommandAllocator), (void**)&g->alloc)) ||
+        FAILED(dev->CreateCommandList(0, qtype, g->alloc, nullptr, __uuidof(ID3D12GraphicsCommandList), (void**)&g->list))) {
+        SafeRel(g->list); SafeRel(g->alloc); SafeRel(g->queue);
+        qtype = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        qd.Type = qtype;
+        if (FAILED(dev->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), (void**)&g->queue)) ||
+            FAILED(dev->CreateCommandAllocator(qtype, __uuidof(ID3D12CommandAllocator), (void**)&g->alloc)) ||
+            FAILED(dev->CreateCommandList(0, qtype, g->alloc, nullptr, __uuidof(ID3D12GraphicsCommandList), (void**)&g->list))) {
+            d3d12_state_free(g);
+            return nullptr;
+        }
+    }
+    if (FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void**)&g->fence))) {
         d3d12_state_free(g);
         return nullptr;
     }
@@ -412,7 +444,7 @@ SilD3d12State* d3d12_state_create_kv(const SilModel* m, SilKvType kv_type, const
     SafeRel(rs_blob);
 
     char hlsl_path[512];
-    snprintf(hlsl_path, sizeof(hlsl_path), "%s\\gcn1_infer.hlsl", (kernel_dir && kernel_dir[0]) ? kernel_dir : "kernels");
+    snprintf(hlsl_path, sizeof(hlsl_path), "%s\\gcn1_infer.hlsl", sil_d3d12_resolve_kernel_dir(kernel_dir));
     size_t src_len = 0;
     char* src = ReadTextFile(hlsl_path, &src_len);
     if (!src) {

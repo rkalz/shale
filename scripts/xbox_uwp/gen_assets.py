@@ -32,7 +32,7 @@ def write_png(path: str, w: int, h: int, bg_rgb=(14, 17, 23), fg_rgb=(63, 185, 8
 
 def main() -> None:
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    assets = os.path.join(root, "src", "ui", "xbox", "Assets")
+    assets = os.path.join(root, "src", "ui", "xbox_uwp", "Assets")
     write_png(os.path.join(assets, "Logo.png"), 150, 150)
     write_png(os.path.join(assets, "SmallLogo.png"), 44, 44)
     write_png(os.path.join(assets, "StoreLogo.png"), 50, 50)

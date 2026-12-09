@@ -19,6 +19,11 @@ const char*    d3d12_device_name(const SilD3d12State* g);
 
 /* GPU active QPC telemetry for Task Manager utilization graph */
 void           sil_d3d12_read_gpu_qpc(int64_t* out_qpc, int64_t* out_freq);
+void           sil_d3d12_record_gpu_qpc(int64_t dt_qpc);
+
+/* Default kernel directory resolution (for UWP / non-cwd installs) */
+void           sil_d3d12_set_default_kernel_dir(const char* dir);
+const char*    sil_d3d12_resolve_kernel_dir(const char* kernel_dir);
 
 /* Dynamic DLL loaders (avoids hard PE imports on d3d12.dll / D3DCOMPILER_47.dll in App Mode) */
 void*          sil_d3d12_get_create_device_fn(void);

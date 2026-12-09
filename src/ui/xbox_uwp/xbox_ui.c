@@ -1,7 +1,7 @@
-#include "ui/xbox/xbox_ui.h"
-#include "ui/xbox/font8x16.h"
-#include "ui/xbox/xbox_runner.h"
-#include "ui/xbox/xbox_log.h"
+#include "ui/xbox_uwp/xbox_ui.h"
+#include "ui/xbox_uwp/font8x16.h"
+#include "ui/xbox_uwp/xbox_runner.h"
+#include "ui/xbox_uwp/xbox_log.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -523,7 +523,7 @@ void xbox_ui_render(uint32_t* fb, int w, int h, int frame_idx) {
 
         draw_text(fb, w, h, 700, 286, "MAC LAN DEPLOY & UPLOAD", COL_CYAN);
         draw_text(fb, w, h, 700, 314, "Upload .sil / .silbpe / .txt from your Mac:", COL_TEXT);
-        draw_text(fb, w, h, 700, 340, "python3 scripts/xbox/xbox_deploy.py \\", COL_MUTED);
+        draw_text(fb, w, h, 700, 340, "python3 scripts/xbox_uwp/xbox_deploy.py \\", COL_MUTED);
         snprintf(line, sizeof(line), "  upload --ip %s model.sil", g_ui_snap.hw.lan_ip[0] ? g_ui_snap.hw.lan_ip : "<XBOX_IP>");
         draw_text(fb, w, h, 700, 360, line, COL_AMBER);
         draw_text(fb, w, h, 700, 396, "Or open the LAN Web UI in your Mac browser:", COL_TEXT);

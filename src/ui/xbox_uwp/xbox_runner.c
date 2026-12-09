@@ -1,5 +1,5 @@
-#include "ui/xbox/xbox_runner.h"
-#include "ui/xbox/xbox_log.h"
+#include "ui/xbox_uwp/xbox_runner.h"
+#include "ui/xbox_uwp/xbox_log.h"
 #include "core/silicon_format.h"
 #include "core/platform.h"
 #include "core/bpe.h"
@@ -65,16 +65,14 @@ static int ends_with_ci(const char* s, const char* ext) {
 static void probe_sil_header(XboxFileEntry* ent) {
     FILE* f = fopen(ent->full_path, "rb");
     if (!f) return;
-    uint32_t magic = 0;
     SilConfig cfg;
     memset(&cfg, 0, sizeof(cfg));
-    if (fread(&magic, 4, 1, f) == 1 && magic == 0x314C4953u /* "SIL1" */) {
-        if (fread(&cfg, sizeof(SilConfig), 1, f) == 1) {
-            ent->d_model = cfg.d_model;
-            ent->n_layers = cfg.n_layers;
-            ent->vocab_size = cfg.vocab_size;
-            snprintf(ent->quant_name, sizeof(ent->quant_name), "%s", sil_quant_name(cfg.quant_type));
-        }
+    if (fread(&cfg, sizeof(SilConfig), 1, f) == 1 &&
+        cfg.magic == SIL_MAGIC && cfg.version == SIL_VERSION) {
+        ent->d_model = cfg.d_model;
+        ent->n_layers = cfg.n_layers;
+        ent->vocab_size = cfg.vocab_size;
+        snprintf(ent->quant_name, sizeof(ent->quant_name), "%s", sil_quant_name(cfg.quant_type));
     }
     fclose(f);
 }
@@ -342,6 +340,7 @@ static int run_gpu_train(const PendingJob* pj, const char* kdir) {
     opts.weight_decay = 0.01f;
     opts.grad_clip = 1.0f;
     opts.qat_t158 = pj->train_qat;
+    opts.eot_id = -1;
     opts.seed = 2026u;
 
     EnterCriticalSection(&g_run_cs);
@@ -475,7 +474,16 @@ void xbox_runner_init(const char* local_dir, const char* install_dir) {
     snprintf(g_state.prompt, sizeof(g_state.prompt), "Once upon a time, there was a little ");
     snprintf(g_state.status_text, sizeof(g_state.status_text), "Ready (Xbox One S Jaguar 6C + GCN 1.1 D3D12)");
     if (local_dir) snprintf(g_state.hw.local_dir, sizeof(g_state.hw.local_dir), "%s", local_dir);
-    if (install_dir) snprintf(g_state.hw.install_dir, sizeof(g_state.hw.install_dir), "%s", install_dir);
+    if (install_dir) {
+        snprintf(g_state.hw.install_dir, sizeof(g_state.hw.install_dir), "%s", install_dir);
+#if SIL_HAVE_D3D12
+        if (install_dir[0]) {
+            char kdir[520];
+            snprintf(kdir, sizeof(kdir), "%s\\kernels", install_dir);
+            sil_d3d12_set_default_kernel_dir(kdir);
+        }
+#endif
+    }
 
     g_run_inited = 1;
     g_shutdown = 0;
