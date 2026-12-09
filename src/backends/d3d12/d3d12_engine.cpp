@@ -19,6 +19,7 @@
 
 static volatile LONG64 g_d3d12_gpu_qpc = 0;
 static char g_d3d12_default_kernel_dir[512] = {0};
+static char g_d3d12_override_kernel_dir[512] = {0};
 
 void sil_d3d12_read_gpu_qpc(int64_t* out_qpc, int64_t* out_freq) {
     LARGE_INTEGER freq;
@@ -36,6 +37,12 @@ void sil_d3d12_record_gpu_qpc(int64_t dt_qpc) {
 void sil_d3d12_set_default_kernel_dir(const char* dir) {
     if (dir && dir[0]) {
         snprintf(g_d3d12_default_kernel_dir, sizeof(g_d3d12_default_kernel_dir), "%s", dir);
+    }
+}
+
+void sil_d3d12_set_override_kernel_dir(const char* dir) {
+    if (dir && dir[0]) {
+        snprintf(g_d3d12_override_kernel_dir, sizeof(g_d3d12_override_kernel_dir), "%s", dir);
     }
 }
 
@@ -204,6 +211,18 @@ static char* ReadTextFile(const char* path, size_t* out_sz) {
     return buf;
 }
 
+extern "C" char* sil_d3d12_read_hlsl(const char* kernel_dir, const char* filename, size_t* out_sz) {
+    if (!filename || !filename[0]) return nullptr;
+    char path[560];
+    if (g_d3d12_override_kernel_dir[0]) {
+        snprintf(path, sizeof(path), "%s\\%s", g_d3d12_override_kernel_dir, filename);
+        char* ovr = ReadTextFile(path, out_sz);
+        if (ovr) return ovr;
+    }
+    snprintf(path, sizeof(path), "%s\\%s", sil_d3d12_resolve_kernel_dir(kernel_dir), filename);
+    return ReadTextFile(path, out_sz);
+}
+
 typedef HRESULT (WINAPI *PFN_ShaleD3D12CreateDevice)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
 typedef HRESULT (WINAPI *PFN_ShaleD3D12SerializeRootSig)(const D3D12_ROOT_SIGNATURE_DESC*, D3D_ROOT_SIGNATURE_VERSION, ID3DBlob**, ID3DBlob**);
 typedef HRESULT (WINAPI *PFN_ShaleD3DCompile)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*, ID3DInclude*, LPCSTR, LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
@@ -320,7 +339,16 @@ static void UavBarrier(ID3D12GraphicsCommandList* cl, ID3D12Resource* res) {
     cl->ResourceBarrier(1, &b);
 }
 
-static void DispatchGemv(SilD3d12State* g, const GpuMatrix* w, const GpuBuf* x, GpuBuf* y, int add_res) {
+static void UavBarrierBatch(ID3D12GraphicsCommandList* cl, ID3D12Resource* const* res, UINT count) {
+    D3D12_RESOURCE_BARRIER b[4] = {};
+    for (UINT i = 0; i < count && i < 4; i++) {
+        b[i].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        b[i].UAV.pResource = res[i];
+    }
+    if (count > 0) cl->ResourceBarrier(count > 4 ? 4 : count, b);
+}
+
+static void DispatchGemvEx(SilD3d12State* g, const GpuMatrix* w, const GpuBuf* x, GpuBuf* y, int add_res, int do_barrier) {
     RootConsts rc = {};
     rc.p0 = (uint32_t)w->rows;
     rc.p1 = (uint32_t)w->padded_cols;
@@ -340,7 +368,7 @@ static void DispatchGemv(SilD3d12State* g, const GpuMatrix* w, const GpuBuf* x, 
         g->list->SetComputeRootShaderResourceView(2, w->scales.va);
         g->list->SetComputeRootShaderResourceView(3, x->va);
         g->list->SetComputeRootUnorderedAccessView(5, y->va);
-        g->list->Dispatch((UINT)w->rows, 1, 1);
+        g->list->Dispatch((UINT)((w->rows + 31) / 32), 1, 1);
     } else {
         g->list->SetPipelineState(g->pso_gemv_t158);
         g->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
@@ -348,9 +376,13 @@ static void DispatchGemv(SilD3d12State* g, const GpuMatrix* w, const GpuBuf* x, 
         g->list->SetComputeRootShaderResourceView(2, w->scales.va);
         g->list->SetComputeRootShaderResourceView(3, x->va);
         g->list->SetComputeRootUnorderedAccessView(5, y->va);
-        g->list->Dispatch((UINT)((w->rows + 3) / 4), 1, 1);
+        g->list->Dispatch((UINT)((w->rows + 63) / 64), 1, 1);
     }
-    UavBarrier(g->list, y->res);
+    if (do_barrier) UavBarrier(g->list, y->res);
+}
+
+static void DispatchGemv(SilD3d12State* g, const GpuMatrix* w, const GpuBuf* x, GpuBuf* y, int add_res) {
+    DispatchGemvEx(g, w, x, y, add_res, 1);
 }
 
 SilD3d12State* d3d12_state_create_kv(const SilModel* m, SilKvType kv_type, const char* kernel_dir) {
@@ -443,12 +475,10 @@ SilD3d12State* d3d12_state_create_kv(const SilModel* m, SilKvType kv_type, const
     SafeRel(rs_err);
     SafeRel(rs_blob);
 
-    char hlsl_path[512];
-    snprintf(hlsl_path, sizeof(hlsl_path), "%s\\gcn1_infer.hlsl", sil_d3d12_resolve_kernel_dir(kernel_dir));
     size_t src_len = 0;
-    char* src = ReadTextFile(hlsl_path, &src_len);
+    char* src = sil_d3d12_read_hlsl(kernel_dir, "gcn1_infer.hlsl", &src_len);
     if (!src) {
-        fprintf(stderr, "[D3D12] Cannot read %s\n", hlsl_path);
+        fprintf(stderr, "[D3D12] Cannot read gcn1_infer.hlsl\n");
         d3d12_state_free(g);
         return nullptr;
     }
@@ -632,9 +662,13 @@ int32_t d3d12_forward_token(SilD3d12State* g, int32_t token, int32_t pos, float*
         g->list->Dispatch(1, 1, 1);
         UavBarrier(g->list, g->xb.res);
 
-        DispatchGemv(g, &gl->wq, &g->xb, &g->q, 0);
-        DispatchGemv(g, &gl->wk, &g->xb, &g->k, 0);
-        DispatchGemv(g, &gl->wv, &g->xb, &g->v, 0);
+        DispatchGemvEx(g, &gl->wq, &g->xb, &g->q, 0, 0);
+        DispatchGemvEx(g, &gl->wk, &g->xb, &g->k, 0, 0);
+        DispatchGemvEx(g, &gl->wv, &g->xb, &g->v, 0, 0);
+        {
+            ID3D12Resource* qkv_res[3] = { g->q.res, g->k.res, g->v.res };
+            UavBarrierBatch(g->list, qkv_res, 3);
+        }
 
         /* RoPE + KV write */
         memset(&rc, 0, sizeof(rc));
@@ -653,9 +687,10 @@ int32_t d3d12_forward_token(SilD3d12State* g, int32_t token, int32_t pos, float*
         g->list->SetComputeRootUnorderedAccessView(6, g->k_caches[l].va);
         g->list->SetComputeRootUnorderedAccessView(7, g->v_caches[l].va);
         g->list->Dispatch((UINT)((q_dim + 63) / 64), 1, 1);
-        UavBarrier(g->list, g->q.res);
-        UavBarrier(g->list, g->k_caches[l].res);
-        UavBarrier(g->list, g->v_caches[l].res);
+        {
+            ID3D12Resource* rope_res[3] = { g->q.res, g->k_caches[l].res, g->v_caches[l].res };
+            UavBarrierBatch(g->list, rope_res, 3);
+        }
 
         /* Causal GQA Attention -> xb2 */
         memset(&rc, 0, sizeof(rc));
@@ -690,8 +725,12 @@ int32_t d3d12_forward_token(SilD3d12State* g, int32_t token, int32_t pos, float*
         UavBarrier(g->list, g->xb.res);
 
         /* W1 -> hb, W3 -> hb2, Act -> hb, W2 + res -> x */
-        DispatchGemv(g, &gl->w1, &g->xb, &g->hb, 0);
-        DispatchGemv(g, &gl->w3, &g->xb, &g->hb2, 0);
+        DispatchGemvEx(g, &gl->w1, &g->xb, &g->hb, 0, 0);
+        DispatchGemvEx(g, &gl->w3, &g->xb, &g->hb2, 0, 0);
+        {
+            ID3D12Resource* ffn_res[2] = { g->hb.res, g->hb2.res };
+            UavBarrierBatch(g->list, ffn_res, 2);
+        }
 
         memset(&rc, 0, sizeof(rc));
         rc.p0 = (uint32_t)c->d_ff;

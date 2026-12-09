@@ -44,8 +44,8 @@ void atomic_add_f32(RWByteAddressBuffer b, uint idx, float val) {
 /* 1. Tiled 64x64 SGEMM: C[M,N] = alpha * op(A) * op(B) + beta * C[M,N]
  *    p0=M, p1=N, p2=K, f0=alpha, f1=beta
  *    srv0=A, srv1=B, uav0=C */
-groupshared float s_A[16][64];
-groupshared float s_B[16][64];
+groupshared float s_A[16][65];
+groupshared float s_B[16][65];
 
 [numthreads(16, 16, 1)]
 void sgemm_nn_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
@@ -53,21 +53,40 @@ void sgemm_nn_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint row0 = gid.y * 64u + ly * 4u;
     uint col0 = gid.x * 64u + lx * 4u;
     uint tid = ly * 16u + lx;
+    bool b_aligned = ((p1 & 3u) == 0u) && ((gid.x * 64u + 64u) <= p1);
 
     float acc[4][4];
     [unroll] for (uint i = 0; i < 4; i++) [unroll] for (uint j = 0; j < 4; j++) acc[i][j] = 0.0f;
 
     for (uint k0 = 0u; k0 < p2; k0 += 16u) {
-        for (uint idx = tid; idx < 1024u; idx += 256u) {
-            uint ar = idx / 16u, ac = idx & 15u;
+        if (b_aligned && (k0 + 16u) <= p2) {
+            uint ar = tid >> 4u, ac = tid & 15u;
             uint gr = gid.y * 64u + ar, gc = k0 + ac;
-            s_A[ac][ar] = (gr < p0 && gc < p2) ? r_f32(srv0, gr * p2 + gc) : 0.0f;
+            [unroll]
+            for (uint ap = 0u; ap < 4u; ap++) {
+                uint r_off = ap * 16u;
+                uint g_row = gr + r_off;
+                s_A[ac][ar + r_off] = (g_row < p0) ? r_f32(srv0, g_row * p2 + gc) : 0.0f;
+            }
+            uint br = tid >> 4u, bc4 = (tid & 15u) * 4u;
+            uint4 bv = srv1.Load4(((k0 + br) * p1 + (gid.x * 64u + bc4)) * 4u);
+            s_B[br][bc4 + 0u] = asfloat(bv.x);
+            s_B[br][bc4 + 1u] = asfloat(bv.y);
+            s_B[br][bc4 + 2u] = asfloat(bv.z);
+            s_B[br][bc4 + 3u] = asfloat(bv.w);
+        } else {
+            for (uint idx = tid; idx < 1024u; idx += 256u) {
+                uint ar = idx / 16u, ac = idx & 15u;
+                uint gr = gid.y * 64u + ar, gc = k0 + ac;
+                s_A[ac][ar] = (gr < p0 && gc < p2) ? r_f32(srv0, gr * p2 + gc) : 0.0f;
 
-            uint br = idx / 64u, bc = idx & 63u;
-            uint gbr = k0 + br, gbc = gid.x * 64u + bc;
-            s_B[br][bc] = (gbr < p2 && gbc < p1) ? r_f32(srv1, gbr * p1 + gbc) : 0.0f;
+                uint br = idx / 64u, bc = idx & 63u;
+                uint gbr = k0 + br, gbc = gid.x * 64u + bc;
+                s_B[br][bc] = (gbr < p2 && gbc < p1) ? r_f32(srv1, gbr * p1 + gbc) : 0.0f;
+            }
         }
         GroupMemoryBarrierWithGroupSync();
+        [unroll]
         for (uint k = 0u; k < 16u; k++) {
             float a0 = s_A[k][ly * 4u + 0u], a1 = s_A[k][ly * 4u + 1u];
             float a2 = s_A[k][ly * 4u + 2u], a3 = s_A[k][ly * 4u + 3u];
@@ -81,13 +100,13 @@ void sgemm_nn_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         GroupMemoryBarrierWithGroupSync();
     }
 
-    for (uint i = 0u; i < 4u; i++) {
-        uint gr = row0 + i;
+    for (uint oi = 0u; oi < 4u; oi++) {
+        uint gr = row0 + oi;
         if (gr >= p0) continue;
-        for (uint j = 0u; j < 4u; j++) {
-            uint gc = col0 + j;
+        for (uint oj = 0u; oj < 4u; oj++) {
+            uint gc = col0 + oj;
             if (gc >= p1) continue;
-            float v = f0 * acc[i][j];
+            float v = f0 * acc[oi][oj];
             if (f1 != 0.0f) v += f1 * rw_f32(uav0, gr * p1 + gc);
             w_f32(uav0, gr * p1 + gc, v);
         }
@@ -100,22 +119,51 @@ void sgemm_nt_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint row0 = gid.y * 64u + ly * 4u;
     uint col0 = gid.x * 64u + lx * 4u;
     uint tid = ly * 16u + lx;
+    bool k_aligned = ((p2 & 3u) == 0u);
 
     float acc[4][4];
     [unroll] for (uint i = 0; i < 4; i++) [unroll] for (uint j = 0; j < 4; j++) acc[i][j] = 0.0f;
 
     for (uint k0 = 0u; k0 < p2; k0 += 16u) {
-        for (uint idx = tid; idx < 1024u; idx += 256u) {
-            uint ar = idx / 16u, ac = idx & 15u;
-            uint gr = gid.y * 64u + ar, gc = k0 + ac;
-            s_A[ac][ar] = (gr < p0 && gc < p2) ? r_f32(srv0, gr * p2 + gc) : 0.0f;
+        if (k_aligned && (k0 + 16u) <= p2) {
+            uint r_loc = tid >> 2u;
+            uint k_loc = (tid & 3u) * 4u;
+            uint gr = gid.y * 64u + r_loc;
+            if (gr < p0) {
+                uint4 av = srv0.Load4((gr * p2 + k0 + k_loc) * 4u);
+                s_A[k_loc + 0u][r_loc] = asfloat(av.x);
+                s_A[k_loc + 1u][r_loc] = asfloat(av.y);
+                s_A[k_loc + 2u][r_loc] = asfloat(av.z);
+                s_A[k_loc + 3u][r_loc] = asfloat(av.w);
+            } else {
+                s_A[k_loc + 0u][r_loc] = 0.0f; s_A[k_loc + 1u][r_loc] = 0.0f;
+                s_A[k_loc + 2u][r_loc] = 0.0f; s_A[k_loc + 3u][r_loc] = 0.0f;
+            }
+            uint gbn = gid.x * 64u + r_loc;
+            if (gbn < p1) {
+                uint4 bv = srv1.Load4((gbn * p2 + k0 + k_loc) * 4u);
+                s_B[k_loc + 0u][r_loc] = asfloat(bv.x);
+                s_B[k_loc + 1u][r_loc] = asfloat(bv.y);
+                s_B[k_loc + 2u][r_loc] = asfloat(bv.z);
+                s_B[k_loc + 3u][r_loc] = asfloat(bv.w);
+            } else {
+                s_B[k_loc + 0u][r_loc] = 0.0f; s_B[k_loc + 1u][r_loc] = 0.0f;
+                s_B[k_loc + 2u][r_loc] = 0.0f; s_B[k_loc + 3u][r_loc] = 0.0f;
+            }
+        } else {
+            for (uint idx = tid; idx < 1024u; idx += 256u) {
+                uint ar = idx / 16u, ac = idx & 15u;
+                uint gr = gid.y * 64u + ar, gc = k0 + ac;
+                s_A[ac][ar] = (gr < p0 && gc < p2) ? r_f32(srv0, gr * p2 + gc) : 0.0f;
 
-            /* B is [N, K], so B^T[k, n] = B[n, k] */
-            uint bc = idx / 16u, bk = idx & 15u;
-            uint gbn = gid.x * 64u + bc, gbk = k0 + bk;
-            s_B[bk][bc] = (gbn < p1 && gbk < p2) ? r_f32(srv1, gbn * p2 + gbk) : 0.0f;
+                /* B is [N, K], so B^T[k, n] = B[n, k] */
+                uint bc = idx / 16u, bk = idx & 15u;
+                uint gbn = gid.x * 64u + bc, gbk = k0 + bk;
+                s_B[bk][bc] = (gbn < p1 && gbk < p2) ? r_f32(srv1, gbn * p2 + gbk) : 0.0f;
+            }
         }
         GroupMemoryBarrierWithGroupSync();
+        [unroll]
         for (uint k = 0u; k < 16u; k++) {
             float a0 = s_A[k][ly * 4u + 0u], a1 = s_A[k][ly * 4u + 1u];
             float a2 = s_A[k][ly * 4u + 2u], a3 = s_A[k][ly * 4u + 3u];
@@ -129,13 +177,13 @@ void sgemm_nt_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         GroupMemoryBarrierWithGroupSync();
     }
 
-    for (uint i = 0u; i < 4u; i++) {
-        uint gr = row0 + i;
+    for (uint oi = 0u; oi < 4u; oi++) {
+        uint gr = row0 + oi;
         if (gr >= p0) continue;
-        for (uint j = 0u; j < 4u; j++) {
-            uint gc = col0 + j;
+        for (uint oj = 0u; oj < 4u; oj++) {
+            uint gc = col0 + oj;
             if (gc >= p1) continue;
-            float v = f0 * acc[i][j];
+            float v = f0 * acc[oi][oj];
             if (f1 != 0.0f) v += f1 * rw_f32(uav0, gr * p1 + gc);
             w_f32(uav0, gr * p1 + gc, v);
         }
@@ -148,22 +196,40 @@ void sgemm_tn_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint row0 = gid.y * 64u + ly * 4u;
     uint col0 = gid.x * 64u + lx * 4u;
     uint tid = ly * 16u + lx;
+    bool mn_aligned = ((p0 & 3u) == 0u) && ((p1 & 3u) == 0u) &&
+                      ((gid.y * 64u + 64u) <= p0) && ((gid.x * 64u + 64u) <= p1);
 
     float acc[4][4];
     [unroll] for (uint i = 0; i < 4; i++) [unroll] for (uint j = 0; j < 4; j++) acc[i][j] = 0.0f;
 
     for (uint k0 = 0u; k0 < p2; k0 += 16u) {
-        for (uint idx = tid; idx < 1024u; idx += 256u) {
-            /* A is [K, M], so A^T[m, k] = A[k, m] */
-            uint ak = idx / 64u, am = idx & 63u;
-            uint gak = k0 + ak, gam = gid.y * 64u + am;
-            s_A[ak][am] = (gak < p2 && gam < p0) ? r_f32(srv0, gak * p0 + gam) : 0.0f;
+        if (mn_aligned && (k0 + 16u) <= p2) {
+            uint ak = tid >> 4u, am4 = (tid & 15u) * 4u;
+            uint4 av = srv0.Load4(((k0 + ak) * p0 + (gid.y * 64u + am4)) * 4u);
+            s_A[ak][am4 + 0u] = asfloat(av.x);
+            s_A[ak][am4 + 1u] = asfloat(av.y);
+            s_A[ak][am4 + 2u] = asfloat(av.z);
+            s_A[ak][am4 + 3u] = asfloat(av.w);
 
-            uint br = idx / 64u, bc = idx & 63u;
-            uint gbr = k0 + br, gbc = gid.x * 64u + bc;
-            s_B[br][bc] = (gbr < p2 && gbc < p1) ? r_f32(srv1, gbr * p1 + gbc) : 0.0f;
+            uint4 bv = srv1.Load4(((k0 + ak) * p1 + (gid.x * 64u + am4)) * 4u);
+            s_B[ak][am4 + 0u] = asfloat(bv.x);
+            s_B[ak][am4 + 1u] = asfloat(bv.y);
+            s_B[ak][am4 + 2u] = asfloat(bv.z);
+            s_B[ak][am4 + 3u] = asfloat(bv.w);
+        } else {
+            for (uint idx = tid; idx < 1024u; idx += 256u) {
+                /* A is [K, M], so A^T[m, k] = A[k, m] */
+                uint ak = idx / 64u, am = idx & 63u;
+                uint gak = k0 + ak, gam = gid.y * 64u + am;
+                s_A[ak][am] = (gak < p2 && gam < p0) ? r_f32(srv0, gak * p0 + gam) : 0.0f;
+
+                uint br = idx / 64u, bc = idx & 63u;
+                uint gbr = k0 + br, gbc = gid.x * 64u + bc;
+                s_B[br][bc] = (gbr < p2 && gbc < p1) ? r_f32(srv1, gbr * p1 + gbc) : 0.0f;
+            }
         }
         GroupMemoryBarrierWithGroupSync();
+        [unroll]
         for (uint k = 0u; k < 16u; k++) {
             float a0 = s_A[k][ly * 4u + 0u], a1 = s_A[k][ly * 4u + 1u];
             float a2 = s_A[k][ly * 4u + 2u], a3 = s_A[k][ly * 4u + 3u];
@@ -177,13 +243,13 @@ void sgemm_tn_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         GroupMemoryBarrierWithGroupSync();
     }
 
-    for (uint i = 0u; i < 4u; i++) {
-        uint gr = row0 + i;
+    for (uint oi = 0u; oi < 4u; oi++) {
+        uint gr = row0 + oi;
         if (gr >= p0) continue;
-        for (uint j = 0u; j < 4u; j++) {
-            uint gc = col0 + j;
+        for (uint oj = 0u; oj < 4u; oj++) {
+            uint gc = col0 + oj;
             if (gc >= p1) continue;
-            float v = f0 * acc[i][j];
+            float v = f0 * acc[oi][oj];
             if (f1 != 0.0f) v += f1 * rw_f32(uav0, gr * p1 + gc);
             w_f32(uav0, gr * p1 + gc, v);
         }
@@ -211,10 +277,10 @@ void quantize_ste_t158_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
     }
     float mean_abs = s_red256[0] / (float)p1;
     float inv = (mean_abs > 1e-8f) ? (1.0f / mean_abs) : 0.0f;
-    for (uint c = lid; c < p1; c += 256u) {
-        float w = r_f32(srv0, base + c);
+    for (uint c2 = lid; c2 < p1; c2 += 256u) {
+        float w = r_f32(srv0, base + c2);
         float q = clamp(round(w * inv), -1.0f, 1.0f) * mean_abs;
-        w_f32(uav0, base + c, q);
+        w_f32(uav0, base + c2, q);
     }
 }
 
@@ -264,8 +330,8 @@ void rmsnorm_fwd_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     }
     float inv = rsqrt(s_red256[0] / (float)p1 + f0);
     if (lid == 0u) w_f32(uav1, t, inv);
-    for (uint i = lid; i < p1; i += 256u) {
-        w_f32(uav0, base + i, r_f32(srv0, base + i) * inv * r_f32(srv1, i));
+    for (uint i2 = lid; i2 < p1; i2 += 256u) {
+        w_f32(uav0, base + i2, r_f32(srv0, base + i2) * inv * r_f32(srv1, i2));
     }
 }
 
@@ -292,12 +358,12 @@ void rmsnorm_bwd_dx_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         GroupMemoryBarrierWithGroupSync();
     }
     float coeff = (s_red256[0] * inv * inv) / (float)p1;
-    for (uint i = lid; i < p1; i += 256u) {
-        float dy = r_f32(srv0, base + i);
-        float x  = r_f32(srv1, base + i);
-        float w  = r_f32(srv2, i);
+    for (uint i2 = lid; i2 < p1; i2 += 256u) {
+        float dy = r_f32(srv0, base + i2);
+        float x  = r_f32(srv1, base + i2);
+        float w  = r_f32(srv2, i2);
         float dx = inv * (dy * w - x * coeff);
-        w_f32(uav0, base + i, rw_f32(uav0, base + i) + dx);
+        w_f32(uav0, base + i2, rw_f32(uav0, base + i2) + dx);
     }
 }
 
@@ -372,32 +438,32 @@ void attn_fwd_gcn(uint3 tid : SV_DispatchThreadID) {
     }
 
     float l_sum = 0.0f;
-    for (uint j = 0u; j <= s; j++) {
-        uint k_base = (b * p1 + j) * kv_dim + kv_h * hd;
+    for (uint j2 = 0u; j2 <= s; j2++) {
+        uint k_base = (b * p1 + j2) * kv_dim + kv_h * hd;
         float dot = 0.0f;
-        for (uint d = 0u; d < hd; d++) dot += r_f32(srv0, q_base + d) * r_f32(srv1, k_base + d);
+        for (uint d2 = 0u; d2 < hd; d2++) dot += r_f32(srv0, q_base + d2) * r_f32(srv1, k_base + d2);
         float p = exp(dot * f0 - m_max);
-        w_f32(uav1, (t_q * p2 + h) * p1 + j, p);
+        w_f32(uav1, (t_q * p2 + h) * p1 + j2, p);
         l_sum += p;
     }
     float inv_l = 1.0f / max(l_sum, 1e-12f);
-    for (uint j = 0u; j <= s; j++) {
-        uint pidx = (t_q * p2 + h) * p1 + j;
+    for (uint j3 = 0u; j3 <= s; j3++) {
+        uint pidx = (t_q * p2 + h) * p1 + j3;
         w_f32(uav1, pidx, rw_f32(uav1, pidx) * inv_l);
     }
 
-    for (uint d = 0u; d < hd; d++) {
+    for (uint d3 = 0u; d3 < hd; d3++) {
         float acc = 0.0f;
-        for (uint j = 0u; j <= s; j++) {
-            float p = rw_f32(uav1, (t_q * p2 + h) * p1 + j);
-            float v = r_f32(srv2, (b * p1 + j) * kv_dim + kv_h * hd + d);
+        for (uint j4 = 0u; j4 <= s; j4++) {
+            float p = rw_f32(uav1, (t_q * p2 + h) * p1 + j4);
+            float v = r_f32(srv2, (b * p1 + j4) * kv_dim + kv_h * hd + d3);
             acc += p * v;
         }
-        w_f32(uav0, q_base + d, acc);
+        w_f32(uav0, q_base + d3, acc);
     }
 }
 
-/* attn_bwd_dq: srv0=dO, srv1=Q, srv2=K, srv3=V, uav0=probs(in), uav1=dQ */
+/* attn_bwd_dq: srv0=dO, srv1=Q, srv2=K, srv3=V, uav0=probs(in), uav1=dQ, uav2=d_attn_dot */
 [numthreads(64, 1, 1)]
 void attn_bwd_dq_gcn(uint3 tid : SV_DispatchThreadID) {
     uint idx = tid.x;
@@ -426,22 +492,23 @@ void attn_bwd_dq_gcn(uint3 tid : SV_DispatchThreadID) {
         for (uint d = 0u; d < hd; d++) dp += r_f32(srv0, q_base + d) * r_f32(srv3, v_base + d);
         d_dot += p * dp;
     }
+    w_f32(uav2, t_q * p2 + h, d_dot);
 
-    for (uint d = 0u; d < hd; d++) w_f32(uav1, q_base + d, 0.0f);
-    for (uint j = 0u; j <= s; j++) {
-        float p = rw_f32(uav0, (t_q * p2 + h) * p1 + j);
-        uint k_base = (b * p1 + j) * kv_dim + kv_h * hd;
+    for (uint d2 = 0u; d2 < hd; d2++) w_f32(uav1, q_base + d2, 0.0f);
+    for (uint j2 = 0u; j2 <= s; j2++) {
+        float p = rw_f32(uav0, (t_q * p2 + h) * p1 + j2);
+        uint k_base = (b * p1 + j2) * kv_dim + kv_h * hd;
         uint v_base = k_base;
         float dp = 0.0f;
-        for (uint d = 0u; d < hd; d++) dp += r_f32(srv0, q_base + d) * r_f32(srv3, v_base + d);
+        for (uint d3 = 0u; d3 < hd; d3++) dp += r_f32(srv0, q_base + d3) * r_f32(srv3, v_base + d3);
         float ds = p * (dp - d_dot) * f0;
-        for (uint d = 0u; d < hd; d++) {
-            w_f32(uav1, q_base + d, rw_f32(uav1, q_base + d) + ds * r_f32(srv2, k_base + d));
+        for (uint d4 = 0u; d4 < hd; d4++) {
+            w_f32(uav1, q_base + d4, rw_f32(uav1, q_base + d4) + ds * r_f32(srv2, k_base + d4));
         }
     }
 }
 
-/* attn_bwd_dkv: srv0=dO, srv1=Q, srv2=K, srv3=V, uav0=probs, uav1=dK, uav2=dV */
+/* attn_bwd_dkv: srv0=dO, srv1=Q, srv2=d_attn_dot, srv3=V, uav0=probs, uav1=dK, uav2=dV */
 [numthreads(64, 1, 1)]
 void attn_bwd_dkv_gcn(uint3 tid : SV_DispatchThreadID) {
     uint idx = tid.x;
@@ -470,25 +537,17 @@ void attn_bwd_dkv_gcn(uint3 tid : SV_DispatchThreadID) {
             uint h = kv_h * kv_mul + hm;
             uint q_base = t_q * q_dim + h * hd;
             float p = rw_f32(uav0, (t_q * p2 + h) * p1 + j);
-
-            float d_dot = 0.0f;
-            for (uint jj = 0u; jj <= s; jj++) {
-                float pj = rw_f32(uav0, (t_q * p2 + h) * p1 + jj);
-                uint v_base = (b * p1 + jj) * kv_dim + kv_h * hd;
-                float dpj = 0.0f;
-                for (uint d = 0u; d < hd; d++) dpj += r_f32(srv0, q_base + d) * r_f32(srv3, v_base + d);
-                d_dot += pj * dpj;
-            }
+            float d_dot = r_f32(srv2, t_q * p2 + h);
 
             float dp = 0.0f;
-            for (uint d = 0u; d < hd; d++) dp += r_f32(srv0, q_base + d) * r_f32(srv3, kv_base + d);
+            for (uint d2 = 0u; d2 < hd; d2++) dp += r_f32(srv0, q_base + d2) * r_f32(srv3, kv_base + d2);
             float ds = p * (dp - d_dot) * f0;
 
-            for (uint d = 0u; d < hd; d++) {
-                float do_v = r_f32(srv0, q_base + d);
-                float q_v  = r_f32(srv1, q_base + d);
-                w_f32(uav2, kv_base + d, rw_f32(uav2, kv_base + d) + p * do_v);
-                w_f32(uav1, kv_base + d, rw_f32(uav1, kv_base + d) + ds * q_v);
+            for (uint d3 = 0u; d3 < hd; d3++) {
+                float do_v = r_f32(srv0, q_base + d3);
+                float q_v  = r_f32(srv1, q_base + d3);
+                w_f32(uav2, kv_base + d3, rw_f32(uav2, kv_base + d3) + p * do_v);
+                w_f32(uav1, kv_base + d3, rw_f32(uav1, kv_base + d3) + ds * q_v);
             }
         }
     }
@@ -549,8 +608,8 @@ void cross_entropy_fwd_bwd_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThre
     }
 
     float mx = -1e30f;
-    for (uint v = lid; v < p1; v += 256u) {
-        float x = rw_f32(uav0, base + v);
+    for (uint v2 = lid; v2 < p1; v2 += 256u) {
+        float x = rw_f32(uav0, base + v2);
         if (x > mx) mx = x;
     }
     s_red256[lid] = mx;
@@ -562,13 +621,13 @@ void cross_entropy_fwd_bwd_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThre
     float row_max = s_red256[0];
 
     float sum_exp = 0.0f;
-    for (uint v = lid; v < p1; v += 256u) {
-        sum_exp += exp(rw_f32(uav0, base + v) - row_max);
+    for (uint v3 = lid; v3 < p1; v3 += 256u) {
+        sum_exp += exp(rw_f32(uav0, base + v3) - row_max);
     }
     s_red256[lid] = sum_exp;
     GroupMemoryBarrierWithGroupSync();
-    for (uint s = 128u; s > 0u; s >>= 1u) {
-        if (lid < s) s_red256[lid] += s_red256[lid + s];
+    for (uint s2 = 128u; s2 > 0u; s2 >>= 1u) {
+        if (lid < s2) s_red256[lid] += s_red256[lid + s2];
         GroupMemoryBarrierWithGroupSync();
     }
     float lsum = max(s_red256[0], 1e-12f);
@@ -577,10 +636,10 @@ void cross_entropy_fwd_bwd_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThre
         float lt = rw_f32(uav0, base + (uint)tgt);
         w_f32(uav1, t, -(lt - row_max - log(lsum)));
     }
-    for (uint v = lid; v < p1; v += 256u) {
-        float p = exp(rw_f32(uav0, base + v) - row_max) * inv_l;
-        float g = (p - ((v == (uint)tgt) ? 1.0f : 0.0f)) * f0;
-        w_f32(uav0, base + v, g);
+    for (uint v4 = lid; v4 < p1; v4 += 256u) {
+        float p = exp(rw_f32(uav0, base + v4) - row_max) * inv_l;
+        float g = (p - ((v4 == (uint)tgt) ? 1.0f : 0.0f)) * f0;
+        w_f32(uav0, base + v4, g);
     }
 }
 

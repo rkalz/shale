@@ -149,7 +149,14 @@ osslsigncode sign \
   -out "$STAGE_DIR/AppxMetadata/CodeIntegrity.cat"
 osslsigncode verify -CAfile "$CERT_PEM" -in "$STAGE_DIR/AppxMetadata/CodeIntegrity.cat"
 
-cp "$ROOT_DIR/src/ui/xbox_uwp/AppxManifest.xml" "$STAGE_DIR/AppxManifest.xml"
+REV_FILE="$BUILD_DIR/version_rev.txt"
+REV=1
+if [ -f "$REV_FILE" ]; then
+  REV=$(( $(cat "$REV_FILE") + 1 ))
+fi
+echo "$REV" > "$REV_FILE"
+sed "s/Version=\"1\.0\.0\.0\"/Version=\"1.0.0.${REV}\"/" "$ROOT_DIR/src/ui/xbox_uwp/AppxManifest.xml" > "$STAGE_DIR/AppxManifest.xml"
+echo "[MSIX] Staged AppxManifest.xml Version=1.0.0.${REV}"
 cp "$ROOT_DIR/src/ui/xbox_uwp/Assets/"*.png "$STAGE_DIR/Assets/"
 cp "$ROOT_DIR/kernels/gcn1_infer.hlsl" "$STAGE_DIR/kernels/"
 cp "$ROOT_DIR/kernels/gcn1_train.hlsl" "$STAGE_DIR/kernels/"

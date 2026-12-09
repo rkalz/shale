@@ -64,6 +64,24 @@ def cmd_deploy(args) -> int:
     with open(msix, "rb") as f:
         payload = f.read()
 
+    # Stop any running instance (without uninstalling) so in-place upgrades preserve LocalState
+    try:
+        _, praw = wdp_request(args.ip, args.wdp_port, "GET", "/api/app/packagemanager/packages", args.user, args.password)
+        pkgs = json.loads(praw.decode("utf-8", "replace")).get("InstalledPackages", [])
+        for p in pkgs:
+            pfn = p.get("PackageFullName", "")
+            if "Rkalz.ShaleXbox" in pfn:
+                b64_pfn = base64.b64encode(pfn.encode("utf-8")).decode("ascii")
+                try:
+                    wdp_request(args.ip, args.wdp_port, "DELETE", f"/api/taskmanager/app?package={urllib.parse.quote(b64_pfn)}", args.user, args.password)
+                    print(f"[WDP] Stopped running {pfn} for in-place upgrade.")
+                    time.sleep(1.5)
+                except Exception:
+                    pass
+                break
+    except Exception:
+        pass
+
     boundary = "----ShaleMsixBoundary7f9a"
     body = (
         f"--{boundary}\r\n"

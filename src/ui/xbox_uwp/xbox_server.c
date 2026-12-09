@@ -395,6 +395,101 @@ static void handle_client(SOCKET cs) {
             }
             fclose(f);
         }
+    } else if (strcmp(target, "/fetch") == 0 && strcmp(method, "POST") == 0) {
+        char url[512] = {0}, raw_name[256] = {0}, safe_name[256] = {0};
+        if (body && body[0]) {
+            json_str_field(body, "url", url, sizeof(url));
+            json_str_field(body, "name", raw_name, sizeof(raw_name));
+        }
+        const char* p = (strncmp(url, "http://", 7) == 0) ? (url + 7) : NULL;
+        if (!p || !p[0]) {
+            send_http(cs, 400, "application/json", "{\"error\":\"invalid http:// url\"}", 31);
+            free(body); closesocket(cs); return;
+        }
+        const char* slash = strchr(p, '/');
+        char hostport[128] = {0};
+        const char* path = slash ? slash : "/";
+        size_t hplen = slash ? (size_t)(slash - p) : strlen(p);
+        if (hplen == 0 || hplen >= sizeof(hostport)) {
+            send_http(cs, 400, "application/json", "{\"error\":\"bad host\"}", 20);
+            free(body); closesocket(cs); return;
+        }
+        memcpy(hostport, p, hplen);
+        hostport[hplen] = '\0';
+        char* colon = strchr(hostport, ':');
+        const char* port_str = "80";
+        if (colon) { *colon = '\0'; port_str = colon + 1; }
+        if (!raw_name[0]) {
+            const char* ls = strrchr(path, '/');
+            snprintf(raw_name, sizeof(raw_name), "%s", (ls && ls[1]) ? (ls + 1) : "download.bin");
+        }
+        sanitize_basename(raw_name, safe_name, sizeof(safe_name));
+        struct addrinfo hints = {0}, *res = NULL;
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        if (!safe_name[0] || getaddrinfo(hostport, port_str, &hints, &res) != 0 || !res) {
+            send_http(cs, 400, "application/json", "{\"error\":\"resolve failed\"}", 26);
+            free(body); closesocket(cs); return;
+        }
+        SOCKET ds = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+        if (ds == INVALID_SOCKET || connect(ds, res->ai_addr, (int)res->ai_addrlen) != 0) {
+            if (ds != INVALID_SOCKET) closesocket(ds);
+            freeaddrinfo(res);
+            send_http(cs, 502, "application/json", "{\"error\":\"connect failed\"}", 26);
+            free(body); closesocket(cs); return;
+        }
+        freeaddrinfo(res);
+        char req_hdr[768];
+        int rhl = snprintf(req_hdr, sizeof(req_hdr),
+                           "GET %s HTTP/1.1\r\nHost: %s:%s\r\nConnection: close\r\n\r\n",
+                           path, hostport, port_str);
+        send_all(ds, req_hdr, (size_t)rhl);
+        XboxRunnerSnapshot* snap = (XboxRunnerSnapshot*)malloc(sizeof(XboxRunnerSnapshot));
+        char dst_path[512] = {0};
+        if (snap) {
+            xbox_runner_get_snapshot(snap);
+            snprintf(dst_path, sizeof(dst_path), "%s\\%s", snap->hw.local_dir, safe_name);
+            free(snap);
+        }
+        FILE* f = dst_path[0] ? fopen(dst_path, "wb") : NULL;
+        if (!f) {
+            closesocket(ds);
+            send_http(cs, 500, "application/json", "{\"error\":\"open failed\"}", 23);
+            free(body); closesocket(cs); return;
+        }
+        char* rbuf = (char*)malloc(32768);
+        size_t total_bytes = 0;
+        int hdr_done = 0, hpos = 0;
+        char hbuf[4096];
+        for (;;) {
+            int n = recv(ds, rbuf, 32768, 0);
+            if (n <= 0) break;
+            if (!hdr_done) {
+                int cp = (n < (int)sizeof(hbuf) - 1 - hpos) ? n : ((int)sizeof(hbuf) - 1 - hpos);
+                memcpy(hbuf + hpos, rbuf, (size_t)cp);
+                hpos += cp;
+                hbuf[hpos] = '\0';
+                char* hend = strstr(hbuf, "\r\n\r\n");
+                if (hend) {
+                    hdr_done = 1;
+                    int hlen = (int)(hend - hbuf) + 4;
+                    int extra = hpos - hlen;
+                    if (extra > 0) { fwrite(hbuf + hlen, 1, (size_t)extra, f); total_bytes += (size_t)extra; }
+                    if (n > cp) { fwrite(rbuf + cp, 1, (size_t)(n - cp), f); total_bytes += (size_t)(n - cp); }
+                }
+            } else {
+                fwrite(rbuf, 1, (size_t)n, f);
+                total_bytes += (size_t)n;
+            }
+        }
+        free(rbuf);
+        fclose(f);
+        closesocket(ds);
+        xbox_runner_rescan_files();
+        xbox_log_printf("[LAN] Fetched %s (%zu bytes) from %s:%s\n", safe_name, total_bytes, hostport, port_str);
+        char resp[384];
+        int rn = snprintf(resp, sizeof(resp), "{\"ok\":true,\"name\":\"%s\",\"bytes\":%zu}", safe_name, total_bytes);
+        send_http(cs, 200, "application/json", resp, (size_t)rn);
     } else if (strcmp(target, "/run") == 0 && strcmp(method, "POST") == 0) {
         char cmd[64] = {0}, model[256] = {0}, bpe[256] = {0}, corpus[256] = {0}, prompt[XBOX_MAX_PROMPT] = {0}, backend[32] = {0};
         int threads = 0, tokens = 0;

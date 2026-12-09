@@ -2,7 +2,7 @@
 
 > **Target**: Retail **Xbox One S** (`Durango` / `Edmonton` SoC) in Developer Mode (`UWP` AppContainer)  
 > **Build Host**: Apple Silicon MacBook Pro (`arm64` macOS) — 100% cross-compiled, packed, and signed on macOS with **zero Windows host**  
-> **Peak Observed Performance**: **`807.22 tok/s`** (`Shale-13M` `T158` `generate`, Jaguar `6T SSSE3 INT8`), **`170.93 tok/s`** (`Shale-13M` `T158` `generate`, GCN 1.1 `D3D12`), **`46.68 tok/s`** (`SmolLM2-135M` `Q4_0`, GCN 1.1 `D3D12`), **`292.62 GFLOP/s`** (`512x512` `SGEMM` on GCN 1.1 `D3D12`), and **`156.6 tok/s`** on-console `QAT` GPU training (`B=4, S=128, d=160, L=4`).
+> **Peak Observed Performance**: **`807.22 tok/s`** (`Shale-13M` `T158` `generate`, Jaguar `6T SSSE3 INT8`), **`493.60 tok/s`** (`Shale-13M` `T158` `bench`, GCN 1.1 `D3D12`), **`106.12 tok/s`** (`SmolLM2-135M` `Q4_0` `generate`, GCN 1.1 `D3D12`), **`327.56 GFLOP/s`** (`512x512` `SGEMM` on GCN 1.1 `D3D12`), and **`2,281.0 tok/s`** on-console `QAT` GPU training (`B=4, S=128, d=160, L=4`).
 
 ---
 
@@ -77,29 +77,62 @@ Implemented in [`scripts/xbox_uwp/build_xbox.sh`](../../scripts/xbox_uwp/build_x
 | **SmolLM2-135M** (`T158`) | GCN 1.1 D3D12 (`12 CU`) | `21.33` | `46.88` | `0.64` |
 | **SmolLM2-135M** (`Q4_0`) | Jaguar AVX1 (`6T 2-Cluster`) | **`59.52`** | `16.80` | `4.51` |
 | **SmolLM2-135M** (`Q4_0`) | GCN 1.1 D3D12 (`12 CU`) | `55.12` | `18.14` | `4.18` |
-| **SmolLM2-360M** (`T158`) | Jaguar SSSE3 INT8 (`6T 2-Cluster`) | **`60.61`** | `16.50` | `4.44` |
-| **SmolLM2-360M** (`Q4_0`) | GCN 1.1 D3D12 (`12 CU`) | **`25.90`** | `38.61` | `5.28` |
-| **Qwen2.5-0.5B** (`T158`) | Jaguar SSSE3 INT8 (`6T 2-Cluster`) | **`49.11`** | `20.36` | `5.18` |
-| **Qwen2.5-0.5B** (`Q4_0`) | GCN 1.1 D3D12 (`12 CU`) | **`19.54`** | `51.17` | `5.43` |
-| **TinyLlama-1.1B** (`T158`) | Jaguar SSSE3 INT8 (`6T 2-Cluster`) | **`30.37`** | `32.93` | `6.41` |
-| **TinyLlama-1.1B** (`Q4_0`) | GCN 1.1 D3D12 (`12 CU`) | **`10.30`** | `97.06` | `6.00` |
+| **SmolLM2-360M** (`T158`) | GCN 1.1 D3D12 (`12 CU`) | **`127.72`** | `7.83` | `9.36` |
+| **SmolLM2-360M** (`Q4_0`) | GCN 1.1 D3D12 (`12 CU`) | **`73.45`** | `13.62` | `14.96` |
+| **Qwen2.5-0.5B** (`T158`) | GCN 1.1 D3D12 (`12 CU`) | **`109.34`** | `9.15` | `11.54` |
+| **Qwen2.5-0.5B** (`Q4_0`) | GCN 1.1 D3D12 (`12 CU`) | **`63.01`** | `15.87` | `17.52` |
+| **TinyLlama-1.1B** (`T158`) | GCN 1.1 D3D12 (`12 CU`) | **`66.98`** | `14.93` | `14.13` |
+| **TinyLlama-1.1B** (`Q4_0`) | GCN 1.1 D3D12 (`12 CU`) | **`26.40`** | `37.88` | `15.37` |
+| **SmolLM2-135M** (`T158`) | GCN 1.1 D3D12 (`12 CU`) | **`186.99`** | `5.35` | `5.62` |
+| **SmolLM2-135M** (`Q4_0`) | GCN 1.1 D3D12 (`12 CU`) | **`145.40`** | `6.88` | `11.02` |
+| **SmolLM2-135M** (`T158`) | Jaguar SSSE3 INT8 (`6T 2-Cluster`) | `118.87` | `8.41` | `3.57` |
+| **TinyLlama-1.1B** (`T158`) | Jaguar SSSE3 INT8 (`6T 2-Cluster`) | `30.18` | `33.13` | `6.37` |
 
-### 5.3 Real Pretrained Models (`Shale-13M` & `SmolLM2-135M`)
+### 5.3 GCN 1.1 Optimization Wave (`Before vs After`)
+
+Implemented across [`gcn1_infer.hlsl`](../../kernels/gcn1_infer.hlsl), [`gcn1_train.hlsl`](../../kernels/gcn1_train.hlsl), [`d3d12_engine.cpp`](../../src/backends/d3d12/d3d12_engine.cpp), and [`d3d12_train.cpp`](../../src/backends/d3d12/d3d12_train.cpp):
+- **`gemv_t158_gcn`**: `64` output rows/threadgroup (`4` lanes/row), division-free cooperative `T2+T3` LDS LUT, and `16 B` `Load4` weight reads (`11.25 KB` LDS).
+- **`gemv_q4_0_gcn`**: `32` output rows/threadgroup (`8` lanes/row), `8 KB` LDS-cached `x` via `Load4`, keeping all 64 lanes saturated even at `d=576`.
+- **Concurrent Projection Barriers**: Batched `UavBarrierBatch` across `Q/K/V` and `W1/W3` so independent projections overlap across the 12 CUs.
+- **Training Kernels**: Bank-conflict-free `s_A[16][65]`/`s_B[16][65]` with `Load4` + `[unroll]` SGEMM, and `O(S^3) -> O(S^2)` `attn_bwd_dkv_gcn` via cached `d_attn_dot`.
+
+| Benchmark (`GCN 1.1 D3D12`) | Before | After | Speedup |
+|---|---:|---:|---:|
+| `train-check` `512x512` SGEMM | `292.62 GFLOP/s` | **`327.56 GFLOP/s`** | `1.12x` |
+| `Shale-13M` (`T158`) `bench` | `160.99 tok/s` | **`493.60 tok/s`** | **`3.07x`** |
+| `Stress-110M` (`T158`) `bench` | `43.35 tok/s` | **`362.33 tok/s`** | **`8.36x`** |
+| `Stress-110M` (`Q4_0`) `bench` | `114.65 tok/s` | **`304.60 tok/s`** | **`2.66x`** |
+| `SmolLM2-135M` (`T158`) `bench-shapes` | `21.33 tok/s` | **`186.99 tok/s`** | **`8.77x`** |
+| `SmolLM2-135M` (`Q4_0`) `bench-shapes` | `55.12 tok/s` | **`145.40 tok/s`** | **`2.64x`** |
+| `SmolLM2-135M` (`Q4_0`) `generate` (`64` tok) | `46.68 tok/s` | **`106.12 tok/s`** | **`2.27x`** |
+| `SmolLM2-360M` (`T158`) `bench-shapes` | `9.21 tok/s` | **`127.72 tok/s`** | **`13.87x`** |
+| `SmolLM2-360M` (`Q4_0`) `bench-shapes` | `25.90 tok/s` | **`73.45 tok/s`** | **`2.84x`** |
+| `Qwen2.5-0.5B` (`T158`) `bench-shapes` | `6.03 tok/s` | **`109.34 tok/s`** | **`18.13x`** |
+| `Qwen2.5-0.5B` (`Q4_0`) `bench-shapes` | `19.54 tok/s` | **`63.01 tok/s`** | **`3.22x`** |
+| `TinyLlama-1.1B` (`T158`) `bench-shapes` | `3.17 tok/s` | **`66.98 tok/s`** | **`21.13x`** |
+| `TinyLlama-1.1B` (`Q4_0`) `bench-shapes` | `10.30 tok/s` | **`26.40 tok/s`** | **`2.56x`** |
+| `2M` `QAT` GPU Training (`B=4, S=128`) | `156.6 tok/s` | **`2,281.0 tok/s`** | **`14.57x`** |
+
+### 5.4 Real Pretrained Models (`Shale-13M` & `SmolLM2-135M`)
 - **`shale_13m_organic_sft_best_t158.sil` (`T158-TMAC`, `d=320, L=10`)**:
-  - `--verify`: `Jaguar AVX1` (`max_err=0.000005`), `GCN 1.1 D3D12 KV-FP32` (`max_err=0.000002`), and `GCN 1.1 D3D12 KV-FP16` (`max_err=0.002663`) all **`100% EXACT`**.
-  - `--bench`: **`705.88 tok/s`** (`1.42 ms/tok`, `Jaguar SSSE3 INT8 6T`), `429.76 tok/s` (`Jaguar AVX1 6T`), **`160.99 tok/s`** (`GCN 1.1 D3D12`, `99.2%` peak GPU).
-  - `--generate`: **`807.22 tok/s`** (`jaguar_int8`), **`170.93 tok/s`** (`d3d12`).
+  - `--verify`: `Jaguar AVX1` (`max_err=0.000005`), `GCN 1.1 D3D12 KV-FP32` (`max_err=0.000002`), and `GCN 1.1 D3D12 KV-FP16` (`max_err=0.002678`) all **`100% EXACT`**.
+  - `--bench`: **`692.23–705.88 tok/s`** (`Jaguar SSSE3 INT8 6T`), `429.23 tok/s` (`Jaguar AVX1 6T`), **`493.60 tok/s`** (`GCN 1.1 D3D12`).
+  - `--generate`: **`807.22 tok/s`** (`jaguar_int8`), **`170.93 tok/s`** (`d3d12` pre-opt).
 - **`smollm2_135m_q4.sil` (`Q4_0`, `d=576, L=30`)**:
-  - `--verify`: `Jaguar AVX1` (`max_err=0.000025`), `GCN 1.1 D3D12 KV-FP32` (`max_err=0.000017`), and `GCN 1.1 D3D12 KV-FP16` (`max_err=0.026444`) all **`100% EXACT`**.
-  - `--bench`: **`50.66 tok/s`** (`GCN 1.1 D3D12`), `29.76 tok/s` (`Jaguar AVX1 6T`).
-  - `--generate` (`d3d12`, 64 tokens): **`46.68 tok/s`** (`97.6%` peak GPU).
+  - `--verify`: `Jaguar AVX1` (`max_err=0.000025`), `GCN 1.1 D3D12 KV-FP32` (`max_err=0.000025`), and `GCN 1.1 D3D12 KV-FP16` (`max_err=0.025157`) all **`100% EXACT`**.
+  - `--bench`: **`118.43 tok/s`** (`GCN 1.1 D3D12`), `30.69 tok/s` (`Jaguar AVX1 6T`).
+  - `--generate` (`d3d12`, 64 tokens): **`106.12 tok/s`**.
 
-### 5.4 On-Console GPU Training (`organic_valid.txt`, `B=4, S=128, d=160, L=4`, `QAT=1`)
-- `step 1/30`: `loss=8.3283 | 156.2 tok/s` -> `step 20/30`: `loss=6.6182 | 156.6 tok/s` -> `step 30/30`: `loss=6.6983 | 156.6 tok/s` (`100.0%` peak GPU), saving `shale_xbox_2m_{fp32,q4,t158}.sil` directly to `LocalState` and generating on `shale_xbox_2m_t158.sil` at **`591.80 tok/s`**.
+### 5.5 On-Console GPU Training (`organic_valid.txt`, `B=4, S=128, d=160, L=4`, `QAT=1`)
+- `step 1/30`: `loss=8.3283 | 2242.6 tok/s` -> `step 20/30`: `loss=6.6182 | 2247.8 tok/s` -> `step 30/30`: `loss=6.6983 | 2281.0 tok/s`, saving `shale_xbox_2m_{fp32,q4,t158}.sil` directly to `LocalState`.
 
 ---
 
-## 6. Quick-Start Build, Deploy & LAN Control
+## 6. Quick-Start Build, Deploy & Zero-Reupload LAN Control
+
+- **In-place upgrades**: `build_xbox.sh` auto-increments `build/xbox/version_rev.txt` (`1.0.0.<REV>`) and `xbox_deploy.py deploy` stops the running instance without uninstalling, preserving all `LocalState` models/corpora.
+- **Hot-reload HLSL**: Uploading `gcn1_infer.hlsl` or `gcn1_train.hlsl` to `LocalState` (`upload`) overrides the packaged shaders immediately on the next run.
+- **Direct LAN fetch**: `POST http://192.168.4.39:8080/fetch` with `{"url":"http://<host>:<port>/path/model.sil"}` streams directly into `LocalState` without a Mac double-hop.
 
 ```bash
 # 1. Build & sign MSIX on macOS (or Windows CI: pwsh -File scripts/xbox_uwp/build_xbox.ps1 via .github/workflows/ci.yml xbox-uwp job)
@@ -108,7 +141,7 @@ Implemented in [`scripts/xbox_uwp/build_xbox.sh`](../../scripts/xbox_uwp/build_x
 # 2. One-time: trust build/xbox/shale_xbox_dev.cer & enable Game Mode (needs 1 reboot)
 python3 scripts/xbox_uwp/xbox_deploy.py force-game-mode --ip 192.168.4.39
 
-# 3. Deploy & launch
+# 3. Deploy (in-place, preserves LocalState) & launch
 python3 scripts/xbox_uwp/xbox_deploy.py deploy --ip 192.168.4.39
 python3 scripts/xbox_uwp/xbox_deploy.py launch --ip 192.168.4.39
 

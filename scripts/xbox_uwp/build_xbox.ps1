@@ -72,13 +72,13 @@ $TrainEntries = @(
 $InferHlsl = Join-Path $RootDir "kernels\gcn1_infer.hlsl"
 foreach ($e in $InferEntries) {
     $cso = Join-Path $FxcDir "$e.cso"
-    & $Fxc /nologo /T cs_5_1 /O3 /E $e /Fo $cso $InferHlsl
+    & $Fxc /nologo /WX /T cs_5_1 /O3 /E $e /Fo $cso $InferHlsl
     if ($LASTEXITCODE -ne 0) { throw "HLSL compile failed for $InferHlsl : $e" }
 }
 $TrainHlsl = Join-Path $RootDir "kernels\gcn1_train.hlsl"
 foreach ($e in $TrainEntries) {
     $cso = Join-Path $FxcDir "$e.cso"
-    & $Fxc /nologo /T cs_5_1 /O3 /E $e /Fo $cso $TrainHlsl
+    & $Fxc /nologo /WX /T cs_5_1 /O3 /E $e /Fo $cso $TrainHlsl
     if ($LASTEXITCODE -ne 0) { throw "HLSL compile failed for $TrainHlsl : $e" }
 }
 Write-Host "  Validated $($InferEntries.Count + $TrainEntries.Count) cs_5_1 shaders."

@@ -69,20 +69,7 @@ struct D3d12TrainCtx {
 };
 
 static char* ReadTrainHlsl(const char* kernel_dir, size_t* out_len) {
-    char path[512];
-    snprintf(path, sizeof(path), "%s\\gcn1_train.hlsl", sil_d3d12_resolve_kernel_dir(kernel_dir));
-    FILE* f = fopen(path, "rb");
-    if (!f) return nullptr;
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (sz <= 0) { fclose(f); return nullptr; }
-    char* b = (char*)malloc((size_t)sz + 1u);
-    size_t nr = fread(b, 1, (size_t)sz, f);
-    fclose(f);
-    b[nr] = '\0';
-    if (out_len) *out_len = nr;
-    return b;
+    return sil_d3d12_read_hlsl(kernel_dir, "gcn1_train.hlsl", out_len);
 }
 
 typedef HRESULT (WINAPI *PFN_ShaleD3D12CreateDeviceT)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
@@ -575,7 +562,7 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
     }
 
     TrainBuf x_final, x_norm, inv_final, logits, losses;
-    TrainBuf dx, d_tmp, dq, dk, dv, d_h1, d_h3, d_glu;
+    TrainBuf dx, d_tmp, dq, dk, dv, d_attn_dot, d_h1, d_h3, d_glu;
     AllocTrainBuf(c, (size_t)N_tok * d * 4u, &x_final);
     AllocTrainBuf(c, (size_t)N_tok * d * 4u, &x_norm);
     AllocTrainBuf(c, (size_t)N_tok * 4u,     &inv_final);
@@ -586,6 +573,7 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
     AllocTrainBuf(c, (size_t)N_tok * q_dim * 4u, &dq);
     AllocTrainBuf(c, (size_t)N_tok * kv_dim * 4u, &dk);
     AllocTrainBuf(c, (size_t)N_tok * kv_dim * 4u, &dv);
+    AllocTrainBuf(c, (size_t)N_tok * cfg->n_heads * 4u, &d_attn_dot);
     AllocTrainBuf(c, (size_t)N_tok * ff * 4u, &d_h1);
     AllocTrainBuf(c, (size_t)N_tok * ff * 4u, &d_h3);
     AllocTrainBuf(c, (size_t)N_tok * ff * 4u, &d_glu);
@@ -873,10 +861,13 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
             c->list->SetComputeRootShaderResourceView(4, la[l].v.va);
             c->list->SetComputeRootUnorderedAccessView(5, la[l].probs.va);
             c->list->SetComputeRootUnorderedAccessView(6, dq.va);
+            c->list->SetComputeRootUnorderedAccessView(7, d_attn_dot.va);
             c->list->Dispatch((uint32_t)((N_tok * cfg->n_heads + 63) / 64), 1, 1);
+            TUavBarrier(c, d_attn_dot.res);
 
             c->list->SetPipelineState(c->pso_attn_dkv);
             c->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
+            c->list->SetComputeRootShaderResourceView(3, d_attn_dot.va);
             c->list->SetComputeRootUnorderedAccessView(6, dk.va);
             c->list->SetComputeRootUnorderedAccessView(7, dv.va);
             c->list->Dispatch((uint32_t)((N_tok * cfg->n_kv_heads + 63) / 64), 1, 1);
@@ -989,7 +980,7 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
     free(h_in); free(h_tgt); free(h_loss);
     FreeTrainBuf(&d_toks); FreeTrainBuf(&d_tgts); FreeTrainBuf(&d_rcos); FreeTrainBuf(&d_rsin); FreeTrainBuf(&d_adam);
     FreeTrainBuf(&x_final); FreeTrainBuf(&x_norm); FreeTrainBuf(&inv_final); FreeTrainBuf(&logits); FreeTrainBuf(&losses);
-    FreeTrainBuf(&dx); FreeTrainBuf(&d_tmp); FreeTrainBuf(&dq); FreeTrainBuf(&dk); FreeTrainBuf(&dv);
+    FreeTrainBuf(&dx); FreeTrainBuf(&d_tmp); FreeTrainBuf(&dq); FreeTrainBuf(&dk); FreeTrainBuf(&dv); FreeTrainBuf(&d_attn_dot);
     FreeTrainBuf(&d_h1); FreeTrainBuf(&d_h3); FreeTrainBuf(&d_glu);
     for (int32_t l = 0; l < cfg->n_layers; l++) {
         FreeTrainBuf(&la[l].x_in); FreeTrainBuf(&la[l].x_att); FreeTrainBuf(&la[l].inv_att);

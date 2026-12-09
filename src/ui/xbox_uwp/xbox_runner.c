@@ -473,7 +473,12 @@ void xbox_runner_init(const char* local_dir, const char* install_dir) {
     g_state.train_qat = 1;
     snprintf(g_state.prompt, sizeof(g_state.prompt), "Once upon a time, there was a little ");
     snprintf(g_state.status_text, sizeof(g_state.status_text), "Ready (Xbox One S Jaguar 6C + GCN 1.1 D3D12)");
-    if (local_dir) snprintf(g_state.hw.local_dir, sizeof(g_state.hw.local_dir), "%s", local_dir);
+    if (local_dir) {
+        snprintf(g_state.hw.local_dir, sizeof(g_state.hw.local_dir), "%s", local_dir);
+#if SIL_HAVE_D3D12
+        if (local_dir[0]) sil_d3d12_set_override_kernel_dir(local_dir);
+#endif
+    }
     if (install_dir) {
         snprintf(g_state.hw.install_dir, sizeof(g_state.hw.install_dir), "%s", install_dir);
 #if SIL_HAVE_D3D12
