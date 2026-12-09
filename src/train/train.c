@@ -1944,9 +1944,9 @@ SilModel* train_model_gt740m(const SilConfig* cfg, const int32_t* tokens, size_t
                     no_improve++;
                 }
                 double train_elapsed = prior_elapsed + ((t_now() - t_start) - overhead_sec);
-                printf("[EVAL-MID] step %4d/%d | ValLoss=%.4f | PPL=%6.2f | Top1=%5.1f%% | Top5=%5.1f%% | BLiMP=%2d/24 | Cloze=%2d/24 | best=%.4f\n",
-                       step, opts->steps, er.val_loss, er.ppl, er.top1_pct, er.top5_pct,
-                       er.blimp_ok, er.cloze_ok, best_val_loss);
+                printf("[EVAL-MID] step %4d/%d | ValLoss=%.4f | PPL=%6.2f | BPB=%5.3f | Top1=%5.1f%% | Top5=%5.1f%% | BLiMP=%2d/24 | Cloze=%2d/24 | Gen64=%2d/64 | best=%.4f\n",
+                       step, opts->steps, er.val_loss, er.ppl, er.bpb, er.top1_pct, er.top5_pct,
+                       er.blimp_ok, er.cloze_ok, er.gen64_ok, best_val_loss);
                 fflush(stdout);
                 append_eval_csv(opts->out_prefix, step, last_loss, &er, lr, train_elapsed);
 

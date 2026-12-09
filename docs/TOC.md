@@ -9,7 +9,7 @@
 - [`../AGENTS.md`](../AGENTS.md) — Guide for humans and coding agents on repo structure, reading order, intrinsic deferral, Shale-first priority, benchmark archival rules, and contribution workflow
 - [`../EXTERNAL-MODELS.md`](../EXTERNAL-MODELS.md) — Copy-pasteable fetch, `--import-gguf`, `--verify`, `--generate`, & `--chat` workflow for pretrained Hugging Face GGUF models, observed speed/quality comparison, code/kernel split, and secondary external optimization notes
 - [`../HARDWARE-BENCHMARKS.md`](../HARDWARE-BENCHMARKS.md) — **Latest active-wave (`Waves 17–19`)** speed, Wave 1 -> latest peak progressions, `--verify` parity, and `--bench-shapes` / external GGUF results
-- [`../MODEL-QUALITY.md`](../MODEL-QUALITY.md) — **Latest active (`Waves 14–16`)** held-out validation loss / perplexity / `BPB`, INT8 fidelity, `BLiMP`, `StoryCloze`, & Shale-vs-GGUF quality comparison
+- [`../MODEL-QUALITY.md`](../MODEL-QUALITY.md) — **Latest active (`Waves 14–20`)** multi-domain `ValLoss` / `PPL` / `BPB` (`Organic`, `WikiText-103`, `TinyStories`), INT8 fidelity, `BLiMP`, `StoryCloze`, `GenBench (64)`, & 11-model 2024–2026 comparison
 - [`BENCHMARKS-ARCHIVE.md`](BENCHMARKS-ARCHIVE.md) — Historical training throughput, `--profile`, speculative decoding, `--bench-power`, & Waves 1–16 benchmark archive
 - [`QUALITY-ARCHIVE.md`](QUALITY-ARCHIVE.md) — Superseded quality checkpoints (`Waves 1–13`) & controlled `2M` ablations archive
 - [`MODEL-ARCHITECTURE.md`](MODEL-ARCHITECTURE.md) — Human-readable layer definitions, presets (`2M`, `13M`, `25M`, `110M`), math, and code map
@@ -20,7 +20,7 @@
 
 ---
 
-## 2. Chronological Design & Optimization Waves (`docs/01` .. `docs/24`)
+## 2. Chronological Design & Optimization Waves (`docs/01` .. `docs/25`)
 
 - [01 — Hardware Profile](01-hardware-profile.md) — Platform characterization & OpenCL + inline PTX rationale
 - [02 — Format & Tokenizer](02-format-and-tokenizer.md) — Split-SoA `.sil` overview (`Q4_0`, `T158`) & 4096-vocab byte-level BPE
@@ -46,3 +46,4 @@
 - [22 — Wave-17 Dual-SMX FlashDecoding (`1,226.83 tok/s`), HD 4000 Tiled FlashAttn & `KV-INT8`, & CPU `K=4` Prefill](22-wave17-flashdecoding-hd4k-kv-int8-and-cpu-batch-prefill.md) — **All-time `13M T158` record (`1,226.83 tok/s` GT 740M)**, **`2.17x`** `ctx=512` (`687.06 tok/s`, `381.84` @ `ctx=1024`), **`5.08x`** HD 4000 `KV-FP16` recovery (`133.72 tok/s`) + native `KV-INT8` (`109.60`, `0.70 MB`), **`400.52 tok/s`** HD 4000 prefill, **`+40.3%`** CPU `SSSE3 INT8 K=4` prefill (`1,141.07 tok/s`), and **`+30.6%`** HD 4000 `Shale-25M` (`187.81` Mega / `234.16` Burst)
 - [23 — Wave-18 Industry Small-LLM Shape Benchmarks (`SmolLM2-135M` to `TinyLlama-1.1B`)](23-wave18-industry-llm-shape-benchmarks.md) — Live `--bench-shapes` (`T158` & `Q4_0`) across `SmolLM2-135M` (`212.09 tok/s`), `SmolLM2-360M` (`109.60 tok/s`), `Qwen2.5-0.5B` (`83.18 tok/s`), & **`TinyLlama-1.1B`** (**`47.88 tok/s` CPU INT8 `T158`**, `28.93` 740M `T158`, `21.96` 740M `Q4_0` @ **`99.6%` HW BW**)
 - [24 — Wave-19 Real Pretrained GGUF Inference, Code Split & Intrinsic Layers](24-wave19-gguf-pretrained-llm-inference.md) — Zero-dependency `--import-gguf` (`F32..Q6_K`), `BPE2` (`GPT-2`/`SPM`), `SIL_FLAG_SILU` SwiGLU (**`SmolLM2-135M` @ `60.38 tok/s`**, **`TinyLlama-1.1B` @ `15.79 tok/s`**), `src/{compat,bench,layers}/` split with hardware-intrinsic deferral, benchmark archival, & cross-model quality evaluation
+- [25 — Wave-20 100% Organic Pretraining & SFT, `GenBench (64)`, `MiniCPM5-1B`, & `10 GB` Hygiene](25-wave20-organic-pretraining-sft-and-eval.md) — `SimpleWiki+Gutenberg+BabyLM` (`3M` tok `Shale-13M-Organic-3K` -> **`8.86x` WikiText-103 PPL cut**, `2.025 BPB` vs `1.901` May 2026 `MiniCPM5-1B`), `Dolly+OASST2` human SFT, `O(N log N)` SPM / dynamic `bpe.c`, `Q4_1`/`Q5_1` & `head_dim=128` GK208 fix, `10 GB` cleanup scripts, & 11-model `GenBench (64)` sweep

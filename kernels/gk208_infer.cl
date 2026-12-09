@@ -763,13 +763,17 @@ __kernel void gqa_attn_sm35(__global const float* q, __global const kv_t* k_cach
 
     float q0 = (lane < head_dim) ? qh[lane] : 0.0f;
     float q1 = (lane + 32 < head_dim) ? qh[lane + 32] : 0.0f;
+    float q2 = (lane + 64 < head_dim) ? qh[lane + 64] : 0.0f;
+    float q3 = (lane + 96 < head_dim) ? qh[lane + 96] : 0.0f;
 
     float max_s = -1e30f;
     for (int t = 0; t <= pos; t++) {
         const __global kv_t* kh = k_cache + layer_kv_off + t * kv_dim + kvh * head_dim;
         float dot = 0.0f;
-        if (lane < head_dim)      dot = ptx_fma(q0, KV_LOAD(kh[lane]), dot);
-        if (lane + 32 < head_dim) dot = ptx_fma(q1, KV_LOAD(kh[lane + 32]), dot);
+        if (lane < head_dim)       dot = ptx_fma(q0, KV_LOAD(kh[lane]), dot);
+        if (lane + 32 < head_dim)  dot = ptx_fma(q1, KV_LOAD(kh[lane + 32]), dot);
+        if (lane + 64 < head_dim)  dot = ptx_fma(q2, KV_LOAD(kh[lane + 64]), dot);
+        if (lane + 96 < head_dim)  dot = ptx_fma(q3, KV_LOAD(kh[lane + 96]), dot);
         dot = warp_reduce_sum(dot) * inv_sqrt;
         float bcast;
         asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bcast) : "f"(dot));
@@ -791,16 +795,20 @@ __kernel void gqa_attn_sm35(__global const float* q, __global const kv_t* k_cach
     float inv_se = 1.0f / bcast_se;
     mem_fence(CLK_GLOBAL_MEM_FENCE);
 
-    float o0 = 0.0f, o1 = 0.0f;
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
     for (int t = 0; t <= pos; t++) {
         float a = ah[t] * inv_se;
         const __global kv_t* vh = v_cache + layer_kv_off + t * kv_dim + kvh * head_dim;
-        if (lane < head_dim)      o0 = ptx_fma(a, KV_LOAD(vh[lane]), o0);
-        if (lane + 32 < head_dim) o1 = ptx_fma(a, KV_LOAD(vh[lane + 32]), o1);
+        if (lane < head_dim)       o0 = ptx_fma(a, KV_LOAD(vh[lane]), o0);
+        if (lane + 32 < head_dim)  o1 = ptx_fma(a, KV_LOAD(vh[lane + 32]), o1);
+        if (lane + 64 < head_dim)  o2 = ptx_fma(a, KV_LOAD(vh[lane + 64]), o2);
+        if (lane + 96 < head_dim)  o3 = ptx_fma(a, KV_LOAD(vh[lane + 96]), o3);
     }
     __global float* oh = out + h * head_dim;
-    if (lane < head_dim)      oh[lane]      = o0;
-    if (lane + 32 < head_dim) oh[lane + 32] = o1;
+    if (lane < head_dim)       oh[lane]      = o0;
+    if (lane + 32 < head_dim)  oh[lane + 32] = o1;
+    if (lane + 64 < head_dim)  oh[lane + 64] = o2;
+    if (lane + 96 < head_dim)  oh[lane + 96] = o3;
 }
 
 __kernel void swiglu_sm35(__global float* gate, __global const float* up, int n, int use_silu) {
@@ -946,13 +954,17 @@ __kernel void gqa_attn_batch_sm35(__global const float* q_batch, __global const 
 
     float q0 = (lane < head_dim) ? qh[lane] : 0.0f;
     float q1 = (lane + 32 < head_dim) ? qh[lane + 32] : 0.0f;
+    float q2 = (lane + 64 < head_dim) ? qh[lane + 64] : 0.0f;
+    float q3 = (lane + 96 < head_dim) ? qh[lane + 96] : 0.0f;
 
     float max_s = -1e30f;
     for (int t = 0; t <= pos; t++) {
         const __global kv_t* kh = k_cache + layer_kv_off + t * kv_dim + kvh * head_dim;
         float dot = 0.0f;
-        if (lane < head_dim)      dot = ptx_fma(q0, KV_LOAD(kh[lane]), dot);
-        if (lane + 32 < head_dim) dot = ptx_fma(q1, KV_LOAD(kh[lane + 32]), dot);
+        if (lane < head_dim)       dot = ptx_fma(q0, KV_LOAD(kh[lane]), dot);
+        if (lane + 32 < head_dim)  dot = ptx_fma(q1, KV_LOAD(kh[lane + 32]), dot);
+        if (lane + 64 < head_dim)  dot = ptx_fma(q2, KV_LOAD(kh[lane + 64]), dot);
+        if (lane + 96 < head_dim)  dot = ptx_fma(q3, KV_LOAD(kh[lane + 96]), dot);
         dot = warp_reduce_sum(dot) * inv_sqrt;
         float bcast;
         asm volatile("shfl.idx.b32 %0, %1, 0, 31;" : "=f"(bcast) : "f"(dot));
@@ -974,16 +986,20 @@ __kernel void gqa_attn_batch_sm35(__global const float* q_batch, __global const 
     float inv_se = 1.0f / bcast_se;
     mem_fence(CLK_GLOBAL_MEM_FENCE);
 
-    float o0 = 0.0f, o1 = 0.0f;
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
     for (int t = 0; t <= pos; t++) {
         float a = ah[t] * inv_se;
         const __global kv_t* vh = v_cache + layer_kv_off + t * kv_dim + kvh * head_dim;
-        if (lane < head_dim)      o0 = ptx_fma(a, KV_LOAD(vh[lane]), o0);
-        if (lane + 32 < head_dim) o1 = ptx_fma(a, KV_LOAD(vh[lane + 32]), o1);
+        if (lane < head_dim)       o0 = ptx_fma(a, KV_LOAD(vh[lane]), o0);
+        if (lane + 32 < head_dim)  o1 = ptx_fma(a, KV_LOAD(vh[lane + 32]), o1);
+        if (lane + 64 < head_dim)  o2 = ptx_fma(a, KV_LOAD(vh[lane + 64]), o2);
+        if (lane + 96 < head_dim)  o3 = ptx_fma(a, KV_LOAD(vh[lane + 96]), o3);
     }
     __global float* oh = out_batch + (size_t)j * q_dim + h * head_dim;
-    if (lane < head_dim)      oh[lane]      = o0;
-    if (lane + 32 < head_dim) oh[lane + 32] = o1;
+    if (lane < head_dim)       oh[lane]      = o0;
+    if (lane + 32 < head_dim)  oh[lane + 32] = o1;
+    if (lane + 64 < head_dim)  oh[lane + 64] = o2;
+    if (lane + 96 < head_dim)  oh[lane + 96] = o3;
 }
 
 __kernel void argmax_sm35(__global const float* logits, __global int* out_tok, int vocab_size) {

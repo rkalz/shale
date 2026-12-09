@@ -117,6 +117,101 @@ static const ClozeItem CLOZE_ITEMS[24] = {
     { "She washed her dirty hands with ", "soap.", "grass." }
 };
 
+static const GrammarPair GEN_SYNTAX_PAIRS[32] = {
+    { "The keys to the cabinet are on the table.", "The keys to the cabinet is on the table." },
+    { "Neither the manager nor the employees were notified.", "Neither the manager nor the employees was notified." },
+    { "Each of the students has submitted an essay.", "Each of the students have submitted an essay." },
+    { "The box of antique coins belongs in the museum.", "The box of antique coins belong in the museum." },
+    { "Several members of the committee disagree with the proposal.", "Several members of the committee disagrees with the proposal." },
+    { "The bridge was built by engineers in the nineteenth century.", "The bridge was build by engineers in the nineteenth century." },
+    { "Had she known the truth, she would have spoken earlier.", "Had she knew the truth, she would have spoken earlier." },
+    { "By the time the train arrived, we had already eaten.", "By the time the train arrived, we had already ate." },
+    { "The letter was written in careful cursive ink.", "The letter was wrote in careful cursive ink." },
+    { "The mountain road is steeper than the coastal highway.", "The mountain road is more steep than the coastal highway." },
+    { "This translation is much clearer than the previous edition.", "This translation is much more clearer than the previous edition." },
+    { "The astronomer blamed herself for missing the eclipse.", "The astronomer blamed himself for missing the eclipse." },
+    { "The sailors prepared themselves for the approaching storm.", "The sailors prepared theirselves for the approaching storm." },
+    { "Hardly anyone noticed the quiet change in policy.", "Hardly no one noticed the quiet change in policy." },
+    { "Nobody had any doubt about the final measurement.", "Nobody had no doubt about the final measurement." },
+    { "What did the archaeologist discover beneath the temple?", "What did the archaeologist discovered beneath the temple?" },
+    { "Where have the migratory birds flown for the winter?", "Where has the migratory birds flown for the winter?" },
+    { "The violinist must practice every morning before the concert.", "The violinist must practices every morning before the concert." },
+    { "If the experiment were repeated, the results would match.", "If the experiment was repeat, the results would match." },
+    { "Few historians doubt that trade shaped ancient cities.", "Few historians doubts that trade shaped ancient cities." },
+    { "The list of ingredients appears on the back label.", "The list of ingredients appear on the back label." },
+    { "Both the captain and the navigator know the route.", "Both the captain and the navigator knows the route." },
+    { "A flock of wild geese flies south every autumn.", "A flock of wild geese fly south every autumn." },
+    { "The witness swore that she had seen nothing unusual.", "The witness swore that she had saw nothing unusual." },
+    { "Whom did the committee appoint as the new director?", "Whom did the committee appointed as the new director?" },
+    { "There are fewer mistakes in the revised manuscript.", "There are less mistakes in the revised manuscript." },
+    { "She insisted that the report be delivered before noon.", "She insisted that the report is deliver before noon." },
+    { "Scarcely had the curtain fallen when applause erupted.", "Scarcely had the curtain fell when applause erupted." },
+    { "The paintings hung in the gallery were restored last year.", "The paintings hanged in the gallery were restored last year." },
+    { "Neither of the solutions solves the underlying problem.", "Neither of the solutions solve the underlying problem." },
+    { "They ought to check the instruments before departure.", "They ought checking the instruments before departure." },
+    { "Having finished the chapter, he closed the notebook.", "Having finish the chapter, he closed the notebook." }
+};
+
+static const ClozeItem GEN_FACT_ITEMS[32] = {
+    { "The capital city of France is ", "Paris.", "Tokyo." },
+    { "Water freezes at zero degrees ", "Celsius.", "kilograms." },
+    { "Earth orbits once a year around the ", "Sun.", "Moon." },
+    { "Humans breathe in oxygen and exhale carbon ", "dioxide.", "granite." },
+    { "The Pacific is the Earth's largest ", "ocean.", "desert." },
+    { "Green plants use sunlight to make food through ", "photosynthesis.", "evaporation." },
+    { "A compass needle points toward magnetic ", "north.", "purple." },
+    { "The heart pumps blood throughout the human ", "body.", "forest." },
+    { "Sound travels through air in the form of ", "waves.", "bricks." },
+    { "William Shakespeare wrote famous plays in ", "English.", "chemistry." },
+    { "Diamonds and graphite are both forms of the element ", "carbon.", "sodium." },
+    { "Gravity keeps the planets in orbit inside the solar ", "system.", "library." },
+    { "The Nile is a major river flowing north through ", "Egypt.", "Antarctica." },
+    { "In a right triangle, the longest side is called the ", "hypotenuse.", "thermometer." },
+    { "Honeybees gather sweet nectar from blooming ", "flowers.", "glaciers." },
+    { "The steam engine helped launch the Industrial ", "Revolution.", "Archipelago." },
+    { "Mercury is the planet closest to the ", "Sun.", "continent." },
+    { "Butterflies begin their lives as caterpillars before forming a ", "chrysalis.", "telescope." },
+    { "The Sahara is a vast desert located in northern ", "Africa.", "Alaska." },
+    { "Electric current is measured in units called ", "amperes.", "centuries." },
+    { "Vaccines help train the body's immune ", "system.", "calendar." },
+    { "Volcanoes erupt when molten rock called magma rises from ", "underground.", "spacecraft." },
+    { "Every complete sentence needs a subject and a ", "verb.", "hammer." },
+    { "Jupiter is the largest planet in our solar ", "system.", "kitchen." },
+    { "Books in public libraries are organized by author and ", "subject.", "weather." },
+    { "Saltwater has a higher density than fresh ", "water.", "copper." },
+    { "Microscopes allow scientists to observe tiny living ", "cells.", "mountains." },
+    { "The equator divides our planet into northern and southern ", "hemispheres.", "alphabets." },
+    { "Iron rusts when it reacts with oxygen and ", "moisture.", "silence." },
+    { "Isaac Newton formulated the laws of motion and ", "gravity.", "poetry." },
+    { "A leap year occurs when February has twenty-nine ", "days.", "ounces." },
+    { "Telescopes use lenses or mirrors to gather distant ", "light.", "sand." }
+};
+
+static int eval_pairs_suite(SilGpuState* gpu, SilCpuState* cpu, const SilBpe* bpe,
+                            const GrammarPair* gp, int n_gp,
+                            const ClozeItem* ci, int n_ci,
+                            float* logits, int32_t V) {
+    int ok = 0;
+    for (int i = 0; i < n_gp; i++) {
+        double lg = gpu ? score_sequence_logprob(gpu, bpe, gp[i].good, logits, V)
+                        : score_sequence_logprob_cpu(cpu, bpe, gp[i].good, logits, V);
+        double lb = gpu ? score_sequence_logprob(gpu, bpe, gp[i].bad, logits, V)
+                        : score_sequence_logprob_cpu(cpu, bpe, gp[i].bad, logits, V);
+        if (lg > lb) ok++;
+    }
+    char buf_g[384], buf_b[384];
+    for (int i = 0; i < n_ci; i++) {
+        snprintf(buf_g, sizeof(buf_g), "%s%s", ci[i].ctx, ci[i].good);
+        snprintf(buf_b, sizeof(buf_b), "%s%s", ci[i].ctx, ci[i].bad);
+        double lg = gpu ? score_sequence_logprob(gpu, bpe, buf_g, logits, V)
+                        : score_sequence_logprob_cpu(cpu, bpe, buf_g, logits, V);
+        double lb = gpu ? score_sequence_logprob(gpu, bpe, buf_b, logits, V)
+                        : score_sequence_logprob_cpu(cpu, bpe, buf_b, logits, V);
+        if (lg > lb) ok++;
+    }
+    return ok;
+}
+
 int eval_run_suite(const char* model_path, const char* bpe_path, const char* corpus_path) {
     SilModel* m = sil_model_load(model_path);
     SilBpe* bpe = bpe_load(bpe_path);
@@ -190,30 +285,21 @@ int eval_run_suite(const char* model_path, const char* bpe_path, const char* cor
     }
 
     /* 2. BLiMP Grammar Minimal Pairs */
-    int blimp_ok = 0;
-    for (int i = 0; i < 24; i++) {
-        double lg = score_sequence_logprob(gpu, bpe, BLIMP_PAIRS[i].good, logits, V);
-        double lb = score_sequence_logprob(gpu, bpe, BLIMP_PAIRS[i].bad,  logits, V);
-        if (lg > lb) blimp_ok++;
-    }
+    int blimp_ok = eval_pairs_suite(gpu, NULL, bpe, BLIMP_PAIRS, 24, NULL, 0, logits, V);
 
     /* 3. StoryCloze Commonsense Completion */
-    int cloze_ok = 0;
-    char buf_g[256], buf_b[256];
-    for (int i = 0; i < 24; i++) {
-        snprintf(buf_g, sizeof(buf_g), "%s%s", CLOZE_ITEMS[i].ctx, CLOZE_ITEMS[i].good);
-        snprintf(buf_b, sizeof(buf_b), "%s%s", CLOZE_ITEMS[i].ctx, CLOZE_ITEMS[i].bad);
-        double lg = score_sequence_logprob(gpu, bpe, buf_g, logits, V);
-        double lb = score_sequence_logprob(gpu, bpe, buf_b, logits, V);
-        if (lg > lb) cloze_ok++;
-    }
+    int cloze_ok = eval_pairs_suite(gpu, NULL, bpe, NULL, 0, CLOZE_ITEMS, 24, logits, V);
 
-    printf("[EVAL] %-32s | ValLoss=%.4f | PPL=%7.2f | BPB=%5.3f | Top1=%5.1f%% | Top5=%5.1f%% | BLiMP=%2d/24 (%4.1f%%) | Cloze=%2d/24 (%4.1f%%)\n",
+    /* 4. GenBench (64) General-English Syntax + Factual Completion */
+    int gen64_ok = eval_pairs_suite(gpu, NULL, bpe, GEN_SYNTAX_PAIRS, 32, GEN_FACT_ITEMS, 32, logits, V);
+
+    printf("[EVAL] %-32s | ValLoss=%.4f | PPL=%7.2f | BPB=%5.3f | Top1=%5.1f%% | Top5=%5.1f%% | BLiMP=%2d/24 (%4.1f%%) | Cloze=%2d/24 (%4.1f%%) | Gen64=%2d/64 (%4.1f%%)\n",
            model_path, val_loss, ppl, bpb,
            val_toks ? (100.0 * top1_hits / val_toks) : 0.0,
            val_toks ? (100.0 * top5_hits / val_toks) : 0.0,
            blimp_ok, 100.0 * blimp_ok / 24.0,
-           cloze_ok, 100.0 * cloze_ok / 24.0);
+           cloze_ok, 100.0 * cloze_ok / 24.0,
+           gen64_ok, 100.0 * gen64_ok / 64.0);
 
     free(logits);
     gpu_state_free(gpu);
@@ -227,6 +313,7 @@ int eval_model_cpu_ex(const SilModel* m, const SilBpe* bpe, const char* corpus_p
     memset(out, 0, sizeof(*out));
     out->blimp_total = 24;
     out->cloze_total = 24;
+    out->gen64_total = 64;
 
     SilCpuState* cpu = cpu_state_create_ex(m, 4, fast_int8);
     if (!cpu) return 1;
@@ -284,23 +371,13 @@ int eval_model_cpu_ex(const SilModel* m, const SilBpe* bpe, const char* corpus_p
     }
 
     /* 2. BLiMP Grammar Minimal Pairs */
-    int blimp_ok = 0;
-    for (int i = 0; i < 24; i++) {
-        double lg = score_sequence_logprob_cpu(cpu, bpe, BLIMP_PAIRS[i].good, logits, V);
-        double lb = score_sequence_logprob_cpu(cpu, bpe, BLIMP_PAIRS[i].bad,  logits, V);
-        if (lg > lb) blimp_ok++;
-    }
+    int blimp_ok = eval_pairs_suite(NULL, cpu, bpe, BLIMP_PAIRS, 24, NULL, 0, logits, V);
 
     /* 3. StoryCloze Commonsense Completion */
-    int cloze_ok = 0;
-    char buf_g[256], buf_b[256];
-    for (int i = 0; i < 24; i++) {
-        snprintf(buf_g, sizeof(buf_g), "%s%s", CLOZE_ITEMS[i].ctx, CLOZE_ITEMS[i].good);
-        snprintf(buf_b, sizeof(buf_b), "%s%s", CLOZE_ITEMS[i].ctx, CLOZE_ITEMS[i].bad);
-        double lg = score_sequence_logprob_cpu(cpu, bpe, buf_g, logits, V);
-        double lb = score_sequence_logprob_cpu(cpu, bpe, buf_b, logits, V);
-        if (lg > lb) cloze_ok++;
-    }
+    int cloze_ok = eval_pairs_suite(NULL, cpu, bpe, NULL, 0, CLOZE_ITEMS, 24, logits, V);
+
+    /* 4. GenBench (64) General-English Syntax + Factual Completion */
+    int gen64_ok = eval_pairs_suite(NULL, cpu, bpe, GEN_SYNTAX_PAIRS, 32, GEN_FACT_ITEMS, 32, logits, V);
 
     out->val_loss = val_loss;
     out->ppl      = ppl;
@@ -309,6 +386,7 @@ int eval_model_cpu_ex(const SilModel* m, const SilBpe* bpe, const char* corpus_p
     out->top5_pct = val_toks ? (100.0 * top5_hits / val_toks) : 0.0;
     out->blimp_ok = blimp_ok;
     out->cloze_ok = cloze_ok;
+    out->gen64_ok = gen64_ok;
 
     free(logits);
     cpu_state_free(cpu);
@@ -331,11 +409,12 @@ int eval_run_suite_cpu(const char* model_path, const char* bpe_path, const char*
     SilEvalResult res;
     int rc = eval_model_cpu_ex(m, bpe, corpus_path, fast_int8, &res);
     if (rc == 0) {
-        printf("[EVAL] %-32s (%s) | ValLoss=%.4f | PPL=%7.2f | BPB=%5.3f | Top1=%5.1f%% | Top5=%5.1f%% | BLiMP=%2d/24 (%4.1f%%) | Cloze=%2d/24 (%4.1f%%)\n",
+        printf("[EVAL] %-32s (%s) | ValLoss=%.4f | PPL=%7.2f | BPB=%5.3f | Top1=%5.1f%% | Top5=%5.1f%% | BLiMP=%2d/24 (%4.1f%%) | Cloze=%2d/24 (%4.1f%%) | Gen64=%2d/64 (%4.1f%%)\n",
                model_path, fast_int8 ? "CPU-INT8" : (SIL_HAVE_X86_AVX1 ? "CPU-AVX1" : "CPU-SCALAR"),
                res.val_loss, res.ppl, res.bpb, res.top1_pct, res.top5_pct,
                res.blimp_ok, 100.0 * res.blimp_ok / 24.0,
-               res.cloze_ok, 100.0 * res.cloze_ok / 24.0);
+               res.cloze_ok, 100.0 * res.cloze_ok / 24.0,
+               res.gen64_ok, 100.0 * res.gen64_ok / 64.0);
     }
     bpe_free(bpe);
     sil_model_free(m);

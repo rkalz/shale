@@ -36,7 +36,9 @@ enum {
     GGML_T_F32  = 0,
     GGML_T_F16  = 1,
     GGML_T_Q4_0 = 2,
+    GGML_T_Q4_1 = 3,
     GGML_T_Q5_0 = 6,
+    GGML_T_Q5_1 = 7,
     GGML_T_Q8_0 = 8,
     GGML_T_Q4_K = 12,
     GGML_T_Q5_K = 13,
@@ -160,7 +162,9 @@ static int ggml_type_sizes(uint32_t t, int32_t* block_size, size_t* type_size) {
         case GGML_T_F16:  *block_size = 1;   *type_size = 2;   return 0;
         case GGML_T_BF16: *block_size = 1;   *type_size = 2;   return 0;
         case GGML_T_Q4_0: *block_size = 32;  *type_size = 18;  return 0;
+        case GGML_T_Q4_1: *block_size = 32;  *type_size = 20;  return 0;
         case GGML_T_Q5_0: *block_size = 32;  *type_size = 22;  return 0;
+        case GGML_T_Q5_1: *block_size = 32;  *type_size = 24;  return 0;
         case GGML_T_Q8_0: *block_size = 32;  *type_size = 34;  return 0;
         case GGML_T_Q4_K: *block_size = 256; *type_size = 144; return 0;
         case GGML_T_Q5_K: *block_size = 256; *type_size = 176; return 0;
@@ -221,6 +225,21 @@ static int dequant_ggml_row(uint32_t t, const uint8_t* src, int32_t cols, float*
             }
             return 0;
         }
+        case GGML_T_Q4_1: {
+            int32_t nb = cols / 32;
+            for (int32_t b = 0; b < nb; b++) {
+                const uint8_t* bp = src + (size_t)b * 20u;
+                float d = sil_fp16_to_fp32(rd_u16(bp));
+                float m = sil_fp16_to_fp32(rd_u16(bp + 2));
+                const uint8_t* qs = bp + 4;
+                float* out = dst + (size_t)b * 32u;
+                for (int j = 0; j < 16; j++) {
+                    out[j]      = (float)(qs[j] & 0x0Fu) * d + m;
+                    out[j + 16] = (float)(qs[j] >> 4) * d + m;
+                }
+            }
+            return 0;
+        }
         case GGML_T_Q5_0: {
             int32_t nb = cols / 32;
             for (int32_t b = 0; b < nb; b++) {
@@ -236,6 +255,26 @@ static int dequant_ggml_row(uint32_t t, const uint8_t* src, int32_t cols, float*
                     int32_t x1 = (int32_t)((qs[j] >> 4) | xh_1) - 16;
                     out[j]      = (float)x0 * d;
                     out[j + 16] = (float)x1 * d;
+                }
+            }
+            return 0;
+        }
+        case GGML_T_Q5_1: {
+            int32_t nb = cols / 32;
+            for (int32_t b = 0; b < nb; b++) {
+                const uint8_t* bp = src + (size_t)b * 24u;
+                float d = sil_fp16_to_fp32(rd_u16(bp));
+                float m = sil_fp16_to_fp32(rd_u16(bp + 2));
+                uint32_t qh = rd_u32(bp + 4);
+                const uint8_t* qs = bp + 8;
+                float* out = dst + (size_t)b * 32u;
+                for (int j = 0; j < 16; j++) {
+                    uint8_t xh_0 = (uint8_t)(((qh >> j) << 4) & 0x10u);
+                    uint8_t xh_1 = (uint8_t)((qh >> (j + 12)) & 0x10u);
+                    int32_t x0 = (int32_t)((qs[j] & 0x0Fu) | xh_0);
+                    int32_t x1 = (int32_t)((qs[j] >> 4) | xh_1);
+                    out[j]      = (float)x0 * d + m;
+                    out[j + 16] = (float)x1 * d + m;
                 }
             }
             return 0;

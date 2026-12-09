@@ -1,6 +1,6 @@
 # External Pretrained GGUF Models on Shale (`--import-gguf`)
 
-> **Shale can directly import and execute real open-weight GGUF language models** (`F32`, `F16`, `BF16`, `Q4_0` lossless repack, `Q5_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`) on **CPU AVX1**, **NVIDIA GeForce GT 740M**, and **Intel HD Graphics 4000**, with **zero external runtime dependencies** and **`100% EXACT` cross-backend parity**.
+> **Shale can directly import and execute real open-weight GGUF language models** (`F32`, `F16`, `BF16`, `Q4_0` lossless repack, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`) on **CPU AVX1**, **NVIDIA GeForce GT 740M**, and **Intel HD Graphics 4000**, with **zero external runtime dependencies** and **`100% EXACT` cross-backend parity**.
 > Binary weights (`.gguf`, `.sil`, `.silbpe`) stay local and untracked (`models/` is in `.gitignore`). Follow the copy-pasteable commands below to fetch, convert, verify, benchmark, and chat with any supported GGUF model.
 
 ---
@@ -12,6 +12,9 @@
 | Model | Source Repository | Quant In -> `.sil` Out | Dimensions (`d / L / H / ff / V`) | Tokenizer & Chat Template | Active / File Size |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **`SmolLM2-135M-Instruct`** | `bartowski/SmolLM2-135M-Instruct-GGUF` | `Q8_0` -> `Q4_0` | `d=576, L=30, H=9/3, hd=64, ff=1536, V=49152` | `BPE2` (`GPT-2`) / **`ChatML`** | `72.28 MB` active (`~186 MB` file) |
+| **`Baguettotron-321M`** *(Nov 2025)* | `PleIAs/Baguettotron` *(GGUF)* | `Q4_0` *(lossless)* | `d=576, L=80, H=9/3, hd=64, ff=1536, V=65536` | `BPE2` (`GPT-2`) / **`ChatML`** | `172.48 MB` active (`316.5 MB` file) |
+| **`SmolLM2-360M-Instruct`** | `bartowski/SmolLM2-360M-Instruct-GGUF` | `Q4_0` *(+ `Q4_1`)* | `d=960, L=32, H=15/5, hd=64, ff=2560, V=49152` | `BPE2` (`GPT-2`) / **`ChatML`** | `194.30 MB` active (`374.3 MB` file) |
+| **`MiniCPM5-1B`** *(**May 2026**)* | `openbmb/MiniCPM5-1B-GGUF` | `Q4_K_M` -> `Q4_0` | `d=1536, L=24, H=16/2, hd=128, q_dim=2048, ff=4608, V=130560` | `BPE2` (`GPT-2`) / **`ChatML`** | `472.37 MB` active (`802 MB` emb) |
 | **`TinyLlama-1.1B-Chat-v1.0`** | `TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF` | `Q4_0` -> `Q4_0` *(lossless!)* | `d=2048, L=22, H=32/4, hd=64, ff=5632, V=32000` | `BPE2` (`SPM`) / **`Zephyr`** | `555.27 MB` active (`~811 MB` file) |
 
 ### Download GGUF Weights
@@ -65,7 +68,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1
 ### How `--import-gguf` Maps GGUF onto Shale's Native Engine
 
 1. **GGUF v2/v3 Parser (`src/compat/gguf.c`)**: Parses metadata KV tables (`llama.embedding_length`, `block_count`, `attention.head_count`, `head_count_kv`, `feed_forward_length`, `rope.freq_base`, `rms_epsilon`, `tokenizer.ggml.model`, `tokens`, `merges`, `scores`, `chat_template`) and tensor headers cleanly in C99.
-2. **Dequant / Lossless `Q4_0` Repack**: Decodes `F32`, `F16`, `BF16`, `Q4_0` *(exact lossless nibble+scale repack into Split-SoA!)*, `Q5_0`, `Q8_0`, `Q4_K`, `Q5_K`, and `Q6_K`, applying GGUF `llama` **interleaved -> split-half RoPE permutation** on `wq` and `wk` (`even` / `odd` -> `[0..hd/2 - 1] | [hd/2..hd - 1]`).
+2. **Dequant / Lossless `Q4_0` Repack**: Decodes `F32`, `F16`, `BF16`, `Q4_0` *(exact lossless nibble+scale repack into Split-SoA!)*, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q4_K`, `Q5_K`, and `Q6_K`, applying GGUF `llama` **interleaved -> split-half RoPE permutation** on `wq` and `wk` (`even` / `odd` -> `[0..hd/2 - 1] | [hd/2..hd - 1]`), and supporting `head_dim` up to `128` (`MiniCPM5-1B`) in GK208 attention kernels.
 3. **`SIL_FLAG_SILU` SwiGLU Compatibility Flag (`0x08`)**: Native Shale models use **ReLU²** with gate-driven `W3` zero-skipping (`50%–79.6%` sparsity) and dual-side `W2^T`; imported external models set `SIL_FLAG_SILU`, routing FFN through clean `*_ffn_compat_silu()` helpers without polluting Shale's sparse `ReLU^2` path.
 4. **`BPE2` Dual-Mode Tokenizer (`src/core/bpe.c`)**: Preserves original `BPE1` for Shale checkpoints and adds `BPE2` supporting both **Hugging Face GPT-2 byte-level BPE** (byte-to-Unicode table + merge ranks, `SmolLM2`) and **SentencePiece Unigram/BPE max-score** (`U+2581` `▁` space marker + `<0xXX>` byte fallbacks, `TinyLlama`), plus **ChatML** (`<|im_start|>`) and **Zephyr** (`<|user|>`/`</s>`) templates + `bpe_is_stop()`.
 
@@ -91,6 +94,9 @@ Tested sequentially on **Intel Core i5-3337U** (2C/4T Ivy Bridge `AVX1`+`F16C`),
 | Model | Prompt | `CPU AVX1` (`tok/s`) | `HD 4000` (`tok/s`) | `GT 740M Fused` (`tok/s`) | `GT 740M 2-SMX Mega` (`tok/s`) | Prefill Peak |
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
 | **`SmolLM2-135M-Instruct` `Q4_0`** | Matrix mult (`80` tok) | `27.43` *(prefill `36.91`)* | `17.50` *(prefill `25.36`)* | `59.64` *(**`157.79` prefill**)* | **`60.38`** (`83.08` prefill) | **`157.79 tok/s`** (`gt740m`) |
+| **`Baguettotron-321M` `Q4_0`** | Capital of France (`64` tok) | — | — | — | **`23.79`** (`32.18` prefill) | `32.18 tok/s` (`mega`) |
+| **`SmolLM2-360M-Instruct` `Q4_0`** | Gravity 1-sent. (`21` tok, `<|im_end|>`) | — | — | — | **`24.22`** (`32.19` prefill) | `32.19 tok/s` (`mega`) |
+| **`MiniCPM5-1B` `Q4_0`** *(May 2026)* | Capital of France (`64` tok, `--chat-fmt`) | `4.34` *(prefill `6.30`)* | *(SKIP: `802 MB` emb > 512 MB)* | **`16.12`** | *(shape guard -> `gt740m`)* | **`30.88 tok/s`** (`gt740m`) |
 | **`TinyLlama-1.1B-Chat-v1.0` `Q4_0`** | Matrix mult (`80` tok) | `3.88` *(prefill `4.35`)* | — | **`15.79`** (`19.26` prefill on fallback) | *(shape guard -> `gt740m`)* | **`20.97 tok/s`** (`gt740m`) |
 | **`TinyLlama-1.1B-Chat-v1.0` `Q4_0`** | 2013 laptop haiku (`33` tok, clean `</s>`) | — | — | **`14.82`** | — | `19.97 tok/s` (`48` tok) |
 
@@ -103,17 +109,19 @@ xychart-beta
 ```
 *Bars (left to right): Observed decode throughput (`tok/s`, `--ctx 512`, `KV-FP32`, `--temp 0.0`) on i5-3337U (`AVX1`), Intel HD 4000 (`SLM`), NVIDIA GT 740M (`Fused`), and GT 740M (`2-SMX Megakernel`).*
 
-### C. Model Quality Comparison (`--eval`: `BPB`, `BLiMP`, `StoryCloze`) vs. Native Shale
+### C. Multi-Domain Quality Comparison (`--eval`: `Organic`, `WikiText-103`, `TinyStories`, `GenBench 64`) vs. Native Shale
 
-Compare native **Shale** (`T158` `1.60 bpw`, trained on-silicon) directly against imported pretrained **GGUF (`Q4_0`)** weights using tokenizer-invariant **`BPB` (bits/byte on held-out TinyStories)** plus zero-shot **`BLiMP (24)`** and **`StoryCloze (24)`**:
+Compare native **Shale** (`T158` `1.60 bpw`, trained on-silicon) directly against imported pretrained **GGUF (`Q4_0`)** weights (`2024–2026`) using tokenizer-invariant **`BPB` (bits/byte)** plus zero-shot **`BLiMP (24)`**, **`StoryCloze (24)`**, and **`GenBench (64)`** (full 11-model table in [`MODEL-QUALITY.md`](MODEL-QUALITY.md#2-shale-vs-20242026-open-weight-llms-bpb-blimp-storycloze-genbench-64)):
 
-| Model & Quantization | Size (`Active`) | `ValLoss` | `PPL` | **`BPB`** *(lower=better)* | `Top-1 / Top-5` | **`BLiMP (24)`** | **`StoryCloze (24)`** |
+| Model & Quantization | Size (`Active`) | **Organic `BPB`** *(lower=better)* | **WikiText-103 `BPB`** | **TinyStories `BPB`** | **`BLiMP (24)`** | **`StoryCloze (24)`** | **`GenBench (64)`** |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`Shale-2M-8K-Muon`** (`T158`) | `~2M` (`<3 MB`) | `2.7156` | `15.11` | `1.033` | `43.3% / 67.4%` | `21/24 (87.5%)` | `23/24 (95.8%)` |
-| **`Shale-13M-15K`** (`T158`) | `~13M` (`7.9 MB`) | **`2.2347`** | **`9.34`** | **`0.850`** | **`49.6% / 75.7%`** | `19/24 (79.2%)` | `23/24 (95.8%)` |
-| **`Shale-13M-SFT5K`** (`T158`) | `~13M` (`7.9 MB`) | `2.5103` | `12.31` | `0.954` | `47.2% / 73.0%` | `21/24 (87.5%)` | `23/24 (95.8%)` |
-| **`SmolLM2-135M-Instruct`** (`Q4_0`) | `135M` (`72.3 MB`) | `2.9653` | `19.40` | `1.054` | `39.2% / 67.9%` | `20/24 (83.3%)` | **`24/24 (100.0%)`** |
-| **`TinyLlama-1.1B-Chat-v1.0`** (`Q4_0`) | `1.1B` (`555.3 MB`) | `2.6303` | `13.88` | `1.057` | `49.3% / 74.8%` | **`22/24 (91.7%)`** | `22/24 (91.7%)` |
+| **`Shale-13M-Organic-3K`** (`T158`, `3M` tok) | `~13M` (`7.57 MB`) | `2.025` | `2.561` | `1.752` | `19/24 (79.2%)` | `19/24 (79.2%)` | `43/64 (67.2%)` |
+| **`Shale-25M-Organic-2K`** (`T158`, `2M` tok) | `~25M` (`12.77 MB`) | `2.099` | `2.641` | `1.806` | `18/24 (75.0%)` | `15/24 (62.5%)` | `42/64 (65.6%)` |
+| **`Baguettotron-321M`** (`Q4_0`, Nov 2025) | `321M` (`172.48 MB`) | `1.831` | `1.641` | `1.295` | `22/24 (91.7%)` | **`24/24 (100.0%)`** | `59/64 (92.2%)` |
+| **`MiniCPM5-1B`** (`Q4_0`, May 2026) | `1B` (`472.37 MB`) | `1.901` | `1.453` | `1.157` | **`24/24 (100.0%)`** | **`24/24 (100.0%)`** | **`60/64 (93.8%)`** |
+| **`SmolLM2-135M-Instruct`** (`Q4_0`, 2024) | `135M` (`72.28 MB`) | `1.646` | `1.477` | `1.054` | `20/24 (83.3%)` | **`24/24 (100.0%)`** | `59/64 (92.2%)` |
+| **`TinyLlama-1.1B-Chat-v1.0`** (`Q4_0`, 2024) | `1.1B` (`555.27 MB`) | `1.735` | `1.576` | `1.057` | `22/24 (91.7%)` | `23/24 (95.8%)` | `57/64 (89.1%)` |
+| **`SmolLM2-360M-Instruct`** (`Q4_0`, 2024) | `360M` (`194.30 MB`) | **`1.531`** | **`1.329`** | **`0.905`** | **`24/24 (100.0%)`** | **`24/24 (100.0%)`** | **`60/64 (93.8%)`** |
 
 ### D. Verbatim Observed Outputs (`--temp 0.0`, Identical Across CPU & GPU)
 

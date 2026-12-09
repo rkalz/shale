@@ -18,10 +18,12 @@ typedef struct {
     int    blimp_total;
     int    cloze_ok;
     int    cloze_total;
+    int    gen64_ok;
+    int    gen64_total;
 } SilEvalResult;
 
-/* Runs small-LLM quality benchmarks (Held-out Val Loss/PPL/Top-1/Top-5,
- * 24-pair BLiMP Grammar, and 24-item StoryCloze Commonsense) on GT 740M. */
+/* Runs small-LLM quality benchmarks (Held-out Val Loss/PPL/BPB/Top-1/Top-5,
+ * 24-pair BLiMP Grammar, 24-item StoryCloze, and 64-item GenBench) on GT 740M. */
 int eval_run_suite(const char* model_path, const char* bpe_path, const char* corpus_path);
 int eval_run_suite_cpu(const char* model_path, const char* bpe_path, const char* corpus_path, int fast_int8);
 

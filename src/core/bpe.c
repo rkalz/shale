@@ -463,12 +463,13 @@ SilBpe* bpe_train(const char* corpus_path, int32_t target_vocab_size, size_t max
     bpe->merge_left  = (uint16_t*)calloc((size_t)num_merges, sizeof(uint16_t));
     bpe->merge_right = (uint16_t*)calloc((size_t)num_merges, sizeof(uint16_t));
 
-    uint32_t pcap = 65536u;
+    uint32_t pcap = 262144u;
     PairCount* pht = (PairCount*)malloc(sizeof(PairCount) * pcap);
 
     int32_t actual_merges = 0;
     for (int32_t m = 0; m < num_merges; m++) {
         memset(pht, 0xFF, sizeof(PairCount) * pcap);
+        size_t pht_used = 0;
         uint32_t best_key = 0;
         uint64_t best_cnt = 0;
         for (size_t wi = 0; wi < n_words; wi++) {
@@ -481,8 +482,26 @@ SilBpe* bpe_train(const char* corpus_path, int32_t target_vocab_size, size_t max
                     idx = (idx + 1u) & (pcap - 1u);
                 }
                 if (pht[idx].key == 0xFFFFFFFFu) {
+                    if ((pht_used + 1u) * 2u >= pcap) {
+                        uint32_t new_pcap = pcap * 2u;
+                        PairCount* npht = (PairCount*)malloc(sizeof(PairCount) * new_pcap);
+                        memset(npht, 0xFF, sizeof(PairCount) * new_pcap);
+                        for (uint32_t j = 0; j < pcap; j++) {
+                            if (pht[j].key != 0xFFFFFFFFu) {
+                                uint32_t nidx = hash_u32(pht[j].key) & (new_pcap - 1u);
+                                while (npht[nidx].key != 0xFFFFFFFFu) nidx = (nidx + 1u) & (new_pcap - 1u);
+                                npht[nidx] = pht[j];
+                            }
+                        }
+                        free(pht);
+                        pht = npht;
+                        pcap = new_pcap;
+                        idx = hash_u32(key) & (pcap - 1u);
+                        while (pht[idx].key != 0xFFFFFFFFu) idx = (idx + 1u) & (pcap - 1u);
+                    }
                     pht[idx].key = key;
                     pht[idx].count = w->freq;
+                    pht_used++;
                 } else {
                     pht[idx].count += w->freq;
                 }
@@ -868,6 +887,79 @@ static int32_t encode_gpt2(const SilBpe* bpe, const uint8_t* utext, size_t text_
     return total;
 }
 
+typedef struct {
+    float   score;
+    int32_t pos;
+    int32_t lid;
+    int32_t rid;
+    int32_t mid;
+} SpmHeapItem;
+
+static int spm_heap_higher(const SpmHeapItem* a, const SpmHeapItem* b) {
+    return (a->score > b->score) || (a->score == b->score && a->pos < b->pos);
+}
+
+static void spm_heap_push(SpmHeapItem** heap, size_t* size, size_t* cap, SpmHeapItem item) {
+    if (*size == *cap) {
+        size_t new_cap = (*cap == 0) ? 256u : (*cap * 2u);
+        SpmHeapItem* nh = (SpmHeapItem*)realloc(*heap, new_cap * sizeof(SpmHeapItem));
+        if (!nh) return;
+        *heap = nh;
+        *cap = new_cap;
+    }
+    size_t i = (*size)++;
+    SpmHeapItem* h = *heap;
+    while (i > 0) {
+        size_t p = (i - 1u) >> 1;
+        if (!spm_heap_higher(&item, &h[p])) break;
+        h[i] = h[p];
+        i = p;
+    }
+    h[i] = item;
+}
+
+static SpmHeapItem spm_heap_pop(SpmHeapItem* h, size_t* size) {
+    SpmHeapItem top = h[0];
+    size_t n = --(*size);
+    if (n > 0) {
+        SpmHeapItem last = h[n];
+        size_t i = 0;
+        for (;;) {
+            size_t l = i * 2u + 1u;
+            if (l >= n) break;
+            size_t r = l + 1u;
+            size_t best = (r < n && spm_heap_higher(&h[r], &h[l])) ? r : l;
+            if (!spm_heap_higher(&h[best], &last)) break;
+            h[i] = h[best];
+            i = best;
+        }
+        h[i] = last;
+    }
+    return top;
+}
+
+static void spm_try_push_pair(const SilBpe* bpe, const int32_t* ids, int32_t left, int32_t right,
+                              uint8_t* mbuf, size_t mbuf_sz,
+                              SpmHeapItem** heap, size_t* hsz, size_t* hcap) {
+    if (left < 0 || right < 0) return;
+    int32_t lid = ids[left], rid = ids[right];
+    int32_t ll = bpe->raw_tok_lens[lid];
+    int32_t rl = bpe->raw_tok_lens[rid];
+    if (ll <= 0 || rl <= 0 || (size_t)(ll + rl) > mbuf_sz) return;
+    memcpy(mbuf, bpe->raw_tok_bytes[lid], (size_t)ll);
+    memcpy(mbuf + ll, bpe->raw_tok_bytes[rid], (size_t)rl);
+    int32_t mid = bpe_lookup_str(bpe, mbuf, ll + rl);
+    if (mid >= 0) {
+        SpmHeapItem it;
+        it.score = bpe->scores[mid];
+        it.pos = left;
+        it.lid = lid;
+        it.rid = rid;
+        it.mid = mid;
+        spm_heap_push(heap, hsz, hcap, it);
+    }
+}
+
 static int32_t spm_encode_span(const SilBpe* bpe, const uint8_t* span, size_t slen, int prepend_space,
                                int32_t* out_ids, int32_t max_ids) {
     if (slen == 0 || max_ids <= 0) return 0;
@@ -902,37 +994,51 @@ static int32_t spm_encode_span(const SilBpe* bpe, const uint8_t* span, size_t sl
         i += (size_t)step;
     }
     free(norm);
+    if (len <= 0) { free(ids); return 0; }
 
-    uint8_t mbuf[2048];
-    while (len >= 2) {
-        float   best_score = -1e30f;
-        int32_t best_pos = -1;
-        int32_t best_mid = -1;
-        for (int32_t i = 0; i < len - 1; i++) {
-            int32_t lid = ids[i], rid = ids[i + 1];
-            int32_t ll = bpe->raw_tok_lens[lid];
-            int32_t rl = bpe->raw_tok_lens[rid];
-            if (ll <= 0 || rl <= 0 || (size_t)(ll + rl) > sizeof(mbuf)) continue;
-            memcpy(mbuf, bpe->raw_tok_bytes[lid], (size_t)ll);
-            memcpy(mbuf + ll, bpe->raw_tok_bytes[rid], (size_t)rl);
-            int32_t mid = bpe_lookup_str(bpe, mbuf, ll + rl);
-            if (mid >= 0) {
-                float sc = bpe->scores[mid];
-                if (best_pos < 0 || sc > best_score) {
-                    best_score = sc;
-                    best_pos = i;
-                    best_mid = mid;
-                }
-            }
-        }
-        if (best_pos < 0) break;
-        ids[best_pos] = best_mid;
-        for (int32_t i = best_pos + 1; i < len - 1; i++) ids[i] = ids[i + 1];
-        len--;
+    int32_t* prev = (int32_t*)malloc((size_t)len * sizeof(int32_t));
+    int32_t* next = (int32_t*)malloc((size_t)len * sizeof(int32_t));
+    uint8_t* alive = (uint8_t*)malloc((size_t)len);
+    for (int32_t i = 0; i < len; i++) {
+        prev[i] = i - 1;
+        next[i] = (i + 1 < len) ? (i + 1) : -1;
+        alive[i] = 1;
     }
 
-    int32_t written = (len < max_ids) ? len : max_ids;
-    memcpy(out_ids, ids, (size_t)written * sizeof(int32_t));
+    if (len >= 2) {
+        uint8_t mbuf[2048];
+        SpmHeapItem* heap = NULL;
+        size_t hsz = 0, hcap = 0;
+        for (int32_t i = 0; i < len - 1; i++) {
+            spm_try_push_pair(bpe, ids, i, i + 1, mbuf, sizeof(mbuf), &heap, &hsz, &hcap);
+        }
+        while (hsz > 0) {
+            SpmHeapItem e = spm_heap_pop(heap, &hsz);
+            int32_t pos = e.pos;
+            if (!alive[pos]) continue;
+            int32_t r = next[pos];
+            if (r < 0 || !alive[r]) continue;
+            if (ids[pos] != e.lid || ids[r] != e.rid) continue;
+
+            ids[pos] = e.mid;
+            alive[r] = 0;
+            int32_t nr = next[r];
+            next[pos] = nr;
+            if (nr >= 0) prev[nr] = pos;
+
+            spm_try_push_pair(bpe, ids, prev[pos], pos, mbuf, sizeof(mbuf), &heap, &hsz, &hcap);
+            spm_try_push_pair(bpe, ids, pos, next[pos], mbuf, sizeof(mbuf), &heap, &hsz, &hcap);
+        }
+        free(heap);
+    }
+
+    int32_t written = 0;
+    for (int32_t i = 0; i >= 0 && written < max_ids; i = next[i]) {
+        out_ids[written++] = ids[i];
+    }
+    free(alive);
+    free(next);
+    free(prev);
     free(ids);
     return written;
 }
