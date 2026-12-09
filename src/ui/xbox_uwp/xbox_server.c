@@ -86,6 +86,24 @@ static void send_http(SOCKET s, int code, const char* ctype, const char* body, s
     send_http_ex(s, code, ctype, NULL, body, body_len);
 }
 
+static void send_http_parts(SOCKET s, int code, const char* ctype, const char* const* parts, size_t count) {
+    size_t total_len = 0;
+    for (size_t i = 0; i < count; i++) total_len += strlen(parts[i]);
+    char hdr[512];
+    int hlen = snprintf(hdr, sizeof(hdr),
+                        "HTTP/1.1 %d %s\r\n"
+                        "Content-Type: %s\r\n"
+                        "Content-Length: %zu\r\n"
+                        "Access-Control-Allow-Origin: *\r\n"
+                        "Connection: close\r\n\r\n",
+                        code, http_status_text(code), ctype, total_len);
+    send_all(s, hdr, (size_t)hlen);
+    for (size_t i = 0; i < count; i++) {
+        size_t plen = strlen(parts[i]);
+        if (plen > 0) send_all(s, parts[i], plen);
+    }
+}
+
 static void json_escape(const char* src, char* dst, size_t dst_sz) {
     size_t j = 0;
     for (size_t i = 0; src && src[i] && j + 6 < dst_sz; i++) {
@@ -195,33 +213,188 @@ static int json_int_field(const char* json, const char* key, int def_val) {
     return def_val;
 }
 
-static const char* g_index_html =
-"<!doctype html><html><head><meta charset='utf-8'><title>Shale Xbox One S</title>"
-"<style>body{background:#0e1117;color:#e6edf3;font-family:monospace;max-width:960px;margin:24px auto;padding:0 16px}"
-"button,input,select{background:#161b22;color:#e6edf3;border:1px solid #2d3542;padding:8px 12px;font-family:monospace}"
-"button{cursor:pointer;background:#238636;border-color:#2ea043}pre{background:#161b22;padding:12px;border:1px solid #2d3542;max-height:360px;overflow:auto}</style></head>"
-"<body><h2>Shale // Xbox One S Control</h2>"
-"<div id='st'>Loading...</div><p>"
-"<button onclick=\"runCmd('self-test')\">Self-Test</button> "
-"<button onclick=\"runCmd('bench-shapes')\">Bench Shapes</button> "
-"<button onclick=\"runCmd('bench')\">Bench Model</button> "
-"<button onclick=\"runCmd('verify')\">Verify Model</button> "
-"<button onclick=\"runCmd('stop')\" style='background:#da3633'>Stop</button></p>"
-"<p><input id='pr' style='width:65%' value='Once upon a time, there was a little '>"
-"<button onclick='runGen()'>Generate</button></p>"
-"<p><input type='file' id='uf' multiple><button onclick='upFile()'>Upload to LocalFolder</button></p>"
+static const char* const g_index_parts[] = {
+"<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>"
+"<title>Shale // Xbox One S</title><style>"
+"*{box-sizing:border-box}body{margin:0;background:#0e1117;color:#e6edf3;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px}"
+".top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding:12px 18px;background:#161b22;border-bottom:1px solid #2d3542}"
+".brand{font-size:15px;font-weight:700;color:#58a6ff}.sub{color:#8b949e;font-size:12px}"
+".tabs,.views{display:flex;flex-wrap:wrap;gap:6px;align-items:center}"
+"button,input,select{background:#1c232d;color:#e6edf3;border:1px solid #30363d;border-radius:4px;padding:6px 10px;font-family:inherit;font-size:12px}"
+"button{cursor:pointer}button:hover{border-color:#58a6ff}button.act{background:#1f6feb;border-color:#388bfd;color:#fff}"
+"button.go{background:#238636;border-color:#2ea043}button.stop{background:#da3633;border-color:#f85149}"
+".wrap{max-width:1440px;margin:0 auto;padding:14px 16px;display:flex;flex-direction:column;gap:12px}"
+".tm{display:grid;grid-template-columns:280px 1fr;gap:12px;background:#161b22;border:1px solid #2d3542;border-radius:6px;padding:12px}"
+"@media(max-width:860px){.tm{grid-template-columns:1fr}}"
+".cards{display:flex;flex-direction:column;gap:8px}"
+".card{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 10px;background:#0e1117;border:1px solid #2d3542;border-radius:5px;cursor:pointer}"
+".card.sel{border-color:#58a6ff;background:#132032}.card-t{font-weight:700;font-size:12px}.card-s{font-size:11px;color:#8b949e}"
+".spark{width:78px;height:36px;flex-shrink:0}"
+".det{display:flex;flex-direction:column;gap:10px;min-width:0}"
+".det-hdr{display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px}"
+".det-title{font-size:16px;font-weight:700}.det-sub{color:#8b949e;font-size:12px}"
+".main-cv{width:100%;height:220px;background:#0b0f14;border:1px solid #2d3542;border-radius:4px;display:block}"
+".cores{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}"
+"@media(max-width:720px){.cores{grid-template-columns:repeat(2,1fr)}}"
+".core-box{background:#0b0f14;border:1px solid #2d3542;border-radius:4px;padding:6px 8px}"
+".core-lbl{display:flex;justify-content:space-between;font-size:11px;color:#8b949e;margin-bottom:4px}"
+".core-cv{width:100%;height:54px;display:block}"
+".stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:8px}"
+".stat{background:#0e1117;border:1px solid #2d3542;border-radius:4px;padding:7px 9px}"
+".stat-k{font-size:11px;color:#8b949e}.stat-v{font-size:14px;font-weight:700;margin-top:2px}"
+".panel{background:#161b22;border:1px solid #2d3542;border-radius:6px;padding:10px 12px;display:flex;flex-direction:column;gap:8px}"
+".bar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between}"
+".row{display:flex;flex-wrap:wrap;gap:6px;align-items:center}"
+"pre#logs{margin:0;background:#0b0f14;border:1px solid #2d3542;border-radius:4px;padding:10px;height:340px;overflow-y:auto;white-space:pre-wrap;word-break:break-word;font-size:12px;line-height:1.4;color:#c9d1d9}"
+".hide{display:none!important}"
+"</style></head><body>",
+
+"<div class='top'><div><div class='brand'>Shale // Xbox One S Control</div>"
+"<div class='sub' id='st'>Connecting to Xbox...</div></div>"
+"<div class='tabs'>"
+"<button id='m_split' class='act' onclick=\"setMode('split')\">Split (TM + Logs)</button>"
+"<button id='m_tm' onclick=\"setMode('tm')\">Task Manager</button>"
+"<button id='m_logs' onclick=\"setMode('logs')\">Controls & Logs</button>"
+"<span style='color:#30363d'>|</span><span class='sub'>TV:</span>"
+"<button onclick=\"setTv('logs')\">Logs</button>"
+"<button onclick=\"setTv('performance')\">Perf</button>"
+"<button onclick=\"setTv('dashboard')\">Dash</button>"
+"<button onclick=\"setTv('chat')\">Chat</button>"
+"<button onclick=\"setTv('train')\">Train</button>"
+"<button onclick=\"setTv('io')\">I/O</button>"
+"</div></div>"
+"<div class='wrap'>"
+"<div class='tm' id='tmPanel'>"
+"<div class='cards' id='cards'>"
+"<div class='card sel' id='c_cpu' onclick=\"selMetric('cpu')\"><div><div class='card-t'>CPU</div><div class='card-s' id='cs_cpu'>0%</div></div><canvas class='spark' id='sp_cpu'></canvas></div>"
+"<div class='card' id='c_mem' onclick=\"selMetric('mem')\"><div><div class='card-t'>Memory &amp; DDR3 BW</div><div class='card-s' id='cs_mem'>0 MB</div></div><canvas class='spark' id='sp_mem'></canvas></div>"
+"<div class='card' id='c_gpu' onclick=\"selMetric('gpu')\"><div><div class='card-t'>GPU (GCN 1.1)</div><div class='card-s' id='cs_gpu'>0%</div></div><canvas class='spark' id='sp_gpu'></canvas></div>"
+"<div class='card' id='c_net' onclick=\"selMetric('net')\"><div><div class='card-t'>Network (LAN)</div><div class='card-s' id='cs_net'>0 MB/s</div></div><canvas class='spark' id='sp_net'></canvas></div>"
+"<div class='card' id='c_eng' onclick=\"selMetric('eng')\"><div><div class='card-t'>Shale Engine</div><div class='card-s' id='cs_eng'>Idle</div></div><canvas class='spark' id='sp_eng'></canvas></div>"
+"</div>"
+"<div class='det'>"
+"<div class='det-hdr'><div class='det-title' id='dt_t'>CPU</div><div class='det-sub' id='dt_s'>AMD Jaguar 6C @ 1.75 GHz</div></div>"
+"<canvas class='main-cv' id='mainCv'></canvas>"
+"<div class='cores' id='coresGrid'></div>"
+"<div class='stats' id='statsGrid'></div>"
+"</div></div>",
+
+"<div class='panel' id='ctrlPanel'>"
+"<div class='bar'><div class='row'>"
+"<button class='go' onclick=\"runCmd('self-test')\">Self-Test</button>"
+"<button onclick=\"runCmd('bench-shapes')\">Bench Shapes</button>"
+"<button onclick=\"runCmd('bench')\">Bench</button>"
+"<button onclick=\"runCmd('verify')\">Verify</button>"
+"<button onclick=\"runCmd('train-check')\">Train Check</button>"
+"<button class='stop' onclick=\"runCmd('stop')\">Stop</button>"
+"</div><div class='row'>"
+"<input type='file' id='uf' multiple><button onclick='upFile()'>Upload</button>"
+"</div></div>"
+"<div class='row'>"
+"<input id='pr' style='flex:1;min-width:220px' value='Once upon a time, there was a little '>"
+"<button class='go' onclick='runGen()'>Generate</button>"
+"</div></div>"
+"<div class='panel' id='logPanel'>"
+"<div class='bar'><div class='row'><strong>Live Console Output</strong><span class='sub' id='logInfo'>seq=0</span></div>"
+"<div class='row'>"
+"<label style='display:flex;align-items:center;gap:4px;cursor:pointer'><input type='checkbox' id='autoScr' checked> Auto-scroll</label>"
+"<button onclick='scrollBottom()'>Bottom</button>"
+"<button onclick='clearLogs()'>Clear</button>"
+"</div></div>"
 "<pre id='logs'></pre>"
+"</div></div>",
+
 "<script>"
-"async function refresh(){let s=await(await fetch('/status')).json();"
-"document.getElementById('st').innerText=`Job: ${s.job} | ${s.status} | ${s.tok_s.toFixed(2)} tok/s | D3D12:${s.d3d12_hw} | I/O:${s.io_active_count||0}`;"
-"document.getElementById('logs').innerText=await(await fetch('/logs')).text();}"
-"async function runCmd(c){await fetch('/run',{method:'POST',body:JSON.stringify({cmd:c})});refresh();}"
-"async function runGen(){await fetch('/run',{method:'POST',body:JSON.stringify({cmd:'generate',prompt:document.getElementById('pr').value})});refresh();}"
-"async function upFile(){let fs=[...document.getElementById('uf').files];if(!fs.length)return;"
-"await Promise.all(fs.map(f=>fetch('/upload?name='+encodeURIComponent(f.name),{method:'POST',body:f})));"
-"alert('Uploaded '+fs.length+' file(s)');refresh();}"
-"setInterval(refresh,1500);refresh();"
-"</script></body></html>";
+"let mode='split',metric='cpu',perf=null,logSeq=null,logBuf='';"
+"const logEl=document.getElementById('logs'),autoEl=document.getElementById('autoScr');"
+"logEl.addEventListener('scroll',()=>{const atBot=(logEl.scrollHeight-logEl.scrollTop-logEl.clientHeight)<28;"
+"if(!atBot&&autoEl.checked)autoEl.checked=false;else if(atBot&&!autoEl.checked)autoEl.checked=true;});"
+"function scrollBottom(){autoEl.checked=true;logEl.scrollTop=logEl.scrollHeight;}"
+"function clearLogs(){logBuf='';logEl.textContent='';}"
+"function setMode(m){mode=m;"
+"['split','tm','logs'].forEach(k=>document.getElementById('m_'+k).classList.toggle('act',k===m));"
+"document.getElementById('tmPanel').classList.toggle('hide',m==='logs');"
+"document.getElementById('logPanel').classList.toggle('hide',m==='tm');"
+"document.getElementById('ctrlPanel').classList.toggle('hide',m==='tm');"
+"logEl.style.height=(m==='logs')?'520px':'340px';if(autoEl.checked)scrollBottom();if(perf)drawPerf();}"
+"function selMetric(m){metric=m;['cpu','mem','gpu','net','eng'].forEach(k=>document.getElementById('c_'+k).classList.toggle('sel',k===m));if(perf)drawPerf();}"
+"function drawChart(cv,arr,maxV,stroke,fill,grid,arr2,stroke2){"
+"const dpr=window.devicePixelRatio||1,w=cv.clientWidth||300,h=cv.clientHeight||120;"
+"if(cv.width!==Math.floor(w*dpr)||cv.height!==Math.floor(h*dpr)){cv.width=Math.floor(w*dpr);cv.height=Math.floor(h*dpr);}"
+"const ctx=cv.getContext('2d');ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,w,h);"
+"if(grid){ctx.strokeStyle='#1f2630';ctx.lineWidth=1;for(let i=1;i<4;i++){let y=(h*i)/4;ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(w,y);ctx.stroke();}}"
+"const n=arr?arr.length:0;if(n<1)return;const mv=maxV>0?maxV:1;"
+"const pts=(a,col,fl)=>{ctx.beginPath();for(let i=0;i<a.length;i++){let x=(a.length===1)?w:(i/(a.length-1))*w;"
+"let v=Math.max(0,Math.min(mv,a[i]));let y=h-(v/mv)*(h-4)-2;if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);}"
+"if(fl){ctx.lineTo(w,h);ctx.lineTo(0,h);ctx.closePath();ctx.fillStyle=fl;ctx.fill();ctx.beginPath();"
+"for(let i=0;i<a.length;i++){let x=(a.length===1)?w:(i/(a.length-1))*w;let v=Math.max(0,Math.min(mv,a[i]));let y=h-(v/mv)*(h-4)-2;if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);}}"
+"ctx.strokeStyle=col;ctx.lineWidth=1.8;ctx.stroke();};"
+"pts(arr,stroke,fill);if(arr2&&arr2.length)pts(arr2,stroke2,null);}"
+"function last(a){return(a&&a.length)?a[a.length-1]:0;}"
+"function statHtml(kv){return kv.map(([k,v])=>`<div class='stat'><div class='stat-k'>${k}</div><div class='stat-v'>${v}</div></div>`).join('');}",
+
+"function drawPerf(){if(!perf)return;const p=perf;"
+"const cCur=last(p.cpu_total),mCur=last(p.mem_mb),bwCur=last(p.mem_bw),gCur=last(p.gpu_pct),vCur=last(p.vram_mb),nCur=last(p.net_mbs),tCur=last(p.tok_s);"
+"document.getElementById('cs_cpu').textContent=`${cCur.toFixed(1)}% (${p.threads||6}T)`;"
+"document.getElementById('cs_mem').textContent=`${mCur.toFixed(0)}/${p.mem_limit_mb} MB | ${bwCur.toFixed(1)} GB/s`;"
+"document.getElementById('cs_gpu').textContent=`${gCur.toFixed(1)}% | ${vCur.toFixed(0)} MB`;"
+"document.getElementById('cs_net').textContent=`${nCur.toFixed(1)} MB/s`;"
+"document.getElementById('cs_eng').textContent=p.busy?`${p.tok_s_cur.toFixed(1)} tok/s`:(p.train_step>0?`loss ${p.train_loss_cur.toFixed(3)}`:'Idle');"
+"drawChart(document.getElementById('sp_cpu'),p.cpu_total,100,'#58a6ff','rgba(88,166,255,0.2)',false);"
+"drawChart(document.getElementById('sp_mem'),p.mem_mb,p.mem_limit_mb||5120,'#a371f7','rgba(163,113,247,0.2)',false);"
+"drawChart(document.getElementById('sp_gpu'),p.gpu_pct,100,'#3fb950','rgba(63,185,80,0.2)',false);"
+"drawChart(document.getElementById('sp_net'),p.net_mbs,Math.max(10,p.net_peak||10),'#d29922','rgba(210,153,34,0.2)',false);"
+"drawChart(document.getElementById('sp_eng'),p.train_loss.length?p.train_loss:p.tok_s,p.train_loss.length?Math.max(10,...p.train_loss):Math.max(50,...p.tok_s,1),'#f778ba','rgba(247,120,186,0.2)',false);"
+"const cg=document.getElementById('coresGrid'),sg=document.getElementById('statsGrid'),mc=document.getElementById('mainCv');"
+"if(metric==='cpu'){document.getElementById('dt_t').textContent='CPU (AMD Jaguar 6C @ 1.75 GHz)';document.getElementById('dt_s').textContent=`Active threads: ${p.threads} | UI frame #${p.ui_frame}`;"
+"drawChart(mc,p.cpu_total,100,'#58a6ff','rgba(88,166,255,0.2)',true);"
+"cg.classList.remove('hide');if(cg.children.length!==6){cg.innerHTML=[0,1,2,3,4,5].map(i=>`<div class='core-box'><div class='core-lbl'><span>Core ${i}${i===0?' [UI]':''}</span><span id='cl_${i}'>0%</span></div><canvas class='core-cv' id='cc_${i}'></canvas></div>`).join('');}"
+"for(let i=0;i<6;i++){const ca=p.cpu_cores[i]||[];document.getElementById('cl_'+i).textContent=`${last(ca).toFixed(0)}%`;drawChart(document.getElementById('cc_'+i),ca,100,i===0?'#79c0ff':'#58a6ff','rgba(88,166,255,0.16)',true);}"
+"sg.innerHTML=statHtml([['Utilization',cCur.toFixed(1)+'%'],['Cores',p.cpu_cores_n||6],['Compute Threads',p.threads],['UI Frame',p.ui_frame]]);}"
+"else{cg.classList.add('hide');"
+"if(metric==='mem'){document.getElementById('dt_t').textContent='Memory & DDR3-2133 Bandwidth';document.getElementById('dt_s').textContent=`${mCur.toFixed(1)} / ${p.mem_limit_mb} MB | ${bwCur.toFixed(2)} / 68.3 GB/s`;"
+"drawChart(mc,p.mem_mb,p.mem_limit_mb||5120,'#a371f7','rgba(163,113,247,0.2)',true,p.mem_bw.map(x=>x*(p.mem_limit_mb||5120)/68.3),'#39d353');"
+"sg.innerHTML=statHtml([['App Memory',`${mCur.toFixed(1)} MB`],['Game Mode Limit',`${p.mem_limit_mb} MB`],['DDR3 BW',`${bwCur.toFixed(2)} GB/s (${(bwCur/68.3*100).toFixed(1)}%)`],['Peak DDR3 BW',`${(p.mem_bw_peak||0).toFixed(2)} GB/s`]]);}"
+"else if(metric==='gpu'){document.getElementById('dt_t').textContent=`GPU (${p.gpu_name||'GCN 1.1 12 CU'})`;document.getElementById('dt_s').textContent=`Compute: ${gCur.toFixed(1)}% | VRAM: ${vCur.toFixed(1)} / ${p.gpu_budget_mb} MB`;"
+"drawChart(mc,p.gpu_pct,100,'#3fb950','rgba(63,185,80,0.2)',true);"
+"sg.innerHTML=statHtml([['Compute',`${gCur.toFixed(1)}%`],['GPU Memory',`${vCur.toFixed(1)} MB`],['GPU Budget',`${p.gpu_budget_mb} MB`],['Adapter',p.gpu_name||'SraKmd']]);}"
+"else if(metric==='net'){document.getElementById('dt_t').textContent='Network (LAN HTTP)';document.getElementById('dt_s').textContent=`${nCur.toFixed(2)} MB/s | Total: ${(p.net_total_mb||0).toFixed(1)} MB`;"
+"drawChart(mc,p.net_mbs,Math.max(10,p.net_peak||10),'#d29922','rgba(210,153,34,0.2)',true);"
+"sg.innerHTML=statHtml([['Throughput',`${nCur.toFixed(2)} MB/s`],['Peak',`${(p.net_peak||0).toFixed(2)} MB/s`],['Total Xfer',`${(p.net_total_mb||0).toFixed(1)} MB`],['Active I/O',p.io_active_count?`${p.io_op}: ${p.io_name}`:'None']]);}"
+"else{const tr=p.train_loss.length>0;document.getElementById('dt_t').textContent=tr?'Shale Training Loss':'Shale Engine Throughput';document.getElementById('dt_s').textContent=`Job: ${p.job} | ${p.status}`;"
+"drawChart(mc,tr?p.train_loss:p.tok_s,tr?Math.max(10,...p.train_loss):Math.max(50,...p.tok_s,1),'#f778ba','rgba(247,120,186,0.2)',true);"
+"sg.innerHTML=statHtml([['Decode',`${(p.tok_s_cur||0).toFixed(2)} tok/s`],['Prefill',`${(p.prefill_tok_s||0).toFixed(1)} tok/s`],['Train Step',`${p.train_step}/${p.train_steps}`],['Train Loss',`${(p.train_loss_cur||0).toFixed(4)}`]]);}}}",
+
+"async function pollPerf(){try{perf=await(await fetch('/perf')).json();"
+"document.getElementById('st').textContent=`Job: ${perf.job} | ${perf.status} | CPU:${last(perf.cpu_total).toFixed(0)}% GPU:${last(perf.gpu_pct).toFixed(0)}% RAM:${last(perf.mem_mb).toFixed(0)}/${perf.mem_limit_mb}MB | ${perf.tok_s_cur.toFixed(1)} tok/s`;"
+"drawPerf();}catch(e){}}"
+"async function pollLogs(){try{const q=(logSeq===null)?'/logs':'/logs?since='+logSeq;const r=await fetch(q);"
+"const nxt=r.headers.get('x-log-next');const txt=await r.text();"
+"if(nxt!==null){const nv=parseInt(nxt,10);if(logSeq!==null&&nv<logSeq){logBuf='';logEl.textContent='';}logSeq=nv;}"
+"else if(logSeq===null)logSeq=0;"
+"if(txt){logBuf+=txt;if(logBuf.length>200000)logBuf=logBuf.slice(-160000);logEl.textContent=logBuf;"
+"if(autoEl.checked)logEl.scrollTop=logEl.scrollHeight;}"
+"document.getElementById('logInfo').textContent=`seq=${logSeq}`;}catch(e){}}"
+"async function runCmd(c){await fetch('/run',{method:'POST',body:JSON.stringify({cmd:c})});pollPerf();pollLogs();}"
+"async function runGen(){await fetch('/run',{method:'POST',body:JSON.stringify({cmd:'generate',prompt:document.getElementById('pr').value})});pollPerf();pollLogs();}"
+"async function setTv(v){await fetch('/view',{method:'POST',body:JSON.stringify({view:v})});}"
+"async function upFile(){const fs=[...document.getElementById('uf').files];if(!fs.length)return;"
+"await Promise.all(fs.map(f=>fetch('/upload?name='+encodeURIComponent(f.name),{method:'POST',body:f})));pollPerf();pollLogs();}"
+"setInterval(pollPerf,500);setInterval(pollLogs,750);pollPerf();pollLogs();"
+"</script></body></html>"
+};
+
+static size_t append_json_float_arr(char* dst, size_t pos, size_t cap, const char* key,
+                                    const float* arr, int n, int start, int mod, const char* fmt) {
+    pos += (size_t)snprintf(dst + pos, cap - pos, "\"%s\":[", key);
+    for (int i = 0; i < n && pos + 32 < cap; i++) {
+        int idx = (mod > 0) ? ((start + i) % mod) : i;
+        if (i) pos += (size_t)snprintf(dst + pos, cap - pos, ",");
+        pos += (size_t)snprintf(dst + pos, cap - pos, fmt, arr[idx]);
+    }
+    pos += (size_t)snprintf(dst + pos, cap - pos, "],");
+    return pos;
+}
 
 static void handle_client(SOCKET cs) {
     char hdr[8192];
@@ -356,7 +529,79 @@ static void handle_client(SOCKET cs) {
     }
 
     if (strcmp(target, "/") == 0) {
-        send_http(cs, 200, "text/html", g_index_html, strlen(g_index_html));
+        send_http_parts(cs, 200, "text/html", g_index_parts, sizeof(g_index_parts) / sizeof(g_index_parts[0]));
+    } else if (strcmp(target, "/perf") == 0) {
+        XboxRunnerSnapshot* snap = (XboxRunnerSnapshot*)malloc(sizeof(XboxRunnerSnapshot));
+        char* resp = (char*)malloc(32768);
+        if (!snap || !resp) {
+            free(snap); free(resp);
+            send_http(cs, 500, "application/json", "{\"error\":\"oom\"}", 15);
+            free(body); closesocket(cs); return;
+        }
+        xbox_runner_get_snapshot(snap);
+        const XboxPerfHistory* ph = &snap->perf;
+        int cnt = ph->hist_count;
+        if (cnt > XBOX_PERF_SAMPLES) cnt = XBOX_PERF_SAMPLES;
+        int start = (ph->hist_head - cnt + XBOX_PERF_SAMPLES) % XBOX_PERF_SAMPLES;
+        char est[512], egpu[128], eion[128] = {0};
+        json_escape(snap->status_text, est, sizeof(est));
+        json_escape(snap->hw.gpu_name, egpu, sizeof(egpu));
+        const char* first_op = "";
+        int act_cnt = 0;
+        for (int i = 0; i < XBOX_MAX_IO_SLOTS; i++) {
+            if (snap->io_active[i].active) {
+                if (act_cnt == 0) {
+                    json_escape(snap->io_active[i].name, eion, sizeof(eion));
+                    first_op = snap->io_active[i].op;
+                }
+                act_cnt++;
+            }
+        }
+        extern volatile LONG g_xbox_ui_frame;
+        long ui_fr = InterlockedCompareExchange(&g_xbox_ui_frame, 0, 0);
+        size_t pos = 0, cap = 32768;
+        pos += (size_t)snprintf(resp + pos, cap - pos,
+            "{\"busy\":%s,\"job\":\"%s\",\"status\":\"%s\",\"gpu_name\":\"%s\","
+            "\"cpu_cores_n\":%d,\"threads\":%d,\"ui_frame\":%ld,"
+            "\"tok_s_cur\":%.3f,\"prefill_tok_s\":%.3f,"
+            "\"mem_limit_mb\":%u,\"gpu_budget_mb\":%u,\"mem_bw_peak\":%.2f,"
+            "\"net_peak\":%.2f,\"net_total_mb\":%.2f,"
+            "\"train_step\":%d,\"train_steps\":%d,\"train_loss_cur\":%.4f,"
+            "\"train_split_gpu\":%d,\"train_split_cpu\":%d,"
+            "\"io_active_count\":%d,\"io_op\":\"%s\",\"io_name\":\"%s\",",
+            snap->busy ? "true" : "false", xbox_job_name(snap->active_job), est, egpu,
+            snap->hw.cpu_cores, snap->num_threads, ui_fr,
+            snap->last_tok_s, snap->last_prefill_tok_s,
+            ph->mem_limit_mb, ph->gpu_budget_mb, ph->mem_bw_peak_gbps,
+            ph->net_peak_mb_s, ph->net_total_mb,
+            snap->train_cur_step, snap->train_steps, snap->train_loss,
+            snap->train_split_gpu, snap->train_split_cpu,
+            act_cnt, first_op, eion);
+        pos = append_json_float_arr(resp, pos, cap, "cpu_total", ph->cpu_total_pct, cnt, start, XBOX_PERF_SAMPLES, "%.2f");
+        pos += (size_t)snprintf(resp + pos, cap - pos, "\"cpu_cores\":[");
+        for (int c = 0; c < 6; c++) {
+            pos += (size_t)snprintf(resp + pos, cap - pos, "%s[", c ? "," : "");
+            for (int i = 0; i < cnt && pos + 32 < cap; i++) {
+                int idx = (start + i) % XBOX_PERF_SAMPLES;
+                pos += (size_t)snprintf(resp + pos, cap - pos, "%s%.1f", i ? "," : "", ph->cpu_core_pct[c][idx]);
+            }
+            pos += (size_t)snprintf(resp + pos, cap - pos, "]");
+        }
+        pos += (size_t)snprintf(resp + pos, cap - pos, "],");
+        pos = append_json_float_arr(resp, pos, cap, "gpu_pct", ph->gpu_compute_pct, cnt, start, XBOX_PERF_SAMPLES, "%.2f");
+        pos = append_json_float_arr(resp, pos, cap, "mem_mb", ph->mem_used_mb, cnt, start, XBOX_PERF_SAMPLES, "%.2f");
+        pos = append_json_float_arr(resp, pos, cap, "mem_bw", ph->mem_bw_gbps, cnt, start, XBOX_PERF_SAMPLES, "%.2f");
+        pos = append_json_float_arr(resp, pos, cap, "vram_mb", ph->gpu_vram_mb, cnt, start, XBOX_PERF_SAMPLES, "%.2f");
+        pos = append_json_float_arr(resp, pos, cap, "net_mbs", ph->net_mb_s, cnt, start, XBOX_PERF_SAMPLES, "%.2f");
+        pos = append_json_float_arr(resp, pos, cap, "tok_s", ph->tok_s_hist, cnt, start, XBOX_PERF_SAMPLES, "%.2f");
+        pos += (size_t)snprintf(resp + pos, cap - pos, "\"train_loss\":[");
+        for (int i = 0; i < snap->train_loss_count && pos + 32 < cap; i++) {
+            pos += (size_t)snprintf(resp + pos, cap - pos, "%s%.4f", i ? "," : "", snap->train_loss_hist[i]);
+        }
+        pos += (size_t)snprintf(resp + pos, cap - pos, "]}");
+        send_http(cs, 200, "application/json", resp, pos);
+        free(resp);
+        free(snap);
     } else if (strcmp(target, "/status") == 0) {
         XboxRunnerSnapshot* snap = (XboxRunnerSnapshot*)malloc(sizeof(XboxRunnerSnapshot));
         if (!snap) {
