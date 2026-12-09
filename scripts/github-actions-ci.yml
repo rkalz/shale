@@ -5,6 +5,10 @@ on:
     branches: [ main, xbox-one ]
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   linux-portable-c99:
     name: Linux Portable C99 (${{ matrix.cc }})
