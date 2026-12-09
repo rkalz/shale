@@ -49,7 +49,7 @@
 | **`Shale-13M` QAT Hybrid** | `7G+1C` (`ga=8`, `UMA=1:CC`) | `20` | **`1,538.6 tok/s`** | `8.3249 -> 6.6203` | `99.8%` / `92.8%` | `53 fps` |
 | **`Shale-13M` QAT (100-step)** | GPU-only (`ga=4`) | `100` | **`3,056.0 tok/s`** (`69s`) | `8.3269 -> 5.2648` (`min@90`) / `5.8451` | `99.8%` / `12.5%` | `55 fps` |
 
-### C. Exported `shale_xbox_13m_t158.sil` Verification & Generation
-- **`--verify` (CPU backends)**: `Jaguar AVX1 (6T 2-Cluster)`, `Portable C99 Scalar` (`max_logit_err=0.000001`), `CPU SSSE3 pshufb INT8` (`0.030687`), `CPU AVX1 KV-FP16` (`0.000086`), `CPU AVX1 KV-INT8` (`0.001249`) — all **`12/12 (100% EXACT)`**.
-  - *Note*: `GCN 1.1 D3D12` inference (`d3d12_engine.cpp`) still opens `D3D12_COMMAND_LIST_TYPE_COMPUTE` and skipped with a `SraKmd` TDR; switching `d3d12_engine.cpp` to `DIRECT` queue is queued for Wave 7.
+### C. Exported `shale_xbox_13m_t158.sil` Verification & Generation (`1.0.0.27`, `D3D12 DIRECT` Queue)
+- **`--verify` (all 8 backends `[PASS]` at `61 FPS` UI, zero stalls)**: `Jaguar AVX1 (6T 2-Cluster)`, `Portable C99 Scalar` (`max_logit_err=0.000001`), `CPU SSSE3 pshufb INT8` (`0.030687`), `CPU AVX1 KV-FP16` (`0.000086`), `CPU AVX1 KV-INT8` (`0.001249`), **`GCN 1.1 D3D12 (KV-FP32)`** (`0.000001`), **`GCN 1.1 D3D12 (KV-FP16)`** (`0.000931`), and **`Hybrid CPU+GPU (LM-Head Split)`** (`0.000931`) — all **`100% EXACT`**.
+- **`--generate` (`d3d12`, `tokens=32`)**: **`425.03 tok/s`** decode (`0.075s`), **`445.1 tok/s`** prefill (`10 tok`), `rc=0`.
 - **`--generate` (`jaguar_int8`, `tokens=32`)**: **`385.69 tok/s`**, `rc=0`.

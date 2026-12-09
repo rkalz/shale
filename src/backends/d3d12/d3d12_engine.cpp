@@ -757,14 +757,14 @@ SilD3d12State* d3d12_state_create_kv(const SilModel* m, SilKvType kv_type, const
     g->dev = dev;
     snprintf(g->dev_name, sizeof(g->dev_name), "%s", dev_name);
 
-    D3D12_COMMAND_LIST_TYPE qtype = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    D3D12_COMMAND_LIST_TYPE qtype = D3D12_COMMAND_LIST_TYPE_DIRECT;
     D3D12_COMMAND_QUEUE_DESC qd = {};
     qd.Type = qtype;
     if (FAILED(dev->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), (void**)&g->queue)) ||
         FAILED(dev->CreateCommandAllocator(qtype, __uuidof(ID3D12CommandAllocator), (void**)&g->alloc)) ||
         FAILED(dev->CreateCommandList(0, qtype, g->alloc, nullptr, __uuidof(ID3D12GraphicsCommandList), (void**)&g->list))) {
         SafeRel(g->list); SafeRel(g->alloc); SafeRel(g->queue);
-        qtype = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        qtype = D3D12_COMMAND_LIST_TYPE_COMPUTE;
         qd.Type = qtype;
         if (FAILED(dev->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), (void**)&g->queue)) ||
             FAILED(dev->CreateCommandAllocator(qtype, __uuidof(ID3D12CommandAllocator), (void**)&g->alloc)) ||
@@ -773,7 +773,8 @@ SilD3d12State* d3d12_state_create_kv(const SilModel* m, SilKvType kv_type, const
             return nullptr;
         }
     }
-    if (FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void**)&g->fence))) {
+    if (FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void**)&g->fence)) ||
+        FAILED(dev->GetDeviceRemovedReason())) {
         d3d12_state_free(g);
         return nullptr;
     }

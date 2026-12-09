@@ -369,6 +369,7 @@ static int run_interactive_generate(const PendingJob* pj) {
         if (g_state.hw.install_dir[0]) snprintf(kdir, sizeof(kdir), "%s\\kernels", g_state.hw.install_dir);
         LeaveCriticalSection(&g_run_cs);
 
+        const char* cpu_backend = pj->backend;
 #if SIL_HAVE_D3D12
         if (use_d3d12) {
             SilD3d12State* dg = d3d12_state_create_kv(m, SIL_KV_FP16, kdir);
@@ -376,6 +377,7 @@ static int run_interactive_generate(const PendingJob* pj) {
                 g_chat_cache.dg = dg;
             } else {
                 xbox_log_printf("[XBOX] d3d12 unavailable; falling back to jaguar_int8.\n");
+                cpu_backend = "jaguar_int8";
                 use_d3d12 = 0;
             }
         }
@@ -383,11 +385,11 @@ static int run_interactive_generate(const PendingJob* pj) {
         use_d3d12 = 0;
 #endif
         if (!use_d3d12) {
-            int fast_int8 = (strcmp(pj->backend, "jaguar_int8") == 0) ? 1 : 0;
-            SilEngine* eng = sil_engine_create_ex(m, pj->backend, pj->threads, fast_int8, SIL_KV_FP16, kdir);
+            int fast_int8 = (strcmp(cpu_backend, "jaguar_int8") == 0) ? 1 : 0;
+            SilEngine* eng = sil_engine_create_ex(m, cpu_backend, pj->threads, fast_int8, SIL_KV_FP16, kdir);
             if (!eng) {
                 xbox_runner_io_end(io_slot, 0, 0);
-                xbox_log_printf("[XBOX] Failed to create engine '%s'.\n", pj->backend);
+                xbox_log_printf("[XBOX] Failed to create engine '%s'.\n", cpu_backend);
                 bpe_free(bpe);
                 sil_model_free(m);
                 return 1;

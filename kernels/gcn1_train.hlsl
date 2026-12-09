@@ -449,6 +449,7 @@ void sgemm_tn_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
 groupshared float s_A8[2][8][132];
 groupshared float s_B8[2][8][132];
 
+#pragma warning(disable : 4714)
 [numthreads(16, 16, 1)]
 void sgemm_nn_128_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint lx = gtid.x, ly = gtid.y;
