@@ -13,7 +13,7 @@ jobs:
       matrix:
         cc: [ gcc, clang ]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Install Clang
         if: matrix.cc == 'clang'
         run: sudo apt-get update && sudo apt-get install -y clang
@@ -31,7 +31,7 @@ jobs:
       matrix:
         cc: [ gcc, clang ]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Install Clang
         if: matrix.cc == 'clang'
         run: sudo apt-get update && sudo apt-get install -y clang
@@ -49,7 +49,7 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Build portable & AVX1 binaries (-Werror)
         run: |
           New-Item -ItemType Directory -Force -Path build | Out-Null
@@ -77,7 +77,7 @@ jobs:
     name: Mermaid Chart Syntax Lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Check xychart-beta series arrays have no quoted labels
         run: |
           if grep -rnE '^    (bar|line) "' *.md docs/*.md; then
