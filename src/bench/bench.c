@@ -183,10 +183,10 @@ int cmd_verify(const char* model_path, const char* draft_path) {
 
 #if SIL_HAVE_D3D12
     {
-        SilKvType dkv[2] = { SIL_KV_FP32, SIL_KV_FP16 };
-        const char* dnames[2] = { "GCN 1.1 D3D12 (KV-FP32)", "GCN 1.1 D3D12 (KV-FP16)" };
-        float dtols[2] = { 5e-3f, 0.05f };
-        for (int di = 0; di < 2; di++) {
+        SilKvType dkv[3] = { SIL_KV_FP32, SIL_KV_FP16, SIL_KV_INT8 };
+        const char* dnames[3] = { "GCN 1.1 D3D12 (KV-FP32)", "GCN 1.1 D3D12 (KV-FP16)", "GCN 1.1 D3D12 (KV-INT8)" };
+        float dtols[3] = { 5e-3f, 0.05f, 0.60f };
+        for (int di = 0; di < 3; di++) {
             SilD3d12State* dg = d3d12_state_create_kv(m, dkv[di], "kernels");
             if (!dg) {
                 printf("  [SKIP] %s (D3D12 hardware unavailable)\n", dnames[di]);
@@ -1355,6 +1355,44 @@ int cmd_bench_shapes(void) {
             sil_model_free(m);
         }
     }
+
+#if SIL_HAVE_D3D12
+    /* Long-Context KV-INT8 Benchmark (ctx=1024 & ctx=2048 on SmolLM2-135M Q4_0) */
+    {
+        const int ctxs[2] = { 1024, 2048 };
+        for (int ci = 0; ci < 2; ci++) {
+            SilConfig lc = {0};
+            lc.vocab_size = 49152; lc.d_model = 576; lc.n_layers = 30;
+            lc.n_heads = 9; lc.n_kv_heads = 3; lc.head_dim = 64; lc.d_ff = 1536;
+            lc.max_seq_len = ctxs[ci]; lc.rope_theta = 10000.0f; lc.rms_eps = 1e-5f;
+            lc.quant_type = SIL_QUANT_Q4_0; lc.tied_embeddings = 1;
+            SilModel* lm = sil_model_create_synthetic_direct(&lc, 2027u);
+            if (!lm) continue;
+            double kv32 = (double)sil_kv_cache_bytes(&lc, SIL_KV_FP32) / (1024.0 * 1024.0);
+            double kv16 = (double)sil_kv_cache_bytes(&lc, SIL_KV_FP16) / (1024.0 * 1024.0);
+            double kv8  = (double)sil_kv_cache_bytes(&lc, SIL_KV_INT8) / (1024.0 * 1024.0);
+            printf("\n--- Long-Context KV-INT8: SmolLM2-135M [Q4_0, ctx=%d] (KV: FP32=%.1fMB FP16=%.1fMB INT8=%.1fMB) ---\n",
+                   ctxs[ci], kv32, kv16, kv8);
+            SilKvType kvt[2] = { SIL_KV_FP16, SIL_KV_INT8 };
+            const char* kvn[2] = { "GCN 1.1 D3D12 (KV-FP16 @512)", "GCN 1.1 D3D12 (KV-INT8 @512)" };
+            for (int ki = 0; ki < 2; ki++) {
+                SilD3d12State* dg = d3d12_state_create_kv(lm, kvt[ki], "kernels");
+                if (!dg) continue;
+                int32_t ptoks[512];
+                for (int p = 0; p < 512; p++) ptoks[p] = (p % 1000) + 1;
+                d3d12_prefill_tokens(dg, ptoks, 512, 0);
+                double t0 = wall_sec();
+                int32_t tok = 1;
+                for (int d = 0; d < 20; d++) tok = d3d12_forward_token(dg, tok, 512 + d, NULL);
+                double dt = wall_sec() - t0;
+                double tps = 20.0 / dt;
+                printf("  %-32s | %7.2f tok/s | %7.2f ms/tok\n", kvn[ki], tps, 1000.0 / tps);
+                d3d12_state_free(dg);
+            }
+            sil_model_free(lm);
+        }
+    }
+#endif
     return failures ? 1 : 0;
 }
 

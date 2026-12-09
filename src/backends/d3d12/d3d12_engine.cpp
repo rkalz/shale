@@ -208,6 +208,7 @@ struct GpuLayer {
 struct SilD3d12State {
     const SilModel* m = nullptr;
     SilKvType       kv_type = SIL_KV_FP32;
+    uint32_t        kv_i8_scale_off = 0;
     char            dev_name[128] = {0};
 
     ID3D12Device*              dev = nullptr;
@@ -226,11 +227,13 @@ struct SilD3d12State {
     ID3D12PipelineState* pso_gemv_q4_glu = nullptr;
     ID3D12PipelineState* pso_gemv_t158 = nullptr;
     ID3D12PipelineState* pso_gemv_t158_2r = nullptr;
+    ID3D12PipelineState* pso_gemv_t158_direct = nullptr;
     ID3D12PipelineState* pso_gemv_t158_glu = nullptr;
     ID3D12PipelineState* pso_gemm_fp32 = nullptr;
     ID3D12PipelineState* pso_gemm_q4 = nullptr;
     ID3D12PipelineState* pso_gemm_t158 = nullptr;
     ID3D12PipelineState* pso_rope_kv = nullptr;
+    ID3D12PipelineState* pso_rope_kv_i8 = nullptr;
     ID3D12PipelineState* pso_gqa_attn = nullptr;
     ID3D12PipelineState* pso_ffn_act = nullptr;
     ID3D12PipelineState* pso_softcap = nullptr;
@@ -304,14 +307,21 @@ static void WriteBinaryFile(const char* path, const void* data, size_t sz) {
 
 extern "C" char* sil_d3d12_read_hlsl(const char* kernel_dir, const char* filename, size_t* out_sz) {
     if (!filename || !filename[0]) return nullptr;
-    char path[560];
+    char def_path[560];
+    snprintf(def_path, sizeof(def_path), "%s\\%s", sil_d3d12_resolve_kernel_dir(kernel_dir), filename);
     if (g_d3d12_override_kernel_dir[0]) {
-        snprintf(path, sizeof(path), "%s\\%s", g_d3d12_override_kernel_dir, filename);
-        char* ovr = ReadTextFile(path, out_sz);
-        if (ovr) return ovr;
+        char ovr_path[560];
+        snprintf(ovr_path, sizeof(ovr_path), "%s\\%s", g_d3d12_override_kernel_dir, filename);
+        WIN32_FILE_ATTRIBUTE_DATA fa_ovr = {}, fa_def = {};
+        if (GetFileAttributesExA(ovr_path, GetFileExInfoStandard, &fa_ovr)) {
+            if (!GetFileAttributesExA(def_path, GetFileExInfoStandard, &fa_def) ||
+                CompareFileTime(&fa_ovr.ftLastWriteTime, &fa_def.ftLastWriteTime) > 0) {
+                char* ovr = ReadTextFile(ovr_path, out_sz);
+                if (ovr) return ovr;
+            }
+        }
     }
-    snprintf(path, sizeof(path), "%s\\%s", sil_d3d12_resolve_kernel_dir(kernel_dir), filename);
-    return ReadTextFile(path, out_sz);
+    return ReadTextFile(def_path, out_sz);
 }
 
 typedef HRESULT (WINAPI *PFN_ShaleD3D12CreateDevice)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
@@ -803,7 +813,7 @@ static bool EnsurePrefillScratch(SilD3d12State* g) {
 
 SilD3d12State* d3d12_state_create_kv(const SilModel* m, SilKvType kv_type, const char* kernel_dir) {
     if (!m) return nullptr;
-    if (kv_type == SIL_KV_INT8) kv_type = SIL_KV_FP16; /* Stage 2 supports FP32 & FP16 KV */
+    if (kv_type == SIL_KV_INT8 && (m->cfg.head_dim & 3) != 0) kv_type = SIL_KV_FP16;
 
     IDXGIFactory4* fac = nullptr;
     if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory4), (void**)&fac))) return nullptr;
@@ -900,24 +910,24 @@ SilD3d12State* d3d12_state_create_kv(const SilModel* m, SilKvType kv_type, const
         return nullptr;
     }
 
-    static const char* const k_infer_entries[16] = {
+    static const char* const k_infer_entries[18] = {
         "embed_lookup", "rmsnorm_gcn", "gemv_fp32_gcn", "gemv_q4_0_gcn",
-        "gemv_q4_0_glu_gcn", "gemv_t158_gcn", "gemv_t158_2r_gcn", "gemv_t158_glu_gcn",
+        "gemv_q4_0_glu_gcn", "gemv_t158_gcn", "gemv_t158_2r_gcn", "gemv_t158_direct_gcn", "gemv_t158_glu_gcn",
         "gemm_fp32_gcn", "gemm_q4_0_gcn", "gemm_t158_gcn",
-        "rope_kv_write_gcn", "gqa_attn_gcn", "ffn_act_gcn", "softcap_logits_gcn", "argmax_gcn"
+        "rope_kv_write_gcn", "rope_kv_write_i8_gcn", "gqa_attn_gcn", "ffn_act_gcn", "softcap_logits_gcn", "argmax_gcn"
     };
-    const uint8_t* bc_ptrs[16] = {};
-    size_t         bc_sizes[16] = {};
-    bool ok = sil_d3d12_compile_batch(src, src_len, "gcn1_infer.hlsl", k_infer_entries, 16, bc_ptrs, bc_sizes) != 0;
+    const uint8_t* bc_ptrs[18] = {};
+    size_t         bc_sizes[18] = {};
+    bool ok = sil_d3d12_compile_batch(src, src_len, "gcn1_infer.hlsl", k_infer_entries, 18, bc_ptrs, bc_sizes) != 0;
     free(src);
     if (ok) {
-        ID3D12PipelineState** psos[16] = {
+        ID3D12PipelineState** psos[18] = {
             &g->pso_embed, &g->pso_rmsnorm, &g->pso_gemv_fp32, &g->pso_gemv_q4,
-            &g->pso_gemv_q4_glu, &g->pso_gemv_t158, &g->pso_gemv_t158_2r, &g->pso_gemv_t158_glu,
+            &g->pso_gemv_q4_glu, &g->pso_gemv_t158, &g->pso_gemv_t158_2r, &g->pso_gemv_t158_direct, &g->pso_gemv_t158_glu,
             &g->pso_gemm_fp32, &g->pso_gemm_q4, &g->pso_gemm_t158,
-            &g->pso_rope_kv, &g->pso_gqa_attn, &g->pso_ffn_act, &g->pso_softcap, &g->pso_argmax
+            &g->pso_rope_kv, &g->pso_rope_kv_i8, &g->pso_gqa_attn, &g->pso_ffn_act, &g->pso_softcap, &g->pso_argmax
         };
-        for (int i = 0; i < 16; i++) {
+        for (int i = 0; i < 18; i++) {
             if (!CreatePsoFromBytecode(dev, g->rs, bc_ptrs[i], bc_sizes[i], psos[i])) {
                 ok = false;
                 break;
@@ -988,7 +998,15 @@ SilD3d12State* d3d12_state_create_kv(const SilModel* m, SilKvType kv_type, const
     uok = uok && CreateDefaultBuf(dev, (uint64_t)c->vocab_size * 4u, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->logits);
     uok = uok && CreateDefaultBuf(dev, 64u, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->out_tok);
 
-    size_t kv_bytes = (size_t)c->max_seq_len * (size_t)kv_dim * ((kv_type == SIL_KV_FP16) ? sizeof(uint16_t) : sizeof(float));
+    size_t kv_bytes = 0;
+    if (kv_type == SIL_KV_INT8) {
+        size_t data_bytes = ((size_t)c->max_seq_len * (size_t)kv_dim + 255u) & ~255u;
+        size_t scale_bytes = (size_t)c->max_seq_len * (size_t)c->n_kv_heads * sizeof(float);
+        g->kv_i8_scale_off = (uint32_t)data_bytes;
+        kv_bytes = data_bytes + scale_bytes;
+    } else {
+        kv_bytes = (size_t)c->max_seq_len * (size_t)kv_dim * ((kv_type == SIL_KV_FP16) ? sizeof(uint16_t) : sizeof(float));
+    }
     g->k_caches = (GpuBuf*)calloc((size_t)c->n_layers, sizeof(GpuBuf));
     g->v_caches = (GpuBuf*)calloc((size_t)c->n_layers, sizeof(GpuBuf));
     if (!g->k_caches || !g->v_caches) uok = false;
@@ -1053,9 +1071,9 @@ void d3d12_state_free(SilD3d12State* g) {
 
     SafeRel(g->pso_embed); SafeRel(g->pso_rmsnorm);
     SafeRel(g->pso_gemv_fp32); SafeRel(g->pso_gemv_q4); SafeRel(g->pso_gemv_q4_glu);
-    SafeRel(g->pso_gemv_t158); SafeRel(g->pso_gemv_t158_2r); SafeRel(g->pso_gemv_t158_glu);
+    SafeRel(g->pso_gemv_t158); SafeRel(g->pso_gemv_t158_2r); SafeRel(g->pso_gemv_t158_direct); SafeRel(g->pso_gemv_t158_glu);
     SafeRel(g->pso_gemm_fp32); SafeRel(g->pso_gemm_q4); SafeRel(g->pso_gemm_t158);
-    SafeRel(g->pso_rope_kv); SafeRel(g->pso_gqa_attn); SafeRel(g->pso_ffn_act);
+    SafeRel(g->pso_rope_kv); SafeRel(g->pso_rope_kv_i8); SafeRel(g->pso_gqa_attn); SafeRel(g->pso_ffn_act);
     SafeRel(g->pso_softcap); SafeRel(g->pso_argmax);
 
     if (g->fence_ev) CloseHandle(g->fence_ev);
@@ -1124,8 +1142,9 @@ static void RecordForwardStep(SilD3d12State* g, int32_t token, int use_indirect_
         rc.p1 = (uint32_t)c->n_heads;
         rc.p2 = (uint32_t)c->n_kv_heads;
         rc.p3 = (uint32_t)c->head_dim;
-        rc.p4 = (g->kv_type == SIL_KV_FP16) ? 1u : 0u;
-        g->list->SetPipelineState(g->pso_rope_kv);
+        rc.p4 = (g->kv_type == SIL_KV_INT8) ? 2u : ((g->kv_type == SIL_KV_FP16) ? 1u : 0u);
+        rc.p5 = g->kv_i8_scale_off;
+        g->list->SetPipelineState((g->kv_type == SIL_KV_INT8) ? g->pso_rope_kv_i8 : g->pso_rope_kv);
         g->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
         g->list->SetComputeRootShaderResourceView(1, g->rope_cos.va);
         g->list->SetComputeRootShaderResourceView(2, g->rope_sin.va);
@@ -1134,7 +1153,7 @@ static void RecordForwardStep(SilD3d12State* g, int32_t token, int use_indirect_
         g->list->SetComputeRootUnorderedAccessView(6, g->q.va);
         g->list->SetComputeRootUnorderedAccessView(7, g->k_caches[l].va);
         g->list->SetComputeRootUnorderedAccessView(8, g->v_caches[l].va);
-        g->list->Dispatch((UINT)((q_dim + 63) / 64), 1, 1);
+        g->list->Dispatch((g->kv_type == SIL_KV_INT8) ? (UINT)c->n_heads : (UINT)((q_dim + 63) / 64), 1, 1);
         {
             ID3D12Resource* rope_res[3] = { g->q.res, g->k_caches[l].res, g->v_caches[l].res };
             UavBarrierBatch(g->list, rope_res, 3);
@@ -1146,7 +1165,8 @@ static void RecordForwardStep(SilD3d12State* g, int32_t token, int use_indirect_
         rc.p1 = (uint32_t)c->n_heads;
         rc.p2 = (uint32_t)c->n_kv_heads;
         rc.p3 = (uint32_t)c->head_dim;
-        rc.p4 = (g->kv_type == SIL_KV_FP16) ? 1u : 0u;
+        rc.p4 = (g->kv_type == SIL_KV_INT8) ? 2u : ((g->kv_type == SIL_KV_FP16) ? 1u : 0u);
+        rc.p5 = g->kv_i8_scale_off;
         rc.f0 = 1.0f / sqrtf((float)c->head_dim);
         g->list->SetPipelineState(g->pso_gqa_attn);
         g->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
@@ -1441,8 +1461,10 @@ int32_t d3d12_forward_token_hybrid(SilD3d12State* g, int32_t token, int32_t pos,
         UavBarrierBatch(g->list, qkv_res, 3);
         memset(&rc, 0, sizeof(rc));
         rc.p0 = (uint32_t)pos; rc.p1 = (uint32_t)c->n_heads; rc.p2 = (uint32_t)c->n_kv_heads;
-        rc.p3 = (uint32_t)c->head_dim; rc.p4 = (g->kv_type == SIL_KV_FP16) ? 1u : 0u;
-        g->list->SetPipelineState(g->pso_rope_kv);
+        rc.p3 = (uint32_t)c->head_dim;
+        rc.p4 = (g->kv_type == SIL_KV_INT8) ? 2u : ((g->kv_type == SIL_KV_FP16) ? 1u : 0u);
+        rc.p5 = g->kv_i8_scale_off;
+        g->list->SetPipelineState((g->kv_type == SIL_KV_INT8) ? g->pso_rope_kv_i8 : g->pso_rope_kv);
         g->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
         g->list->SetComputeRootShaderResourceView(1, g->rope_cos.va);
         g->list->SetComputeRootShaderResourceView(2, g->rope_sin.va);
@@ -1451,12 +1473,14 @@ int32_t d3d12_forward_token_hybrid(SilD3d12State* g, int32_t token, int32_t pos,
         g->list->SetComputeRootUnorderedAccessView(6, g->q.va);
         g->list->SetComputeRootUnorderedAccessView(7, g->k_caches[l].va);
         g->list->SetComputeRootUnorderedAccessView(8, g->v_caches[l].va);
-        g->list->Dispatch((UINT)((q_dim + 63) / 64), 1, 1);
+        g->list->Dispatch((g->kv_type == SIL_KV_INT8) ? (UINT)c->n_heads : (UINT)((q_dim + 63) / 64), 1, 1);
         ID3D12Resource* rope_res[3] = { g->q.res, g->k_caches[l].res, g->v_caches[l].res };
         UavBarrierBatch(g->list, rope_res, 3);
         memset(&rc, 0, sizeof(rc));
         rc.p0 = (uint32_t)pos; rc.p1 = (uint32_t)c->n_heads; rc.p2 = (uint32_t)c->n_kv_heads;
-        rc.p3 = (uint32_t)c->head_dim; rc.p4 = (g->kv_type == SIL_KV_FP16) ? 1u : 0u;
+        rc.p3 = (uint32_t)c->head_dim;
+        rc.p4 = (g->kv_type == SIL_KV_INT8) ? 2u : ((g->kv_type == SIL_KV_FP16) ? 1u : 0u);
+        rc.p5 = g->kv_i8_scale_off;
         rc.f0 = 1.0f / sqrtf((float)c->head_dim);
         g->list->SetPipelineState(g->pso_gqa_attn);
         g->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
@@ -1740,14 +1764,16 @@ int d3d12_prefill_tokens(SilD3d12State* g, const int32_t* tokens, int n_tokens, 
             }
 
             /* RoPE + KV cache write (per token in sequence order) */
-            g->list->SetPipelineState(g->pso_rope_kv);
+            g->list->SetPipelineState((g->kv_type == SIL_KV_INT8) ? g->pso_rope_kv_i8 : g->pso_rope_kv);
             for (int t = 0; t < chunk; t++) {
                 int32_t pos = start_pos + done + t;
                 if (pos < 0) pos = 0;
                 if (pos >= c->max_seq_len) pos = c->max_seq_len - 1;
                 memset(&rc, 0, sizeof(rc));
                 rc.p0 = (uint32_t)pos; rc.p1 = (uint32_t)c->n_heads; rc.p2 = (uint32_t)c->n_kv_heads;
-                rc.p3 = (uint32_t)c->head_dim; rc.p4 = (g->kv_type == SIL_KV_FP16) ? 1u : 0u;
+                rc.p3 = (uint32_t)c->head_dim;
+                rc.p4 = (g->kv_type == SIL_KV_INT8) ? 2u : ((g->kv_type == SIL_KV_FP16) ? 1u : 0u);
+                rc.p5 = g->kv_i8_scale_off;
                 g->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
                 g->list->SetComputeRootShaderResourceView(1, g->rope_cos.va);
                 g->list->SetComputeRootShaderResourceView(2, g->rope_sin.va);
@@ -1756,7 +1782,7 @@ int d3d12_prefill_tokens(SilD3d12State* g, const int32_t* tokens, int n_tokens, 
                 g->list->SetComputeRootUnorderedAccessView(6, g->pq.va + (UINT64)t * qs_b);
                 g->list->SetComputeRootUnorderedAccessView(7, g->k_caches[l].va);
                 g->list->SetComputeRootUnorderedAccessView(8, g->v_caches[l].va);
-                g->list->Dispatch((UINT)((q_dim + 63) / 64), 1, 1);
+                g->list->Dispatch((g->kv_type == SIL_KV_INT8) ? (UINT)c->n_heads : (UINT)((q_dim + 63) / 64), 1, 1);
             }
             {
                 ID3D12Resource* rope_res[3] = { g->pq.res, g->k_caches[l].res, g->v_caches[l].res };
@@ -1771,7 +1797,9 @@ int d3d12_prefill_tokens(SilD3d12State* g, const int32_t* tokens, int n_tokens, 
                 if (pos >= c->max_seq_len) pos = c->max_seq_len - 1;
                 memset(&rc, 0, sizeof(rc));
                 rc.p0 = (uint32_t)pos; rc.p1 = (uint32_t)c->n_heads; rc.p2 = (uint32_t)c->n_kv_heads;
-                rc.p3 = (uint32_t)c->head_dim; rc.p4 = (g->kv_type == SIL_KV_FP16) ? 1u : 0u;
+                rc.p3 = (uint32_t)c->head_dim;
+                rc.p4 = (g->kv_type == SIL_KV_INT8) ? 2u : ((g->kv_type == SIL_KV_FP16) ? 1u : 0u);
+                rc.p5 = g->kv_i8_scale_off;
                 rc.f0 = 1.0f / sqrtf((float)c->head_dim);
                 g->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
                 g->list->SetComputeRootShaderResourceView(1, g->pq.va + (UINT64)t * qs_b);

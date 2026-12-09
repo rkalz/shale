@@ -498,6 +498,37 @@ static void handle_client(SOCKET cs) {
             long fsz = ftell(f);
             fseek(f, 0, SEEK_SET);
             char* fbuf = (fsz > 0) ? (char*)malloc((size_t)fsz) : NULL;
+        if (fbuf) {
+            size_t nr = fread(fbuf, 1, (size_t)fsz, f);
+            send_http(cs, 200, "application/octet-stream", fbuf, nr);
+            free(fbuf);
+        } else {
+            send_http(cs, 200, "application/octet-stream", "", 0);
+        }
+        fclose(f);
+    }
+} else if (strcmp(target, "/cso") == 0) {
+    char raw_name[256] = {0}, safe_name[256] = {0};
+    query_param(query, "name", raw_name, sizeof(raw_name));
+    sanitize_basename(raw_name, safe_name, sizeof(safe_name));
+    XboxRunnerSnapshot* snap = (XboxRunnerSnapshot*)malloc(sizeof(XboxRunnerSnapshot));
+    char cso_dir[540] = {0};
+    if (snap) {
+        xbox_runner_get_snapshot(snap);
+        snprintf(cso_dir, sizeof(cso_dir), "%s\\dxbc_cache", snap->hw.local_dir);
+        free(snap);
+    }
+    if (safe_name[0] && cso_dir[0]) {
+        char src_path[560];
+        snprintf(src_path, sizeof(src_path), "%s\\%s", cso_dir, safe_name);
+        FILE* f = fopen(src_path, "rb");
+        if (!f) {
+            send_http(cs, 404, "application/json", "{\"error\":\"not found\"}", 21);
+        } else {
+            fseek(f, 0, SEEK_END);
+            long fsz = ftell(f);
+            fseek(f, 0, SEEK_SET);
+            char* fbuf = (fsz > 0) ? (char*)malloc((size_t)fsz) : NULL;
             if (fbuf) {
                 size_t nr = fread(fbuf, 1, (size_t)fsz, f);
                 send_http(cs, 200, "application/octet-stream", fbuf, nr);
@@ -507,7 +538,35 @@ static void handle_client(SOCKET cs) {
             }
             fclose(f);
         }
-    } else if (strcmp(target, "/fetch") == 0 && strcmp(method, "POST") == 0) {
+    } else if (cso_dir[0]) {
+        char pat[560];
+        snprintf(pat, sizeof(pat), "%s\\*.cso", cso_dir);
+        WIN32_FIND_DATAA fd;
+        HANDLE hf = FindFirstFileA(pat, &fd);
+        char* resp = (char*)malloc(16384);
+        size_t pos = 0;
+        pos += (size_t)snprintf(resp + pos, 16384 - pos, "{\"files\":[");
+        int first = 1;
+        if (hf != INVALID_HANDLE_VALUE) {
+            do {
+                if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                    char en[256];
+                    json_escape(fd.cFileName, en, sizeof(en));
+                    if (pos + 260 < 16384) {
+                        pos += (size_t)snprintf(resp + pos, 16384 - pos, "%s\"%s\"", first ? "" : ",", en);
+                        first = 0;
+                    }
+                }
+            } while (FindNextFileA(hf, &fd));
+            FindClose(hf);
+        }
+        pos += (size_t)snprintf(resp + pos, 16384 - pos, "]}");
+        send_http(cs, 200, "application/json", resp, pos);
+        free(resp);
+    } else {
+        send_http(cs, 500, "application/json", "{\"error\":\"no local_dir\"}", 24);
+    }
+} else if (strcmp(target, "/fetch") == 0 && strcmp(method, "POST") == 0) {
         char url[512] = {0}, raw_name[256] = {0}, safe_name[256] = {0};
         if (body && body[0]) {
             json_str_field(body, "url", url, sizeof(url));

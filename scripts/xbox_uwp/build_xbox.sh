@@ -165,9 +165,21 @@ cp "$ROOT_DIR/src/ui/xbox_uwp/Assets/"*.png "$STAGE_DIR/Assets/"
 cp "$ROOT_DIR/kernels/gcn1_infer.hlsl" "$STAGE_DIR/kernels/"
 cp "$ROOT_DIR/kernels/gcn1_train.hlsl" "$STAGE_DIR/kernels/"
 if [ -d "$ROOT_DIR/build/xbox/cso" ] && compgen -G "$ROOT_DIR/build/xbox/cso/*.cso" >/dev/null; then
+  INFER_HASH="$(python3 -c 'import sys; d=open(sys.argv[1],"rb").read(); h=14695981039346656037
+for b in d: h=((h^b)*1099511628211)&0xFFFFFFFFFFFFFFFF
+print(f"{h:016x}")' "$ROOT_DIR/kernels/gcn1_infer.hlsl")"
+  TRAIN_HASH="$(python3 -c 'import sys; d=open(sys.argv[1],"rb").read(); h=14695981039346656037
+for b in d: h=((h^b)*1099511628211)&0xFFFFFFFFFFFFFFFF
+print(f"{h:016x}")' "$ROOT_DIR/kernels/gcn1_train.hlsl")"
   mkdir -p "$STAGE_DIR/kernels/cso"
-  cp "$ROOT_DIR/build/xbox/cso/"*.cso "$STAGE_DIR/kernels/cso/"
-  echo "[MSIX] Staged $(ls -1 "$STAGE_DIR/kernels/cso/"*.cso | wc -l | tr -d ' ') pre-compiled .cso shaders."
+  cp "$ROOT_DIR/build/xbox/cso/"*"_${INFER_HASH}.cso" "$STAGE_DIR/kernels/cso/" 2>/dev/null || true
+  cp "$ROOT_DIR/build/xbox/cso/"*"_${TRAIN_HASH}.cso" "$STAGE_DIR/kernels/cso/" 2>/dev/null || true
+  CSO_CNT="$(find "$STAGE_DIR/kernels/cso" -maxdepth 1 -name '*.cso' | wc -l | tr -d ' ')"
+  if [ "$CSO_CNT" -gt 0 ]; then
+    echo "[MSIX] Staged $CSO_CNT hash-matched pre-compiled .cso shaders."
+  else
+    rmdir "$STAGE_DIR/kernels/cso" 2>/dev/null || true
+  fi
 fi
 
 UNSIGNED_MSIX="$BUILD_DIR/shale_xbox_unsigned.msix"

@@ -137,12 +137,17 @@ def cmd_launch(args) -> int:
         print("[WDP] Rkalz.ShaleXbox not found in InstalledPackages.", file=sys.stderr)
         return 1
     appid = base64.b64encode(target.encode("utf-8")).decode("ascii")
-    try:
-        wdp_request(args.ip, args.wdp_port, "POST", f"/api/taskmanager/app?appid={urllib.parse.quote(appid)}", args.user, args.password)
-    except urllib.error.HTTPError as e:
-        err_body = e.read().decode("utf-8", "replace")
-        print(f"[WDP] Launch failed (HTTP {e.code}): {err_body}", file=sys.stderr)
-        return 1
+    for attempt in range(5):
+        try:
+            wdp_request(args.ip, args.wdp_port, "POST", f"/api/taskmanager/app?appid={urllib.parse.quote(appid)}", args.user, args.password)
+            break
+        except urllib.error.HTTPError as e:
+            err_body = e.read().decode("utf-8", "replace")
+            if e.code == 400 and "-2147021830" in err_body and attempt < 4:
+                time.sleep(2.0)
+                continue
+            print(f"[WDP] Launch failed (HTTP {e.code}): {err_body}", file=sys.stderr)
+            return 1
     print(f"[WDP] Launched {target}")
     if getattr(args, "view", None):
         deadline = time.time() + 15.0
@@ -329,6 +334,58 @@ def cmd_fetch(args) -> int:
     return 1 if failures else 0
 
 
+def fnv1a_64_file(path: str) -> str:
+    with open(path, "rb") as f:
+        data = f.read()
+    h = 14695981039346656037
+    for b in data:
+        h ^= b
+        h = (h * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+    return f"{h:016x}"
+
+
+def cmd_pull_cso(args) -> int:
+    root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    infer_hlsl = os.path.join(root, "kernels", "gcn1_infer.hlsl")
+    train_hlsl = os.path.join(root, "kernels", "gcn1_train.hlsl")
+    hashes = set()
+    for hp in (infer_hlsl, train_hlsl):
+        if os.path.isfile(hp):
+            hashes.add(fnv1a_64_file(hp))
+
+    out_dir = os.path.abspath(args.out)
+    os.makedirs(out_dir, exist_ok=True)
+    files = json.loads(lan_request(args.ip, args.port, "GET", "/cso").decode("utf-8")).get("files", [])
+    want = []
+    for fn in files:
+        if not fn.endswith(".cso"):
+            continue
+        if args.all or any(fn.endswith(f"_{h}.cso") for h in hashes):
+            want.append(fn)
+
+    if not want:
+        print(f"[CSO] No matching .cso files found on Xbox (remote={len(files)}, hashes={sorted(hashes)}).")
+        return 1
+
+    pulled = 0
+    for fn in sorted(want):
+        data = lan_request(args.ip, args.port, "GET", f"/cso?name={urllib.parse.quote(fn)}")
+        if len(data) < 32 or data[:4] != b"DXBC":
+            print(f"[WARN] Skipping invalid DXBC blob: {fn} ({len(data)} bytes)")
+            continue
+        with open(os.path.join(out_dir, fn), "wb") as f:
+            f.write(data)
+        pulled += 1
+
+    if not args.all and hashes:
+        for existing in os.listdir(out_dir):
+            if existing.endswith(".cso") and not any(existing.endswith(f"_{h}.cso") for h in hashes):
+                os.remove(os.path.join(out_dir, existing))
+
+    print(f"[CSO] Pulled {pulled} matching DXBC .cso shader(s) -> {out_dir} (hashes={sorted(hashes)})")
+    return 0 if pulled > 0 else 1
+
+
 def cmd_run(args, cmd_name: str) -> int:
     payload = {"cmd": cmd_name}
     for attr in ("model", "bpe", "corpus", "prompt", "backend", "threads", "tokens"):
@@ -401,6 +458,11 @@ def main() -> int:
     p_ft.add_argument("--timeout", type=int, default=300, help="Per-file socket timeout in seconds (default: 300)")
     p_ft.add_argument("urls", nargs="+")
 
+    p_cso = sub.add_parser("pull-cso", help="Pull Xbox-compiled DXBC .cso cache into build/xbox/cso for macOS MSIX bundling")
+    add_lan_args(p_cso)
+    p_cso.add_argument("--out", default="build/xbox/cso", help="Output directory (default: build/xbox/cso)")
+    p_cso.add_argument("--all", action="store_true", help="Pull all .cso files regardless of HLSL hash")
+
     for cname in ("self-test", "bench-shapes", "bench", "verify", "generate", "stop"):
         pc = sub.add_parser(cname, help=f"Trigger '{cname}' on Xbox")
         add_lan_args(pc)
@@ -439,6 +501,8 @@ def main() -> int:
         return cmd_upload(args)
     if args.subcmd == "fetch":
         return cmd_fetch(args)
+    if args.subcmd == "pull-cso":
+        return cmd_pull_cso(args)
     return cmd_run(args, args.subcmd)
 
 
