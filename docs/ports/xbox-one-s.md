@@ -37,6 +37,7 @@
 - [11 — Wave 10: Pretrained `Q4_0` Suite, Fast D3D12 `--eval`, Speculative Decoding & Snappy Web UI](xbox-one-s/11-wave10-pretrained-models-eval-and-spec-decode.md)
 - [12 — Wave 11: De-Spilled `Q4_0`/`T158` GEMM, GPU `argmax` & Async SSD Speculative Decoding](xbox-one-s/12-wave11-batched-q4-gpu-argmax-and-async-ssd.md)
 - [13 — Wave 12: 4-Way `float4` Attention, 100-Step `Shale-25M` QAT & Fresh `v3` Server Evals](xbox-one-s/13-wave12-4way-attn-sgemm-and-25m-training.md)
+- [14 — Wave 13: Full 4-Tab Web UI Control Panel & LAN Resource Server Browser](xbox-one-s/14-wave13-full-web-control-panel.md)
 
 ---
 

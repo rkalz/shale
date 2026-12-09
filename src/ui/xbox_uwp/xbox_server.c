@@ -282,6 +282,11 @@ static const char* const g_index_parts[] = {
 ".bar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;justify-content:space-between}"
 ".row{display:flex;flex-wrap:wrap;gap:6px;align-items:center}"
 "pre#logs{margin:0;background:#0b0f14;border:1px solid #2d3542;border-radius:4px;padding:9px;flex:1;min-height:220px;overflow-y:auto;white-space:pre-wrap;word-break:break-word;font-size:12px;line-height:1.38;color:#c9d1d9}"
+".ctabs{display:flex;flex-wrap:wrap;gap:5px;border-bottom:1px solid #2d3542;padding-bottom:6px}"
+".ctab{padding:4px 9px;font-size:11px;background:#0e1117}.ctab.act{background:#1f6feb;border-color:#388bfd;color:#fff}"
+".chat-box{background:#0b0f14;border:1px solid #2d3542;border-radius:4px;padding:6px 8px;max-height:76px;overflow-y:auto;font-size:11px;color:#c9d1d9;white-space:pre-wrap}"
+".lan-list{max-height:110px;overflow-y:auto;display:flex;flex-direction:column;gap:4px;background:#0b0f14;border:1px solid #2d3542;border-radius:4px;padding:6px}"
+".lan-it{display:flex;justify-content:space-between;align-items:center;gap:6px;font-size:11px;border-bottom:1px solid #161b22;padding-bottom:3px}"
 ".hide{display:none!important}"
 "</style></head><body>",
 
@@ -318,20 +323,78 @@ static const char* const g_index_parts[] = {
 
 "<div class='right-col' id='rightCol'>"
 "<div class='panel' id='ctrlPanel'>"
-"<div class='bar'><div class='row'>"
-"<button class='go' onclick=\"runCmd('self-test')\">Self-Test</button>"
-"<button onclick=\"runCmd('bench-shapes')\">Bench Shapes</button>"
-"<button onclick=\"runCmd('bench')\">Bench</button>"
-"<button onclick=\"runCmd('verify')\">Verify</button>"
-"<button onclick=\"runCmd('train-check')\">Train Check</button>"
-"<button class='stop' onclick=\"runCmd('stop')\">Stop</button>"
+"<div class='bar'><div class='ctabs'>"
+"<button class='ctab act' id='ct_run' onclick=\"setCtab('run')\">Run &amp; Chat</button>"
+"<button class='ctab' id='ct_trn' onclick=\"setCtab('trn')\">Train</button>"
+"<button class='ctab' id='ct_spc' onclick=\"setCtab('spc')\">Spec Decode</button>"
+"<button class='ctab' id='ct_lan' onclick=\"setCtab('lan')\">Models &amp; LAN</button>"
 "</div><div class='row'>"
-"<input type='file' id='uf' multiple><button onclick='upFile()'>Upload</button>"
+"<button class='stop' onclick=\"runCmd('stop')\">Stop</button>"
 "</div></div>"
+"<div id='cp_run' class='panel' style='padding:0;border:0;background:transparent'>"
 "<div class='row'>"
-"<input id='pr' style='flex:1;min-width:180px' value='Once upon a time, there was a little '>"
+"<select id='r_mod' style='flex:1.2;min-width:120px'></select>"
+"<select id='r_bpe' style='flex:1;min-width:100px'></select>"
+"<select id='r_bk'><option value='d3d12'>d3d12</option><option value='jaguar_int8'>jaguar_int8</option><option value='jaguar'>jaguar</option><option value='scalar'>scalar</option></select>"
+"<input id='r_tok' type='number' value='64' min='8' max='512' style='width:62px' title='Max tokens'>"
+"</div>"
+"<div class='row'>"
+"<button class='go' onclick=\"runSelCmd('self-test')\">Self-Test</button>"
+"<button onclick=\"runSelCmd('bench-shapes')\">Bench Shapes</button>"
+"<button onclick=\"runSelCmd('bench')\">Bench</button>"
+"<button onclick=\"runSelCmd('verify')\">Verify</button>"
+"<button onclick=\"runSelCmd('eval')\">Eval</button>"
+"<button onclick=\"runSelCmd('train-check')\">Train Check</button>"
+"</div>"
+"<div class='row'>"
+"<input id='pr' style='flex:1;min-width:160px' value='Once upon a time, there was a little '>"
 "<button class='go' onclick='runGen()'>Generate</button>"
+"</div>"
+"<div class='chat-box hide' id='chatBox'></div>"
+"</div>"
+"<div id='cp_trn' class='panel hide' style='padding:0;border:0;background:transparent'>"
+"<div class='row'>"
+"<select id='t_sz'><option value='2'>2M</option><option value='13'>13M</option><option value='25' selected>25M</option></select>"
+"<input id='t_st' type='number' value='100' min='10' max='5000' style='width:68px' title='Steps'>"
+"<input id='t_b' type='number' value='4' min='1' max='16' style='width:50px' title='Batch'>"
+"<input id='t_ga' type='number' value='4' min='1' max='32' style='width:50px' title='Grad accum'>"
+"<select id='t_opt'><option value='adamw'>AdamW</option><option value='muon'>Muon</option></select>"
+"<label class='sub'><input type='checkbox' id='t_qat' checked> QAT</label>"
+"<label class='sub'><input type='checkbox' id='t_res'> Resume</label>"
+"<label class='sub'><input type='checkbox' id='t_prf'> Profile</label>"
+"</div>"
+"<div class='row'>"
+"<select id='t_cor' style='flex:1;min-width:110px'></select>"
+"<select id='t_bpe' style='flex:1;min-width:110px'></select>"
+"<button class='go' onclick='runTrain()'>Start Train</button>"
+"<span class='sub' id='trSt'>Idle</span>"
 "</div></div>"
+"<div id='cp_spc' class='panel hide' style='padding:0;border:0;background:transparent'>"
+"<div class='row'>"
+"<select id='s_tgt' style='flex:1;min-width:110px'></select>"
+"<select id='s_dft' style='flex:1;min-width:110px'></select>"
+"<select id='s_bpe' style='flex:1;min-width:100px'></select>"
+"<select id='s_dev'><option value='jaguar'>Jaguar CPU</option><option value='d3d12'>GCN D3D12</option></select>"
+"<input id='s_k' type='number' value='4' min='1' max='7' style='width:48px' title='Draft k'>"
+"<label class='sub'><input type='checkbox' id='s_ver' checked> Verify</label>"
+"</div>"
+"<div class='row'>"
+"<input id='s_pr' style='flex:1;min-width:160px' value='Once upon a time, there was a little '>"
+"<button class='go' onclick='runSpec()'>Run Spec Decode</button>"
+"</div></div>"
+"<div id='cp_lan' class='panel hide' style='padding:0;border:0;background:transparent'>"
+"<div class='row'>"
+"<input type='file' id='uf' multiple style='flex:1;min-width:140px'><button onclick='upFile()'>Upload</button>"
+"<button onclick='loadCatalog()'>Refresh Local</button>"
+"</div>"
+"<div class='row'>"
+"<input id='lanUrl' style='flex:1;min-width:160px' value='http://192.168.4.52:8080/manifest.txt'>"
+"<input id='lanFilt' placeholder='filter (.sil, v3...)' style='width:120px' oninput='renderLan()'>"
+"<button class='go' onclick='browseLan()'>Browse LAN</button>"
+"</div>"
+"<div class='lan-list hide' id='lanList'></div>"
+"</div>"
+"</div>"
 "<div class='panel log-panel' id='logPanel'>"
 "<div class='bar'><div class='row'><strong>Live Console Output</strong><span class='sub' id='logInfo'>seq=0</span></div>"
 "<div class='row'>"
@@ -432,13 +495,50 @@ static const char* const g_index_parts[] = {
 "if(autoEl.checked)logEl.scrollTop=logEl.scrollHeight;}"
 "document.getElementById('logInfo').textContent=`seq=${logSeq}`;}catch(e){}finally{logsBusy=false;}}"
 "async function runCmd(c){await fetchT('/run',{method:'POST',body:JSON.stringify({cmd:c})});pollPerf();pollLogs();}"
-"async function runGen(){await fetchT('/run',{method:'POST',body:JSON.stringify({cmd:'generate',prompt:document.getElementById('pr').value})});pollPerf();pollLogs();}"
+"function setCtab(t){['run','trn','spc','lan'].forEach(k=>{document.getElementById('ct_'+k).classList.toggle('act',k===t);"
+"document.getElementById('cp_'+k).classList.toggle('hide',k!==t);});}"
+"function fillSel(id,items,def){const el=document.getElementById(id);if(!el)return;const prev=el.value;"
+"el.innerHTML=items.map(x=>`<option value='${x}'>${x}</option>`).join('');"
+"if(prev&&items.includes(prev))el.value=prev;else if(def&&items.includes(def))el.value=def;}"
+"async function loadCatalog(){try{const d=await(await fetchT('/models')).json();"
+"const ms=(d.models||[]).map(m=>m.name),bs=d.bpes||[],cs=d.corpora||[];"
+"fillSel('r_mod',ms,'shale_xbox_25m_t158.sil');fillSel('r_bpe',bs,'tokenizer_organic.silbpe');"
+"fillSel('t_cor',cs,'organic_valid.txt');fillSel('t_bpe',bs,'tokenizer_organic.silbpe');"
+"fillSel('s_tgt',ms,'shale_xbox_25m_t158.sil');fillSel('s_dft',ms,'shale_xbox_2m_t158.sil');fillSel('s_bpe',bs,'tokenizer_organic.silbpe');"
+"}catch(e){}}"
+"async function runSelCmd(c){const p={cmd:c,model:document.getElementById('r_mod').value,bpe:document.getElementById('r_bpe').value,"
+"corpus:document.getElementById('t_cor').value,backend:document.getElementById('r_bk').value};"
+"await fetchT('/run',{method:'POST',body:JSON.stringify(p)});pollPerf();pollLogs();}"
+"async function runGen(){const p={cmd:'generate',model:document.getElementById('r_mod').value,bpe:document.getElementById('r_bpe').value,"
+"backend:document.getElementById('r_bk').value,tokens:+document.getElementById('r_tok').value||64,prompt:document.getElementById('pr').value};"
+"await fetchT('/run',{method:'POST',body:JSON.stringify(p)});pollPerf();pollLogs();}"
+"async function runTrain(){const p={cmd:'train',size:+document.getElementById('t_sz').value,steps:+document.getElementById('t_st').value,"
+"batch:+document.getElementById('t_b').value,grad_accum:+document.getElementById('t_ga').value,opt:document.getElementById('t_opt').value,"
+"qat:document.getElementById('t_qat').checked?1:0,resume:document.getElementById('t_res').checked?1:0,profile:document.getElementById('t_prf').checked?1:0,"
+"corpus:document.getElementById('t_cor').value,bpe:document.getElementById('t_bpe').value};"
+"await fetchT('/run',{method:'POST',body:JSON.stringify(p)});pollPerf();pollLogs();}"
+"async function runSpec(){const p={cmd:'spec',model:document.getElementById('s_tgt').value,draft:document.getElementById('s_dft').value,"
+"bpe:document.getElementById('s_bpe').value,draft_dev:document.getElementById('s_dev').value,k:+document.getElementById('s_k').value||4,"
+"verify:document.getElementById('s_ver').checked?1:0,tokens:64,prompt:document.getElementById('s_pr').value};"
+"await fetchT('/run',{method:'POST',body:JSON.stringify(p)});pollPerf();pollLogs();}"
+"let lanUrls=[];"
+"function renderLan(){const ll=document.getElementById('lanList'),q=(document.getElementById('lanFilt').value||'').toLowerCase();"
+"const sub=lanUrls.filter(u=>!q||u.toLowerCase().includes(q)).slice(0,40);"
+"ll.classList.toggle('hide',lanUrls.length===0);"
+"ll.innerHTML=sub.map(u=>{const nm=u.split('/').pop();return `<div class='lan-it'><span>${nm}</span><button onclick=\"fetchUrl('${u}')\">Fetch</button></div>`;}).join('');}"
+"async function browseLan(){try{const u=document.getElementById('lanUrl').value;"
+"const d=await(await fetchT('/lan-catalog?url='+encodeURIComponent(u))).json();lanUrls=d.urls||[];renderLan();}catch(e){}}"
+"async function fetchUrl(u){await fetchT('/fetch',{method:'POST',body:JSON.stringify({url:u})});setTimeout(loadCatalog,1500);pollPerf();pollLogs();}"
 "async function setTv(v){await fetchT('/view',{method:'POST',body:JSON.stringify({view:v})});}"
 "async function upFile(){const fs=[...document.getElementById('uf').files];if(!fs.length)return;"
-"await Promise.all(fs.map(f=>fetch('/upload?name='+encodeURIComponent(f.name),{method:'POST',body:f})));pollPerf();pollLogs();}"
-"async function perfLoop(){for(;;){if(!document.hidden)await pollPerf();await new Promise(r=>setTimeout(r,900));}}"
+"await Promise.all(fs.map(f=>fetch('/upload?name='+encodeURIComponent(f.name),{method:'POST',body:f})));loadCatalog();pollPerf();pollLogs();}"
+"async function pollChat(){try{const s=await(await fetchT('/status')).json();const cb=document.getElementById('chatBox');"
+"if(s.transcript){cb.classList.remove('hide');cb.textContent=s.transcript;cb.scrollTop=cb.scrollHeight;}"
+"const ts=document.getElementById('trSt');if(ts&&perf&&perf.train_steps>0)ts.textContent=`Step ${perf.train_step}/${perf.train_steps} loss=${perf.train_loss_cur.toFixed(3)}`;"
+"}catch(e){}}"
+"async function perfLoop(){for(;;){if(!document.hidden){await pollPerf();await pollChat();}await new Promise(r=>setTimeout(r,900));}}"
 "async function logsLoop(){for(;;){if(!document.hidden)await pollLogs();await new Promise(r=>setTimeout(r,1000));}}"
-"perfLoop();logsLoop();"
+"loadCatalog();perfLoop();logsLoop();"
 "</script></body></html>"
 };
 
@@ -788,10 +888,102 @@ static void handle_client(SOCKET cs) {
             json_escape(snap->bpes[i].name, en, sizeof(en));
             pos += (size_t)snprintf(resp + pos, 16384 - pos, "%s\"%s\"", i ? "," : "", en);
         }
+        pos += (size_t)snprintf(resp + pos, 16384 - pos, "],\"corpora\":[");
+        for (int i = 0; i < snap->n_corpora && pos + 256 < 16384; i++) {
+            char en[256];
+            json_escape(snap->corpora[i].name, en, sizeof(en));
+            pos += (size_t)snprintf(resp + pos, 16384 - pos, "%s\"%s\"", i ? "," : "", en);
+        }
         pos += (size_t)snprintf(resp + pos, 16384 - pos, "]}");
         send_http(cs, 200, "application/json", resp, pos);
         free(resp);
         free(snap);
+    } else if (strcmp(target, "/lan-catalog") == 0) {
+        char url[512] = {0};
+        query_param(query, "url", url, sizeof(url));
+        const char* p = (strncmp(url, "http://", 7) == 0) ? (url + 7) : NULL;
+        if (!p || !p[0]) {
+            send_http(cs, 400, "application/json", "{\"error\":\"invalid http:// url\"}", 31);
+            free(body); closesocket(cs); return;
+        }
+        const char* slash = strchr(p, '/');
+        char hostport[128] = {0};
+        const char* path = slash ? slash : "/";
+        size_t hplen = slash ? (size_t)(slash - p) : strlen(p);
+        if (hplen == 0 || hplen >= sizeof(hostport)) {
+            send_http(cs, 400, "application/json", "{\"error\":\"bad host\"}", 20);
+            free(body); closesocket(cs); return;
+        }
+        memcpy(hostport, p, hplen);
+        hostport[hplen] = '\0';
+        char* colon = strchr(hostport, ':');
+        const char* port_str = "80";
+        if (colon) { *colon = '\0'; port_str = colon + 1; }
+        struct addrinfo hints = {0}, *res = NULL;
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        if (getaddrinfo(hostport, port_str, &hints, &res) != 0 || !res) {
+            send_http(cs, 400, "application/json", "{\"error\":\"resolve failed\"}", 26);
+            free(body); closesocket(cs); return;
+        }
+        SOCKET ds = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+        DWORD dtv = 5000;
+        if (ds != INVALID_SOCKET) {
+            setsockopt(ds, SOL_SOCKET, SO_RCVTIMEO, (const char*)&dtv, sizeof(dtv));
+            setsockopt(ds, SOL_SOCKET, SO_SNDTIMEO, (const char*)&dtv, sizeof(dtv));
+        }
+        if (ds == INVALID_SOCKET || connect(ds, res->ai_addr, (int)res->ai_addrlen) != 0) {
+            if (ds != INVALID_SOCKET) closesocket(ds);
+            freeaddrinfo(res);
+            send_http(cs, 502, "application/json", "{\"error\":\"connect failed\"}", 26);
+            free(body); closesocket(cs); return;
+        }
+        freeaddrinfo(res);
+        char req_hdr[768];
+        int rhl = snprintf(req_hdr, sizeof(req_hdr),
+                           "GET %s HTTP/1.1\r\nHost: %s:%s\r\nConnection: close\r\n\r\n",
+                           path, hostport, port_str);
+        send_all(ds, req_hdr, (size_t)rhl);
+        char* raw = (char*)malloc(65536);
+        size_t rpos = 0;
+        if (raw) {
+            while (rpos + 1 < 65536) {
+                int n = recv(ds, raw + rpos, (int)(65535 - rpos), 0);
+                if (n <= 0) break;
+                rpos += (size_t)n;
+            }
+            raw[rpos] = '\0';
+        }
+        closesocket(ds);
+        char* resp = (char*)malloc(65536);
+        if (!raw || !resp) {
+            free(raw); free(resp);
+            send_http(cs, 500, "application/json", "{\"error\":\"oom\"}", 15);
+            free(body); closesocket(cs); return;
+        }
+        char* hend = strstr(raw, "\r\n\r\n");
+        char* text = hend ? (hend + 4) : raw;
+        size_t out_pos = (size_t)snprintf(resp, 65536, "{\"ok\":true,\"urls\":[");
+        int first = 1;
+        char* line = text;
+        while (line && *line && out_pos + 600 < 65536) {
+            char* nl = strpbrk(line, "\r\n");
+            if (nl) *nl = '\0';
+            while (*line == ' ' || *line == '\t') line++;
+            if (strncmp(line, "http://", 7) == 0) {
+                char eu[512];
+                json_escape(line, eu, sizeof(eu));
+                out_pos += (size_t)snprintf(resp + out_pos, 65536 - out_pos, "%s\"%s\"", first ? "" : ",", eu);
+                first = 0;
+            }
+            if (!nl) break;
+            line = nl + 1;
+            while (*line == '\r' || *line == '\n') line++;
+        }
+        out_pos += (size_t)snprintf(resp + out_pos, 65536 - out_pos, "]}");
+        send_http(cs, 200, "application/json", resp, out_pos);
+        free(raw);
+        free(resp);
     } else if (strcmp(target, "/download") == 0) {
         char raw_name[256] = {0}, safe_name[256] = {0};
         query_param(query, "name", raw_name, sizeof(raw_name));
