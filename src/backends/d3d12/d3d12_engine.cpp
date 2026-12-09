@@ -1881,7 +1881,7 @@ int d3d12_prefill_tokens(SilD3d12State* g, const int32_t* tokens, int n_tokens, 
     return 0;
 }
 
-int d3d12_forward_batch_tokens_submit(SilD3d12State* g, const int32_t* tokens, int n_tokens, int32_t start_pos) {
+static int RecordBatchForward(SilD3d12State* g, const int32_t* tokens, int n_tokens, int32_t start_pos) {
     if (!g || !g->m || !tokens || n_tokens <= 0 || n_tokens > 8) return -1;
     if (g->lm_head.quant_type == SIL_QUANT_FP32 && g->lm_head.rows > 65535) return -1;
     if (!EnsureBatchLogitsScratch(g)) return -1;
@@ -2045,7 +2045,12 @@ int d3d12_forward_batch_tokens_submit(SilD3d12State* g, const int32_t* tokens, i
         }
         UavBarrier(g->list, g->plogits.res);
     }
+    return 0;
+}
 
+int d3d12_forward_batch_tokens_submit(SilD3d12State* g, const int32_t* tokens, int n_tokens, int32_t start_pos) {
+    if (RecordBatchForward(g, tokens, n_tokens, start_pos) != 0) return -1;
+    UINT64 ls_b = (UINT64)g->plogits_stride * 4ull;
     g->list->CopyBufferRegion(g->rb_batch_logits, 0, g->plogits.res, 0, (UINT64)n_tokens * ls_b);
     g->list->Close();
 
@@ -2054,6 +2059,68 @@ int d3d12_forward_batch_tokens_submit(SilD3d12State* g, const int32_t* tokens, i
     g->queue->ExecuteCommandLists(1, lists);
     g->fence_val++;
     g->queue->Signal(g->fence, g->fence_val);
+    return 0;
+}
+
+int d3d12_forward_batch_tokens_argmax_submit(SilD3d12State* g, const int32_t* tokens, int n_tokens, int32_t start_pos) {
+    if (RecordBatchForward(g, tokens, n_tokens, start_pos) != 0) return -1;
+    RootConsts rc = {};
+    rc.p0 = (uint32_t)g->m->cfg.vocab_size;
+    rc.p1 = g->plogits_stride;
+    g->list->SetPipelineState(g->pso_argmax);
+    g->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
+    g->list->SetComputeRootShaderResourceView(1, g->plogits.va);
+    g->list->SetComputeRootUnorderedAccessView(6, g->out_tok.va);
+    g->list->Dispatch((UINT)n_tokens, 1, 1);
+    UavBarrier(g->list, g->out_tok.res);
+    g->list->CopyBufferRegion(g->rb_burst, 0, g->out_tok.res, 0, (UINT64)n_tokens * 4ull);
+    g->list->Close();
+
+    sil_d3d12_gpu_begin();
+    ID3D12CommandList* lists[] = { g->list };
+    g->queue->ExecuteCommandLists(1, lists);
+    g->fence_val++;
+    g->queue->Signal(g->fence, g->fence_val);
+    return 0;
+}
+
+int d3d12_forward_batch_tokens_argmax_wait(SilD3d12State* g, int n_tokens, int32_t* out_toks) {
+    if (!g || !g->m || n_tokens <= 0 || n_tokens > 8) return -1;
+    if (g->fence->GetCompletedValue() < g->fence_val) {
+        g->fence->SetEventOnCompletion(g->fence_val, g->fence_ev);
+        WaitForSingleObject(g->fence_ev, 10000);
+    }
+    sil_d3d12_gpu_end();
+#if defined(SIL_XBOX_UWP)
+    xbox_telemetry_add_mem_bytes((uint64_t)sil_model_active_bytes(g->m));
+#endif
+    if (out_toks && g->rb_burst) {
+        void* p = nullptr;
+        if (SUCCEEDED(g->rb_burst->Map(0, nullptr, &p)) && p) {
+            memcpy(out_toks, p, (size_t)n_tokens * sizeof(int32_t));
+            D3D12_RANGE empty = { 0, 0 };
+            g->rb_burst->Unmap(0, &empty);
+        }
+    }
+    return 0;
+}
+
+int d3d12_forward_batch_tokens_argmax(SilD3d12State* g, const int32_t* tokens, int n_tokens, int32_t start_pos, int32_t* out_toks) {
+    if (!g || !g->m || !tokens || n_tokens <= 0) return (n_tokens == 0) ? 0 : -1;
+    int done = 0;
+    while (done < n_tokens) {
+        int chunk = n_tokens - done;
+        if (chunk > 8) chunk = 8;
+        if (d3d12_forward_batch_tokens_argmax_submit(g, tokens + done, chunk, start_pos + done) != 0) {
+            for (int t = 0; t < chunk; t++) {
+                int32_t tok = d3d12_forward_token(g, tokens[done + t], start_pos + done + t, nullptr);
+                if (out_toks) out_toks[done + t] = tok;
+            }
+        } else {
+            d3d12_forward_batch_tokens_argmax_wait(g, chunk, out_toks ? (out_toks + done) : nullptr);
+        }
+        done += chunk;
+    }
     return 0;
 }
 

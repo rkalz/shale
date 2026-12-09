@@ -71,6 +71,8 @@ typedef struct {
     int                 total_drafted;
     int                 total_accepted;
     int                 total_generated;
+    int                 ssd_attempts;
+    int                 ssd_hits;
     double              elapsed_sec;
 } D3d12SpecEngine;
 

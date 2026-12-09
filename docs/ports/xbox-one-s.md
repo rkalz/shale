@@ -35,6 +35,7 @@
 - [09 — Wave 8: DDR3 BW (`46.7%`), GCN 1.1 `KV-INT8`, & `pull-cso` Bundling](xbox-one-s/09-wave8-ddr3-bw-kv-int8-and-cso-pull.md)
 - [10 — Wave 9: `55.5 FPS` `25M` QAT, `.silckpt` Resume, `ValLoss`/`PPL`, `Muon NS5`, & GPU Profiler](xbox-one-s/10-wave9-25m-60fps-ckpt-muon-and-profiler.md)
 - [11 — Wave 10: Pretrained `Q4_0` Suite, Fast D3D12 `--eval`, Speculative Decoding & Snappy Web UI](xbox-one-s/11-wave10-pretrained-models-eval-and-spec-decode.md)
+- [12 — Wave 11: De-Spilled `Q4_0`/`T158` GEMM, GPU `argmax` & Async SSD Speculative Decoding](xbox-one-s/12-wave11-batched-q4-gpu-argmax-and-async-ssd.md)
 
 ---
 

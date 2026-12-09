@@ -290,15 +290,6 @@ int spec_generate(SpecEngine* se, const int32_t* prompt_toks, int prompt_len,
 }
 
 #if SIL_HAVE_D3D12
-static int32_t spec_argmax_f32(const float* x, int32_t n) {
-    int32_t best = 0;
-    float bv = x[0];
-    for (int32_t i = 1; i < n; i++) {
-        if (x[i] > bv) { bv = x[i]; best = i; }
-    }
-    return best;
-}
-
 D3d12SpecEngine* d3d12_spec_create(const SilModel* target, const SilModel* draft,
                                    SpecXboxDraftDevice draft_dev, int draft_k,
                                    int cpu_threads, const char* kernel_dir) {
@@ -388,6 +379,8 @@ int d3d12_spec_generate(D3d12SpecEngine* se, const int32_t* prompt_toks,
     se->total_drafted   = 0;
     se->total_accepted  = 0;
     se->total_generated = 0;
+    se->ssd_attempts    = 0;
+    se->ssd_hits        = 0;
 
     double t0 = now_sec();
 
@@ -408,8 +401,10 @@ int d3d12_spec_generate(D3d12SpecEngine* se, const int32_t* prompt_toks,
     int32_t pos = prompt_len - 1;
     int32_t max_seq = se->target_model->cfg.max_seq_len;
     if (se->draft_model->cfg.max_seq_len < max_seq) max_seq = se->draft_model->cfg.max_seq_len;
-    int32_t V = se->target_model->cfg.vocab_size;
     int gen = 0;
+    int have_ssd = 0, ssd_k = 0;
+    int32_t ssd_pred_bonus = 0;
+    int32_t ssd_draft[8] = {0};
 
     while (gen < max_new_tokens && pos < max_seq - 1) {
         int rem = max_new_tokens - gen;
@@ -428,24 +423,55 @@ int d3d12_spec_generate(D3d12SpecEngine* se, const int32_t* prompt_toks,
         }
 
         int32_t draft_toks[8];
-        int32_t d_in = last_tok;
-        for (int i = 0; i < k; i++) {
-            draft_toks[i] = d3d12_spec_draft_step(se, d_in, pos + i);
-            d_in = draft_toks[i];
+        if (have_ssd && ssd_k >= k) {
+            for (int i = 0; i < k; i++) draft_toks[i] = ssd_draft[i];
+        } else {
+            int32_t d_in = last_tok;
+            for (int i = 0; i < k; i++) {
+                draft_toks[i] = d3d12_spec_draft_step(se, d_in, pos + i);
+                d_in = draft_toks[i];
+            }
         }
+        have_ssd = 0;
         se->total_drafted += k;
 
         int32_t v_in[8];
         v_in[0] = last_tok;
         for (int i = 0; i < k; i++) v_in[i + 1] = draft_toks[i];
 
-        d3d12_forward_batch_tokens(se->target_d3d12, v_in, k + 1, pos, se->logits_buf);
+        int32_t target_toks[8] = {0};
+        int async_ok = (d3d12_forward_batch_tokens_argmax_submit(se->target_d3d12, v_in, k + 1, pos) == 0);
+
+        int ssd_ran = 0, next_k = 0;
+        if (async_ok && se->draft_dev == SPEC_XBOX_DRAFT_JAGUAR &&
+            (gen + k + 1) < max_new_tokens && (pos + k + 1) < max_seq - 1) {
+            int nrem = max_new_tokens - (gen + k + 1);
+            int navail = (max_seq - 1) - (pos + k + 1);
+            next_k = se->draft_k;
+            if (next_k > 7) next_k = 7;
+            if (next_k > nrem - 1) next_k = nrem - 1;
+            if (next_k > navail) next_k = navail;
+            ssd_ran = 1;
+            se->ssd_attempts++;
+            ssd_pred_bonus = d3d12_spec_draft_step(se, draft_toks[k - 1], pos + k);
+            int32_t s_in = ssd_pred_bonus;
+            for (int i = 0; i < next_k; i++) {
+                ssd_draft[i] = d3d12_spec_draft_step(se, s_in, pos + k + 1 + i);
+                s_in = ssd_draft[i];
+            }
+        }
+
+        if (async_ok) {
+            d3d12_forward_batch_tokens_argmax_wait(se->target_d3d12, k + 1, target_toks);
+        } else {
+            d3d12_forward_batch_tokens_argmax(se->target_d3d12, v_in, k + 1, pos, target_toks);
+        }
 
         int all_accepted = 1;
         int32_t next_tok = 0;
         int advance = 0;
         for (int i = 0; i < k; i++) {
-            int32_t t_tok = spec_argmax_f32(se->logits_buf + (size_t)i * (size_t)V, V);
+            int32_t t_tok = target_toks[i];
             if (t_tok == draft_toks[i]) {
                 out_tokens[gen++] = t_tok;
                 se->total_accepted++;
@@ -465,10 +491,15 @@ int d3d12_spec_generate(D3d12SpecEngine* se, const int32_t* prompt_toks,
         }
 
         if (all_accepted && gen < max_new_tokens && (pos + k) < max_seq - 1) {
-            int32_t bonus = spec_argmax_f32(se->logits_buf + (size_t)k * (size_t)V, V);
+            int32_t bonus = target_toks[k];
             out_tokens[gen++] = bonus;
-            /* Sync draft KV at (pos + k) with draft_toks[k - 1] before advancing to (pos + k + 1) */
-            (void)d3d12_spec_draft_step(se, draft_toks[k - 1], pos + k);
+            if (ssd_ran && bonus == ssd_pred_bonus) {
+                se->ssd_hits++;
+                have_ssd = (next_k > 0) ? 1 : 0;
+                ssd_k = next_k;
+            } else if (!ssd_ran) {
+                (void)d3d12_spec_draft_step(se, draft_toks[k - 1], pos + k);
+            }
             last_tok = bonus;
             pos += k + 1;
         } else {

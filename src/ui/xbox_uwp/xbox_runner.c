@@ -842,9 +842,10 @@ static DWORD WINAPI worker_proc(LPVOID param) {
                                 tgt_ts = (tel > 1e-6) ? ((double)n_gen / tel) : 0.0;
                                 speedup = (tgt_ts > 1e-6) ? (spec_ts / tgt_ts) : 0.0;
                             }
-                            xbox_log_printf("[SPEC] draft=%s (%s) k=%d | gen=%d | accepted=%d/%d (%.1f%%) | spec=%.2f tok/s | target=%.2f tok/s (%.2fx) | greedy=%d/%d (%s)\n",
+                            xbox_log_printf("[SPEC] draft=%s (%s) k=%d | gen=%d | accepted=%d/%d (%.1f%%) | ssd=%d/%d | spec=%.2f tok/s | target=%.2f tok/s (%.2fx) | greedy=%d/%d (%s)\n",
                                             pj.draft_path, (ddev == SPEC_XBOX_DRAFT_D3D12) ? "GCN-D3D12" : "Jaguar-INT8",
                                             k, n_gen, se->total_accepted, se->total_drafted, acc_pct,
+                                            se->ssd_hits, se->ssd_attempts,
                                             spec_ts, tgt_ts, speedup,
                                             (match >= 0) ? matched : n_gen, n_gen,
                                             (match < 0) ? "UNCHECKED" : (match ? "100% EXACT" : "MISMATCH"));

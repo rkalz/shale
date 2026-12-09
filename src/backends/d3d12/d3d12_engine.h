@@ -20,6 +20,9 @@ int            d3d12_prefill_tokens(SilD3d12State* g, const int32_t* tokens, int
 int            d3d12_forward_batch_tokens_submit(SilD3d12State* g, const int32_t* tokens, int n_tokens, int32_t start_pos);
 int            d3d12_forward_batch_tokens_wait(SilD3d12State* g, int n_tokens, float* out_logits);
 int            d3d12_forward_batch_tokens(SilD3d12State* g, const int32_t* tokens, int n_tokens, int32_t start_pos, float* out_logits);
+int            d3d12_forward_batch_tokens_argmax_submit(SilD3d12State* g, const int32_t* tokens, int n_tokens, int32_t start_pos);
+int            d3d12_forward_batch_tokens_argmax_wait(SilD3d12State* g, int n_tokens, int32_t* out_toks);
+int            d3d12_forward_batch_tokens_argmax(SilD3d12State* g, const int32_t* tokens, int n_tokens, int32_t start_pos, int32_t* out_toks);
 const char*    d3d12_device_name(const SilD3d12State* g);
 
 /* GPU active QPC telemetry for Task Manager utilization graph */
