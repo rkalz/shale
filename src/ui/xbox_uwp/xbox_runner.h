@@ -9,6 +9,7 @@ extern "C" {
 #endif
 
 #define XBOX_MAX_FILES      64
+#define XBOX_MAX_IO_SLOTS   4
 #define XBOX_MAX_PROMPT     1024
 #define XBOX_MAX_TRANSCRIPT 16384
 #define XBOX_PERF_SAMPLES   60
@@ -50,6 +51,25 @@ typedef struct {
 } XboxFileEntry;
 
 typedef struct {
+    int      active;
+    char     op[16];     /* "FETCH", "UPLOAD", "LOAD", "SAVE" */
+    char     name[128];
+    char     source[96];
+    uint64_t bytes_done;
+    uint64_t bytes_total;
+    double   mb_s;
+    int      status;     /* 0=running, 1=ok, -1=err */
+} XboxIoEntry;
+
+typedef struct {
+    uint32_t seq;
+    int      target_tab; /* tab that owns this event (toast suppressed if already on it) */
+    int      level;      /* 0=info/start, 1=success, 2=error */
+    char     title[48];
+    char     detail[128];
+} XboxToast;
+
+typedef struct {
     float    cpu_total_pct[XBOX_PERF_SAMPLES];
     float    cpu_core_pct[6][XBOX_PERF_SAMPLES];
     float    mem_used_mb[XBOX_PERF_SAMPLES];
@@ -86,10 +106,12 @@ typedef struct {
 
     int              sel_model;
     int              sel_bpe;
+    int              sel_train_bpe;
     int              sel_corpus;
     int              backend_idx; /* 0=d3d12, 1=jaguar_int8, 2=jaguar, 3=scalar */
     int              num_threads; /* 1..6 */
     int              max_new_tokens;
+    float            chat_temp;   /* 0.0=greedy, 0.4, 0.7, 1.0 */
 
     /* On-console GCN 1.1 GPU training state */
     int              train_size;  /* 2 or 13 */
@@ -100,11 +122,22 @@ typedef struct {
     int              train_cpu_ga;
     int              train_cur_step;
     float            train_loss;
+    int              train_split_gpu;
+    int              train_split_cpu;
+    double           train_gpu_ms;
+    double           train_cpu_ms;
     float            train_loss_hist[XBOX_PERF_SAMPLES];
     int              train_loss_count;
 
     char             prompt[XBOX_MAX_PROMPT];
     char             transcript[XBOX_MAX_TRANSCRIPT];
+
+    XboxIoEntry      io_active[XBOX_MAX_IO_SLOTS];
+    int              io_active_count;
+    XboxIoEntry      io_hist[8];
+    int              io_hist_count;
+    XboxToast        toasts[4];
+    uint32_t         toast_seq;
 } XboxRunnerSnapshot;
 
 void xbox_runner_init(const char* local_dir, const char* install_dir);
@@ -119,14 +152,19 @@ void xbox_runner_get_snapshot(XboxRunnerSnapshot* out);
 
 void xbox_runner_select_model(int idx);
 void xbox_runner_select_bpe(int idx);
+void xbox_runner_select_train_bpe(int idx);
 void xbox_runner_select_corpus(int idx);
 void xbox_runner_cycle_backend(int delta);
 void xbox_runner_set_backend_by_name(const char* name);
 void xbox_runner_adjust_threads(int delta);
 void xbox_runner_set_threads(int n);
 void xbox_runner_set_max_tokens(int n);
+void xbox_runner_cycle_max_tokens(int delta);
+void xbox_runner_cycle_chat_temp(int delta);
+void xbox_runner_set_chat_temp(float temp);
 void xbox_runner_cycle_train_size(void);
 void xbox_runner_cycle_train_steps(int delta);
+void xbox_runner_cycle_train_ga(int delta);
 void xbox_runner_toggle_train_qat(void);
 void xbox_runner_toggle_train_dual(void);
 
@@ -144,6 +182,11 @@ int  xbox_runner_start_train_ex(const char* custom_corpus, const char* custom_bp
                                 int grad_accum, int dual_gpu, int cpu_ga);
 void xbox_runner_request_stop(void);
 const char* xbox_job_name(XboxJobType job);
+
+void xbox_runner_push_toast(int target_tab, int level, const char* title, const char* detail);
+int  xbox_runner_io_begin(const char* op, const char* name, const char* source, uint64_t total_bytes);
+void xbox_runner_io_progress(int slot, uint64_t bytes_done, double mb_s);
+void xbox_runner_io_end(int slot, uint64_t bytes_done, int ok);
 
 #ifdef __cplusplus
 }

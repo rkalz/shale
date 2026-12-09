@@ -42,6 +42,7 @@ int            sil_d3d12_compile_batch(const char* src, size_t src_len, const ch
 typedef void (*SilD3d12TrainProgressFn)(int step, int total_steps, float loss, double tok_s, void* user);
 
 int            d3d12_train_sanity_check(const char* kernel_dir);
+void           sil_d3d12_read_hybrid_stats(int* out_ga_gpu, int* out_ga_cpu, double* out_gpu_ms, double* out_cpu_ms);
 SilModel*      d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t n_tokens,
                                  const SilTrainOpts* opts, const char* kernel_dir,
                                  volatile int* cancel_flag,

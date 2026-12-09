@@ -12,6 +12,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,6 +28,7 @@ typedef struct {
     char        backend[32];
     int         threads;
     int         max_tokens;
+    float       chat_temp;
     int         train_size;
     int         train_steps;
     int         train_qat;
@@ -112,6 +114,32 @@ static void auto_match_bpe_locked(void) {
     }
 }
 
+static void auto_match_train_bpe_locked(void) {
+    if (g_state.n_bpes <= 0) {
+        g_state.sel_train_bpe = -1;
+        return;
+    }
+    if (g_state.sel_train_bpe >= 0 && g_state.sel_train_bpe < g_state.n_bpes &&
+        g_state.bpes[g_state.sel_train_bpe].vocab_size > 0 &&
+        g_state.bpes[g_state.sel_train_bpe].vocab_size <= 8192) {
+        return;
+    }
+    int best = -1;
+    int32_t best_v = 0;
+    for (int i = 0; i < g_state.n_bpes; i++) {
+        int32_t v = g_state.bpes[i].vocab_size;
+        if (v == 4096) {
+            g_state.sel_train_bpe = i;
+            return;
+        }
+        if (v > 0 && v <= 8192 && (best < 0 || v < best_v)) {
+            best = i;
+            best_v = v;
+        }
+    }
+    g_state.sel_train_bpe = (best >= 0) ? best : 0;
+}
+
 static void scan_dir_into(const char* dir_path, XboxRunnerSnapshot* st) {
     if (!dir_path || !dir_path[0]) return;
     char pattern[520];
@@ -122,6 +150,7 @@ static void scan_dir_into(const char* dir_path, XboxRunnerSnapshot* st) {
 
     do {
         if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        if (fd.cFileName[0] == '.') continue;
         XboxFileEntry ent;
         memset(&ent, 0, sizeof(ent));
         snprintf(ent.name, sizeof(ent.name), "%s", fd.cFileName);
@@ -173,6 +202,7 @@ void xbox_runner_rescan_files(void) {
     if (g_state.sel_corpus >= g_state.n_corpora) g_state.sel_corpus = g_state.n_corpora > 0 ? 0 : -1;
     if (g_state.sel_corpus < 0 && g_state.n_corpora > 0) g_state.sel_corpus = 0;
     auto_match_bpe_locked();
+    auto_match_train_bpe_locked();
     LeaveCriticalSection(&g_run_cs);
 }
 
@@ -244,6 +274,42 @@ static int32_t sample_rep_pen_argmax(float* logits, int32_t vocab_size,
     return best;
 }
 
+static int32_t sample_rep_pen_temp(float* logits, int32_t vocab_size, const int32_t* recent,
+                                   int n_recent, float rep_pen, float temp, uint32_t* rng) {
+    if (temp <= 0.01f) {
+        return sample_rep_pen_argmax(logits, vocab_size, recent, n_recent, rep_pen);
+    }
+    if (rep_pen > 1.0f && n_recent > 0) {
+        for (int i = 0; i < n_recent; i++) {
+            int32_t r = recent[i];
+            if (r >= 0 && r < vocab_size) {
+                logits[r] = (logits[r] > 0.0f) ? (logits[r] / rep_pen) : (logits[r] * rep_pen);
+            }
+        }
+    }
+    float mx = logits[0];
+    for (int32_t v = 1; v < vocab_size; v++) {
+        if (logits[v] > mx) mx = logits[v];
+    }
+    float inv_t = 1.0f / temp;
+    double sum = 0.0;
+    for (int32_t v = 0; v < vocab_size; v++) {
+        float p = expf((logits[v] - mx) * inv_t);
+        logits[v] = p;
+        sum += (double)p;
+    }
+    uint32_t x = *rng;
+    x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+    *rng = x;
+    double u = ((double)(x & 0xFFFFFFu) / (double)0x1000000u) * sum;
+    double acc = 0.0;
+    for (int32_t v = 0; v < vocab_size; v++) {
+        acc += (double)logits[v];
+        if (acc >= u) return v;
+    }
+    return vocab_size - 1;
+}
+
 static void push_recent_tok(int32_t recent[64], int* n_recent, int* rhead, int32_t id) {
     if (*n_recent < 64) {
         recent[(*n_recent)++] = id;
@@ -269,15 +335,20 @@ static int run_interactive_generate(const PendingJob* pj) {
 
     if (!cache_hit) {
         chat_cache_clear();
+        const char* base_m = strrchr(pj->model_path, '\\');
+        base_m = base_m ? (base_m + 1) : pj->model_path;
+        int io_slot = xbox_runner_io_begin("LOAD", base_m, "LocalState", 0);
         SilModel* m = sil_model_load(pj->model_path);
         SilBpe* bpe = bpe_load(pj->bpe_path);
         if (!m || !bpe) {
+            xbox_runner_io_end(io_slot, 0, 0);
             xbox_log_printf("[XBOX] Failed to load model (%s) or bpe (%s).\n", pj->model_path, pj->bpe_path);
             if (m) sil_model_free(m);
             if (bpe) bpe_free(bpe);
             return 1;
         }
         if (bpe->vocab_size != m->cfg.vocab_size) {
+            xbox_runner_io_end(io_slot, 0, 0);
             char msg[192];
             snprintf(msg, sizeof(msg), "[ERROR] Tokenizer vocab mismatch: bpe=%d vs model=%d",
                      bpe->vocab_size, m->cfg.vocab_size);
@@ -312,6 +383,7 @@ static int run_interactive_generate(const PendingJob* pj) {
             int fast_int8 = (strcmp(pj->backend, "jaguar_int8") == 0) ? 1 : 0;
             SilEngine* eng = sil_engine_create_ex(m, pj->backend, pj->threads, fast_int8, SIL_KV_FP16, kdir);
             if (!eng) {
+                xbox_runner_io_end(io_slot, 0, 0);
                 xbox_log_printf("[XBOX] Failed to create engine '%s'.\n", pj->backend);
                 bpe_free(bpe);
                 sil_model_free(m);
@@ -320,6 +392,7 @@ static int run_interactive_generate(const PendingJob* pj) {
             g_chat_cache.eng = eng;
         }
 
+        xbox_runner_io_end(io_slot, (uint64_t)sil_model_active_bytes(m), 1);
         g_chat_cache.m = m;
         g_chat_cache.bpe = bpe;
         g_chat_cache.threads = pj->threads;
@@ -386,6 +459,7 @@ static int run_interactive_generate(const PendingJob* pj) {
 
     int32_t tok = ptoks[n_pre];
     int gen = 0;
+    uint32_t rng = sil_seed_from_clock();
     double t0 = sil_now_sec();
     for (int i = 0; i < pj->max_tokens && pos < m->cfg.max_seq_len - 1; i++) {
         EnterCriticalSection(&g_run_cs);
@@ -401,7 +475,7 @@ static int run_interactive_generate(const PendingJob* pj) {
         {
             sil_engine_forward_token(g_chat_cache.eng, tok, pos, logits);
         }
-        int32_t next = sample_rep_pen_argmax(logits, m->cfg.vocab_size, recent, n_recent, 1.15f);
+        int32_t next = sample_rep_pen_temp(logits, m->cfg.vocab_size, recent, n_recent, 1.15f, pj->chat_temp, &rng);
         push_recent_tok(recent, &n_recent, &rhead, next);
         pos++;
         gen++;
@@ -426,15 +500,17 @@ static int run_interactive_generate(const PendingJob* pj) {
 
     double dt = sil_now_sec() - t0;
     double tps = (dt > 1e-6) ? ((double)gen / dt) : 0.0;
+    double pre_tps = (dt_pre > 1e-9 && n_pre > 0) ? ((double)n_pre / dt_pre) : 0.0;
     double sp = g_chat_cache.eng ? sil_engine_ffn_sparsity(g_chat_cache.eng) : 0.0;
-    xbox_log_printf("[GEN] %d tokens in %.3fs (%.2f tok/s | load=%.3fs | backend=%s | threads=%d | sparsity=%.1f%%)\n",
-                    gen, dt, tps, load_sec,
+    xbox_log_printf("[GEN] %d tokens in %.3fs (%.2f tok/s | prefill=%.1f tok/s (%d tok) | load=%.3fs | backend=%s | temp=%.1f | sparsity=%.1f%%)\n",
+                    gen, dt, tps, pre_tps, n_pre, load_sec,
                     g_chat_cache.dg ? "d3d12" : sil_engine_name(g_chat_cache.eng),
-                    pj->threads, sp * 100.0);
+                    pj->chat_temp, sp * 100.0);
     append_transcript("\n", 1);
 
     EnterCriticalSection(&g_run_cs);
     g_state.last_tok_s = tps;
+    if (pre_tps > 0.0) g_state.last_prefill_tok_s = pre_tps;
     g_state.last_sparsity = sp;
     g_state.gen_tokens = gen;
     LeaveCriticalSection(&g_run_cs);
@@ -446,10 +522,19 @@ static int run_interactive_generate(const PendingJob* pj) {
 
 static void on_train_progress(int step, int total_steps, float loss, double tok_s, void* user) {
     (void)user;
+    int sg = 0, sc = 0;
+    double gms = 0.0, cms = 0.0;
+#if SIL_HAVE_D3D12
+    sil_d3d12_read_hybrid_stats(&sg, &sc, &gms, &cms);
+#endif
     EnterCriticalSection(&g_run_cs);
     g_state.train_cur_step = step;
     g_state.train_loss = loss;
     g_state.last_tok_s = tok_s;
+    g_state.train_split_gpu = sg;
+    g_state.train_split_cpu = sc;
+    g_state.train_gpu_ms = gms;
+    g_state.train_cpu_ms = cms;
     if (g_state.train_loss_count < XBOX_PERF_SAMPLES) {
         g_state.train_loss_hist[g_state.train_loss_count++] = loss;
     } else {
@@ -471,6 +556,18 @@ static int run_gpu_train(const PendingJob* pj, const char* kdir) {
         xbox_log_printf("[TRAIN] Failed to load BPE %s\n", pj->bpe_path);
         return 1;
     }
+    if (bpe->vocab_size <= 0 || bpe->vocab_size > 8192) {
+        const char* bname = strrchr(pj->bpe_path, '\\');
+        bname = bname ? (bname + 1) : pj->bpe_path;
+        xbox_log_printf("[TRAIN] Tokenizer vocab mismatch: %s has vocab=%d (Shale-%dM requires <=8192, e.g. 4096).\n",
+                        bname, bpe->vocab_size, pj->train_size);
+        char dtl[128];
+        snprintf(dtl, sizeof(dtl), "%.36s vocab=%d (need <=8192)", bname, bpe->vocab_size);
+        xbox_runner_push_toast(3, 2, "Train Tokenizer Mismatch", dtl);
+        bpe_free(bpe);
+        return 1;
+    }
+    xbox_log_printf("[TRAIN] Shale-%dM using tokenizer vocab=%d\n", pj->train_size, bpe->vocab_size);
     size_t n_toks = 0;
     int32_t* toks = bpe_encode_file(bpe, pj->corpus_path, 4u * 1024u * 1024u, &n_toks);
     if (!toks || n_toks < 256) {
@@ -529,6 +626,9 @@ static int run_gpu_train(const PendingJob* pj, const char* kdir) {
     snprintf(ldir, sizeof(ldir), "%s", g_state.hw.local_dir);
     LeaveCriticalSection(&g_run_cs);
 
+    char ckpt_name[64];
+    snprintf(ckpt_name, sizeof(ckpt_name), "shale_xbox_%dm_*.sil", pj->train_size);
+    int io_slot = xbox_runner_io_begin("SAVE", ckpt_name, "GCN 1.1 Train", 0);
     snprintf(out_path, sizeof(out_path), "%s\\shale_xbox_%dm_fp32.sil", ldir, pj->train_size);
     sil_model_save(fp32, out_path);
     SilModel* q4 = sil_model_quantize(fp32, SIL_QUANT_Q4_0);
@@ -537,6 +637,7 @@ static int run_gpu_train(const PendingJob* pj, const char* kdir) {
     SilModel* t158 = sil_model_quantize(fp32, SIL_QUANT_T158);
     snprintf(out_path, sizeof(out_path), "%s\\shale_xbox_%dm_t158.sil", ldir, pj->train_size);
     sil_model_save(t158, out_path);
+    xbox_runner_io_end(io_slot, (uint64_t)sil_model_active_bytes(fp32), 1);
     xbox_log_printf("[TRAIN] Saved shale_xbox_%dm_{fp32,q4,t158}.sil to LocalFolder!\n", pj->train_size);
     sil_model_free(t158);
     sil_model_free(q4);
@@ -597,8 +698,21 @@ static DWORD WINAPI worker_proc(LPVOID param) {
                     xbox_log_printf("[EVAL] Requires model (.sil), tokenizer (.silbpe), and corpus (.txt).\n");
                     rc = 1;
                 } else {
-                    int fast_int8 = (strcmp(pj.backend, "jaguar_int8") == 0) ? 1 : 0;
-                    rc = eval_run_suite_cpu(pj.model_path, pj.bpe_path, pj.corpus_path, fast_int8);
+                    XboxFileEntry me = {0}, be = {0};
+                    snprintf(me.full_path, sizeof(me.full_path), "%s", pj.model_path);
+                    snprintf(be.full_path, sizeof(be.full_path), "%s", pj.bpe_path);
+                    probe_sil_header(&me);
+                    probe_bpe_header(&be);
+                    if (me.vocab_size > 0 && be.vocab_size > 0 && me.vocab_size != be.vocab_size) {
+                        char dtl[128];
+                        snprintf(dtl, sizeof(dtl), "bpe=%d vs model=%d", be.vocab_size, me.vocab_size);
+                        xbox_log_printf("[EVAL] Tokenizer vocab mismatch: %s\n", dtl);
+                        xbox_runner_push_toast(3, 2, "Eval Tokenizer Mismatch", dtl);
+                        rc = 1;
+                    } else {
+                        int fast_int8 = (strcmp(pj.backend, "jaguar_int8") == 0) ? 1 : 0;
+                        rc = eval_run_suite_cpu(pj.model_path, pj.bpe_path, pj.corpus_path, fast_int8);
+                    }
                 }
                 break;
             case XBOX_JOB_GENERATE:
@@ -621,6 +735,19 @@ static DWORD WINAPI worker_proc(LPVOID param) {
         snprintf(g_state.status_text, sizeof(g_state.status_text), "%s %s (rc=%d)",
                  xbox_job_name(pj.job), (rc == 0) ? "finished" : "failed", rc);
         LeaveCriticalSection(&g_run_cs);
+        {
+            int ttab = (pj.job == XBOX_JOB_GENERATE) ? 2 : ((pj.job == XBOX_JOB_TRAIN || pj.job == XBOX_JOB_TRAIN_CHECK) ? 3 : 0);
+            char ttl[48], dtl[128];
+            snprintf(ttl, sizeof(ttl), "%s %s", xbox_job_name(pj.job), (rc == 0) ? "Finished" : "Failed");
+            if (pj.job == XBOX_JOB_TRAIN) {
+                snprintf(dtl, sizeof(dtl), "rc=%d | %.1f tok/s | loss=%.4f", rc, g_state.last_tok_s, g_state.train_loss);
+            } else if (g_state.last_tok_s > 0.0) {
+                snprintf(dtl, sizeof(dtl), "rc=%d | %.2f tok/s", rc, g_state.last_tok_s);
+            } else {
+                snprintf(dtl, sizeof(dtl), "Completed with rc=%d", rc);
+            }
+            xbox_runner_push_toast(ttab, (rc == 0) ? 1 : 2, ttl, dtl);
+        }
     }
     return 0;
 }
@@ -631,6 +758,7 @@ void xbox_runner_init(const char* local_dir, const char* install_dir) {
     memset(&g_state, 0, sizeof(g_state));
     g_state.sel_model = -1;
     g_state.sel_bpe = -1;
+    g_state.sel_train_bpe = -1;
     g_state.sel_corpus = -1;
     g_state.backend_idx = 0; /* d3d12 */
     g_state.num_threads = 6; /* Xbox One S: 6 Jaguar cores in Game Mode */
@@ -757,6 +885,16 @@ void xbox_runner_select_bpe(int idx) {
     LeaveCriticalSection(&g_run_cs);
 }
 
+void xbox_runner_select_train_bpe(int idx) {
+    EnterCriticalSection(&g_run_cs);
+    if (g_state.n_bpes > 0) {
+        if (idx < 0) idx = g_state.n_bpes - 1;
+        if (idx >= g_state.n_bpes) idx = 0;
+        g_state.sel_train_bpe = idx;
+    }
+    LeaveCriticalSection(&g_run_cs);
+}
+
 void xbox_runner_select_corpus(int idx) {
     EnterCriticalSection(&g_run_cs);
     if (g_state.n_corpora > 0) {
@@ -805,7 +943,54 @@ void xbox_runner_toggle_train_qat(void) {
 void xbox_runner_toggle_train_dual(void) {
     EnterCriticalSection(&g_run_cs);
     g_state.train_dual = !g_state.train_dual;
-    g_state.train_grad_accum = g_state.train_dual ? 6 : 1;
+    if (g_state.train_dual && g_state.train_grad_accum < 12) {
+        g_state.train_grad_accum = 12;
+    }
+    LeaveCriticalSection(&g_run_cs);
+}
+
+void xbox_runner_cycle_train_ga(int delta) {
+    static const int k_gas[5] = { 1, 4, 6, 8, 12 };
+    EnterCriticalSection(&g_run_cs);
+    int idx = 0;
+    for (int i = 0; i < 5; i++) {
+        if (k_gas[i] == g_state.train_grad_accum) { idx = i; break; }
+    }
+    idx = (idx + delta + 5) % 5;
+    g_state.train_grad_accum = k_gas[idx];
+    if (g_state.train_grad_accum < 2) g_state.train_dual = 0;
+    LeaveCriticalSection(&g_run_cs);
+}
+
+void xbox_runner_cycle_max_tokens(int delta) {
+    static const int k_toks[4] = { 64, 100, 160, 256 };
+    EnterCriticalSection(&g_run_cs);
+    int idx = 1;
+    for (int i = 0; i < 4; i++) {
+        if (k_toks[i] == g_state.max_new_tokens) { idx = i; break; }
+    }
+    idx = (idx + delta + 4) % 4;
+    g_state.max_new_tokens = k_toks[idx];
+    LeaveCriticalSection(&g_run_cs);
+}
+
+void xbox_runner_cycle_chat_temp(int delta) {
+    static const float k_temps[4] = { 0.0f, 0.4f, 0.7f, 1.0f };
+    EnterCriticalSection(&g_run_cs);
+    int idx = 0;
+    for (int i = 0; i < 4; i++) {
+        if (fabsf(k_temps[i] - g_state.chat_temp) < 0.05f) { idx = i; break; }
+    }
+    idx = (idx + delta + 4) % 4;
+    g_state.chat_temp = k_temps[idx];
+    LeaveCriticalSection(&g_run_cs);
+}
+
+void xbox_runner_set_chat_temp(float temp) {
+    EnterCriticalSection(&g_run_cs);
+    if (temp < 0.0f) temp = 0.0f;
+    if (temp > 2.0f) temp = 2.0f;
+    g_state.chat_temp = temp;
     LeaveCriticalSection(&g_run_cs);
 }
 
@@ -902,6 +1087,8 @@ int xbox_runner_start_job(XboxJobType job, const char* custom_model, const char*
 
     if (custom_bpe && custom_bpe[0]) {
         resolve_local_or_path(&g_state, custom_bpe, pj.bpe_path, sizeof(pj.bpe_path));
+    } else if (job == XBOX_JOB_TRAIN && g_state.sel_train_bpe >= 0 && g_state.sel_train_bpe < g_state.n_bpes) {
+        snprintf(pj.bpe_path, sizeof(pj.bpe_path), "%s", g_state.bpes[g_state.sel_train_bpe].full_path);
     } else if (g_state.sel_bpe >= 0 && g_state.sel_bpe < g_state.n_bpes) {
         snprintf(pj.bpe_path, sizeof(pj.bpe_path), "%s", g_state.bpes[g_state.sel_bpe].full_path);
     }
@@ -927,6 +1114,7 @@ int xbox_runner_start_job(XboxJobType job, const char* custom_model, const char*
 
     pj.threads = (custom_threads >= 1 && custom_threads <= 6) ? custom_threads : g_state.num_threads;
     pj.max_tokens = (custom_tokens >= 8 && custom_tokens <= 1024) ? custom_tokens : g_state.max_new_tokens;
+    pj.chat_temp = g_state.chat_temp;
     pj.train_size = g_state.train_size;
     pj.train_steps = g_state.train_steps;
     pj.train_qat = g_state.train_qat;
@@ -944,7 +1132,18 @@ int xbox_runner_start_job(XboxJobType job, const char* custom_model, const char*
     g_state.train_cur_step = 0;
     g_state.train_loss = 0.0f;
     g_state.train_loss_count = 0;
+    g_state.train_split_gpu = 0;
+    g_state.train_split_cpu = 0;
+    g_state.train_gpu_ms = 0.0;
+    g_state.train_cpu_ms = 0.0;
     LeaveCriticalSection(&g_run_cs);
+
+    {
+        int ttab = (job == XBOX_JOB_GENERATE) ? 2 : ((job == XBOX_JOB_TRAIN || job == XBOX_JOB_TRAIN_CHECK) ? 3 : 0);
+        char ttl[48];
+        snprintf(ttl, sizeof(ttl), "%s Started", xbox_job_name(job));
+        xbox_runner_push_toast(ttab, 0, ttl, "Running in background...");
+    }
 
     SetEvent(g_job_event);
     return 0;
@@ -972,4 +1171,97 @@ void xbox_runner_request_stop(void) {
     EnterCriticalSection(&g_run_cs);
     g_state.cancel_requested = 1;
     LeaveCriticalSection(&g_run_cs);
+}
+
+void xbox_runner_push_toast(int target_tab, int level, const char* title, const char* detail) {
+    if (!g_run_inited) return;
+    EnterCriticalSection(&g_run_cs);
+    g_state.toast_seq++;
+    uint32_t idx = (g_state.toast_seq - 1u) & 3u;
+    g_state.toasts[idx].seq = g_state.toast_seq;
+    g_state.toasts[idx].target_tab = target_tab;
+    g_state.toasts[idx].level = level;
+    snprintf(g_state.toasts[idx].title, sizeof(g_state.toasts[idx].title), "%s", title ? title : "");
+    snprintf(g_state.toasts[idx].detail, sizeof(g_state.toasts[idx].detail), "%s", detail ? detail : "");
+    LeaveCriticalSection(&g_run_cs);
+}
+
+static int count_active_io_locked(void) {
+    int c = 0;
+    for (int i = 0; i < XBOX_MAX_IO_SLOTS; i++) {
+        if (g_state.io_active[i].active) c++;
+    }
+    return c;
+}
+
+int xbox_runner_io_begin(const char* op, const char* name, const char* source, uint64_t total_bytes) {
+    if (!g_run_inited) return -1;
+    int slot = -1;
+    EnterCriticalSection(&g_run_cs);
+    for (int i = 0; i < XBOX_MAX_IO_SLOTS; i++) {
+        if (!g_state.io_active[i].active) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot >= 0) {
+        memset(&g_state.io_active[slot], 0, sizeof(g_state.io_active[slot]));
+        g_state.io_active[slot].active = 1;
+        g_state.io_active[slot].status = 0;
+        g_state.io_active[slot].bytes_total = total_bytes;
+        snprintf(g_state.io_active[slot].op, sizeof(g_state.io_active[slot].op), "%s", op ? op : "IO");
+        snprintf(g_state.io_active[slot].name, sizeof(g_state.io_active[slot].name), "%s", name ? name : "");
+        snprintf(g_state.io_active[slot].source, sizeof(g_state.io_active[slot].source), "%s", source ? source : "");
+        g_state.io_active_count = count_active_io_locked();
+    }
+    LeaveCriticalSection(&g_run_cs);
+    char ttl[48], dtl[128];
+    snprintf(ttl, sizeof(ttl), "File %s Started", op ? op : "I/O");
+    snprintf(dtl, sizeof(dtl), "%.48s (%.1f MB)", name ? name : "", (double)total_bytes / (1024.0 * 1024.0));
+    xbox_runner_push_toast(5, 0, ttl, dtl);
+    return slot;
+}
+
+void xbox_runner_io_progress(int slot, uint64_t bytes_done, double mb_s) {
+    if (!g_run_inited || slot < 0 || slot >= XBOX_MAX_IO_SLOTS) return;
+    EnterCriticalSection(&g_run_cs);
+    if (g_state.io_active[slot].active) {
+        g_state.io_active[slot].bytes_done = bytes_done;
+        g_state.io_active[slot].mb_s = mb_s;
+    }
+    LeaveCriticalSection(&g_run_cs);
+}
+
+void xbox_runner_io_end(int slot, uint64_t bytes_done, int ok) {
+    if (!g_run_inited || slot < 0 || slot >= XBOX_MAX_IO_SLOTS) return;
+    char op[16] = "IO", name[128] = "";
+    double mbs = 0.0;
+    int had = 0;
+    EnterCriticalSection(&g_run_cs);
+    if (g_state.io_active[slot].active) {
+        had = 1;
+        XboxIoEntry fin = g_state.io_active[slot];
+        fin.active = 0;
+        fin.bytes_done = bytes_done;
+        if (fin.bytes_total == 0) fin.bytes_total = bytes_done;
+        fin.status = ok ? 1 : -1;
+        snprintf(op, sizeof(op), "%s", fin.op);
+        snprintf(name, sizeof(name), "%s", fin.name);
+        mbs = fin.mb_s;
+        if (g_state.io_hist_count > 0) {
+            int mv = (g_state.io_hist_count < 8) ? g_state.io_hist_count : 7;
+            memmove(&g_state.io_hist[1], &g_state.io_hist[0], (size_t)mv * sizeof(XboxIoEntry));
+        }
+        g_state.io_hist[0] = fin;
+        if (g_state.io_hist_count < 8) g_state.io_hist_count++;
+        memset(&g_state.io_active[slot], 0, sizeof(g_state.io_active[slot]));
+        g_state.io_active_count = count_active_io_locked();
+    }
+    LeaveCriticalSection(&g_run_cs);
+    if (had) {
+        char ttl[48], dtl[128];
+        snprintf(ttl, sizeof(ttl), "File %s %s", op, ok ? "Complete" : "Failed");
+        snprintf(dtl, sizeof(dtl), "%.40s (%.1f MB @ %.1f MB/s)", name, (double)bytes_done / (1024.0 * 1024.0), mbs);
+        xbox_runner_push_toast(5, ok ? 1 : 2, ttl, dtl);
+    }
 }

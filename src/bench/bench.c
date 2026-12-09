@@ -710,7 +710,11 @@ int cmd_bench(const char* model_path, const char* draft_path) {
     if (!base) { fprintf(stderr, "[BENCH] Cannot load %s\n", model_path); return 1; }
 
     printf("===========================================================================\n");
+#if defined(SIL_XBOX_UWP)
+    printf(" Shale Hardware Benchmark Suite (Xbox One S | Jaguar 6C | GCN 1.1 68.3 GB/s)\n");
+#else
     printf(" Shale Hardware Benchmark Suite (GT 740M=12.83 GB/s, HD4000=12.59 GB/s)\n");
+#endif
     printf("===========================================================================\n");
 
     if (base->cfg.quant_type == SIL_QUANT_FP32) {
@@ -1088,24 +1092,45 @@ static void shape_bench_gpu(const SilModel* m, SilGpuBackend backend, const char
 #endif
 
 int cmd_bench_shapes(void) {
+#if defined(SIL_XBOX_UWP)
+    static const BenchShapeSpec shapes[7] = {
+        { "SmolLM2-135M",  576,  30,  9, 3, 64, 1536,   49152, 20, 16, 6 },
+        { "SmolLM2-360M",  960,  32, 15, 5, 64, 2560,   49152, 12, 10, 0 },
+        { "Qwen2.5-0.5B",  896,  24, 14, 2, 64, 4864,  151936, 10,  8, 0 },
+        { "TinyLlama-1.1B",2048, 22, 32, 4, 64, 5632,   32000,  6,  4, 0 },
+        { "Qwen2.5-1.5B",  1536, 28, 12, 2, 128, 8960, 151936,  6,  4, 0 },
+        { "Llama-3.2-3B",  3072, 28, 24, 8, 128, 8192, 128256,  4,  4, 0 },
+        { "Mistral-7B",    4096, 32, 32, 8, 128, 14336, 32000,  3,  4, 0 }
+    };
+    const int n_shapes = 7;
+#else
     static const BenchShapeSpec shapes[4] = {
         { "SmolLM2-135M",  576,  30,  9, 3, 64, 1536,  49152, 20, 16, 6 },
         { "SmolLM2-360M",  960,  32, 15, 5, 64, 2560,  49152, 12, 10, 0 },
         { "Qwen2.5-0.5B",  896,  24, 14, 2, 64, 4864, 151936, 10,  8, 0 },
         { "TinyLlama-1.1B",2048, 22, 32, 4, 64, 5632,  32000,  6,  4, 0 }
     };
+    const int n_shapes = 4;
+#endif
 
     printf("==================================================================================\n");
     printf(" Shale Industry Small-LLM Shape Benchmark Suite (Synthetic T158 & Q4_0 Weights)\n");
+#if defined(SIL_XBOX_UWP)
+    printf(" Hardware: Xbox One S | AMD Jaguar 6C @ 1.75GHz | GCN 1.1 12 CU (68.3 GB/s DDR3)\n");
+#else
     printf(" Hardware: Core i5-3337U | GT 740M 2GB (12.83 GB/s) | Intel HD 4000 (12.59 GB/s)\n");
+#endif
     printf(" Note: Synthetic weights measure memory/compute speed & parity (not quality).\n");
     printf("==================================================================================\n");
 
     int failures = 0;
-    for (int si = 0; si < 4; si++) {
+    for (int si = 0; si < n_shapes; si++) {
         const BenchShapeSpec* sp = &shapes[si];
         int quants[2] = { SIL_QUANT_T158, SIL_QUANT_Q4_0 };
         for (int qi = 0; qi < 2; qi++) {
+#if defined(SIL_XBOX_UWP)
+            if (si >= 5 && quants[qi] == SIL_QUANT_Q4_0) continue; /* 3B/7B Q4_0 exceeds 5120 MB Game Mode budget */
+#endif
             SilConfig cfg = {0};
             cfg.vocab_size      = sp->vocab_size;
             cfg.d_model         = sp->d_model;
@@ -1195,9 +1220,13 @@ int cmd_bench_shapes(void) {
             shape_bench_cpu(m, 0, 4, sp->n_toks, "Jaguar AVX1 (4T 1-Cluster L2)");
             shape_bench_cpu(m, 0, 6, sp->n_toks, "Jaguar AVX1 (6T 2-Cluster)");
             if (cfg.quant_type == SIL_QUANT_T158) {
-                shape_bench_cpu(m, 1, 1, sp->n_toks, "Jaguar SSSE3 INT8 (1T)");
-                shape_bench_cpu(m, 1, 4, sp->n_toks, "Jaguar SSSE3 INT8 (4T 1-Cluster)");
-                shape_bench_cpu(m, 1, 6, sp->n_toks, "Jaguar SSSE3 INT8 (6T 2-Cluster)");
+                if (active_mb <= 900.0) {
+                    shape_bench_cpu(m, 1, 1, sp->n_toks, "Jaguar SSSE3 INT8 (1T)");
+                    shape_bench_cpu(m, 1, 4, sp->n_toks, "Jaguar SSSE3 INT8 (4T 1-Cluster)");
+                    shape_bench_cpu(m, 1, 6, sp->n_toks, "Jaguar SSSE3 INT8 (6T 2-Cluster)");
+                } else {
+                    printf("  %-32s | SKIP (repack exceeds 5GB UWP limit)\n", "Jaguar SSSE3 INT8");
+                }
             }
 #else
             shape_bench_cpu(m, 0, 2, sp->n_toks, "CPU AVX1 (2T Physical-Pinned)");

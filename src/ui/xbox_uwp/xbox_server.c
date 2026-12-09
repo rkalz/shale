@@ -2,6 +2,7 @@
 #include "ui/xbox_uwp/xbox_runner.h"
 #include "ui/xbox_uwp/xbox_log.h"
 #include "ui/xbox_uwp/xbox_ui.h"
+#include "core/platform.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -14,10 +15,15 @@
 #include <stdlib.h>
 #include <string.h>
 
-static SOCKET        g_listen_sock = INVALID_SOCKET;
-static HANDLE        g_srv_thread = NULL;
-static volatile LONG g_srv_stop = 0;
-static int           g_srv_port = 8080;
+#define XBOX_MAX_HTTP_CLIENTS 16
+
+static SOCKET           g_listen_sock = INVALID_SOCKET;
+static HANDLE           g_srv_thread = NULL;
+static volatile LONG    g_srv_stop = 0;
+static volatile LONG    g_active_clients = 0;
+static int              g_srv_port = 8080;
+static CRITICAL_SECTION g_replace_cs;
+static int              g_replace_cs_inited = 0;
 
 static void detect_lan_ip(char* out, size_t out_sz) {
     snprintf(out, out_sz, "0.0.0.0");
@@ -48,18 +54,36 @@ static void send_all(SOCKET s, const char* data, size_t len) {
     }
 }
 
-static void send_http(SOCKET s, int code, const char* ctype, const char* body, size_t body_len) {
+static const char* http_status_text(int code) {
+    switch (code) {
+        case 200: return "OK";
+        case 400: return "Bad Request";
+        case 404: return "Not Found";
+        case 409: return "Conflict";
+        case 500: return "Internal Server Error";
+        case 502: return "Bad Gateway";
+        case 503: return "Service Unavailable";
+        default:  return "Error";
+    }
+}
+
+static void send_http_ex(SOCKET s, int code, const char* ctype, const char* extra_hdr, const char* body, size_t body_len) {
     char hdr[512];
-    const char* msg = (code == 200) ? "OK" : (code == 400 ? "Bad Request" : (code == 404 ? "Not Found" : "Conflict"));
+    const char* msg = http_status_text(code);
     int hlen = snprintf(hdr, sizeof(hdr),
                         "HTTP/1.1 %d %s\r\n"
                         "Content-Type: %s\r\n"
                         "Content-Length: %zu\r\n"
+                        "%s"
                         "Access-Control-Allow-Origin: *\r\n"
                         "Connection: close\r\n\r\n",
-                        code, msg, ctype, body_len);
+                        code, msg, ctype, body_len, extra_hdr ? extra_hdr : "");
     send_all(s, hdr, (size_t)hlen);
     if (body && body_len > 0) send_all(s, body, body_len);
+}
+
+static void send_http(SOCKET s, int code, const char* ctype, const char* body, size_t body_len) {
+    send_http_ex(s, code, ctype, NULL, body, body_len);
 }
 
 static void json_escape(const char* src, char* dst, size_t dst_sz) {
@@ -185,16 +209,17 @@ static const char* g_index_html =
 "<button onclick=\"runCmd('stop')\" style='background:#da3633'>Stop</button></p>"
 "<p><input id='pr' style='width:65%' value='Once upon a time, there was a little '>"
 "<button onclick='runGen()'>Generate</button></p>"
-"<p><input type='file' id='uf'><button onclick='upFile()'>Upload to LocalFolder</button></p>"
+"<p><input type='file' id='uf' multiple><button onclick='upFile()'>Upload to LocalFolder</button></p>"
 "<pre id='logs'></pre>"
 "<script>"
 "async function refresh(){let s=await(await fetch('/status')).json();"
-"document.getElementById('st').innerText=`Job: ${s.job} | ${s.status} | ${s.tok_s.toFixed(2)} tok/s | D3D12:${s.d3d12_hw}`;"
+"document.getElementById('st').innerText=`Job: ${s.job} | ${s.status} | ${s.tok_s.toFixed(2)} tok/s | D3D12:${s.d3d12_hw} | I/O:${s.io_active_count||0}`;"
 "document.getElementById('logs').innerText=await(await fetch('/logs')).text();}"
 "async function runCmd(c){await fetch('/run',{method:'POST',body:JSON.stringify({cmd:c})});refresh();}"
 "async function runGen(){await fetch('/run',{method:'POST',body:JSON.stringify({cmd:'generate',prompt:document.getElementById('pr').value})});refresh();}"
-"async function upFile(){let f=document.getElementById('uf').files[0];if(!f)return;"
-"await fetch('/upload?name='+encodeURIComponent(f.name),{method:'POST',body:f});alert('Uploaded '+f.name);refresh();}"
+"async function upFile(){let fs=[...document.getElementById('uf').files];if(!fs.length)return;"
+"await Promise.all(fs.map(f=>fetch('/upload?name='+encodeURIComponent(f.name),{method:'POST',body:f})));"
+"alert('Uploaded '+fs.length+' file(s)');refresh();}"
 "setInterval(refresh,1500);refresh();"
 "</script></body></html>";
 
@@ -247,29 +272,65 @@ static void handle_client(SOCKET cs) {
             return;
         }
         xbox_runner_get_snapshot(snap);
-        char dst_path[512];
+        char dst_path[512], tmp_path[560];
         snprintf(dst_path, sizeof(dst_path), "%s\\%s", snap->hw.local_dir, safe_name);
+        snprintf(tmp_path, sizeof(tmp_path), "%s\\.%s.part.%lu", snap->hw.local_dir, safe_name, (unsigned long)GetCurrentThreadId());
         free(snap);
-        FILE* f = fopen(dst_path, "wb");
+        char* buf = (char*)malloc(65536);
+        FILE* f = buf ? fopen(tmp_path, "wb") : NULL;
         if (!f) {
+            free(buf);
             send_http(cs, 500, "application/json", "{\"error\":\"open failed\"}", 23);
             closesocket(cs);
             return;
         }
-        if (already > 0) fwrite(hdr + hdr_end, 1, (size_t)already, f);
-        long long rem = content_len - already;
-        char buf[32768];
+        double up_t0 = sil_now_sec();
+        int io_slot = xbox_runner_io_begin("UPLOAD", safe_name, "LAN Client", (content_len > 0) ? (uint64_t)content_len : 0);
+        uint64_t up_done = 0;
+        if (already > 0) {
+            size_t wr = (content_len > 0 && (long long)already > content_len) ? (size_t)content_len : (size_t)already;
+            if (wr > 0) {
+                fwrite(hdr + hdr_end, 1, wr, f);
+                up_done += (uint64_t)wr;
+            }
+        }
+        long long rem = (content_len > (long long)up_done) ? (content_len - (long long)up_done) : 0;
         while (rem > 0) {
-            int want = (rem > (long long)sizeof(buf)) ? (int)sizeof(buf) : (int)rem;
+            int want = (rem > 65536) ? 65536 : (int)rem;
             int n = recv(cs, buf, want, 0);
             if (n <= 0) break;
             fwrite(buf, 1, (size_t)n, f);
             rem -= n;
+            up_done += (uint64_t)n;
+            if ((up_done & 0x3FFFFu) < 65536u) {
+                double el = sil_now_sec() - up_t0;
+                xbox_runner_io_progress(io_slot, up_done, (el > 1e-6) ? ((double)up_done / (1024.0 * 1024.0) / el) : 0.0);
+            }
         }
+        free(buf);
+        int ok = (rem == 0 && !ferror(f)) ? 1 : 0;
         fclose(f);
-        xbox_runner_rescan_files();
-        xbox_log_printf("[LAN] Uploaded %s (%lld bytes)\n", safe_name, content_len);
-        send_http(cs, 200, "application/json", "{\"ok\":true}", 11);
+        if (ok) {
+            EnterCriticalSection(&g_replace_cs);
+            if (sil_atomic_replace_file(tmp_path, dst_path) != 0) ok = 0;
+            LeaveCriticalSection(&g_replace_cs);
+        }
+        if (!ok) remove(tmp_path);
+        {
+            double el = sil_now_sec() - up_t0;
+            double mbs = (el > 1e-6) ? ((double)up_done / (1024.0 * 1024.0) / el) : 0.0;
+            xbox_runner_io_progress(io_slot, up_done, mbs);
+            xbox_runner_io_end(io_slot, up_done, ok);
+        }
+        if (ok) {
+            xbox_runner_rescan_files();
+            xbox_log_printf("[LAN] Uploaded %s (%llu bytes)\n", safe_name, (unsigned long long)up_done);
+            char resp[384];
+            int rn = snprintf(resp, sizeof(resp), "{\"ok\":true,\"name\":\"%s\",\"bytes\":%llu}", safe_name, (unsigned long long)up_done);
+            send_http(cs, 200, "application/json", resp, (size_t)rn);
+        } else {
+            send_http(cs, 400, "application/json", "{\"error\":\"upload incomplete\"}", 29);
+        }
         closesocket(cs);
         return;
     }
@@ -316,17 +377,37 @@ static void handle_client(SOCKET cs) {
         float gpu_pct = (snap->perf.hist_count > 0) ? snap->perf.gpu_compute_pct[lidx] : 0.0f;
         float mem_mb  = (snap->perf.hist_count > 0) ? snap->perf.mem_used_mb[lidx] : 0.0f;
         float vram_mb = (snap->perf.hist_count > 0) ? snap->perf.gpu_vram_mb[lidx] : 0.0f;
+        char eion[256] = {0};
+        const char* first_op = "";
+        uint64_t first_done = 0, first_tot = 0;
+        int act_cnt = 0;
+        double agg_mb_s = 0.0;
+        for (int i = 0; i < XBOX_MAX_IO_SLOTS; i++) {
+            if (snap->io_active[i].active) {
+                if (act_cnt == 0) {
+                    json_escape(snap->io_active[i].name, eion, sizeof(eion));
+                    first_op = snap->io_active[i].op;
+                    first_done = snap->io_active[i].bytes_done;
+                    first_tot = snap->io_active[i].bytes_total;
+                }
+                agg_mb_s += snap->io_active[i].mb_s;
+                act_cnt++;
+            }
+        }
         int rn = snprintf(resp, 4096,
                           "{\"busy\":%s,\"job\":\"%s\",\"status\":\"%s\",\"rc\":%d,"
-                          "\"tok_s\":%.3f,\"sparsity\":%.4f,\"gen_tokens\":%d,"
+                          "\"tok_s\":%.3f,\"prefill_tok_s\":%.3f,\"sparsity\":%.4f,\"gen_tokens\":%d,"
                           "\"cpu_pct\":%.1f,\"gpu_pct\":%.1f,\"mem_used_mb\":%.1f,\"mem_limit_mb\":%u,\"gpu_vram_mb\":%.1f,"
-                          "\"train_step\":%d,\"train_loss\":%.4f,"
+                          "\"train_step\":%d,\"train_loss\":%.4f,\"train_split_gpu\":%d,\"train_split_cpu\":%d,"
+                          "\"io_active\":%s,\"io_active_count\":%d,\"io_mb_s\":%.1f,\"io_op\":\"%s\",\"io_name\":\"%s\",\"io_bytes\":%llu,\"io_total\":%llu,"
                           "\"d3d12_hw\":%s,\"gpu\":\"%s\",\"cpu_cores\":%d,\"threads\":%d,"
                           "\"models\":%d,\"bpes\":%d,\"corpora\":%d,\"transcript\":\"%s\"}",
                           snap->busy ? "true" : "false", xbox_job_name(snap->active_job), est, snap->last_rc,
-                          snap->last_tok_s, snap->last_sparsity, snap->gen_tokens,
+                          snap->last_tok_s, snap->last_prefill_tok_s, snap->last_sparsity, snap->gen_tokens,
                           cpu_pct, gpu_pct, mem_mb, snap->perf.mem_limit_mb, vram_mb,
-                          snap->train_cur_step, snap->train_loss,
+                          snap->train_cur_step, snap->train_loss, snap->train_split_gpu, snap->train_split_cpu,
+                          (act_cnt > 0) ? "true" : "false", act_cnt, agg_mb_s, first_op, eion,
+                          (unsigned long long)first_done, (unsigned long long)first_tot,
                           snap->hw.d3d12_hw_ok ? "true" : "false", egpu, snap->hw.cpu_cores, snap->num_threads,
                           snap->n_models, snap->n_bpes, snap->n_corpora, etr);
         send_http(cs, 200, "application/json", resp, (size_t)rn);
@@ -334,9 +415,20 @@ static void handle_client(SOCKET cs) {
         free(snap);
     } else if (strcmp(target, "/logs") == 0) {
         char* lbuf = (char*)malloc(65536);
-        int tot = 0;
-        size_t ln = xbox_log_copy_lines(lbuf, 65536, 200, &tot);
-        send_http(cs, 200, "text/plain", lbuf, ln);
+        char since_str[32] = {0};
+        uint64_t next_seq = 0;
+        size_t ln = 0;
+        if (query_param(query, "since", since_str, sizeof(since_str)) && since_str[0]) {
+            uint64_t since = (uint64_t)_strtoui64(since_str, NULL, 10);
+            ln = xbox_log_copy_since(since, lbuf, 65536, &next_seq);
+        } else {
+            int tot = 0;
+            ln = xbox_log_copy_lines(lbuf, 65536, 200, &tot);
+            next_seq = xbox_log_get_seq();
+        }
+        char ehdr[64];
+        snprintf(ehdr, sizeof(ehdr), "X-Log-Next: %llu\r\n", (unsigned long long)next_seq);
+        send_http_ex(cs, 200, "text/plain", ehdr, lbuf, ln);
         free(lbuf);
     } else if (strcmp(target, "/models") == 0) {
         XboxRunnerSnapshot* snap = (XboxRunnerSnapshot*)malloc(sizeof(XboxRunnerSnapshot));
@@ -447,24 +539,28 @@ static void handle_client(SOCKET cs) {
                            path, hostport, port_str);
         send_all(ds, req_hdr, (size_t)rhl);
         XboxRunnerSnapshot* snap = (XboxRunnerSnapshot*)malloc(sizeof(XboxRunnerSnapshot));
-        char dst_path[512] = {0};
+        char dst_path[512] = {0}, tmp_path[560] = {0};
         if (snap) {
             xbox_runner_get_snapshot(snap);
             snprintf(dst_path, sizeof(dst_path), "%s\\%s", snap->hw.local_dir, safe_name);
+            snprintf(tmp_path, sizeof(tmp_path), "%s\\.%s.part.%lu", snap->hw.local_dir, safe_name, (unsigned long)GetCurrentThreadId());
             free(snap);
         }
-        FILE* f = dst_path[0] ? fopen(dst_path, "wb") : NULL;
+        char* rbuf = (char*)malloc(65536);
+        FILE* f = (tmp_path[0] && rbuf) ? fopen(tmp_path, "wb") : NULL;
         if (!f) {
+            free(rbuf);
             closesocket(ds);
             send_http(cs, 500, "application/json", "{\"error\":\"open failed\"}", 23);
             free(body); closesocket(cs); return;
         }
-        char* rbuf = (char*)malloc(32768);
-        size_t total_bytes = 0;
-        int hdr_done = 0, hpos = 0;
+        size_t total_bytes = 0, last_prog = 0;
+        int hdr_done = 0, hpos = 0, io_slot = -1;
+        uint64_t fetch_total = 0;
+        double ft0 = sil_now_sec();
         char hbuf[4096];
         for (;;) {
-            int n = recv(ds, rbuf, 32768, 0);
+            int n = recv(ds, rbuf, 65536, 0);
             if (n <= 0) break;
             if (!hdr_done) {
                 int cp = (n < (int)sizeof(hbuf) - 1 - hpos) ? n : ((int)sizeof(hbuf) - 1 - hpos);
@@ -474,6 +570,17 @@ static void handle_client(SOCKET cs) {
                 char* hend = strstr(hbuf, "\r\n\r\n");
                 if (hend) {
                     hdr_done = 1;
+                    const char* hp = hbuf;
+                    while (hp < hend) {
+                        if (_strnicmp(hp, "Content-Length:", 15) == 0) {
+                            fetch_total = (uint64_t)_strtoui64(hp + 15, NULL, 10);
+                            break;
+                        }
+                        const char* nl = strstr(hp, "\r\n");
+                        if (!nl) break;
+                        hp = nl + 2;
+                    }
+                    io_slot = xbox_runner_io_begin("FETCH", safe_name, hostport, fetch_total);
                     int hlen = (int)(hend - hbuf) + 4;
                     int extra = hpos - hlen;
                     if (extra > 0) { fwrite(hbuf + hlen, 1, (size_t)extra, f); total_bytes += (size_t)extra; }
@@ -482,16 +589,39 @@ static void handle_client(SOCKET cs) {
             } else {
                 fwrite(rbuf, 1, (size_t)n, f);
                 total_bytes += (size_t)n;
+                if (total_bytes - last_prog >= 262144u) {
+                    last_prog = total_bytes;
+                    double el = sil_now_sec() - ft0;
+                    xbox_runner_io_progress(io_slot, (uint64_t)total_bytes, (el > 1e-6) ? ((double)total_bytes / (1024.0 * 1024.0) / el) : 0.0);
+                }
             }
         }
         free(rbuf);
+        int ok = (hdr_done && total_bytes > 0 && (fetch_total == 0 || (uint64_t)total_bytes >= fetch_total) && !ferror(f)) ? 1 : 0;
         fclose(f);
         closesocket(ds);
-        xbox_runner_rescan_files();
-        xbox_log_printf("[LAN] Fetched %s (%zu bytes) from %s:%s\n", safe_name, total_bytes, hostport, port_str);
-        char resp[384];
-        int rn = snprintf(resp, sizeof(resp), "{\"ok\":true,\"name\":\"%s\",\"bytes\":%zu}", safe_name, total_bytes);
-        send_http(cs, 200, "application/json", resp, (size_t)rn);
+        if (!hdr_done) io_slot = xbox_runner_io_begin("FETCH", safe_name, hostport, 0);
+        if (ok) {
+            EnterCriticalSection(&g_replace_cs);
+            if (sil_atomic_replace_file(tmp_path, dst_path) != 0) ok = 0;
+            LeaveCriticalSection(&g_replace_cs);
+        }
+        if (!ok) remove(tmp_path);
+        {
+            double el = sil_now_sec() - ft0;
+            double mbs = (el > 1e-6) ? ((double)total_bytes / (1024.0 * 1024.0) / el) : 0.0;
+            xbox_runner_io_progress(io_slot, (uint64_t)total_bytes, mbs);
+            xbox_runner_io_end(io_slot, (uint64_t)total_bytes, ok);
+        }
+        if (ok) {
+            xbox_runner_rescan_files();
+            xbox_log_printf("[LAN] Fetched %s (%zu bytes) from %s:%s\n", safe_name, total_bytes, hostport, port_str);
+            char resp[384];
+            int rn = snprintf(resp, sizeof(resp), "{\"ok\":true,\"name\":\"%s\",\"bytes\":%zu}", safe_name, total_bytes);
+            send_http(cs, 200, "application/json", resp, (size_t)rn);
+        } else {
+            send_http(cs, 502, "application/json", "{\"error\":\"fetch incomplete\"}", 28);
+        }
     } else if (strcmp(target, "/run") == 0 && strcmp(method, "POST") == 0) {
         char cmd[64] = {0}, model[256] = {0}, bpe[256] = {0}, corpus[256] = {0}, prompt[XBOX_MAX_PROMPT] = {0}, backend[32] = {0};
         int threads = 0, tokens = 0;
@@ -504,6 +634,11 @@ static void handle_client(SOCKET cs) {
             json_str_field(body, "backend", backend, sizeof(backend));
             threads = json_int_field(body, "threads", 0);
             tokens = json_int_field(body, "tokens", 0);
+            char temp_str[32] = {0};
+            json_str_field(body, "temp", temp_str, sizeof(temp_str));
+            if (temp_str[0]) {
+                xbox_runner_set_chat_temp((float)atof(temp_str));
+            }
         }
         if (!cmd[0]) query_param(query, "cmd", cmd, sizeof(cmd));
 
@@ -561,6 +696,13 @@ static void handle_client(SOCKET cs) {
     closesocket(cs);
 }
 
+static DWORD WINAPI client_thread_proc(LPVOID param) {
+    SOCKET cs = (SOCKET)(uintptr_t)param;
+    handle_client(cs);
+    InterlockedDecrement(&g_active_clients);
+    return 0;
+}
+
 static DWORD WINAPI server_proc(LPVOID param) {
     (void)param;
     WSADATA wsa;
@@ -590,7 +732,7 @@ static DWORD WINAPI server_proc(LPVOID param) {
     addr.sin_port = htons((u_short)g_srv_port);
 
     if (bind(g_listen_sock, (struct sockaddr*)&addr, sizeof(addr)) == SOCKET_ERROR ||
-        listen(g_listen_sock, 8) == SOCKET_ERROR) {
+        listen(g_listen_sock, 16) == SOCKET_ERROR) {
         xbox_log_printf("[LAN] bind/listen on port %d failed (err=%d).\n", g_srv_port, WSAGetLastError());
         closesocket(g_listen_sock);
         g_listen_sock = INVALID_SOCKET;
@@ -598,16 +740,31 @@ static DWORD WINAPI server_proc(LPVOID param) {
         return 1;
     }
 
-    xbox_log_printf("[LAN] HTTP control server listening on http://%s:%d/\n", ip, g_srv_port);
+    xbox_log_printf("[LAN] HTTP control server listening on http://%s:%d/ (MT max=%d)\n", ip, g_srv_port, XBOX_MAX_HTTP_CLIENTS);
     while (!InterlockedCompareExchange(&g_srv_stop, 0, 0)) {
         SOCKET cs = accept(g_listen_sock, NULL, NULL);
         if (cs == INVALID_SOCKET) break;
-        handle_client(cs);
+        if (InterlockedIncrement(&g_active_clients) > XBOX_MAX_HTTP_CLIENTS) {
+            InterlockedDecrement(&g_active_clients);
+            send_http(cs, 503, "application/json", "{\"error\":\"server busy\"}", 23);
+            closesocket(cs);
+            continue;
+        }
+        HANDLE ch = CreateThread(NULL, 0, client_thread_proc, (LPVOID)(uintptr_t)cs, 0, NULL);
+        if (ch) {
+            CloseHandle(ch);
+        } else {
+            InterlockedDecrement(&g_active_clients);
+            closesocket(cs);
+        }
     }
 
     if (g_listen_sock != INVALID_SOCKET) {
         closesocket(g_listen_sock);
         g_listen_sock = INVALID_SOCKET;
+    }
+    for (int i = 0; i < 100 && InterlockedCompareExchange(&g_active_clients, 0, 0) > 0; i++) {
+        Sleep(20);
     }
     WSACleanup();
     return 0;
@@ -615,6 +772,10 @@ static DWORD WINAPI server_proc(LPVOID param) {
 
 void xbox_server_start(int port) {
     if (g_srv_thread) return;
+    if (!g_replace_cs_inited) {
+        InitializeCriticalSection(&g_replace_cs);
+        g_replace_cs_inited = 1;
+    }
     g_srv_port = (port > 0) ? port : 8080;
     g_srv_stop = 0;
     g_srv_thread = CreateThread(NULL, 0, server_proc, NULL, 0, NULL);
@@ -630,4 +791,8 @@ void xbox_server_stop(void) {
     WaitForSingleObject(g_srv_thread, 2000);
     CloseHandle(g_srv_thread);
     g_srv_thread = NULL;
+    if (g_replace_cs_inited) {
+        DeleteCriticalSection(&g_replace_cs);
+        g_replace_cs_inited = 0;
+    }
 }

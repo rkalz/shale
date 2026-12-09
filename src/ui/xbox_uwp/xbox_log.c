@@ -17,6 +17,7 @@ static int              g_log_inited = 0;
 static char             g_log_lines[XBOX_LOG_MAX_LINES][XBOX_LOG_LINE_LEN];
 static int              g_log_head = 0;
 static int              g_log_count = 0;
+static uint64_t         g_log_seq = 0;
 static char             g_cur_line[XBOX_LOG_LINE_LEN];
 static int              g_cur_len = 0;
 
@@ -41,6 +42,7 @@ static void push_line_locked(const char* line, int len) {
     }
     memcpy(g_log_lines[idx], line, (size_t)len);
     g_log_lines[idx][len] = '\0';
+    g_log_seq++;
     if (g_log_file) {
         fwrite(g_log_lines[idx], 1, (size_t)len, g_log_file);
         fputc('\n', g_log_file);
@@ -136,6 +138,7 @@ void xbox_log_init(void) {
     g_log_inited = 1;
     g_log_head = 0;
     g_log_count = 0;
+    g_log_seq = 0;
     g_cur_len = 0;
     g_log_stop = 0;
     xbox_log_printf("[XBOX] Shale log subsystem initialized.\n");
@@ -242,6 +245,41 @@ size_t xbox_log_copy_lines(char* out_buf, size_t out_buf_size, int max_lines, in
         out_buf[pos++] = '\n';
     }
     out_buf[pos] = '\0';
+    LeaveCriticalSection(&g_log_cs);
+    return pos;
+}
+
+uint64_t xbox_log_get_seq(void) {
+    if (!g_log_inited) return 0;
+    EnterCriticalSection(&g_log_cs);
+    uint64_t s = g_log_seq;
+    LeaveCriticalSection(&g_log_cs);
+    return s;
+}
+
+size_t xbox_log_copy_since(uint64_t since_seq, char* out_buf, size_t out_buf_size, uint64_t* out_next_seq) {
+    if (!g_log_inited || !out_buf || out_buf_size == 0) {
+        if (out_next_seq) *out_next_seq = 0;
+        return 0;
+    }
+    EnterCriticalSection(&g_log_cs);
+    uint64_t cur_seq = g_log_seq;
+    uint64_t oldest_seq = (cur_seq > (uint64_t)g_log_count) ? (cur_seq - (uint64_t)g_log_count) : 0;
+    size_t pos = 0;
+    if (since_seq <= cur_seq) {
+        uint64_t start_seq = (since_seq < oldest_seq) ? oldest_seq : since_seq;
+        int start_off = (int)(start_seq - oldest_seq);
+        for (int i = start_off; i < g_log_count; i++) {
+            int idx = (g_log_head + i) % XBOX_LOG_MAX_LINES;
+            size_t ll = strlen(g_log_lines[idx]);
+            if (pos + ll + 2 >= out_buf_size) break;
+            memcpy(out_buf + pos, g_log_lines[idx], ll);
+            pos += ll;
+            out_buf[pos++] = '\n';
+        }
+    }
+    out_buf[pos] = '\0';
+    if (out_next_seq) *out_next_seq = cur_seq;
     LeaveCriticalSection(&g_log_cs);
     return pos;
 }

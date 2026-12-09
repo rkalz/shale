@@ -533,7 +533,7 @@ void rope_kv_write_gcn(uint3 tid : SV_DispatchThreadID) {
  *    srv0=q, srv1=k_cache, srv2=v_cache, uav0=xb2
  */
 groupshared float s_att[64];
-groupshared float s_q[64];
+groupshared float s_q[256];
 [numthreads(64, 1, 1)]
 void gqa_attn_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint h = gid.x;
@@ -545,19 +545,21 @@ void gqa_attn_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint kv_h = h / kv_mul;
     uint kv_dim = p2 * hd;
 
-    if (lane < hd) s_q[lane] = read_f32(srv0, h * hd + lane);
+    for (uint d = lane; d < hd; d += 64u) {
+        s_q[d] = read_f32(srv0, h * hd + d);
+    }
     GroupMemoryBarrierWithGroupSync();
 
     float m_max = -1e30f;
     float l_sum = 0.0f;
-    float out_v = 0.0f;
+    float out0 = 0.0f, out1 = 0.0f, out2 = 0.0f, out3 = 0.0f;
 
     for (uint t = 0u; t <= p0; t++) {
         uint k_off = t * kv_dim + kv_h * hd;
         float partial = 0.0f;
-        if (lane < hd) {
-            float kv = (p4 == 1u) ? read_f16(srv1, k_off + lane) : read_f32(srv1, k_off + lane);
-            partial = s_q[lane] * kv;
+        for (uint d2 = lane; d2 < hd; d2 += 64u) {
+            float kv = (p4 == 1u) ? read_f16(srv1, k_off + d2) : read_f32(srv1, k_off + d2);
+            partial += s_q[d2] * kv;
         }
         s_att[lane] = partial;
         GroupMemoryBarrierWithGroupSync();
@@ -571,16 +573,30 @@ void gqa_attn_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         float p_val = exp(score - m_new);
         l_sum = l_sum * alpha + p_val;
         if (lane < hd) {
-            float vv = (p4 == 1u) ? read_f16(srv2, k_off + lane) : read_f32(srv2, k_off + lane);
-            out_v = out_v * alpha + p_val * vv;
+            float vv0 = (p4 == 1u) ? read_f16(srv2, k_off + lane) : read_f32(srv2, k_off + lane);
+            out0 = out0 * alpha + p_val * vv0;
+        }
+        if (lane + 64u < hd) {
+            float vv1 = (p4 == 1u) ? read_f16(srv2, k_off + lane + 64u) : read_f32(srv2, k_off + lane + 64u);
+            out1 = out1 * alpha + p_val * vv1;
+        }
+        if (lane + 128u < hd) {
+            float vv2 = (p4 == 1u) ? read_f16(srv2, k_off + lane + 128u) : read_f32(srv2, k_off + lane + 128u);
+            out2 = out2 * alpha + p_val * vv2;
+        }
+        if (lane + 192u < hd) {
+            float vv3 = (p4 == 1u) ? read_f16(srv2, k_off + lane + 192u) : read_f32(srv2, k_off + lane + 192u);
+            out3 = out3 * alpha + p_val * vv3;
         }
         m_max = m_new;
         GroupMemoryBarrierWithGroupSync();
     }
 
-    if (lane < hd) {
-        rw_write_f32(uav0, h * hd + lane, out_v / max(l_sum, 1e-12f));
-    }
+    float inv_l = 1.0f / max(l_sum, 1e-12f);
+    if (lane < hd)        rw_write_f32(uav0, h * hd + lane,        out0 * inv_l);
+    if (lane + 64u < hd)  rw_write_f32(uav0, h * hd + lane + 64u,  out1 * inv_l);
+    if (lane + 128u < hd) rw_write_f32(uav0, h * hd + lane + 128u, out2 * inv_l);
+    if (lane + 192u < hd) rw_write_f32(uav0, h * hd + lane + 192u, out3 * inv_l);
 }
 
 /* 8. FFN Activation: p0=d_ff, p1=use_silu. uav0=gate (hb), srv0=up (hb2) */
@@ -630,5 +646,194 @@ void argmax_gcn(uint3 gtid : SV_GroupThreadID) {
     }
     if (lid == 0u) {
         uav0.Store(0u, s_am_i[0]);
+    }
+}
+
+/* 11. Batched Prefill GEMM (B <= 8 tokens per submit, reading weights once across B tokens)
+ *     p0=rows, p1=padded_cols, p2=flags (bit0: residual add), p3=batch (1..8), p4=x_stride_f32, p5=y_stride_f32 */
+[numthreads(64, 1, 1)]
+void gemm_fp32_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+    uint row = gid.x;
+    uint lid = gtid.x;
+    if (row >= p0) return;
+
+    float acc[8];
+    [unroll] for (uint b0 = 0u; b0 < 8u; b0++) acc[b0] = 0.0f;
+
+    uint base = row * p1;
+    if ((p1 & 3u) == 0u) {
+        uint n4 = p1 >> 2u;
+        for (uint c4 = lid; c4 < n4; c4 += 64u) {
+            float4 wf = asfloat(srv0.Load4((base + c4 * 4u) * 4u));
+            for (uint bt = 0u; bt < p3; bt++) {
+                float4 xf = asfloat(srv1.Load4((bt * p4 + c4 * 4u) * 4u));
+                acc[bt] += dot(wf, xf);
+            }
+        }
+    } else {
+        for (uint c = lid; c < p1; c += 64u) {
+            float wv = read_f32(srv0, base + c);
+            for (uint bt2 = 0u; bt2 < p3; bt2++) {
+                acc[bt2] += wv * read_f32(srv1, bt2 * p4 + c);
+            }
+        }
+    }
+
+    for (uint br = 0u; br < p3; br++) {
+        s_gemv64[lid] = acc[br];
+        GroupMemoryBarrierWithGroupSync();
+        for (uint s = 32u; s > 0u; s >>= 1u) {
+            if (lid < s) s_gemv64[lid] += s_gemv64[lid + s];
+            GroupMemoryBarrierWithGroupSync();
+        }
+        if (lid == 0u) {
+            uint y_idx = br * p5 + row;
+            float val = s_gemv64[0];
+            if (p2 & 1u) val += rw_read_f32(uav0, y_idx);
+            rw_write_f32(uav0, y_idx, val);
+        }
+    }
+}
+
+groupshared float s_qx_b[8 * 256];
+[numthreads(256, 1, 1)]
+void gemm_q4_0_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+    uint lid = gtid.x;
+    uint r_local = lid >> 3u;
+    uint lane8   = lid & 7u;
+    uint row     = gid.x * 32u + r_local;
+
+    uint n_blocks = p1 / 32u;
+    uint base_b   = row * (n_blocks * 16u);
+
+    float acc[8];
+    [unroll] for (uint bi = 0u; bi < 8u; bi++) acc[bi] = 0.0f;
+
+    for (uint b0 = 0u; b0 < n_blocks; b0 += 8u) {
+        uint b_tile = min(8u, n_blocks - b0);
+        uint n_vec4 = b_tile * 8u;
+        for (uint bt = 0u; bt < p3; bt++) {
+            for (uint v = lid; v < n_vec4; v += 256u) {
+                uint4 xv = srv2.Load4((bt * p4 + b0 * 32u + v * 4u) * 4u);
+                uint sb = bt * 256u + v * 4u;
+                s_qx_b[sb + 0u] = asfloat(xv.x);
+                s_qx_b[sb + 1u] = asfloat(xv.y);
+                s_qx_b[sb + 2u] = asfloat(xv.z);
+                s_qx_b[sb + 3u] = asfloat(xv.w);
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+
+        if (row < p0) {
+            for (uint bl = lane8; bl < b_tile; bl += 8u) {
+                uint4 q4 = srv0.Load4(base_b + (b0 + bl) * 16u);
+                float sc = read_f16(srv1, row * n_blocks + b0 + bl);
+                uint xbase = bl * 32u;
+                float bsum[8];
+                [unroll] for (uint bi2 = 0u; bi2 < 8u; bi2++) bsum[bi2] = 0.0f;
+                [unroll]
+                for (uint w = 0u; w < 4u; w++) {
+                    uint word = (w == 0u) ? q4.x : ((w == 1u) ? q4.y : ((w == 2u) ? q4.z : q4.w));
+                    [unroll]
+                    for (uint j = 0u; j < 4u; j++) {
+                        uint byte_v = (word >> (j * 8u)) & 0xFFu;
+                        float q0 = (float)((int)(byte_v & 0xFu) - 8);
+                        float q1 = (float)((int)(byte_v >> 4u) - 8);
+                        uint c0 = xbase + (w * 4u + j) * 2u;
+                        for (uint bt2 = 0u; bt2 < p3; bt2++) {
+                            uint sb2 = bt2 * 256u + c0;
+                            bsum[bt2] += q0 * s_qx_b[sb2] + q1 * s_qx_b[sb2 + 1u];
+                        }
+                    }
+                }
+                for (uint bt3 = 0u; bt3 < p3; bt3++) {
+                    acc[bt3] += bsum[bt3] * sc;
+                }
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    for (uint br = 0u; br < p3; br++) {
+        s_q4_red[lid] = acc[br];
+        GroupMemoryBarrierWithGroupSync();
+        if (lane8 < 4u) s_q4_red[lid] += s_q4_red[lid + 4u];
+        GroupMemoryBarrierWithGroupSync();
+        if (lane8 < 2u) s_q4_red[lid] += s_q4_red[lid + 2u];
+        GroupMemoryBarrierWithGroupSync();
+        if (lane8 == 0u && row < p0) {
+            uint y_idx = br * p5 + row;
+            float val = s_q4_red[lid] + s_q4_red[lid + 1u];
+            if (p2 & 1u) val += rw_read_f32(uav0, y_idx);
+            rw_write_f32(uav0, y_idx, val);
+        }
+    }
+}
+
+groupshared float s_tx_b[8 * 320];
+[numthreads(256, 1, 1)]
+void gemm_t158_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+    uint lid     = gtid.x;
+    uint r_local = lid >> 2u;
+    uint lane4   = lid & 3u;
+    uint row     = gid.x * 64u + r_local;
+    uint ng      = p1 / 5u;
+
+    float acc[8];
+    [unroll] for (uint bi = 0u; bi < 8u; bi++) acc[bi] = 0.0f;
+
+    for (uint tg = 0u; tg < ng; tg += 64u) {
+        uint g_tile = min(64u, ng - tg);
+        uint x_cnt  = g_tile * 5u;
+        for (uint bt = 0u; bt < p3; bt++) {
+            for (uint i = lid; i < x_cnt; i += 256u) {
+                s_tx_b[bt * 320u + i] = read_f32(srv2, bt * p4 + tg * 5u + i);
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+
+        if (row < p0 && (lane4 * 16u) < g_tile) {
+            uint4 qw = srv0.Load4(row * ng + tg + lane4 * 16u);
+            [unroll]
+            for (uint w = 0u; w < 4u; w++) {
+                uint word = (w == 0u) ? qw.x : ((w == 1u) ? qw.y : ((w == 2u) ? qw.z : qw.w));
+                [unroll]
+                for (uint j = 0u; j < 4u; j++) {
+                    uint g_idx = lane4 * 16u + w * 4u + j;
+                    uint b = (word >> (j * 8u)) & 0xFFu;
+                    uint t0u = b % 3u; uint r0 = b / 3u;
+                    uint t1u = r0 % 3u; uint r1 = r0 / 3u;
+                    uint t2u = r1 % 3u; uint r2 = r1 / 3u;
+                    uint t3u = r2 % 3u; uint t4u = r2 / 3u;
+                    float t0 = (float)((int)t0u - 1);
+                    float t1 = (float)((int)t1u - 1);
+                    float t2 = (float)((int)t2u - 1);
+                    float t3 = (float)((int)t3u - 1);
+                    float t4 = (float)((int)t4u - 1);
+                    uint xb = g_idx * 5u;
+                    for (uint bt2 = 0u; bt2 < p3; bt2++) {
+                        uint sb = bt2 * 320u + xb;
+                        acc[bt2] += t0 * s_tx_b[sb + 0u] + t1 * s_tx_b[sb + 1u]
+                                  + t2 * s_tx_b[sb + 2u] + t3 * s_tx_b[sb + 3u]
+                                  + t4 * s_tx_b[sb + 4u];
+                    }
+                }
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    float sc = (row < p0) ? read_f16(srv1, row) : 0.0f;
+    for (uint br = 0u; br < p3; br++) {
+        s_t158_red[lid] = acc[br];
+        GroupMemoryBarrierWithGroupSync();
+        if (lane4 < 2u) s_t158_red[lid] += s_t158_red[lid + 2u];
+        GroupMemoryBarrierWithGroupSync();
+        if (lane4 == 0u && row < p0) {
+            uint y_idx = br * p5 + row;
+            float val = (s_t158_red[lid] + s_t158_red[lid + 1u]) * sc;
+            if (p2 & 1u) val += rw_read_f32(uav0, y_idx);
+            rw_write_f32(uav0, y_idx, val);
+        }
     }
 }

@@ -3,6 +3,7 @@
 
 import argparse
 import base64
+import concurrent.futures
 import http.client
 import json
 import os
@@ -175,26 +176,157 @@ def cmd_reboot(args) -> int:
     return 0
 
 
-def lan_request(ip: str, port: int, method: str, path: str, body: bytes = None) -> bytes:
-    conn = http.client.HTTPConnection(ip, port, timeout=60)
+def lan_request_ex(ip: str, port: int, method: str, path: str, body: bytes = None, timeout: int = 60):
+    conn = http.client.HTTPConnection(ip, port, timeout=timeout)
     conn.request(method, path, body=body)
     resp = conn.getresponse()
     data = resp.read()
+    hdrs = {k.lower(): v for k, v in resp.getheaders()}
     conn.close()
     if resp.status >= 400:
         raise RuntimeError(f"HTTP {resp.status}: {data.decode('utf-8', 'replace')}")
+    return data, hdrs
+
+
+def lan_request(ip: str, port: int, method: str, path: str, body: bytes = None, timeout: int = 60) -> bytes:
+    data, _ = lan_request_ex(ip, port, method, path, body=body, timeout=timeout)
     return data
 
 
-def cmd_upload(args) -> int:
-    path = os.path.abspath(args.file)
+def stream_upload_file(ip: str, port: int, path: str, timeout: int = 300):
     fname = os.path.basename(path)
-    with open(path, "rb") as f:
-        data = f.read()
-    print(f"[LAN] Uploading {fname} ({len(data)} bytes) to http://{args.ip}:{args.port} ...")
-    res = lan_request(args.ip, args.port, "POST", f"/upload?name={urllib.parse.quote(fname)}", body=data)
-    print(res.decode("utf-8", "replace"))
-    return 0
+    sz = os.path.getsize(path)
+    t0 = time.monotonic()
+    conn = http.client.HTTPConnection(ip, port, timeout=timeout)
+    try:
+        conn.putrequest("POST", f"/upload?name={urllib.parse.quote(fname)}")
+        conn.putheader("Content-Length", str(sz))
+        conn.putheader("Content-Type", "application/octet-stream")
+        conn.endheaders()
+        with open(path, "rb") as f:
+            while True:
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                conn.send(chunk)
+        resp = conn.getresponse()
+        data = resp.read()
+        if resp.status >= 400:
+            raise RuntimeError(f"HTTP {resp.status}: {data.decode('utf-8', 'replace')}")
+        el = max(time.monotonic() - t0, 1e-6)
+        return fname, sz, el, data.decode("utf-8", "replace")
+    finally:
+        conn.close()
+
+
+def stream_logs(ip: str, port: int, follow: bool = True, stop_when_idle: bool = False) -> int:
+    seq = None
+    consec_err = 0
+    try:
+        while True:
+            try:
+                q = "/logs" if seq is None else f"/logs?since={seq}"
+                data, hdrs = lan_request_ex(ip, port, "GET", q, timeout=5)
+                consec_err = 0
+                txt = data.decode("utf-8", "replace")
+                if txt:
+                    sys.stdout.write(txt)
+                    if not txt.endswith("\n"):
+                        sys.stdout.write("\n")
+                    sys.stdout.flush()
+                nxt = hdrs.get("x-log-next")
+                if nxt is not None:
+                    nval = int(nxt)
+                    if seq is not None and nval < seq:
+                        seq = 0
+                    else:
+                        seq = nval
+                elif seq is None:
+                    seq = 0
+                if not follow:
+                    return 0
+                if stop_when_idle:
+                    st = json.loads(lan_request(ip, port, "GET", "/status", timeout=5).decode("utf-8"))
+                    if not st.get("busy"):
+                        # Drain any final lines emitted right as job finished
+                        data2, _ = lan_request_ex(ip, port, "GET", f"/logs?since={seq}", timeout=5)
+                        txt2 = data2.decode("utf-8", "replace")
+                        if txt2:
+                            sys.stdout.write(txt2)
+                            if not txt2.endswith("\n"):
+                                sys.stdout.write("\n")
+                            sys.stdout.flush()
+                        return 0
+            except Exception as exc:
+                if not follow:
+                    raise
+                consec_err += 1
+                sys.stderr.write(f"[STREAM] waiting for Xbox ({exc})...\n")
+                sys.stderr.flush()
+                if stop_when_idle and consec_err >= 6:
+                    sys.stderr.write("[STREAM] Lost connection to Xbox after 6 retries; aborting.\n")
+                    sys.stderr.flush()
+                    return 1
+            time.sleep(0.25)
+    except KeyboardInterrupt:
+        return 0
+
+
+def cmd_upload(args) -> int:
+    paths = [os.path.abspath(p) for p in args.files]
+    for p in paths:
+        if not os.path.isfile(p):
+            print(f"[ERROR] File not found: {p}", file=sys.stderr)
+            return 1
+    workers = max(1, min(args.workers, len(paths)))
+    total_bytes = sum(os.path.getsize(p) for p in paths)
+    print(f"[LAN] Uploading {len(paths)} file(s) ({total_bytes / (1024 * 1024):.1f} MB total, workers={workers}) to http://{args.ip}:{args.port} ...")
+    t0 = time.monotonic()
+    failures = 0
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = {ex.submit(stream_upload_file, args.ip, args.port, p, args.timeout): p for p in paths}
+        for fut in concurrent.futures.as_completed(futs):
+            p = futs[fut]
+            try:
+                fname, sz, el, res = fut.result()
+                mbs = sz / (1024.0 * 1024.0) / el
+                print(f"[LAN] Uploaded {fname} ({sz / (1024.0 * 1024.0):.1f} MB in {el:.2f}s @ {mbs:.1f} MB/s) -> {res}")
+            except Exception as exc:
+                failures += 1
+                print(f"[ERROR] Upload failed for {os.path.basename(p)}: {exc}", file=sys.stderr)
+    el_all = max(time.monotonic() - t0, 1e-6)
+    print(f"[LAN] Batch finished: {len(paths) - failures}/{len(paths)} ok, {total_bytes / (1024.0 * 1024.0) / el_all:.1f} MB/s aggregate ({el_all:.2f}s)")
+    return 1 if failures else 0
+
+
+def cmd_fetch(args) -> int:
+    workers = max(1, min(args.workers, len(args.urls)))
+    print(f"[LAN] Fetching {len(args.urls)} URL(s) in parallel (workers={workers}) onto http://{args.ip}:{args.port} ...")
+    t0 = time.monotonic()
+    failures = 0
+
+    def _one(u: str):
+        name = os.path.basename(urllib.parse.urlparse(u).path) or "download.bin"
+        t_one = time.monotonic()
+        res = lan_request(
+            args.ip, args.port, "POST", "/fetch",
+            body=json.dumps({"url": u, "name": name}).encode("utf-8"),
+            timeout=args.timeout,
+        )
+        return name, time.monotonic() - t_one, res.decode("utf-8", "replace")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = {ex.submit(_one, u): u for u in args.urls}
+        for fut in concurrent.futures.as_completed(futs):
+            u = futs[fut]
+            try:
+                name, el, res = fut.result()
+                print(f"[LAN] Fetched {name} ({el:.2f}s) -> {res}")
+            except Exception as exc:
+                failures += 1
+                print(f"[ERROR] Fetch failed for {u}: {exc}", file=sys.stderr)
+    print(f"[LAN] Fetch batch finished in {time.monotonic() - t0:.2f}s ({len(args.urls) - failures}/{len(args.urls)} ok)")
+    return 1 if failures else 0
 
 
 def cmd_run(args, cmd_name: str) -> int:
@@ -206,13 +338,8 @@ def cmd_run(args, cmd_name: str) -> int:
     res = lan_request(args.ip, args.port, "POST", "/run", body=json.dumps(payload).encode("utf-8"))
     print(res.decode("utf-8", "replace"))
     if getattr(args, "follow", False):
-        time.sleep(0.5)
-        while True:
-            st = json.loads(lan_request(args.ip, args.port, "GET", "/status").decode("utf-8"))
-            if not st.get("busy"):
-                break
-            time.sleep(1.0)
-        print(lan_request(args.ip, args.port, "GET", "/logs").decode("utf-8", "replace"))
+        time.sleep(0.2)
+        return stream_logs(args.ip, args.port, follow=True, stop_when_idle=True)
     return 0
 
 
@@ -237,11 +364,11 @@ def main() -> int:
     p_lch = sub.add_parser("launch", help="Launch Shale on Xbox via Device Portal")
     add_wdp_args(p_lch)
     p_lch.add_argument("--port", type=int, default=8080, help="Shale LAN HTTP port")
-    p_lch.add_argument("--view", default=None, help="Initial UI view (e.g. performance, dashboard, chat, train, logs)")
+    p_lch.add_argument("--view", default="logs", help="Initial UI view (default: logs; e.g. performance, dashboard, chat, train, logs, io)")
 
     p_vw = sub.add_parser("view", help="Switch active TV UI view via Shale LAN /view")
     add_lan_args(p_vw)
-    p_vw.add_argument("view_name", help="View name (dashboard, performance, perf-cpu, perf-gpu, chat, train, logs)")
+    p_vw.add_argument("view_name", help="View name (dashboard, performance, perf-cpu, perf-gpu, chat, train, logs, io)")
 
     p_fgm = sub.add_parser("force-game-mode", help="Set DefaultUWPContentTypeToGame=true on Xbox")
     add_wdp_args(p_fgm)
@@ -252,15 +379,27 @@ def main() -> int:
     p_st = sub.add_parser("status", help="Query Shale LAN /status")
     add_lan_args(p_st)
 
-    p_lg = sub.add_parser("logs", help="Fetch Shale LAN /logs")
+    p_lg = sub.add_parser("logs", help="Fetch or stream Shale LAN /logs")
     add_lan_args(p_lg)
+    p_lg.add_argument("-f", "--follow", action="store_true", help="Stream live logs continuously until Ctrl-C")
+
+    p_tl = sub.add_parser("tail", help="Stream live Shale LAN /logs continuously (alias for logs -f)")
+    add_lan_args(p_tl)
 
     p_md = sub.add_parser("models", help="List models/bpes on Xbox")
     add_lan_args(p_md)
 
-    p_up = sub.add_parser("upload", help="Upload .sil / .silbpe / .txt to Xbox LocalFolder")
+    p_up = sub.add_parser("upload", help="Upload one or more files in parallel to Xbox LocalFolder")
     add_lan_args(p_up)
-    p_up.add_argument("file")
+    p_up.add_argument("--workers", type=int, default=4, help="Max concurrent uploads (default: 4)")
+    p_up.add_argument("--timeout", type=int, default=300, help="Per-file socket timeout in seconds (default: 300)")
+    p_up.add_argument("files", nargs="+")
+
+    p_ft = sub.add_parser("fetch", help="Fetch one or more HTTP URLs in parallel onto Xbox LocalFolder")
+    add_lan_args(p_ft)
+    p_ft.add_argument("--workers", type=int, default=4, help="Max concurrent fetches (default: 4)")
+    p_ft.add_argument("--timeout", type=int, default=300, help="Per-file socket timeout in seconds (default: 300)")
+    p_ft.add_argument("urls", nargs="+")
 
     for cname in ("self-test", "bench-shapes", "bench", "verify", "generate", "stop"):
         pc = sub.add_parser(cname, help=f"Trigger '{cname}' on Xbox")
@@ -290,13 +429,16 @@ def main() -> int:
         print(lan_request(args.ip, args.port, "GET", "/status").decode("utf-8", "replace"))
         return 0
     if args.subcmd == "logs":
-        print(lan_request(args.ip, args.port, "GET", "/logs").decode("utf-8", "replace"))
-        return 0
+        return stream_logs(args.ip, args.port, follow=args.follow, stop_when_idle=False)
+    if args.subcmd == "tail":
+        return stream_logs(args.ip, args.port, follow=True, stop_when_idle=False)
     if args.subcmd == "models":
         print(lan_request(args.ip, args.port, "GET", "/models").decode("utf-8", "replace"))
         return 0
     if args.subcmd == "upload":
         return cmd_upload(args)
+    if args.subcmd == "fetch":
+        return cmd_fetch(args)
     return cmd_run(args, args.subcmd)
 
 
