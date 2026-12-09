@@ -231,7 +231,7 @@ static inline SilThread sil_thread_create(SilThreadFn fn, void* arg) {
 }
 static inline void sil_thread_join(SilThread t) {
     if (t) {
-        WaitForSingleObject(t, 2000);
+        WaitForSingleObject(t, INFINITE);
         CloseHandle(t);
     }
 }

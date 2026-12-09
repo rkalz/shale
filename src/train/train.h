@@ -19,6 +19,8 @@ typedef struct {
     int     qat_t158;       /* 1 = BitNet b1.58 STE QAT */
     int     qat_after;      /* skip STE QAT for step <= qat_after (0 = always QAT) */
     int     grad_accum;     /* micro-batches per optimizer step (default 1) */
+    int     dual_gpu;       /* 1 = split grad_accum microbatches across GT 740M + Intel HD 4000 */
+    int     hd4000_ga;      /* microbatches assigned to HD 4000 when dual_gpu=1 (0 = auto) */
     int     use_muon;       /* 0 = AdamW, 1 = Hybrid Muon (NS5) + AdamW */
     int     lr_sched;       /* 0 = cosine, 1 = WSD (warmup-stable-decay) */
     int     ckpt_every;     /* save .silckpt every N steps (0 = final only if out_prefix != NULL) */
@@ -39,6 +41,7 @@ typedef struct {
 
 /* Benchmarks Kepler 64x64 SGEMM and runs a 1-batch overfit gradient check. Returns 0 on pass. */
 int train_sanity_check(const char* kernel_dir);
+int train_sanity_check_hd4000(const char* kernel_dir);
 
 /* Trains a SiliconModel on encoded corpus tokens on GT 740M and returns the trained FP32 model. */
 SilModel* train_model_gt740m(const SilConfig* cfg, const int32_t* tokens, size_t n_tokens,

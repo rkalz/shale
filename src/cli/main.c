@@ -564,8 +564,9 @@ int main(int argc, char** argv) {
                "  --self-test\n"
                "  --train-bpe <corpus> <out_bpe> [vocab=4096] [max_mb=4]\n"
                "  --train-check\n"
+               "  --train-check-dual\n"
                "  --train <corpus> <bpe> <out_prefix> [--size 2m|13m|25m] [--steps N] [--batch N] [--seq-len N] [--max-seq N]\n"
-               "          [--grad-accum K] [--qat] [--qat-after N] [--sft] [--subln] [--opt adamw|muon]\n"
+               "          [--grad-accum K] [--dual-gpu] [--hd4000-ga M] [--qat] [--qat-after N] [--sft] [--subln] [--opt adamw|muon]\n"
                "          [--qknorm] [--vres] [--softcap] [--seed U] [--lr-sched wsd|cosine] [--lr F] [--min-lr F]\n"
                "          [--ckpt-every N] [--eval-every N] [--eval-corpus path] [--resume file.silckpt]\n"
                "          [--init-from file_fp32.sil] [--tok-cache file.siltok] [--max-train-mb N] [--profile]\n"
@@ -573,6 +574,7 @@ int main(int argc, char** argv) {
                "  --import-gguf <in.gguf> <out.sil> <out.silbpe> [--quant q4|t158|fp32] [--max-seq N]\n"
                "  --verify <model.sil> [draft.sil]\n"
                "  --eval <model.sil> <bpe> <corpus> [--fast-int8]\n"
+               "  --eval-useful <model.sil> <bpe> <in_valid> <ood_valid> [--chat-fmt]\n"
                "  --bench <target.sil> [draft.sil]\n"
                "  --bench-power <model.sil> [seconds=2]\n"
                "  --bench-shapes\n"
@@ -606,6 +608,10 @@ int main(int argc, char** argv) {
         return train_sanity_check("kernels") == 0 ? 0 : 1;
     }
 
+    if (strcmp(argv[1], "--train-check-dual") == 0) {
+        return train_sanity_check_hd4000("kernels") == 0 ? 0 : 1;
+    }
+
     if (strcmp(argv[1], "--train") == 0 && argc >= 5) {
         const char* corpus = argv[2];
         const char* bpe_path = argv[3];
@@ -615,6 +621,8 @@ int main(int argc, char** argv) {
         int batch_size = 8;
         int seq_len = 128;
         int grad_accum = 1;
+        int dual_gpu = 0;
+        int hd4000_ga = 0;
         int qat = 0;
         int qat_after = 0;
         int sft_mode = 0;
@@ -654,6 +662,11 @@ int main(int argc, char** argv) {
             else if (strcmp(argv[i], "--grad-accum") == 0 && i + 1 < argc) {
                 grad_accum = atoi(argv[++i]);
                 if (grad_accum < 1) grad_accum = 1;
+            }
+            else if (strcmp(argv[i], "--dual-gpu") == 0) { dual_gpu = 1; }
+            else if (strcmp(argv[i], "--hd4000-ga") == 0 && i + 1 < argc) {
+                hd4000_ga = atoi(argv[++i]);
+                dual_gpu = 1;
             }
             else if (strcmp(argv[i], "--qat") == 0) { qat = 1; }
             else if (strcmp(argv[i], "--qat-after") == 0 && i + 1 < argc) { qat_after = atoi(argv[++i]); }
@@ -752,6 +765,8 @@ int main(int argc, char** argv) {
         opts.qat_t158     = qat;
         opts.qat_after    = qat_after;
         opts.grad_accum   = grad_accum;
+        opts.dual_gpu     = dual_gpu;
+        opts.hd4000_ga    = hd4000_ga;
         opts.use_muon     = use_muon;
         opts.lr_sched     = lr_sched;
         opts.ckpt_every   = ckpt_every;
@@ -828,6 +843,14 @@ int main(int argc, char** argv) {
         }
         if (fast_int8) return eval_run_suite_cpu(argv[2], argv[3], argv[4], 1);
         return eval_run_suite(argv[2], argv[3], argv[4]);
+    }
+
+    if (strcmp(argv[1], "--eval-useful") == 0 && argc >= 6) {
+        int chat_fmt = 0;
+        for (int i = 6; i < argc; i++) {
+            if (strcmp(argv[i], "--chat-fmt") == 0) chat_fmt = 1;
+        }
+        return eval_run_useful(argv[2], argv[3], argv[4], argv[5], chat_fmt);
     }
 
     if (strcmp(argv[1], "--bench") == 0 && argc >= 3) {

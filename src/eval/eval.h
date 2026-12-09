@@ -31,6 +31,10 @@ int eval_run_suite_cpu(const char* model_path, const char* bpe_path, const char*
 int eval_model_cpu(const SilModel* m, const SilBpe* bpe, const char* corpus_path, SilEvalResult* out);
 int eval_model_cpu_ex(const SilModel* m, const SilBpe* bpe, const char* corpus_path, int fast_int8, SilEvalResult* out);
 
+/* Post-hoc anti-overfitting, calibration (ECE), RealUse (32) and generation health audit. */
+int eval_run_useful(const char* model_path, const char* bpe_path,
+                    const char* in_valid_path, const char* ood_valid_path, int chat_fmt);
+
 #ifdef __cplusplus
 }
 #endif

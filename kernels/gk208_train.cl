@@ -7,6 +7,59 @@
  *   - BitNet b1.58 Straight-Through Estimator (STE) Ternary QAT quantizer kernel
  */
 
+#ifdef SIL_PORTABLE_CL
+inline float ptx_fma(float a, float b, float c) { return fma(a, b, c); }
+inline float ldg_f1(const __global float* p) { return *p; }
+inline float4 ldg_f4(const __global float4* p) { return *p; }
+
+inline float wg_reduce_sum(__local float* red, float v, int lid, int lsz) {
+    red[lid] = v;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int s = lsz >> 1; s > 0; s >>= 1) {
+        if (lid < s) red[lid] += red[lid + s];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float res = red[0];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    return res;
+}
+
+inline float wg_reduce_max(__local float* red, float v, int lid, int lsz) {
+    red[lid] = v;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int s = lsz >> 1; s > 0; s >>= 1) {
+        if (lid < s) red[lid] = fmax(red[lid], red[lid + s]);
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float res = red[0];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    return res;
+}
+
+inline float halfwarp_reduce_sum_cl(__local float* row16, float v, int tx) {
+    row16[tx] = v;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int s = 8; s > 0; s >>= 1) {
+        if (tx < s) row16[tx] += row16[tx + s];
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float res = row16[0];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    return res;
+}
+
+inline float halfwarp_reduce_max_cl(__local float* row16, float v, int tx) {
+    row16[tx] = v;
+    barrier(CLK_LOCAL_MEM_FENCE);
+    for (int s = 8; s > 0; s >>= 1) {
+        if (tx < s) row16[tx] = fmax(row16[tx], row16[tx + s]);
+        barrier(CLK_LOCAL_MEM_FENCE);
+    }
+    float res = row16[0];
+    barrier(CLK_LOCAL_MEM_FENCE);
+    return res;
+}
+#else
 inline float ptx_fma(float a, float b, float c) {
     float d;
     asm("fma.rn.f32 %0, %1, %2, %3;" : "=f"(d) : "f"(a), "f"(b), "f"(c));
@@ -63,6 +116,7 @@ inline float halfwarp_reduce_max(float v) {
     asm volatile("shfl.bfly.b32 %0, %1, 1, 31;" : "=f"(t) : "f"(v)); v = fmax(v, t);
     return v;
 }
+#endif
 
 inline float4 fma_s4(float a, float4 b, float4 c) {
     float4 o;
@@ -639,6 +693,7 @@ __kernel void sgemm128_tn(__global const float* A, __global const float* B,
 }
 
 /* ======================== BITNET b1.58 STE QAT KERNEL ======================== */
+#ifndef SIL_PORTABLE_CL
 /* Row-wise AbsMean ternary quantization into shadow FP32 weights for QAT forward/backward */
 __kernel void quantize_ste_t158(__global const float* W_master, __global float* W_q, int rows, int cols) {
     int row = get_group_id(0);
@@ -672,6 +727,7 @@ __kernel void quantize_ste_t158(__global const float* W_master, __global float* 
         qr[c] = q;
     }
 }
+#endif
 
 /* ======================== TRANSFORMER FWD / BWD KERNELS ======================== */
 
@@ -700,6 +756,18 @@ __kernel void rmsnorm_fwd(__global const float* X, __global const float* W, __gl
     int t = get_group_id(0);
     int lid = get_local_id(0);
     int lsz = get_local_size(0);
+#ifdef SIL_PORTABLE_CL
+    __local float smem[256];
+    if (t >= N_tok) return;
+    const __global float* xt = X + (size_t)t * d;
+    __global float* ot = O + (size_t)t * d;
+    float ss = 0.0f;
+    for (int i = lid; i < d; i += lsz) { float v = xt[i]; ss = ptx_fma(v, v, ss); }
+    float vsum = wg_reduce_sum(smem, ss, lid, lsz);
+    float inv = rsqrt(vsum / (float)d + eps);
+    if (lid == 0) inv_rms_out[t] = inv;
+    for (int i = lid; i < d; i += lsz) ot[i] = xt[i] * inv * W[i];
+#else
     int wid = lid >> 5;
     int lane = lid & 31;
     __local float smem[16];
@@ -724,6 +792,7 @@ __kernel void rmsnorm_fwd(__global const float* X, __global const float* W, __gl
     barrier(CLK_LOCAL_MEM_FENCE);
     float inv = smem[0];
     for (int i = lid; i < d; i += lsz) ot[i] = xt[i] * inv * W[i];
+#endif
 }
 
 /* dX += inv * (W * dY - X * inv^2 * mean(W * dY * X)) ; dW += sum_t (X * inv * dY) */
@@ -732,6 +801,23 @@ __kernel void rmsnorm_bwd_dx(__global const float* dY, __global const float* X, 
     int t = get_group_id(0);
     int lid = get_local_id(0);
     int lsz = get_local_size(0);
+#ifdef SIL_PORTABLE_CL
+    __local float smem[256];
+    if (t >= N_tok) return;
+    const __global float* dy = dY + (size_t)t * d;
+    const __global float* x  = X  + (size_t)t * d;
+    __global float* dx       = dX + (size_t)t * d;
+    float inv = inv_rms[t];
+    float dot = 0.0f;
+    for (int i = lid; i < d; i += lsz) {
+        dot = ptx_fma(W[i] * dy[i], x[i], dot);
+    }
+    float vsum = wg_reduce_sum(smem, dot, lid, lsz);
+    float c = (vsum * inv * inv) / (float)d;
+    for (int i = lid; i < d; i += lsz) {
+        dx[i] += inv * (W[i] * dy[i] - x[i] * c);
+    }
+#else
     int wid = lid >> 5;
     int lane = lid & 31;
     __local float smem[16];
@@ -759,6 +845,7 @@ __kernel void rmsnorm_bwd_dx(__global const float* dY, __global const float* X, 
     for (int i = lid; i < d; i += lsz) {
         dx[i] += inv * (W[i] * dy[i] - x[i] * c);
     }
+#endif
 }
 
 __kernel void rmsnorm_bwd_dw(__global const float* dY, __global const float* X,
@@ -817,6 +904,9 @@ __kernel void attn_fwd(__global const float* Q, __global const float* K, __globa
     __local float sKV[32][33];
     __local float s_p[16][129];
     __local int   s_doc[128];
+#ifdef SIL_PORTABLE_CL
+    __local float s_red[16][16];
+#endif
     if (head_dim > 32 || S > 128) return;
     int lid = get_local_id(0);
 
@@ -877,6 +967,37 @@ __kernel void attn_fwd(__global const float* Q, __global const float* K, __globa
         barrier(CLK_LOCAL_MEM_FENCE);
     }
 
+#ifdef SIL_PORTABLE_CL
+    int my_doc = (q_pos < S) ? s_doc[q_pos] : -1;
+    float max_s = -1e30f;
+    if (q_pos < S) {
+        for (int t = tx; t <= q_pos; t += 16) {
+            float sc = (s_doc[t] == my_doc) ? s_p[ty][t] : -1e30f;
+            s_p[ty][t] = sc;
+            max_s = fmax(max_s, sc);
+        }
+    }
+    max_s = halfwarp_reduce_max_cl(s_red[ty], max_s, tx);
+
+    float sum_e = 0.0f;
+    if (q_pos < S) {
+        for (int t = tx; t <= q_pos; t += 16) {
+            float e = (s_doc[t] == my_doc) ? exp(s_p[ty][t] - max_s) : 0.0f;
+            s_p[ty][t] = e;
+            sum_e += e;
+        }
+    }
+    sum_e = halfwarp_reduce_sum_cl(s_red[ty], sum_e, tx);
+    if (q_pos < S) {
+        float inv_se = 1.0f / sum_e;
+        __global float* ph = P_probs + ((size_t)(b * n_heads + h) * S + q_pos) * S;
+        for (int t = tx; t <= q_pos; t += 16) {
+            float p = s_p[ty][t] * inv_se;
+            s_p[ty][t] = p;
+            ph[t] = p;
+        }
+    }
+#else
     if (q_pos < S) {
         int my_doc = s_doc[q_pos];
         float max_s = -1e30f;
@@ -903,6 +1024,7 @@ __kernel void attn_fwd(__global const float* Q, __global const float* K, __globa
             ph[t] = p;
         }
     }
+#endif
     barrier(CLK_LOCAL_MEM_FENCE);
 
     float o0 = 0.0f, o1 = 0.0f;
@@ -941,6 +1063,9 @@ __kernel void attn_fwd_s256(__global const float* Q, __global const float* K, __
     __local float sKV[32][33];
     __local float s_p[16][257];
     __local int   s_doc[256];
+#ifdef SIL_PORTABLE_CL
+    __local float s_red[16][16];
+#endif
     int lid = get_local_id(0);
 
     if (head_dim <= 32 && S <= 256) {
@@ -1004,6 +1129,37 @@ __kernel void attn_fwd_s256(__global const float* Q, __global const float* K, __
         }
 
         /* Phase 2: Half-warp Softmax (16 lanes/row) + doc-boundary mask + coalesced P_probs write */
+#ifdef SIL_PORTABLE_CL
+        int my_doc = (q_pos < S) ? s_doc[q_pos] : -1;
+        float max_s = -1e30f;
+        if (q_pos < S) {
+            for (int t = tx; t <= q_pos; t += 16) {
+                float sc = (s_doc[t] == my_doc) ? s_p[ty][t] : -1e30f;
+                s_p[ty][t] = sc;
+                max_s = fmax(max_s, sc);
+            }
+        }
+        max_s = halfwarp_reduce_max_cl(s_red[ty], max_s, tx);
+
+        float sum_e = 0.0f;
+        if (q_pos < S) {
+            for (int t = tx; t <= q_pos; t += 16) {
+                float e = (s_doc[t] == my_doc) ? exp(s_p[ty][t] - max_s) : 0.0f;
+                s_p[ty][t] = e;
+                sum_e += e;
+            }
+        }
+        sum_e = halfwarp_reduce_sum_cl(s_red[ty], sum_e, tx);
+        if (q_pos < S) {
+            float inv_se = 1.0f / sum_e;
+            __global float* ph = P_probs + ((size_t)(b * n_heads + h) * S + q_pos) * S;
+            for (int t = tx; t <= q_pos; t += 16) {
+                float p = s_p[ty][t] * inv_se;
+                s_p[ty][t] = p;
+                ph[t] = p;
+            }
+        }
+#else
         if (q_pos < S) {
             int my_doc = s_doc[q_pos];
             float max_s = -1e30f;
@@ -1030,6 +1186,7 @@ __kernel void attn_fwd_s256(__global const float* Q, __global const float* K, __
                 ph[t] = p;
             }
         }
+#endif
         barrier(CLK_LOCAL_MEM_FENCE);
 
         /* Phase 3: O = P @ V (ZERO warp shuffles) */
@@ -1061,7 +1218,7 @@ __kernel void attn_fwd_s256(__global const float* Q, __global const float* K, __
         }
         return;
     }
-
+#ifndef SIL_PORTABLE_CL
     int wid = lid >> 5;
     int lane = lid & 31;
     int n_qblocks = (S + 15) >> 4;
@@ -1133,6 +1290,7 @@ __kernel void attn_fwd_s256(__global const float* Q, __global const float* K, __
         if (lane < head_dim)      oh[lane]      = o0;
         if (lane + 32 < head_dim) oh[lane + 32] = o1;
     }
+#endif
 }
 
 /* Wave-5 Zero-Shuffle 16-Query Tiled Attention Backward dQ (lws=256, S<=128, 15 KB SLM) */
@@ -1144,6 +1302,9 @@ __kernel void attn_bwd_dq(__global const float* dO, __global const float* K, __g
     __local float sKV[32][33];
     __local float s_ds[16][129];
     __local int   s_doc[128];
+#ifdef SIL_PORTABLE_CL
+    __local float s_red[16][16];
+#endif
     if (head_dim > 32 || S > 128) return;
     int lid = get_local_id(0);
 
@@ -1213,7 +1374,11 @@ __kernel void attn_bwd_dq(__global const float* dO, __global const float* K, __g
         }
         barrier(CLK_LOCAL_MEM_FENCE);
     }
+#ifdef SIL_PORTABLE_CL
+    float D = halfwarp_reduce_sum_cl(s_red[ty], D_part, tx);
+#else
     float D = halfwarp_reduce_sum(D_part);
+#endif
 
     if (q_pos < S) {
         for (int t = tx; t <= q_pos; t += 16) {
@@ -1261,6 +1426,9 @@ __kernel void attn_bwd_dq_s256(__global const float* dO, __global const float* K
     __local float sKV[32][33];
     __local float s_ds[16][257];
     __local int   s_doc[256];
+#ifdef SIL_PORTABLE_CL
+    __local float s_red[16][16];
+#endif
     int lid = get_local_id(0);
 
     if (head_dim <= 32 && S <= 256) {
@@ -1331,7 +1499,11 @@ __kernel void attn_bwd_dq_s256(__global const float* dO, __global const float* K
             }
             barrier(CLK_LOCAL_MEM_FENCE);
         }
+#ifdef SIL_PORTABLE_CL
+        float D = halfwarp_reduce_sum_cl(s_red[ty], D_part, tx);
+#else
         float D = halfwarp_reduce_sum(D_part);
+#endif
 
         /* Phase 2: dS = P * (dP - D) * inv_sqrt */
         if (q_pos < S) {
@@ -1372,7 +1544,7 @@ __kernel void attn_bwd_dq_s256(__global const float* dO, __global const float* K
         }
         return;
     }
-
+#ifndef SIL_PORTABLE_CL
     int wid = lid >> 5;
     int lane = lid & 31;
     int n_qblocks = (S + 15) >> 4;
@@ -1441,6 +1613,7 @@ __kernel void attn_bwd_dq_s256(__global const float* dO, __global const float* K
         if (lane < head_dim)      dqh[lane]      = dq0;
         if (lane + 32 < head_dim) dqh[lane + 32] = dq1;
     }
+#endif
 }
 
 /* Wave-5 Coalesced 16-Column Tiled Attention Backward dK/dV (lws=128) — doc mask already in P_probs & dS_buf */
@@ -1625,6 +1798,70 @@ __kernel void cross_entropy_fwd_bwd(__global float* logits, __global const int* 
     int t = get_group_id(0);
     int lid = get_local_id(0);
     int lsz = get_local_size(0);
+#ifdef SIL_PORTABLE_CL
+    __local float smem[256];
+    if (t >= N_tok) return;
+
+    __global float* row = logits + (size_t)t * V;
+    int tgt = targets[t];
+    if (tgt < 0 || tgt >= V) {
+        if (lid == 0) losses[t] = 0.0f;
+        for (int i = lid; i < V; i += lsz) row[i] = 0.0f;
+        return;
+    }
+
+    if (softcap > 0.0f) {
+        float inv_cap = 1.0f / softcap;
+        float mx = -1e30f;
+        for (int i = lid; i < V; i += lsz) {
+            float sc = softcap * tanh(row[i] * inv_cap);
+            mx = fmax(mx, sc);
+        }
+        mx = wg_reduce_max(smem, mx, lid, lsz);
+
+        float se = 0.0f;
+        for (int i = lid; i < V; i += lsz) {
+            float sc = softcap * tanh(row[i] * inv_cap);
+            se += exp(sc - mx);
+        }
+        se = wg_reduce_sum(smem, se, lid, lsz);
+        float inv_se = 1.0f / se;
+        if (lid == 0) {
+            float sc_tgt = softcap * tanh(row[tgt] * inv_cap);
+            losses[t] = (mx - sc_tgt) + log(fmax(se, 1e-12f));
+        }
+        barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE);
+        for (int i = lid; i < V; i += lsz) {
+            float th = tanh(row[i] * inv_cap);
+            float p = exp(softcap * th - mx) * inv_se;
+            if (i == tgt) p -= 1.0f;
+            row[i] = p * inv_N * (1.0f - th * th);
+        }
+        return;
+    }
+
+    float mx = -1e30f;
+    for (int i = lid; i < V; i += lsz) mx = fmax(mx, row[i]);
+    mx = wg_reduce_max(smem, mx, lid, lsz);
+
+    float se = 0.0f;
+    for (int i = lid; i < V; i += lsz) {
+        float e = exp(row[i] - mx);
+        row[i] = e;
+        se += e;
+    }
+    se = wg_reduce_sum(smem, se, lid, lsz);
+    float inv_se = 1.0f / se;
+    if (lid == 0) {
+        float ptgt = fmax(row[tgt] * inv_se, 1e-12f);
+        losses[t] = -log(ptgt);
+    }
+    for (int i = lid; i < V; i += lsz) {
+        float p = row[i] * inv_se;
+        if (i == tgt) p -= 1.0f;
+        row[i] = p * inv_N;
+    }
+#else
     int wid = lid >> 5;
     int lane = lid & 31;
     __local float smem[16];
@@ -1725,8 +1962,10 @@ __kernel void cross_entropy_fwd_bwd(__global float* logits, __global const int* 
         if (i == tgt) p -= 1.0f;
         row[i] = p * inv_N;
     }
+#endif
 }
 
+#ifndef SIL_PORTABLE_CL
 __kernel void grad_sq_norm(__global const float* g, __global float* partial, int out_idx, int n) {
     int lid = get_local_id(0);
     int lsz = get_local_size(0);
@@ -1786,6 +2025,7 @@ __kernel void compute_grad_scale(__global const float* partial, int count, float
         }
     }
 }
+#endif
 
 __kernel void adamw_step(__global float* W, __global float* dW, __global float* M, __global float* V,
                        int n, float lr, float beta1, float beta2, float eps, float wd,
@@ -1848,6 +2088,7 @@ __kernel void muon_nesterov_prep(__global float* dW, __global float* M, __global
     dW[i] = 0.0f;
 }
 
+#ifndef SIL_PORTABLE_CL
 __kernel void muon_frob_inv(__global const float* partial, int count, __global float* out_inv) {
     int lid = get_local_id(0);
     int lsz = get_local_size(0);
@@ -1866,6 +2107,7 @@ __kernel void muon_frob_inv(__global const float* partial, int count, __global f
         if (lane == 0) out_inv[0] = 1.0f / (sqrt(v) + 1e-7f);
     }
 }
+#endif
 
 __kernel void muon_scale_buf(__global float* X, int n, __global const float* d_inv) {
     int i = get_global_id(0);
@@ -1888,6 +2130,7 @@ __kernel void muon_apply_update(__global float* W, __global const float* X,
  * Wave 13: modded-nanogpt Kernels (Parameter-Free QK-Norm & Value-Residual)
  * ========================================================================= */
 
+#ifndef SIL_PORTABLE_CL
 __kernel void qknorm_fwd(__global float* X, __global float* inv_rms,
                          int N_tok, int n_heads, int head_dim, float eps) {
     int wg = get_group_id(0);
@@ -1943,3 +2186,4 @@ __kernel void vres_mix_bwd(__global float* dv_l, __global float* dv0_acc, int n)
         dv0_acc[i] += g;
     }
 }
+#endif

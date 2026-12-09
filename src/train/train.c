@@ -197,11 +197,13 @@ static void run_sgemm(TrainOcl* ocl, int op, cl_mem A, cl_mem B, cl_mem D, cl_me
     enqueue_k(ocl, k, 2, gws, lws, prof, bkt);
 }
 
-static int init_train_ocl(TrainOcl* ocl, const char* kernel_dir, int enable_profiling, int verbose_build) {
+static int init_train_ocl_dev(TrainOcl* ocl, SilOclTarget target, const char* kernel_dir,
+                              int enable_profiling, int verbose_build) {
     memset(ocl, 0, sizeof(*ocl));
     char dname[256] = {0};
-    if (ocl_find_device(SIL_DEV_NVIDIA_GPU, &ocl->plat, &ocl->dev, dname, sizeof(dname)) != 0) {
-        fprintf(stderr, "[TRAIN] NVIDIA GT 740M not found!\n");
+    if (ocl_find_device(target, &ocl->plat, &ocl->dev, dname, sizeof(dname)) != 0) {
+        fprintf(stderr, "[TRAIN] %s not found!\n",
+                target == SIL_DEV_INTEL_GPU ? "Intel HD 4000" : "NVIDIA GT 740M");
         return -1;
     }
     cl_int err = 0;
@@ -209,13 +211,15 @@ static int init_train_ocl(TrainOcl* ocl, const char* kernel_dir, int enable_prof
     ocl->queue = g_ocl.clCreateCommandQueue(ocl->ctx, ocl->dev, enable_profiling ? CL_QUEUE_PROFILING_ENABLE : 0, &err);
     char kpath[512];
     snprintf(kpath, sizeof(kpath), "%s/gk208_train.cl", kernel_dir);
-    const char* bopts = verbose_build
-        ? "-cl-fast-relaxed-math -cl-mad-enable -cl-no-signed-zeros -cl-nv-opt-level=3 -cl-nv-verbose"
-        : "-cl-fast-relaxed-math -cl-mad-enable -cl-no-signed-zeros -cl-nv-opt-level=3";
+    const char* bopts = (target == SIL_DEV_INTEL_GPU)
+        ? "-cl-fast-relaxed-math -cl-mad-enable -cl-no-signed-zeros -DSIL_PORTABLE_CL"
+        : (verbose_build
+            ? "-cl-fast-relaxed-math -cl-mad-enable -cl-no-signed-zeros -cl-nv-opt-level=3 -cl-nv-verbose"
+            : "-cl-fast-relaxed-math -cl-mad-enable -cl-no-signed-zeros -cl-nv-opt-level=3");
     ocl->prog = ocl_build_program_from_file(ocl->ctx, ocl->dev, kpath, bopts, NULL);
     if (!ocl->prog) return -1;
 
-    if (verbose_build) {
+    if (verbose_build && target == SIL_DEV_NVIDIA_GPU) {
         size_t lsz = 0;
         g_ocl.clGetProgramBuildInfo(ocl->prog, ocl->dev, CL_PROGRAM_BUILD_LOG, 0, NULL, &lsz);
         if (lsz > 1) {
@@ -242,7 +246,6 @@ static int init_train_ocl(TrainOcl* ocl, const char* kernel_dir, int enable_prof
     ocl->k_sgemm128_nn  = g_ocl.clCreateKernel(ocl->prog, "sgemm128_nn", &err);
     ocl->k_sgemm128_nt  = g_ocl.clCreateKernel(ocl->prog, "sgemm128_nt", &err);
     ocl->k_sgemm128_tn  = g_ocl.clCreateKernel(ocl->prog, "sgemm128_tn", &err);
-    ocl->k_ste_t158     = g_ocl.clCreateKernel(ocl->prog, "quantize_ste_t158", &err);
     ocl->k_emb_fwd      = g_ocl.clCreateKernel(ocl->prog, "embed_fwd", &err);
     ocl->k_emb_bwd      = g_ocl.clCreateKernel(ocl->prog, "embed_bwd", &err);
     ocl->k_rms_fwd      = g_ocl.clCreateKernel(ocl->prog, "rmsnorm_fwd", &err);
@@ -259,23 +262,27 @@ static int init_train_ocl(TrainOcl* ocl, const char* kernel_dir, int enable_prof
     ocl->k_swiglu_bwd    = g_ocl.clCreateKernel(ocl->prog, "swiglu_bwd", &err);
     ocl->k_swiglu_bwd_f4 = g_ocl.clCreateKernel(ocl->prog, "swiglu_bwd_f4", &err);
     ocl->k_ce_fwd_bwd   = g_ocl.clCreateKernel(ocl->prog, "cross_entropy_fwd_bwd", &err);
-    ocl->k_qknorm_fwd   = g_ocl.clCreateKernel(ocl->prog, "qknorm_fwd", &err);
-    ocl->k_qknorm_bwd   = g_ocl.clCreateKernel(ocl->prog, "qknorm_bwd", &err);
-    ocl->k_vres_fwd     = g_ocl.clCreateKernel(ocl->prog, "vres_mix_fwd", &err);
-    ocl->k_vres_bwd     = g_ocl.clCreateKernel(ocl->prog, "vres_mix_bwd", &err);
     ocl->k_vec_add      = g_ocl.clCreateKernel(ocl->prog, "vec_add", &err);
-    ocl->k_grad_norm    = g_ocl.clCreateKernel(ocl->prog, "grad_sq_norm", &err);
-    ocl->k_grad_scale   = g_ocl.clCreateKernel(ocl->prog, "compute_grad_scale", &err);
-    ocl->k_adamw        = g_ocl.clCreateKernel(ocl->prog, "adamw_step", &err);
-    ocl->k_adamw_f4     = g_ocl.clCreateKernel(ocl->prog, "adamw_step_f4", &err);
     ocl->k_zero         = g_ocl.clCreateKernel(ocl->prog, "zero_buf", &err);
-    ocl->k_muon_prep     = g_ocl.clCreateKernel(ocl->prog, "muon_nesterov_prep", &err);
-    ocl->k_muon_frob_inv = g_ocl.clCreateKernel(ocl->prog, "muon_frob_inv", &err);
-    ocl->k_muon_scale    = g_ocl.clCreateKernel(ocl->prog, "muon_scale_buf", &err);
-    ocl->k_muon_axpby    = g_ocl.clCreateKernel(ocl->prog, "muon_axpby", &err);
-    ocl->k_muon_apply    = g_ocl.clCreateKernel(ocl->prog, "muon_apply_update", &err);
+    if (target == SIL_DEV_NVIDIA_GPU) {
+        ocl->k_ste_t158     = g_ocl.clCreateKernel(ocl->prog, "quantize_ste_t158", &err);
+        ocl->k_qknorm_fwd   = g_ocl.clCreateKernel(ocl->prog, "qknorm_fwd", &err);
+        ocl->k_qknorm_bwd   = g_ocl.clCreateKernel(ocl->prog, "qknorm_bwd", &err);
+        ocl->k_vres_fwd     = g_ocl.clCreateKernel(ocl->prog, "vres_mix_fwd", &err);
+        ocl->k_vres_bwd     = g_ocl.clCreateKernel(ocl->prog, "vres_mix_bwd", &err);
+        ocl->k_grad_norm    = g_ocl.clCreateKernel(ocl->prog, "grad_sq_norm", &err);
+        ocl->k_grad_scale   = g_ocl.clCreateKernel(ocl->prog, "compute_grad_scale", &err);
+        ocl->k_adamw        = g_ocl.clCreateKernel(ocl->prog, "adamw_step", &err);
+        ocl->k_adamw_f4     = g_ocl.clCreateKernel(ocl->prog, "adamw_step_f4", &err);
+        ocl->k_muon_prep     = g_ocl.clCreateKernel(ocl->prog, "muon_nesterov_prep", &err);
+        ocl->k_muon_frob_inv = g_ocl.clCreateKernel(ocl->prog, "muon_frob_inv", &err);
+        ocl->k_muon_scale    = g_ocl.clCreateKernel(ocl->prog, "muon_scale_buf", &err);
+        ocl->k_muon_axpby    = g_ocl.clCreateKernel(ocl->prog, "muon_axpby", &err);
+        ocl->k_muon_apply    = g_ocl.clCreateKernel(ocl->prog, "muon_apply_update", &err);
+    }
     if (err != CL_SUCCESS) fprintf(stderr, "[TRAIN] clCreateKernel err=%d\n", err);
     if (verbose_build) {
+        const char* wg_tag = (target == SIL_DEV_INTEL_GPU) ? "HD4000-WG" : "TRAIN-WG";
         cl_kernel ks[9] = { ocl->k_sgemm_nn, ocl->k_sgemm_nt, ocl->k_sgemm_tn,
                            ocl->k_sgemm128_nn, ocl->k_sgemm128_nt, ocl->k_sgemm128_tn,
                            ocl->k_attn_fwd, ocl->k_attn_bwd_dq, ocl->k_attn_bwd_dkv };
@@ -287,12 +294,16 @@ static int init_train_ocl(TrainOcl* ocl, const char* kernel_dir, int enable_prof
             g_ocl.clGetKernelWorkGroupInfo(ks[i], ocl->dev, CL_KERNEL_WORK_GROUP_SIZE, sizeof(size_t), &max_wg, NULL);
             g_ocl.clGetKernelWorkGroupInfo(ks[i], ocl->dev, 0x11B4 /* CL_KERNEL_PRIVATE_MEM_SIZE */, sizeof(cl_ulong), &priv_b, NULL);
             g_ocl.clGetKernelWorkGroupInfo(ks[i], ocl->dev, 0x11B2 /* CL_KERNEL_LOCAL_MEM_SIZE */, sizeof(cl_ulong), &loc_b, NULL);
-            printf("[TRAIN-WG] %-12s max_lws=%zu priv_spill=%llu B local=%llu B\n",
-                   kn[i], max_wg, (unsigned long long)priv_b, (unsigned long long)loc_b);
+            printf("[%s] %-12s max_lws=%zu priv_spill=%llu B local=%llu B\n",
+                   wg_tag, kn[i], max_wg, (unsigned long long)priv_b, (unsigned long long)loc_b);
         }
         fflush(stdout);
     }
     return 0;
+}
+
+static int init_train_ocl(TrainOcl* ocl, const char* kernel_dir, int enable_profiling, int verbose_build) {
+    return init_train_ocl_dev(ocl, SIL_DEV_NVIDIA_GPU, kernel_dir, enable_profiling, verbose_build);
 }
 
 static void free_train_ocl(TrainOcl* ocl) {
@@ -339,7 +350,7 @@ static void free_train_ocl(TrainOcl* ocl) {
     if (ocl->ctx) g_ocl.clReleaseContext(ocl->ctx);
 }
 
-static int bench_sgemm_shape(TrainOcl* ocl, int op, const char* name, int M, int N, int K, int reps, float test_beta) {
+static int bench_sgemm_shape(TrainOcl* ocl, const char* tag, int op, const char* name, int M, int N, int K, int reps, float test_beta) {
     float* hA = (float*)malloc((size_t)M * K * sizeof(float));
     float* hB = (float*)malloc((size_t)K * N * sizeof(float));
     float* hD = (float*)malloc((size_t)M * N * sizeof(float));
@@ -381,8 +392,8 @@ static int bench_sgemm_shape(TrainOcl* ocl, int op, const char* name, int M, int
     g_ocl.clFinish(ocl->queue);
     double dt = t_now() - t0;
     double gflops = (2.0 * M * N * K * reps) / (dt * 1e9);
-    printf("[TRAIN-CHECK] %-24s (%4dx%4dx%4d, b=%.1f): %6.1f GFLOP/s | max_err=%.6f\n",
-           name, M, N, K, test_beta, gflops, max_err);
+    printf("[%s] %-24s (%4dx%4dx%4d, b=%.1f): %6.1f GFLOP/s | max_err=%.6f\n",
+           tag, name, M, N, K, test_beta, gflops, max_err);
 
     g_ocl.clReleaseMemObject(dA);
     g_ocl.clReleaseMemObject(dB);
@@ -392,7 +403,7 @@ static int bench_sgemm_shape(TrainOcl* ocl, int op, const char* name, int M, int
     return (max_err <= 1e-4f) ? 0 : -1;
 }
 
-static int verify_attn_case(TrainOcl* ocl, int B, int S, int n_heads, int n_kv_heads, int head_dim) {
+static int verify_attn_case(TrainOcl* ocl, const char* tag, int B, int S, int n_heads, int n_kv_heads, int head_dim) {
     const int kv_mul = n_heads / n_kv_heads;
     const int q_dim = n_heads * head_dim;
     const int kv_dim = n_kv_heads * head_dim;
@@ -557,8 +568,8 @@ static int verify_attn_case(TrainOcl* ocl, int B, int S, int n_heads, int n_kv_h
         float a2 = fabsf(hdK[i] - rdK[i]); if (a2 > edK) edK = a2;
         float a3 = fabsf(hdV[i] - rdV[i]); if (a3 > edV) edV = a3;
     }
-    printf("[TRAIN-CHECK] Attention+DocMask (B=%d,S=%d,H=%d/%d,D=%d): max_err O=%.6f dQ=%.6f dK=%.6f dV=%.6f\n",
-           B, S, n_heads, n_kv_heads, head_dim, eO, edQ, edK, edV);
+    printf("[%s] Attention+DocMask (B=%d,S=%d,H=%d/%d,D=%d): max_err O=%.6f dQ=%.6f dK=%.6f dV=%.6f\n",
+           tag, B, S, n_heads, n_kv_heads, head_dim, eO, edQ, edK, edV);
 
     g_ocl.clReleaseMemObject(d_doc);
     g_ocl.clReleaseMemObject(dQ); g_ocl.clReleaseMemObject(dK); g_ocl.clReleaseMemObject(dV);
@@ -569,9 +580,9 @@ static int verify_attn_case(TrainOcl* ocl, int B, int S, int n_heads, int n_kv_h
     return (eO <= 1e-4f && edQ <= 1e-4f && edK <= 1e-4f && edV <= 1e-4f) ? 0 : -1;
 }
 
-static int verify_attn_kernels(TrainOcl* ocl) {
-    if (verify_attn_case(ocl, 2, 48, 6, 2, 32) != 0) return -1;
-    if (verify_attn_case(ocl, 1, 160, 4, 2, 32) != 0) return -1;
+static int verify_attn_kernels(TrainOcl* ocl, const char* tag) {
+    if (verify_attn_case(ocl, tag, 2, 48, 6, 2, 32) != 0) return -1;
+    if (verify_attn_case(ocl, tag, 1, 160, 4, 2, 32) != 0) return -1;
     return 0;
 }
 
@@ -877,12 +888,12 @@ int train_sanity_check(const char* kernel_dir) {
     if (init_train_ocl(&ocl, kernel_dir, 0, 1) != 0) return -1;
 
     int fail = 0;
-    fail |= bench_sgemm_shape(&ocl, SGEMM_NN, "sgemm128_nn (512^3)",     512, 512, 512, 20, 0.0f);
-    fail |= bench_sgemm_shape(&ocl, SGEMM_NT, "sgemm128_nt (13M FFN)",  1024, 960, 320, 20, 0.0f);
-    fail |= bench_sgemm_shape(&ocl, SGEMM_NT, "sgemm128_nt (D+res b=1)",1024, 320, 960, 20, 1.0f);
-    fail |= bench_sgemm_shape(&ocl, SGEMM_TN, "sgemm128_tn (13M dW)",    960, 320,1024, 20, 0.0f);
-    fail |= bench_sgemm_shape(&ocl, SGEMM_NT, "sgemm_nt (13M GQA KV)",  1024,  64, 320, 20, 0.0f);
-    fail |= verify_attn_kernels(&ocl);
+    fail |= bench_sgemm_shape(&ocl, "TRAIN-CHECK", SGEMM_NN, "sgemm128_nn (512^3)",     512, 512, 512, 20, 0.0f);
+    fail |= bench_sgemm_shape(&ocl, "TRAIN-CHECK", SGEMM_NT, "sgemm128_nt (13M FFN)",  1024, 960, 320, 20, 0.0f);
+    fail |= bench_sgemm_shape(&ocl, "TRAIN-CHECK", SGEMM_NT, "sgemm128_nt (D+res b=1)",1024, 320, 960, 20, 1.0f);
+    fail |= bench_sgemm_shape(&ocl, "TRAIN-CHECK", SGEMM_TN, "sgemm128_tn (13M dW)",    960, 320,1024, 20, 0.0f);
+    fail |= bench_sgemm_shape(&ocl, "TRAIN-CHECK", SGEMM_NT, "sgemm_nt (13M GQA KV)",  1024,  64, 320, 20, 0.0f);
+    fail |= verify_attn_kernels(&ocl, "TRAIN-CHECK");
     fail |= verify_muon_ns5(&ocl);
     fail |= verify_arch_ops(&ocl);
     free_train_ocl(&ocl);
@@ -924,6 +935,27 @@ int train_sanity_check(const char* kernel_dir) {
     SilModel* toy = train_model_gt740m(&cfg, toy_toks, 128, &opts, kernel_dir);
     if (!toy) return -1;
     sil_model_free(toy);
+    return 0;
+}
+
+int train_sanity_check_hd4000(const char* kernel_dir) {
+    TrainOcl ocl;
+    if (init_train_ocl_dev(&ocl, SIL_DEV_INTEL_GPU, kernel_dir, 0, 1) != 0) return -1;
+
+    int fail = 0;
+    fail |= bench_sgemm_shape(&ocl, "HD4000-CHECK", SGEMM_NN, "sgemm128_nn (512^3)",     512, 512, 512, 10, 0.0f);
+    fail |= bench_sgemm_shape(&ocl, "HD4000-CHECK", SGEMM_NT, "sgemm128_nt (13M FFN)",  1024, 960, 320, 10, 0.0f);
+    fail |= bench_sgemm_shape(&ocl, "HD4000-CHECK", SGEMM_NT, "sgemm128_nt (D+res b=1)",1024, 320, 960, 10, 1.0f);
+    fail |= bench_sgemm_shape(&ocl, "HD4000-CHECK", SGEMM_TN, "sgemm128_tn (13M dW)",    960, 320,1024, 10, 0.0f);
+    fail |= bench_sgemm_shape(&ocl, "HD4000-CHECK", SGEMM_NT, "sgemm_nt (13M GQA KV)",  1024,  64, 320, 10, 0.0f);
+    fail |= verify_attn_kernels(&ocl, "HD4000-CHECK");
+    free_train_ocl(&ocl);
+
+    if (fail) {
+        fprintf(stderr, "[HD4000-CHECK] Portable OpenCL 1.2 kernel check FAILED!\n");
+        return -1;
+    }
+    printf("[HD4000-CHECK] ALL CHECKS PASSED\n");
     return 0;
 }
 
@@ -1193,6 +1225,719 @@ static void append_eval_csv(const char* prefix, int step, float train_loss, cons
     fclose(f);
 }
 
+typedef struct {
+    TrainOcl*        ocl;
+    const SilConfig* cfg;
+    int              B, S, N_tok, qat, subln, use_qknorm, use_vres;
+    float            softcap;
+    TrainParam       p_emb;
+    TrainParam       p_rms_final;
+    TrainLayer*      tlayers;
+    cl_mem*          d_x_act;
+    cl_mem           d_xb_final, d_inv_final, d_logits, d_losses;
+    cl_mem           d_x_cur, d_xb, d_q, d_k, d_v, d_att_out, d_s_buf;
+    cl_mem           d_h1, d_h3, d_h_silu, d_att_sub, d_ffn_sub, d_dv0_acc;
+    cl_mem           d_in_toks, d_tgt_toks, d_doc_ids, d_rcos, d_rsin;
+    float*           h_losses;
+} TrainDevCtx;
+
+static void init_worker_param(TrainOcl* ocl, TrainParam* p, int rows, int cols, const float* init_w, int needs_q) {
+    p->rows = rows;
+    p->cols = cols;
+    p->elems = (size_t)rows * (size_t)cols;
+    float* zeros = (float*)calloc(p->elems, sizeof(float));
+    p->w  = buf_create_f32(ocl->ctx, p->elems, init_w ? init_w : zeros);
+    p->dw = buf_create_f32(ocl->ctx, p->elems, zeros);
+    p->m  = NULL;
+    p->v  = NULL;
+    p->q  = needs_q ? buf_create_f32(ocl->ctx, p->elems, init_w ? init_w : zeros) : NULL;
+    free(zeros);
+}
+
+static void enqueue_zero(TrainOcl* ocl, cl_mem buf, int n, SilProfCtx* pp) {
+    g_ocl.clSetKernelArg(ocl->k_zero, 0, sizeof(cl_mem), &buf);
+    g_ocl.clSetKernelArg(ocl->k_zero, 1, sizeof(int), &n);
+    size_t lws = 256, gws = ((size_t)(n + 255) / 256) * 256;
+    enqueue_k(ocl, ocl->k_zero, 1, &gws, &lws, pp, PROF_ELEM);
+}
+
+static void init_dev_ctx(TrainDevCtx* ctx, TrainOcl* ocl, const SilConfig* cfg, const SilModel* m,
+                         int B, int S, int qat, int is_worker) {
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->ocl        = ocl;
+    ctx->cfg        = cfg;
+    ctx->B          = B;
+    ctx->S          = S;
+    ctx->N_tok      = B * S;
+    ctx->qat        = qat;
+    ctx->subln      = cfg->use_subln;
+    ctx->use_qknorm = (cfg->arch_flags & SIL_FLAG_QKNORM) != 0;
+    ctx->use_vres   = (cfg->arch_flags & SIL_FLAG_VRES) != 0;
+    ctx->softcap    = (cfg->arch_flags & SIL_FLAG_SOFTCAP) ? SIL_SOFTCAP_VAL : 0.0f;
+
+    int N_tok  = ctx->N_tok;
+    int d      = cfg->d_model;
+    int q_dim  = cfg->n_heads * cfg->head_dim;
+    int kv_dim = cfg->n_kv_heads * cfg->head_dim;
+    int d_ff   = cfg->d_ff;
+    int V      = cfg->vocab_size;
+    int L      = cfg->n_layers;
+
+    if (is_worker) {
+        init_worker_param(ocl, &ctx->p_emb, V, d, m->token_emb, qat);
+        init_worker_param(ocl, &ctx->p_rms_final, 1, d, m->rms_final, 0);
+    } else {
+        init_param(ocl, &ctx->p_emb, V, d, m->token_emb, qat);
+        init_param(ocl, &ctx->p_rms_final, 1, d, m->rms_final, 0);
+    }
+
+    ctx->tlayers = (TrainLayer*)calloc((size_t)L, sizeof(TrainLayer));
+    ctx->d_x_act = (cl_mem*)calloc((size_t)(L + 1), sizeof(cl_mem));
+    for (int l = 0; l <= L; l++) ctx->d_x_act[l] = buf_create_f32(ocl->ctx, (size_t)N_tok * d, NULL);
+
+    for (int l = 0; l < L; l++) {
+        TrainLayer* TL = &ctx->tlayers[l];
+        const SilLayer* SL = &m->layers[l];
+        if (is_worker) {
+            init_worker_param(ocl, &TL->rms_att, 1, d, SL->rms_att, 0);
+            init_worker_param(ocl, &TL->rms_ffn, 1, d, SL->rms_ffn, 0);
+            init_worker_param(ocl, &TL->wq, q_dim, d, SL->wq.f32, 0);
+            init_worker_param(ocl, &TL->wk, kv_dim, d, SL->wk.f32, 0);
+            init_worker_param(ocl, &TL->wv, kv_dim, d, SL->wv.f32, 0);
+            init_worker_param(ocl, &TL->wo, d, q_dim, SL->wo.f32, 0);
+            init_worker_param(ocl, &TL->w1, d_ff, d, SL->w1.f32, 0);
+            init_worker_param(ocl, &TL->w3, d_ff, d, SL->w3.f32, 0);
+            init_worker_param(ocl, &TL->w2, d, d_ff, SL->w2.f32, 0);
+        } else {
+            init_param(ocl, &TL->rms_att, 1, d, SL->rms_att, 0);
+            init_param(ocl, &TL->rms_ffn, 1, d, SL->rms_ffn, 0);
+            if (ctx->subln) {
+                init_param(ocl, &TL->rms_sub_att, 1, q_dim, SL->rms_sub_att, 0);
+                init_param(ocl, &TL->rms_sub_ffn, 1, d_ff,  SL->rms_sub_ffn, 0);
+                TL->att_sub     = buf_create_f32(ocl->ctx, (size_t)N_tok * q_dim, NULL);
+                TL->inv_sub_att = buf_create_f32(ocl->ctx, (size_t)N_tok, NULL);
+                TL->ffn_sub     = buf_create_f32(ocl->ctx, (size_t)N_tok * d_ff, NULL);
+                TL->inv_sub_ffn = buf_create_f32(ocl->ctx, (size_t)N_tok, NULL);
+            }
+            init_param(ocl, &TL->wq, q_dim, d, SL->wq.f32, qat);
+            init_param(ocl, &TL->wk, kv_dim, d, SL->wk.f32, qat);
+            init_param(ocl, &TL->wv, kv_dim, d, SL->wv.f32, qat);
+            init_param(ocl, &TL->wo, d, q_dim, SL->wo.f32, qat);
+            init_param(ocl, &TL->w1, d_ff, d, SL->w1.f32, qat);
+            init_param(ocl, &TL->w3, d_ff, d, SL->w3.f32, qat);
+            init_param(ocl, &TL->w2, d, d_ff, SL->w2.f32, qat);
+        }
+        TL->x_mid   = buf_create_f32(ocl->ctx, (size_t)N_tok * d, NULL);
+        TL->xb_att  = buf_create_f32(ocl->ctx, (size_t)N_tok * d, NULL);
+        TL->xb_ffn  = buf_create_f32(ocl->ctx, (size_t)N_tok * d, NULL);
+        TL->inv_att = buf_create_f32(ocl->ctx, (size_t)N_tok, NULL);
+        TL->inv_ffn = buf_create_f32(ocl->ctx, (size_t)N_tok, NULL);
+        if (ctx->use_qknorm) {
+            TL->inv_q = buf_create_f32(ocl->ctx, (size_t)N_tok * cfg->n_heads, NULL);
+            TL->inv_k = buf_create_f32(ocl->ctx, (size_t)N_tok * cfg->n_kv_heads, NULL);
+        }
+        TL->q       = buf_create_f32(ocl->ctx, (size_t)N_tok * q_dim, NULL);
+        TL->k       = buf_create_f32(ocl->ctx, (size_t)N_tok * kv_dim, NULL);
+        TL->v       = buf_create_f32(ocl->ctx, (size_t)N_tok * kv_dim, NULL);
+        TL->att_out = buf_create_f32(ocl->ctx, (size_t)N_tok * q_dim, NULL);
+        TL->p_probs = buf_create_f32(ocl->ctx, (size_t)B * cfg->n_heads * S * S, NULL);
+        TL->h1      = buf_create_f32(ocl->ctx, (size_t)N_tok * d_ff, NULL);
+        TL->h3      = buf_create_f32(ocl->ctx, (size_t)N_tok * d_ff, NULL);
+        TL->h_silu  = buf_create_f32(ocl->ctx, (size_t)N_tok * d_ff, NULL);
+    }
+
+    ctx->d_xb_final  = buf_create_f32(ocl->ctx, (size_t)N_tok * d, NULL);
+    ctx->d_inv_final = buf_create_f32(ocl->ctx, (size_t)N_tok, NULL);
+    ctx->d_logits    = buf_create_f32(ocl->ctx, (size_t)N_tok * V, NULL);
+    ctx->d_losses    = buf_create_f32(ocl->ctx, (size_t)N_tok, NULL);
+    ctx->d_x_cur     = buf_create_f32(ocl->ctx, (size_t)N_tok * d, NULL);
+    ctx->d_xb        = buf_create_f32(ocl->ctx, (size_t)N_tok * d, NULL);
+    ctx->d_q         = buf_create_f32(ocl->ctx, (size_t)N_tok * q_dim, NULL);
+    ctx->d_k         = buf_create_f32(ocl->ctx, (size_t)N_tok * kv_dim, NULL);
+    ctx->d_v         = buf_create_f32(ocl->ctx, (size_t)N_tok * kv_dim, NULL);
+    ctx->d_att_out   = buf_create_f32(ocl->ctx, (size_t)N_tok * q_dim, NULL);
+    ctx->d_s_buf     = buf_create_f32(ocl->ctx, (size_t)B * cfg->n_heads * S * S, NULL);
+    ctx->d_h1        = buf_create_f32(ocl->ctx, (size_t)N_tok * d_ff, NULL);
+    ctx->d_h3        = buf_create_f32(ocl->ctx, (size_t)N_tok * d_ff, NULL);
+    ctx->d_h_silu    = buf_create_f32(ocl->ctx, (size_t)N_tok * d_ff, NULL);
+    ctx->d_att_sub   = ctx->subln    ? buf_create_f32(ocl->ctx, (size_t)N_tok * q_dim, NULL) : NULL;
+    ctx->d_ffn_sub   = ctx->subln    ? buf_create_f32(ocl->ctx, (size_t)N_tok * d_ff,  NULL) : NULL;
+    ctx->d_dv0_acc   = ctx->use_vres ? buf_create_f32(ocl->ctx, (size_t)N_tok * kv_dim, NULL) : NULL;
+
+    cl_int err = 0;
+    ctx->d_in_toks  = g_ocl.clCreateBuffer(ocl->ctx, CL_MEM_READ_ONLY, (size_t)N_tok * sizeof(int32_t), NULL, &err);
+    ctx->d_tgt_toks = g_ocl.clCreateBuffer(ocl->ctx, CL_MEM_READ_ONLY, (size_t)N_tok * sizeof(int32_t), NULL, &err);
+    ctx->d_doc_ids  = g_ocl.clCreateBuffer(ocl->ctx, CL_MEM_READ_ONLY, (size_t)N_tok * sizeof(int32_t), NULL, &err);
+    ctx->h_losses   = (float*)malloc((size_t)N_tok * sizeof(float));
+
+    int32_t half_hd = cfg->head_dim / 2;
+    float* rcos = (float*)malloc((size_t)S * half_hd * sizeof(float));
+    float* rsin = (float*)malloc((size_t)S * half_hd * sizeof(float));
+    for (int s = 0; s < S; s++) {
+        for (int i = 0; i < half_hd; i++) {
+            float freq = 1.0f / powf(cfg->rope_theta, (float)(2 * i) / (float)cfg->head_dim);
+            rcos[s * half_hd + i] = cosf((float)s * freq);
+            rsin[s * half_hd + i] = sinf((float)s * freq);
+        }
+    }
+    ctx->d_rcos = buf_create_f32(ocl->ctx, (size_t)S * half_hd, rcos);
+    ctx->d_rsin = buf_create_f32(ocl->ctx, (size_t)S * half_hd, rsin);
+    free(rcos); free(rsin);
+}
+
+static void free_dev_ctx(TrainDevCtx* ctx) {
+    int L = ctx->cfg->n_layers;
+    free(ctx->h_losses);
+    g_ocl.clReleaseMemObject(ctx->d_rcos);     g_ocl.clReleaseMemObject(ctx->d_rsin);
+    g_ocl.clReleaseMemObject(ctx->d_in_toks);  g_ocl.clReleaseMemObject(ctx->d_tgt_toks);
+    g_ocl.clReleaseMemObject(ctx->d_doc_ids);
+    g_ocl.clReleaseMemObject(ctx->d_xb_final); g_ocl.clReleaseMemObject(ctx->d_inv_final);
+    g_ocl.clReleaseMemObject(ctx->d_logits);   g_ocl.clReleaseMemObject(ctx->d_losses);
+    g_ocl.clReleaseMemObject(ctx->d_x_cur);    g_ocl.clReleaseMemObject(ctx->d_xb);
+    g_ocl.clReleaseMemObject(ctx->d_q);        g_ocl.clReleaseMemObject(ctx->d_k);
+    g_ocl.clReleaseMemObject(ctx->d_v);        g_ocl.clReleaseMemObject(ctx->d_att_out);
+    g_ocl.clReleaseMemObject(ctx->d_s_buf);
+    g_ocl.clReleaseMemObject(ctx->d_h1);       g_ocl.clReleaseMemObject(ctx->d_h3);
+    g_ocl.clReleaseMemObject(ctx->d_h_silu);
+    if (ctx->d_att_sub) g_ocl.clReleaseMemObject(ctx->d_att_sub);
+    if (ctx->d_ffn_sub) g_ocl.clReleaseMemObject(ctx->d_ffn_sub);
+    if (ctx->d_dv0_acc) g_ocl.clReleaseMemObject(ctx->d_dv0_acc);
+    for (int l = 0; l <= L; l++) g_ocl.clReleaseMemObject(ctx->d_x_act[l]);
+    free(ctx->d_x_act);
+    for (int l = 0; l < L; l++) {
+        TrainLayer* TL = &ctx->tlayers[l];
+        free_param(&TL->rms_att); free_param(&TL->rms_ffn);
+        if (TL->att_sub) {
+            free_param(&TL->rms_sub_att); free_param(&TL->rms_sub_ffn);
+            g_ocl.clReleaseMemObject(TL->att_sub); g_ocl.clReleaseMemObject(TL->inv_sub_att);
+            g_ocl.clReleaseMemObject(TL->ffn_sub); g_ocl.clReleaseMemObject(TL->inv_sub_ffn);
+        }
+        free_param(&TL->wq); free_param(&TL->wk); free_param(&TL->wv); free_param(&TL->wo);
+        free_param(&TL->w1); free_param(&TL->w3); free_param(&TL->w2);
+        g_ocl.clReleaseMemObject(TL->x_mid);   g_ocl.clReleaseMemObject(TL->xb_att);
+        g_ocl.clReleaseMemObject(TL->xb_ffn);  g_ocl.clReleaseMemObject(TL->inv_att);
+        g_ocl.clReleaseMemObject(TL->inv_ffn);
+        if (TL->inv_q) g_ocl.clReleaseMemObject(TL->inv_q);
+        if (TL->inv_k) g_ocl.clReleaseMemObject(TL->inv_k);
+        g_ocl.clReleaseMemObject(TL->q);       g_ocl.clReleaseMemObject(TL->k);
+        g_ocl.clReleaseMemObject(TL->v);       g_ocl.clReleaseMemObject(TL->att_out);
+        g_ocl.clReleaseMemObject(TL->p_probs); g_ocl.clReleaseMemObject(TL->h1);
+        g_ocl.clReleaseMemObject(TL->h3);      g_ocl.clReleaseMemObject(TL->h_silu);
+    }
+    free(ctx->tlayers);
+    free_param(&ctx->p_emb);
+    free_param(&ctx->p_rms_final);
+}
+
+static void run_fwd_bwd_microbatch(TrainDevCtx* dev,
+                                   const int32_t* h_in, const int32_t* h_tgt, const int32_t* h_doc,
+                                   int active_tgts, int grad_accum, int step_qat, float dw_beta,
+                                   int is_worker, int read_loss, double* out_loss, SilProfCtx* pp) {
+    TrainOcl* ocl = dev->ocl;
+    const SilConfig* fcfg = dev->cfg;
+    int B = dev->B, S = dev->S, N_tok = dev->N_tok;
+    int d = fcfg->d_model, q_dim = fcfg->n_heads * fcfg->head_dim;
+    int kv_dim = fcfg->n_kv_heads * fcfg->head_dim, d_ff = fcfg->d_ff;
+    int V = fcfg->vocab_size, L = fcfg->n_layers;
+    int subln = dev->subln, use_qknorm = dev->use_qknorm, use_vres = dev->use_vres;
+    float softcap = dev->softcap;
+
+    if (dw_beta == 0.0f && is_worker) {
+        enqueue_zero(ocl, dev->p_rms_final.dw, (int)dev->p_rms_final.elems, pp);
+        for (int l = 0; l < L; l++) {
+            enqueue_zero(ocl, dev->tlayers[l].rms_att.dw, (int)dev->tlayers[l].rms_att.elems, pp);
+            enqueue_zero(ocl, dev->tlayers[l].rms_ffn.dw, (int)dev->tlayers[l].rms_ffn.elems, pp);
+        }
+    }
+
+    g_ocl.clEnqueueWriteBuffer(ocl->queue, dev->d_in_toks,  CL_FALSE, 0, (size_t)N_tok * sizeof(int32_t), h_in,  0, NULL, NULL);
+    g_ocl.clEnqueueWriteBuffer(ocl->queue, dev->d_tgt_toks, CL_FALSE, 0, (size_t)N_tok * sizeof(int32_t), h_tgt, 0, NULL, NULL);
+    g_ocl.clEnqueueWriteBuffer(ocl->queue, dev->d_doc_ids,  CL_FALSE, 0, (size_t)N_tok * sizeof(int32_t), h_doc, 0, NULL, NULL);
+
+    /* Embed fwd */
+    g_ocl.clSetKernelArg(ocl->k_emb_fwd, 0, sizeof(cl_mem), &dev->p_emb.w);
+    g_ocl.clSetKernelArg(ocl->k_emb_fwd, 1, sizeof(cl_mem), &dev->d_in_toks);
+    g_ocl.clSetKernelArg(ocl->k_emb_fwd, 2, sizeof(cl_mem), &dev->d_x_act[0]);
+    g_ocl.clSetKernelArg(ocl->k_emb_fwd, 3, sizeof(int), &N_tok);
+    g_ocl.clSetKernelArg(ocl->k_emb_fwd, 4, sizeof(int), &d);
+    size_t l_ef = 256, g_ef = ((size_t)(N_tok * d + 255) / 256) * 256;
+    enqueue_k(ocl, ocl->k_emb_fwd, 1, &g_ef, &l_ef, pp, PROF_ELEM);
+
+    size_t l_rf = 128, g_rf = (size_t)N_tok * 128;
+    for (int l = 0; l < L; l++) {
+        TrainLayer* TL = &dev->tlayers[l];
+        cl_mem wq = (!is_worker && step_qat) ? TL->wq.q : TL->wq.w;
+        cl_mem wk = (!is_worker && step_qat) ? TL->wk.q : TL->wk.w;
+        cl_mem wv = (!is_worker && step_qat) ? TL->wv.q : TL->wv.w;
+        cl_mem wo = (!is_worker && step_qat) ? TL->wo.q : TL->wo.w;
+        cl_mem w1 = (!is_worker && step_qat) ? TL->w1.q : TL->w1.w;
+        cl_mem w3 = (!is_worker && step_qat) ? TL->w3.q : TL->w3.w;
+        cl_mem w2 = (!is_worker && step_qat) ? TL->w2.q : TL->w2.w;
+
+        /* RMSNorm att */
+        g_ocl.clSetKernelArg(ocl->k_rms_fwd, 0, sizeof(cl_mem), &dev->d_x_act[l]);
+        g_ocl.clSetKernelArg(ocl->k_rms_fwd, 1, sizeof(cl_mem), &TL->rms_att.w);
+        g_ocl.clSetKernelArg(ocl->k_rms_fwd, 2, sizeof(cl_mem), &TL->xb_att);
+        g_ocl.clSetKernelArg(ocl->k_rms_fwd, 3, sizeof(cl_mem), &TL->inv_att);
+        g_ocl.clSetKernelArg(ocl->k_rms_fwd, 4, sizeof(int), &N_tok);
+        g_ocl.clSetKernelArg(ocl->k_rms_fwd, 5, sizeof(int), &d);
+        g_ocl.clSetKernelArg(ocl->k_rms_fwd, 6, sizeof(float), &fcfg->rms_eps);
+        enqueue_k(ocl, ocl->k_rms_fwd, 1, &g_rf, &l_rf, pp, PROF_ELEM);
+
+        run_sgemm(ocl, SGEMM_NT, TL->xb_att, wq, TL->q, TL->q, N_tok, q_dim,  d, 0.0f, pp, PROF_SGEMM_NT);
+        run_sgemm(ocl, SGEMM_NT, TL->xb_att, wk, TL->k, TL->k, N_tok, kv_dim, d, 0.0f, pp, PROF_SGEMM_NT);
+        run_sgemm(ocl, SGEMM_NT, TL->xb_att, wv, TL->v, TL->v, N_tok, kv_dim, d, 0.0f, pp, PROF_SGEMM_NT);
+
+        int is_bwd = 0;
+        g_ocl.clSetKernelArg(ocl->k_rope, 0, sizeof(cl_mem), &TL->q);
+        g_ocl.clSetKernelArg(ocl->k_rope, 1, sizeof(cl_mem), &dev->d_rcos);
+        g_ocl.clSetKernelArg(ocl->k_rope, 2, sizeof(cl_mem), &dev->d_rsin);
+        g_ocl.clSetKernelArg(ocl->k_rope, 3, sizeof(int), &B);
+        g_ocl.clSetKernelArg(ocl->k_rope, 4, sizeof(int), &S);
+        g_ocl.clSetKernelArg(ocl->k_rope, 5, sizeof(int), &fcfg->n_heads);
+        g_ocl.clSetKernelArg(ocl->k_rope, 6, sizeof(int), &fcfg->head_dim);
+        g_ocl.clSetKernelArg(ocl->k_rope, 7, sizeof(int), &is_bwd);
+        size_t l_rp = 128, g_rpq = ((size_t)(N_tok * q_dim / 2 + 127) / 128) * 128;
+        enqueue_k(ocl, ocl->k_rope, 1, &g_rpq, &l_rp, pp, PROF_ELEM);
+
+        g_ocl.clSetKernelArg(ocl->k_rope, 0, sizeof(cl_mem), &TL->k);
+        g_ocl.clSetKernelArg(ocl->k_rope, 5, sizeof(int), &fcfg->n_kv_heads);
+        size_t g_rpk = ((size_t)(N_tok * kv_dim / 2 + 127) / 128) * 128;
+        enqueue_k(ocl, ocl->k_rope, 1, &g_rpk, &l_rp, pp, PROF_ELEM);
+
+        if (use_qknorm) {
+            g_ocl.clSetKernelArg(ocl->k_qknorm_fwd, 0, sizeof(cl_mem), &TL->q);
+            g_ocl.clSetKernelArg(ocl->k_qknorm_fwd, 1, sizeof(cl_mem), &TL->inv_q);
+            g_ocl.clSetKernelArg(ocl->k_qknorm_fwd, 2, sizeof(int), &N_tok);
+            g_ocl.clSetKernelArg(ocl->k_qknorm_fwd, 3, sizeof(int), &fcfg->n_heads);
+            g_ocl.clSetKernelArg(ocl->k_qknorm_fwd, 4, sizeof(int), &fcfg->head_dim);
+            g_ocl.clSetKernelArg(ocl->k_qknorm_fwd, 5, sizeof(float), &fcfg->rms_eps);
+            size_t l32 = 32, g_qk = (size_t)N_tok * fcfg->n_heads * 32u;
+            enqueue_k(ocl, ocl->k_qknorm_fwd, 1, &g_qk, &l32, pp, PROF_ELEM);
+
+            g_ocl.clSetKernelArg(ocl->k_qknorm_fwd, 0, sizeof(cl_mem), &TL->k);
+            g_ocl.clSetKernelArg(ocl->k_qknorm_fwd, 1, sizeof(cl_mem), &TL->inv_k);
+            g_ocl.clSetKernelArg(ocl->k_qknorm_fwd, 3, sizeof(int), &fcfg->n_kv_heads);
+            size_t g_kk = (size_t)N_tok * fcfg->n_kv_heads * 32u;
+            enqueue_k(ocl, ocl->k_qknorm_fwd, 1, &g_kk, &l32, pp, PROF_ELEM);
+        }
+        if (use_vres && l > 0) {
+            int vrn = N_tok * kv_dim;
+            g_ocl.clSetKernelArg(ocl->k_vres_fwd, 0, sizeof(cl_mem), &TL->v);
+            g_ocl.clSetKernelArg(ocl->k_vres_fwd, 1, sizeof(cl_mem), &dev->tlayers[0].v);
+            g_ocl.clSetKernelArg(ocl->k_vres_fwd, 2, sizeof(int), &vrn);
+            size_t l256 = 256, g256 = ((size_t)(vrn + 255) / 256) * 256;
+            enqueue_k(ocl, ocl->k_vres_fwd, 1, &g256, &l256, pp, PROF_ELEM);
+        }
+
+        cl_kernel k_af = (fcfg->head_dim <= 32 && S <= 128) ? ocl->k_attn_fwd : ocl->k_attn_fwd_s256;
+        int a = 0;
+        g_ocl.clSetKernelArg(k_af, a++, sizeof(cl_mem), &TL->q);
+        g_ocl.clSetKernelArg(k_af, a++, sizeof(cl_mem), &TL->k);
+        g_ocl.clSetKernelArg(k_af, a++, sizeof(cl_mem), &TL->v);
+        g_ocl.clSetKernelArg(k_af, a++, sizeof(cl_mem), &TL->att_out);
+        g_ocl.clSetKernelArg(k_af, a++, sizeof(cl_mem), &TL->p_probs);
+        g_ocl.clSetKernelArg(k_af, a++, sizeof(cl_mem), &dev->d_doc_ids);
+        g_ocl.clSetKernelArg(k_af, a++, sizeof(int), &B);
+        g_ocl.clSetKernelArg(k_af, a++, sizeof(int), &S);
+        g_ocl.clSetKernelArg(k_af, a++, sizeof(int), &fcfg->n_heads);
+        g_ocl.clSetKernelArg(k_af, a++, sizeof(int), &fcfg->n_kv_heads);
+        g_ocl.clSetKernelArg(k_af, a++, sizeof(int), &fcfg->head_dim);
+        size_t l_af = 256, g_af = (size_t)B * fcfg->n_heads * (((size_t)S + 15u) / 16u) * 256u;
+        enqueue_k(ocl, k_af, 1, &g_af, &l_af, pp, PROF_ATTN_FWD);
+
+        if (subln) {
+            g_ocl.clSetKernelArg(ocl->k_rms_fwd, 0, sizeof(cl_mem), &TL->att_out);
+            g_ocl.clSetKernelArg(ocl->k_rms_fwd, 1, sizeof(cl_mem), &TL->rms_sub_att.w);
+            g_ocl.clSetKernelArg(ocl->k_rms_fwd, 2, sizeof(cl_mem), &TL->att_sub);
+            g_ocl.clSetKernelArg(ocl->k_rms_fwd, 3, sizeof(cl_mem), &TL->inv_sub_att);
+            g_ocl.clSetKernelArg(ocl->k_rms_fwd, 4, sizeof(int), &N_tok);
+            g_ocl.clSetKernelArg(ocl->k_rms_fwd, 5, sizeof(int), &q_dim);
+            g_ocl.clSetKernelArg(ocl->k_rms_fwd, 6, sizeof(float), &fcfg->rms_eps);
+            enqueue_k(ocl, ocl->k_rms_fwd, 1, &g_rf, &l_rf, pp, PROF_ELEM);
+        }
+        run_sgemm(ocl, SGEMM_NT, subln ? TL->att_sub : TL->att_out, wo, dev->d_x_act[l], TL->x_mid, N_tok, d, q_dim, 1.0f, pp, PROF_SGEMM_NT);
+
+        /* RMSNorm FFN */
+        g_ocl.clSetKernelArg(ocl->k_rms_fwd, 0, sizeof(cl_mem), &TL->x_mid);
+        g_ocl.clSetKernelArg(ocl->k_rms_fwd, 1, sizeof(cl_mem), &TL->rms_ffn.w);
+        g_ocl.clSetKernelArg(ocl->k_rms_fwd, 2, sizeof(cl_mem), &TL->xb_ffn);
+        g_ocl.clSetKernelArg(ocl->k_rms_fwd, 3, sizeof(cl_mem), &TL->inv_ffn);
+        g_ocl.clSetKernelArg(ocl->k_rms_fwd, 4, sizeof(int), &N_tok);
+        g_ocl.clSetKernelArg(ocl->k_rms_fwd, 5, sizeof(int), &d);
+        g_ocl.clSetKernelArg(ocl->k_rms_fwd, 6, sizeof(float), &fcfg->rms_eps);
+        enqueue_k(ocl, ocl->k_rms_fwd, 1, &g_rf, &l_rf, pp, PROF_ELEM);
+
+        run_sgemm(ocl, SGEMM_NT, TL->xb_ffn, w1, TL->h1, TL->h1, N_tok, d_ff, d, 0.0f, pp, PROF_SGEMM_NT);
+        run_sgemm(ocl, SGEMM_NT, TL->xb_ffn, w3, TL->h3, TL->h3, N_tok, d_ff, d, 0.0f, pp, PROF_SGEMM_NT);
+
+        int total_ff = N_tok * d_ff;
+        if ((total_ff & 3) == 0) {
+            int n4 = total_ff >> 2;
+            g_ocl.clSetKernelArg(ocl->k_swiglu_fwd_f4, 0, sizeof(cl_mem), &TL->h1);
+            g_ocl.clSetKernelArg(ocl->k_swiglu_fwd_f4, 1, sizeof(cl_mem), &TL->h3);
+            g_ocl.clSetKernelArg(ocl->k_swiglu_fwd_f4, 2, sizeof(cl_mem), &TL->h_silu);
+            g_ocl.clSetKernelArg(ocl->k_swiglu_fwd_f4, 3, sizeof(int), &n4);
+            size_t l_sf = 256, g_sf = ((size_t)(n4 + 255) / 256) * 256;
+            enqueue_k(ocl, ocl->k_swiglu_fwd_f4, 1, &g_sf, &l_sf, pp, PROF_ELEM);
+        } else {
+            g_ocl.clSetKernelArg(ocl->k_swiglu_fwd, 0, sizeof(cl_mem), &TL->h1);
+            g_ocl.clSetKernelArg(ocl->k_swiglu_fwd, 1, sizeof(cl_mem), &TL->h3);
+            g_ocl.clSetKernelArg(ocl->k_swiglu_fwd, 2, sizeof(cl_mem), &TL->h_silu);
+            g_ocl.clSetKernelArg(ocl->k_swiglu_fwd, 3, sizeof(int), &total_ff);
+            size_t l_sf = 256, g_sf = ((size_t)(total_ff + 255) / 256) * 256;
+            enqueue_k(ocl, ocl->k_swiglu_fwd, 1, &g_sf, &l_sf, pp, PROF_ELEM);
+        }
+
+        if (subln) {
+            g_ocl.clSetKernelArg(ocl->k_rms_fwd, 0, sizeof(cl_mem), &TL->h_silu);
+            g_ocl.clSetKernelArg(ocl->k_rms_fwd, 1, sizeof(cl_mem), &TL->rms_sub_ffn.w);
+            g_ocl.clSetKernelArg(ocl->k_rms_fwd, 2, sizeof(cl_mem), &TL->ffn_sub);
+            g_ocl.clSetKernelArg(ocl->k_rms_fwd, 3, sizeof(cl_mem), &TL->inv_sub_ffn);
+            g_ocl.clSetKernelArg(ocl->k_rms_fwd, 4, sizeof(int), &N_tok);
+            g_ocl.clSetKernelArg(ocl->k_rms_fwd, 5, sizeof(int), &d_ff);
+            g_ocl.clSetKernelArg(ocl->k_rms_fwd, 6, sizeof(float), &fcfg->rms_eps);
+            enqueue_k(ocl, ocl->k_rms_fwd, 1, &g_rf, &l_rf, pp, PROF_ELEM);
+        }
+        run_sgemm(ocl, SGEMM_NT, subln ? TL->ffn_sub : TL->h_silu, w2, TL->x_mid, dev->d_x_act[l + 1], N_tok, d, d_ff, 1.0f, pp, PROF_SGEMM_NT);
+    }
+
+    /* Final RMSNorm + LM Head + Cross Entropy */
+    g_ocl.clSetKernelArg(ocl->k_rms_fwd, 0, sizeof(cl_mem), &dev->d_x_act[L]);
+    g_ocl.clSetKernelArg(ocl->k_rms_fwd, 1, sizeof(cl_mem), &dev->p_rms_final.w);
+    g_ocl.clSetKernelArg(ocl->k_rms_fwd, 2, sizeof(cl_mem), &dev->d_xb_final);
+    g_ocl.clSetKernelArg(ocl->k_rms_fwd, 3, sizeof(cl_mem), &dev->d_inv_final);
+    g_ocl.clSetKernelArg(ocl->k_rms_fwd, 4, sizeof(int), &N_tok);
+    g_ocl.clSetKernelArg(ocl->k_rms_fwd, 5, sizeof(int), &d);
+    g_ocl.clSetKernelArg(ocl->k_rms_fwd, 6, sizeof(float), &fcfg->rms_eps);
+    enqueue_k(ocl, ocl->k_rms_fwd, 1, &g_rf, &l_rf, pp, PROF_ELEM);
+
+    cl_mem w_lm = step_qat ? dev->p_emb.q : dev->p_emb.w;
+    run_sgemm(ocl, SGEMM_NT, dev->d_xb_final, w_lm, dev->d_logits, dev->d_logits, N_tok, V, d, 0.0f, pp, PROF_SGEMM_NT);
+
+    float inv_N = 1.0f / (float)(active_tgts * grad_accum);
+    g_ocl.clSetKernelArg(ocl->k_ce_fwd_bwd, 0, sizeof(cl_mem), &dev->d_logits);
+    g_ocl.clSetKernelArg(ocl->k_ce_fwd_bwd, 1, sizeof(cl_mem), &dev->d_tgt_toks);
+    g_ocl.clSetKernelArg(ocl->k_ce_fwd_bwd, 2, sizeof(cl_mem), &dev->d_losses);
+    g_ocl.clSetKernelArg(ocl->k_ce_fwd_bwd, 3, sizeof(int), &N_tok);
+    g_ocl.clSetKernelArg(ocl->k_ce_fwd_bwd, 4, sizeof(int), &V);
+    g_ocl.clSetKernelArg(ocl->k_ce_fwd_bwd, 5, sizeof(float), &inv_N);
+    g_ocl.clSetKernelArg(ocl->k_ce_fwd_bwd, 6, sizeof(float), &softcap);
+    size_t l_ce = 256, g_ce = (size_t)N_tok * 256;
+    enqueue_k(ocl, ocl->k_ce_fwd_bwd, 1, &g_ce, &l_ce, pp, PROF_CE);
+
+    /* Backward: LM Head -> Final RMSNorm -> Layers -> Embed */
+    run_sgemm(ocl, SGEMM_NN, dev->d_logits, w_lm, dev->d_xb, dev->d_xb, N_tok, d, V, 0.0f, pp, PROF_SGEMM_NN);
+    run_sgemm(ocl, SGEMM_TN, dev->d_logits, dev->d_xb_final, dev->p_emb.dw, dev->p_emb.dw, V, d, N_tok, dw_beta, pp, PROF_SGEMM_TN);
+
+    enqueue_zero(ocl, dev->d_x_cur, N_tok * d, pp);
+
+    g_ocl.clSetKernelArg(ocl->k_rms_bwd_dx, 0, sizeof(cl_mem), &dev->d_xb);
+    g_ocl.clSetKernelArg(ocl->k_rms_bwd_dx, 1, sizeof(cl_mem), &dev->d_x_act[L]);
+    g_ocl.clSetKernelArg(ocl->k_rms_bwd_dx, 2, sizeof(cl_mem), &dev->p_rms_final.w);
+    g_ocl.clSetKernelArg(ocl->k_rms_bwd_dx, 3, sizeof(cl_mem), &dev->d_inv_final);
+    g_ocl.clSetKernelArg(ocl->k_rms_bwd_dx, 4, sizeof(cl_mem), &dev->d_x_cur);
+    g_ocl.clSetKernelArg(ocl->k_rms_bwd_dx, 5, sizeof(int), &N_tok);
+    g_ocl.clSetKernelArg(ocl->k_rms_bwd_dx, 6, sizeof(int), &d);
+    enqueue_k(ocl, ocl->k_rms_bwd_dx, 1, &g_rf, &l_rf, pp, PROF_ELEM);
+
+    g_ocl.clSetKernelArg(ocl->k_rms_bwd_dw, 0, sizeof(cl_mem), &dev->d_xb);
+    g_ocl.clSetKernelArg(ocl->k_rms_bwd_dw, 1, sizeof(cl_mem), &dev->d_x_act[L]);
+    g_ocl.clSetKernelArg(ocl->k_rms_bwd_dw, 2, sizeof(cl_mem), &dev->d_inv_final);
+    g_ocl.clSetKernelArg(ocl->k_rms_bwd_dw, 3, sizeof(cl_mem), &dev->p_rms_final.dw);
+    g_ocl.clSetKernelArg(ocl->k_rms_bwd_dw, 4, sizeof(int), &N_tok);
+    g_ocl.clSetKernelArg(ocl->k_rms_bwd_dw, 5, sizeof(int), &d);
+    size_t l_dw[2] = { 32, 8 };
+    size_t g_dw[2] = { ((size_t)(d + 31) / 32) * 32, 8 };
+    enqueue_k(ocl, ocl->k_rms_bwd_dw, 2, g_dw, l_dw, pp, PROF_ELEM);
+
+    if (use_vres) enqueue_zero(ocl, dev->d_dv0_acc, N_tok * kv_dim, pp);
+
+    for (int l = L - 1; l >= 0; l--) {
+        TrainLayer* TL = &dev->tlayers[l];
+        cl_mem wq = (!is_worker && step_qat) ? TL->wq.q : TL->wq.w;
+        cl_mem wk = (!is_worker && step_qat) ? TL->wk.q : TL->wk.w;
+        cl_mem wv = (!is_worker && step_qat) ? TL->wv.q : TL->wv.w;
+        cl_mem wo = (!is_worker && step_qat) ? TL->wo.q : TL->wo.w;
+        cl_mem w1 = (!is_worker && step_qat) ? TL->w1.q : TL->w1.w;
+        cl_mem w3 = (!is_worker && step_qat) ? TL->w3.q : TL->w3.w;
+        cl_mem w2 = (!is_worker && step_qat) ? TL->w2.q : TL->w2.w;
+
+        /* FFN bwd */
+        if (subln) {
+            run_sgemm(ocl, SGEMM_NN, dev->d_x_cur, w2, dev->d_ffn_sub, dev->d_ffn_sub, N_tok, d_ff, d, 0.0f, pp, PROF_SGEMM_NN);
+            run_sgemm(ocl, SGEMM_TN, dev->d_x_cur, TL->ffn_sub, TL->w2.dw, TL->w2.dw, d, d_ff, N_tok, dw_beta, pp, PROF_SGEMM_TN);
+            enqueue_zero(ocl, dev->d_h_silu, N_tok * d_ff, pp);
+
+            g_ocl.clSetKernelArg(ocl->k_rms_bwd_dx, 0, sizeof(cl_mem), &dev->d_ffn_sub);
+            g_ocl.clSetKernelArg(ocl->k_rms_bwd_dx, 1, sizeof(cl_mem), &TL->h_silu);
+            g_ocl.clSetKernelArg(ocl->k_rms_bwd_dx, 2, sizeof(cl_mem), &TL->rms_sub_ffn.w);
+            g_ocl.clSetKernelArg(ocl->k_rms_bwd_dx, 3, sizeof(cl_mem), &TL->inv_sub_ffn);
+            g_ocl.clSetKernelArg(ocl->k_rms_bwd_dx, 4, sizeof(cl_mem), &dev->d_h_silu);
+            g_ocl.clSetKernelArg(ocl->k_rms_bwd_dx, 5, sizeof(int), &N_tok);
+            g_ocl.clSetKernelArg(ocl->k_rms_bwd_dx, 6, sizeof(int), &d_ff);
+            enqueue_k(ocl, ocl->k_rms_bwd_dx, 1, &g_rf, &l_rf, pp, PROF_ELEM);
+
+            g_ocl.clSetKernelArg(ocl->k_rms_bwd_dw, 0, sizeof(cl_mem), &dev->d_ffn_sub);
+            g_ocl.clSetKernelArg(ocl->k_rms_bwd_dw, 1, sizeof(cl_mem), &TL->h_silu);
+            g_ocl.clSetKernelArg(ocl->k_rms_bwd_dw, 2, sizeof(cl_mem), &TL->inv_sub_ffn);
+            g_ocl.clSetKernelArg(ocl->k_rms_bwd_dw, 3, sizeof(cl_mem), &TL->rms_sub_ffn.dw);
+            g_ocl.clSetKernelArg(ocl->k_rms_bwd_dw, 4, sizeof(int), &N_tok);
+            g_ocl.clSetKernelArg(ocl->k_rms_bwd_dw, 5, sizeof(int), &d_ff);
+            size_t g_dw_ff[2] = { ((size_t)(d_ff + 31) / 32) * 32, 8 };
+            enqueue_k(ocl, ocl->k_rms_bwd_dw, 2, g_dw_ff, l_dw, pp, PROF_ELEM);
+        } else {
+            run_sgemm(ocl, SGEMM_NN, dev->d_x_cur, w2, dev->d_h_silu, dev->d_h_silu, N_tok, d_ff, d, 0.0f, pp, PROF_SGEMM_NN);
+            run_sgemm(ocl, SGEMM_TN, dev->d_x_cur, TL->h_silu, TL->w2.dw, TL->w2.dw, d, d_ff, N_tok, dw_beta, pp, PROF_SGEMM_TN);
+        }
+
+        int total_ff = N_tok * d_ff;
+        if ((total_ff & 3) == 0) {
+            int n4 = total_ff >> 2;
+            g_ocl.clSetKernelArg(ocl->k_swiglu_bwd_f4, 0, sizeof(cl_mem), &TL->h1);
+            g_ocl.clSetKernelArg(ocl->k_swiglu_bwd_f4, 1, sizeof(cl_mem), &TL->h3);
+            g_ocl.clSetKernelArg(ocl->k_swiglu_bwd_f4, 2, sizeof(cl_mem), &dev->d_h_silu);
+            g_ocl.clSetKernelArg(ocl->k_swiglu_bwd_f4, 3, sizeof(cl_mem), &dev->d_h1);
+            g_ocl.clSetKernelArg(ocl->k_swiglu_bwd_f4, 4, sizeof(cl_mem), &dev->d_h3);
+            g_ocl.clSetKernelArg(ocl->k_swiglu_bwd_f4, 5, sizeof(int), &n4);
+            size_t l_sf = 256, g_sf = ((size_t)(n4 + 255) / 256) * 256;
+            enqueue_k(ocl, ocl->k_swiglu_bwd_f4, 1, &g_sf, &l_sf, pp, PROF_ELEM);
+        } else {
+            g_ocl.clSetKernelArg(ocl->k_swiglu_bwd, 0, sizeof(cl_mem), &TL->h1);
+            g_ocl.clSetKernelArg(ocl->k_swiglu_bwd, 1, sizeof(cl_mem), &TL->h3);
+            g_ocl.clSetKernelArg(ocl->k_swiglu_bwd, 2, sizeof(cl_mem), &dev->d_h_silu);
+            g_ocl.clSetKernelArg(ocl->k_swiglu_bwd, 3, sizeof(cl_mem), &dev->d_h1);
+            g_ocl.clSetKernelArg(ocl->k_swiglu_bwd, 4, sizeof(cl_mem), &dev->d_h3);
+            g_ocl.clSetKernelArg(ocl->k_swiglu_bwd, 5, sizeof(int), &total_ff);
+            size_t l_sf = 256, g_sf = ((size_t)(total_ff + 255) / 256) * 256;
+            enqueue_k(ocl, ocl->k_swiglu_bwd, 1, &g_sf, &l_sf, pp, PROF_ELEM);
+        }
+
+        run_sgemm(ocl, SGEMM_NN, dev->d_h1, w1, dev->d_xb, dev->d_xb, N_tok, d, d_ff, 0.0f, pp, PROF_SGEMM_NN);
+        run_sgemm(ocl, SGEMM_NN, dev->d_h3, w3, dev->d_xb, dev->d_xb, N_tok, d, d_ff, 1.0f, pp, PROF_SGEMM_NN);
+        run_sgemm(ocl, SGEMM_TN, dev->d_h1, TL->xb_ffn, TL->w1.dw, TL->w1.dw, d_ff, d, N_tok, dw_beta, pp, PROF_SGEMM_TN);
+        run_sgemm(ocl, SGEMM_TN, dev->d_h3, TL->xb_ffn, TL->w3.dw, TL->w3.dw, d_ff, d, N_tok, dw_beta, pp, PROF_SGEMM_TN);
+
+        g_ocl.clSetKernelArg(ocl->k_rms_bwd_dx, 0, sizeof(cl_mem), &dev->d_xb);
+        g_ocl.clSetKernelArg(ocl->k_rms_bwd_dx, 1, sizeof(cl_mem), &TL->x_mid);
+        g_ocl.clSetKernelArg(ocl->k_rms_bwd_dx, 2, sizeof(cl_mem), &TL->rms_ffn.w);
+        g_ocl.clSetKernelArg(ocl->k_rms_bwd_dx, 3, sizeof(cl_mem), &TL->inv_ffn);
+        g_ocl.clSetKernelArg(ocl->k_rms_bwd_dx, 4, sizeof(cl_mem), &dev->d_x_cur);
+        g_ocl.clSetKernelArg(ocl->k_rms_bwd_dx, 5, sizeof(int), &N_tok);
+        g_ocl.clSetKernelArg(ocl->k_rms_bwd_dx, 6, sizeof(int), &d);
+        enqueue_k(ocl, ocl->k_rms_bwd_dx, 1, &g_rf, &l_rf, pp, PROF_ELEM);
+
+        g_ocl.clSetKernelArg(ocl->k_rms_bwd_dw, 0, sizeof(cl_mem), &dev->d_xb);
+        g_ocl.clSetKernelArg(ocl->k_rms_bwd_dw, 1, sizeof(cl_mem), &TL->x_mid);
+        g_ocl.clSetKernelArg(ocl->k_rms_bwd_dw, 2, sizeof(cl_mem), &TL->inv_ffn);
+        g_ocl.clSetKernelArg(ocl->k_rms_bwd_dw, 3, sizeof(cl_mem), &TL->rms_ffn.dw);
+        g_ocl.clSetKernelArg(ocl->k_rms_bwd_dw, 4, sizeof(int), &N_tok);
+        g_ocl.clSetKernelArg(ocl->k_rms_bwd_dw, 5, sizeof(int), &d);
+        enqueue_k(ocl, ocl->k_rms_bwd_dw, 2, g_dw, l_dw, pp, PROF_ELEM);
+
+        /* Attention bwd */
+        if (subln) {
+            run_sgemm(ocl, SGEMM_NN, dev->d_x_cur, wo, dev->d_att_sub, dev->d_att_sub, N_tok, q_dim, d, 0.0f, pp, PROF_SGEMM_NN);
+            run_sgemm(ocl, SGEMM_TN, dev->d_x_cur, TL->att_sub, TL->wo.dw, TL->wo.dw, d, q_dim, N_tok, dw_beta, pp, PROF_SGEMM_TN);
+            enqueue_zero(ocl, dev->d_att_out, N_tok * q_dim, pp);
+
+            g_ocl.clSetKernelArg(ocl->k_rms_bwd_dx, 0, sizeof(cl_mem), &dev->d_att_sub);
+            g_ocl.clSetKernelArg(ocl->k_rms_bwd_dx, 1, sizeof(cl_mem), &TL->att_out);
+            g_ocl.clSetKernelArg(ocl->k_rms_bwd_dx, 2, sizeof(cl_mem), &TL->rms_sub_att.w);
+            g_ocl.clSetKernelArg(ocl->k_rms_bwd_dx, 3, sizeof(cl_mem), &TL->inv_sub_att);
+            g_ocl.clSetKernelArg(ocl->k_rms_bwd_dx, 4, sizeof(cl_mem), &dev->d_att_out);
+            g_ocl.clSetKernelArg(ocl->k_rms_bwd_dx, 5, sizeof(int), &N_tok);
+            g_ocl.clSetKernelArg(ocl->k_rms_bwd_dx, 6, sizeof(int), &q_dim);
+            enqueue_k(ocl, ocl->k_rms_bwd_dx, 1, &g_rf, &l_rf, pp, PROF_ELEM);
+
+            g_ocl.clSetKernelArg(ocl->k_rms_bwd_dw, 0, sizeof(cl_mem), &dev->d_att_sub);
+            g_ocl.clSetKernelArg(ocl->k_rms_bwd_dw, 1, sizeof(cl_mem), &TL->att_out);
+            g_ocl.clSetKernelArg(ocl->k_rms_bwd_dw, 2, sizeof(cl_mem), &TL->inv_sub_att);
+            g_ocl.clSetKernelArg(ocl->k_rms_bwd_dw, 3, sizeof(cl_mem), &TL->rms_sub_att.dw);
+            g_ocl.clSetKernelArg(ocl->k_rms_bwd_dw, 4, sizeof(int), &N_tok);
+            g_ocl.clSetKernelArg(ocl->k_rms_bwd_dw, 5, sizeof(int), &q_dim);
+            size_t g_dw_q[2] = { ((size_t)(q_dim + 31) / 32) * 32, 8 };
+            enqueue_k(ocl, ocl->k_rms_bwd_dw, 2, g_dw_q, l_dw, pp, PROF_ELEM);
+        } else {
+            run_sgemm(ocl, SGEMM_NN, dev->d_x_cur, wo, dev->d_att_out, dev->d_att_out, N_tok, q_dim, d, 0.0f, pp, PROF_SGEMM_NN);
+            run_sgemm(ocl, SGEMM_TN, dev->d_x_cur, TL->att_out, TL->wo.dw, TL->wo.dw, d, q_dim, N_tok, dw_beta, pp, PROF_SGEMM_TN);
+        }
+
+        cl_kernel k_dq = (fcfg->head_dim <= 32 && S <= 128) ? ocl->k_attn_bwd_dq : ocl->k_attn_bwd_dq_s256;
+        int a = 0;
+        g_ocl.clSetKernelArg(k_dq, a++, sizeof(cl_mem), &dev->d_att_out);
+        g_ocl.clSetKernelArg(k_dq, a++, sizeof(cl_mem), &TL->k);
+        g_ocl.clSetKernelArg(k_dq, a++, sizeof(cl_mem), &TL->v);
+        g_ocl.clSetKernelArg(k_dq, a++, sizeof(cl_mem), &TL->p_probs);
+        g_ocl.clSetKernelArg(k_dq, a++, sizeof(cl_mem), &dev->d_s_buf);
+        g_ocl.clSetKernelArg(k_dq, a++, sizeof(cl_mem), &dev->d_q);
+        g_ocl.clSetKernelArg(k_dq, a++, sizeof(cl_mem), &dev->d_doc_ids);
+        g_ocl.clSetKernelArg(k_dq, a++, sizeof(int), &B);
+        g_ocl.clSetKernelArg(k_dq, a++, sizeof(int), &S);
+        g_ocl.clSetKernelArg(k_dq, a++, sizeof(int), &fcfg->n_heads);
+        g_ocl.clSetKernelArg(k_dq, a++, sizeof(int), &fcfg->n_kv_heads);
+        g_ocl.clSetKernelArg(k_dq, a++, sizeof(int), &fcfg->head_dim);
+        size_t l_af = 256, g_af = (size_t)B * fcfg->n_heads * (((size_t)S + 15u) / 16u) * 256u;
+        enqueue_k(ocl, k_dq, 1, &g_af, &l_af, pp, PROF_ATTN_DQ);
+
+        a = 0;
+        g_ocl.clSetKernelArg(ocl->k_attn_bwd_dkv, a++, sizeof(cl_mem), &dev->d_att_out);
+        g_ocl.clSetKernelArg(ocl->k_attn_bwd_dkv, a++, sizeof(cl_mem), &TL->q);
+        g_ocl.clSetKernelArg(ocl->k_attn_bwd_dkv, a++, sizeof(cl_mem), &TL->p_probs);
+        g_ocl.clSetKernelArg(ocl->k_attn_bwd_dkv, a++, sizeof(cl_mem), &dev->d_s_buf);
+        g_ocl.clSetKernelArg(ocl->k_attn_bwd_dkv, a++, sizeof(cl_mem), &dev->d_k);
+        g_ocl.clSetKernelArg(ocl->k_attn_bwd_dkv, a++, sizeof(cl_mem), &dev->d_v);
+        g_ocl.clSetKernelArg(ocl->k_attn_bwd_dkv, a++, sizeof(int), &B);
+        g_ocl.clSetKernelArg(ocl->k_attn_bwd_dkv, a++, sizeof(int), &S);
+        g_ocl.clSetKernelArg(ocl->k_attn_bwd_dkv, a++, sizeof(int), &fcfg->n_heads);
+        g_ocl.clSetKernelArg(ocl->k_attn_bwd_dkv, a++, sizeof(int), &fcfg->n_kv_heads);
+        g_ocl.clSetKernelArg(ocl->k_attn_bwd_dkv, a++, sizeof(int), &fcfg->head_dim);
+        size_t l_dkv = 128, g_dkv = (size_t)B * fcfg->n_kv_heads * (((size_t)S + 15u) / 16u) * 128u;
+        enqueue_k(ocl, ocl->k_attn_bwd_dkv, 1, &g_dkv, &l_dkv, pp, PROF_ATTN_DKV);
+
+        if (use_vres) {
+            int vrn = N_tok * kv_dim;
+            size_t l256 = 256, g256 = ((size_t)(vrn + 255) / 256) * 256;
+            if (l > 0) {
+                g_ocl.clSetKernelArg(ocl->k_vres_bwd, 0, sizeof(cl_mem), &dev->d_v);
+                g_ocl.clSetKernelArg(ocl->k_vres_bwd, 1, sizeof(cl_mem), &dev->d_dv0_acc);
+                g_ocl.clSetKernelArg(ocl->k_vres_bwd, 2, sizeof(int), &vrn);
+                enqueue_k(ocl, ocl->k_vres_bwd, 1, &g256, &l256, pp, PROF_ELEM);
+            } else {
+                g_ocl.clSetKernelArg(ocl->k_vec_add, 0, sizeof(cl_mem), &dev->d_v);
+                g_ocl.clSetKernelArg(ocl->k_vec_add, 1, sizeof(cl_mem), &dev->d_dv0_acc);
+                g_ocl.clSetKernelArg(ocl->k_vec_add, 2, sizeof(int), &vrn);
+                enqueue_k(ocl, ocl->k_vec_add, 1, &g256, &l256, pp, PROF_ELEM);
+            }
+        }
+        if (use_qknorm) {
+            g_ocl.clSetKernelArg(ocl->k_qknorm_bwd, 0, sizeof(cl_mem), &dev->d_q);
+            g_ocl.clSetKernelArg(ocl->k_qknorm_bwd, 1, sizeof(cl_mem), &TL->q);
+            g_ocl.clSetKernelArg(ocl->k_qknorm_bwd, 2, sizeof(cl_mem), &TL->inv_q);
+            g_ocl.clSetKernelArg(ocl->k_qknorm_bwd, 3, sizeof(int), &N_tok);
+            g_ocl.clSetKernelArg(ocl->k_qknorm_bwd, 4, sizeof(int), &fcfg->n_heads);
+            g_ocl.clSetKernelArg(ocl->k_qknorm_bwd, 5, sizeof(int), &fcfg->head_dim);
+            size_t l32 = 32, g_qk = (size_t)N_tok * fcfg->n_heads * 32u;
+            enqueue_k(ocl, ocl->k_qknorm_bwd, 1, &g_qk, &l32, pp, PROF_ELEM);
+
+            g_ocl.clSetKernelArg(ocl->k_qknorm_bwd, 0, sizeof(cl_mem), &dev->d_k);
+            g_ocl.clSetKernelArg(ocl->k_qknorm_bwd, 1, sizeof(cl_mem), &TL->k);
+            g_ocl.clSetKernelArg(ocl->k_qknorm_bwd, 2, sizeof(cl_mem), &TL->inv_k);
+            g_ocl.clSetKernelArg(ocl->k_qknorm_bwd, 4, sizeof(int), &fcfg->n_kv_heads);
+            size_t g_kk = (size_t)N_tok * fcfg->n_kv_heads * 32u;
+            enqueue_k(ocl, ocl->k_qknorm_bwd, 1, &g_kk, &l32, pp, PROF_ELEM);
+        }
+
+        int is_bwd = 1;
+        g_ocl.clSetKernelArg(ocl->k_rope, 0, sizeof(cl_mem), &dev->d_q);
+        g_ocl.clSetKernelArg(ocl->k_rope, 1, sizeof(cl_mem), &dev->d_rcos);
+        g_ocl.clSetKernelArg(ocl->k_rope, 2, sizeof(cl_mem), &dev->d_rsin);
+        g_ocl.clSetKernelArg(ocl->k_rope, 3, sizeof(int), &B);
+        g_ocl.clSetKernelArg(ocl->k_rope, 4, sizeof(int), &S);
+        g_ocl.clSetKernelArg(ocl->k_rope, 5, sizeof(int), &fcfg->n_heads);
+        g_ocl.clSetKernelArg(ocl->k_rope, 6, sizeof(int), &fcfg->head_dim);
+        g_ocl.clSetKernelArg(ocl->k_rope, 7, sizeof(int), &is_bwd);
+        size_t l_rp = 128, g_rpq = ((size_t)(N_tok * q_dim / 2 + 127) / 128) * 128;
+        enqueue_k(ocl, ocl->k_rope, 1, &g_rpq, &l_rp, pp, PROF_ELEM);
+
+        g_ocl.clSetKernelArg(ocl->k_rope, 0, sizeof(cl_mem), &dev->d_k);
+        g_ocl.clSetKernelArg(ocl->k_rope, 5, sizeof(int), &fcfg->n_kv_heads);
+        size_t g_rpk = ((size_t)(N_tok * kv_dim / 2 + 127) / 128) * 128;
+        enqueue_k(ocl, ocl->k_rope, 1, &g_rpk, &l_rp, pp, PROF_ELEM);
+
+        run_sgemm(ocl, SGEMM_NN, dev->d_q, wq, dev->d_xb, dev->d_xb, N_tok, d, q_dim,  0.0f, pp, PROF_SGEMM_NN);
+        run_sgemm(ocl, SGEMM_NN, dev->d_k, wk, dev->d_xb, dev->d_xb, N_tok, d, kv_dim, 1.0f, pp, PROF_SGEMM_NN);
+        run_sgemm(ocl, SGEMM_NN, dev->d_v, wv, dev->d_xb, dev->d_xb, N_tok, d, kv_dim, 1.0f, pp, PROF_SGEMM_NN);
+        run_sgemm(ocl, SGEMM_TN, dev->d_q, TL->xb_att, TL->wq.dw, TL->wq.dw, q_dim,  d, N_tok, dw_beta, pp, PROF_SGEMM_TN);
+        run_sgemm(ocl, SGEMM_TN, dev->d_k, TL->xb_att, TL->wk.dw, TL->wk.dw, kv_dim, d, N_tok, dw_beta, pp, PROF_SGEMM_TN);
+        run_sgemm(ocl, SGEMM_TN, dev->d_v, TL->xb_att, TL->wv.dw, TL->wv.dw, kv_dim, d, N_tok, dw_beta, pp, PROF_SGEMM_TN);
+
+        g_ocl.clSetKernelArg(ocl->k_rms_bwd_dx, 0, sizeof(cl_mem), &dev->d_xb);
+        g_ocl.clSetKernelArg(ocl->k_rms_bwd_dx, 1, sizeof(cl_mem), &dev->d_x_act[l]);
+        g_ocl.clSetKernelArg(ocl->k_rms_bwd_dx, 2, sizeof(cl_mem), &TL->rms_att.w);
+        g_ocl.clSetKernelArg(ocl->k_rms_bwd_dx, 3, sizeof(cl_mem), &TL->inv_att);
+        g_ocl.clSetKernelArg(ocl->k_rms_bwd_dx, 4, sizeof(cl_mem), &dev->d_x_cur);
+        g_ocl.clSetKernelArg(ocl->k_rms_bwd_dx, 5, sizeof(int), &N_tok);
+        g_ocl.clSetKernelArg(ocl->k_rms_bwd_dx, 6, sizeof(int), &d);
+        enqueue_k(ocl, ocl->k_rms_bwd_dx, 1, &g_rf, &l_rf, pp, PROF_ELEM);
+
+        g_ocl.clSetKernelArg(ocl->k_rms_bwd_dw, 0, sizeof(cl_mem), &dev->d_xb);
+        g_ocl.clSetKernelArg(ocl->k_rms_bwd_dw, 1, sizeof(cl_mem), &dev->d_x_act[l]);
+        g_ocl.clSetKernelArg(ocl->k_rms_bwd_dw, 2, sizeof(cl_mem), &TL->inv_att);
+        g_ocl.clSetKernelArg(ocl->k_rms_bwd_dw, 3, sizeof(cl_mem), &TL->rms_att.dw);
+        g_ocl.clSetKernelArg(ocl->k_rms_bwd_dw, 4, sizeof(int), &N_tok);
+        g_ocl.clSetKernelArg(ocl->k_rms_bwd_dw, 5, sizeof(int), &d);
+        enqueue_k(ocl, ocl->k_rms_bwd_dw, 2, g_dw, l_dw, pp, PROF_ELEM);
+    }
+
+    /* Embed bwd */
+    g_ocl.clSetKernelArg(ocl->k_emb_bwd, 0, sizeof(cl_mem), &dev->p_emb.dw);
+    g_ocl.clSetKernelArg(ocl->k_emb_bwd, 1, sizeof(cl_mem), &dev->d_in_toks);
+    g_ocl.clSetKernelArg(ocl->k_emb_bwd, 2, sizeof(cl_mem), &dev->d_x_cur);
+    g_ocl.clSetKernelArg(ocl->k_emb_bwd, 3, sizeof(int), &N_tok);
+    g_ocl.clSetKernelArg(ocl->k_emb_bwd, 4, sizeof(int), &d);
+    size_t l_eb = 128, g_eb = ((size_t)(d + 127) / 128) * 128;
+    enqueue_k(ocl, ocl->k_emb_bwd, 1, &g_eb, &l_eb, pp, PROF_ELEM);
+
+    if (read_loss) {
+        g_ocl.clEnqueueReadBuffer(ocl->queue, dev->d_losses, CL_TRUE, 0, (size_t)N_tok * sizeof(float), dev->h_losses, 0, NULL, NULL);
+        double sum_l = 0.0;
+        for (int i = 0; i < N_tok; i++) sum_l += dev->h_losses[i];
+        *out_loss = sum_l / (double)active_tgts;
+    } else {
+        *out_loss = 0.0;
+    }
+}
+
+typedef struct {
+    TrainParam* nv;
+    TrainParam* hd;
+    size_t      off;
+    size_t      elems;
+    int         is_emb;
+    int         is_norm;
+} DualParamSlot;
+
+typedef struct {
+    TrainDevCtx*   hd;
+    const int32_t* h_in_all;
+    const int32_t* h_tgt_all;
+    const int32_t* h_doc_all;
+    const int*     active_tgts_all;
+    int            ga_start;
+    int            ga_count;
+    int            grad_accum;
+    int            step_qat;
+    int            read_loss;
+    double         loss_accum;
+    double         elapsed_ms;
+    cl_int         err;
+} Hd4kWorkerArgs;
+
+static SilThreadRet SIL_THREAD_CALL hd4k_worker_fn(void* arg) {
+    Hd4kWorkerArgs* w = (Hd4kWorkerArgs*)arg;
+    double t0 = t_now();
+    double la = 0.0;
+    size_t N_tok = (size_t)w->hd->N_tok;
+    for (int i = 0; i < w->ga_count; i++) {
+        int ga = w->ga_start + i;
+        float dw_beta = (i == 0) ? 0.0f : 1.0f;
+        double ml = 0.0;
+        run_fwd_bwd_microbatch(w->hd,
+                               w->h_in_all  + (size_t)ga * N_tok,
+                               w->h_tgt_all + (size_t)ga * N_tok,
+                               w->h_doc_all + (size_t)ga * N_tok,
+                               w->active_tgts_all[ga],
+                               w->grad_accum, w->step_qat, dw_beta, 1, w->read_loss, &ml, NULL);
+        cl_int e = g_ocl.clFinish(w->hd->ocl->queue);
+        if (e != CL_SUCCESS && w->err == CL_SUCCESS) w->err = e;
+        la += ml;
+    }
+    w->elapsed_ms = (t_now() - t0) * 1000.0;
+    w->loss_accum = la;
+    return (SilThreadRet)0;
+}
+
 SilModel* train_model_gt740m(const SilConfig* cfg, const int32_t* tokens, size_t n_tokens,
                              const SilTrainOpts* opts, const char* kernel_dir) {
     TrainOcl ocl;
@@ -1243,89 +1988,15 @@ SilModel* train_model_gt740m(const SilConfig* cfg, const int32_t* tokens, size_t
     int N_tok = B * S;
     int d = fcfg.d_model;
     int q_dim = fcfg.n_heads * fcfg.head_dim;
-    int kv_dim = fcfg.n_kv_heads * fcfg.head_dim;
     int d_ff = fcfg.d_ff;
-    int V = fcfg.vocab_size;
     int L = fcfg.n_layers;
     int qat = opts->qat_t158;
     int subln = fcfg.use_subln;
     uint32_t arch_flags = fcfg.arch_flags;
-    int use_qknorm  = (arch_flags & SIL_FLAG_QKNORM) != 0;
-    int use_vres    = (arch_flags & SIL_FLAG_VRES) != 0;
-    float softcap   = (arch_flags & SIL_FLAG_SOFTCAP) ? SIL_SOFTCAP_VAL : 0.0f;
 
-    TrainParam p_emb, p_rms_final;
-    init_param(&ocl, &p_emb, V, d, m->token_emb, qat);
-    init_param(&ocl, &p_rms_final, 1, d, m->rms_final, 0);
+    TrainDevCtx nv;
+    init_dev_ctx(&nv, &ocl, &fcfg, m, B, S, qat, 0);
 
-    TrainLayer* tlayers = (TrainLayer*)calloc((size_t)L, sizeof(TrainLayer));
-    cl_mem* d_x_act = (cl_mem*)calloc((size_t)(L + 1), sizeof(cl_mem));
-    for (int l = 0; l <= L; l++) d_x_act[l] = buf_create_f32(ocl.ctx, (size_t)N_tok * d, NULL);
-
-    for (int l = 0; l < L; l++) {
-        TrainLayer* TL = &tlayers[l];
-        const SilLayer* SL = &m->layers[l];
-        init_param(&ocl, &TL->rms_att, 1, d, SL->rms_att, 0);
-        init_param(&ocl, &TL->rms_ffn, 1, d, SL->rms_ffn, 0);
-        if (subln) {
-            init_param(&ocl, &TL->rms_sub_att, 1, q_dim, SL->rms_sub_att, 0);
-            init_param(&ocl, &TL->rms_sub_ffn, 1, d_ff,  SL->rms_sub_ffn, 0);
-            TL->att_sub     = buf_create_f32(ocl.ctx, (size_t)N_tok * q_dim, NULL);
-            TL->inv_sub_att = buf_create_f32(ocl.ctx, (size_t)N_tok, NULL);
-            TL->ffn_sub     = buf_create_f32(ocl.ctx, (size_t)N_tok * d_ff, NULL);
-            TL->inv_sub_ffn = buf_create_f32(ocl.ctx, (size_t)N_tok, NULL);
-        }
-        init_param(&ocl, &TL->wq, q_dim, d, SL->wq.f32, qat);
-        init_param(&ocl, &TL->wk, kv_dim, d, SL->wk.f32, qat);
-        init_param(&ocl, &TL->wv, kv_dim, d, SL->wv.f32, qat);
-        init_param(&ocl, &TL->wo, d, q_dim, SL->wo.f32, qat);
-        init_param(&ocl, &TL->w1, d_ff, d, SL->w1.f32, qat);
-        init_param(&ocl, &TL->w3, d_ff, d, SL->w3.f32, qat);
-        init_param(&ocl, &TL->w2, d, d_ff, SL->w2.f32, qat);
-
-        TL->x_mid   = buf_create_f32(ocl.ctx, (size_t)N_tok * d, NULL);
-        TL->xb_att  = buf_create_f32(ocl.ctx, (size_t)N_tok * d, NULL);
-        TL->xb_ffn  = buf_create_f32(ocl.ctx, (size_t)N_tok * d, NULL);
-        TL->inv_att = buf_create_f32(ocl.ctx, (size_t)N_tok, NULL);
-        TL->inv_ffn = buf_create_f32(ocl.ctx, (size_t)N_tok, NULL);
-        if (use_qknorm) {
-            TL->inv_q = buf_create_f32(ocl.ctx, (size_t)N_tok * fcfg.n_heads, NULL);
-            TL->inv_k = buf_create_f32(ocl.ctx, (size_t)N_tok * fcfg.n_kv_heads, NULL);
-        }
-        TL->q       = buf_create_f32(ocl.ctx, (size_t)N_tok * q_dim, NULL);
-        TL->k       = buf_create_f32(ocl.ctx, (size_t)N_tok * kv_dim, NULL);
-        TL->v       = buf_create_f32(ocl.ctx, (size_t)N_tok * kv_dim, NULL);
-        TL->att_out = buf_create_f32(ocl.ctx, (size_t)N_tok * q_dim, NULL);
-        TL->p_probs = buf_create_f32(ocl.ctx, (size_t)B * fcfg.n_heads * S * S, NULL);
-        TL->h1      = buf_create_f32(ocl.ctx, (size_t)N_tok * d_ff, NULL);
-        TL->h3      = buf_create_f32(ocl.ctx, (size_t)N_tok * d_ff, NULL);
-        TL->h_silu  = buf_create_f32(ocl.ctx, (size_t)N_tok * d_ff, NULL);
-    }
-
-    cl_mem d_xb_final  = buf_create_f32(ocl.ctx, (size_t)N_tok * d, NULL);
-    cl_mem d_inv_final = buf_create_f32(ocl.ctx, (size_t)N_tok, NULL);
-    cl_mem d_logits    = buf_create_f32(ocl.ctx, (size_t)N_tok * V, NULL);
-    cl_mem d_losses    = buf_create_f32(ocl.ctx, (size_t)N_tok, NULL);
-
-    /* Backward scratch */
-    cl_mem d_x_cur   = buf_create_f32(ocl.ctx, (size_t)N_tok * d, NULL);
-    cl_mem d_xb      = buf_create_f32(ocl.ctx, (size_t)N_tok * d, NULL);
-    cl_mem d_q       = buf_create_f32(ocl.ctx, (size_t)N_tok * q_dim, NULL);
-    cl_mem d_k       = buf_create_f32(ocl.ctx, (size_t)N_tok * kv_dim, NULL);
-    cl_mem d_v       = buf_create_f32(ocl.ctx, (size_t)N_tok * kv_dim, NULL);
-    cl_mem d_att_out = buf_create_f32(ocl.ctx, (size_t)N_tok * q_dim, NULL);
-    cl_mem d_s_buf   = buf_create_f32(ocl.ctx, (size_t)B * fcfg.n_heads * S * S, NULL);
-    cl_mem d_h1      = buf_create_f32(ocl.ctx, (size_t)N_tok * d_ff, NULL);
-    cl_mem d_h3      = buf_create_f32(ocl.ctx, (size_t)N_tok * d_ff, NULL);
-    cl_mem d_h_silu  = buf_create_f32(ocl.ctx, (size_t)N_tok * d_ff, NULL);
-    cl_mem d_att_sub = subln ? buf_create_f32(ocl.ctx, (size_t)N_tok * q_dim, NULL) : NULL;
-    cl_mem d_ffn_sub = subln ? buf_create_f32(ocl.ctx, (size_t)N_tok * d_ff,  NULL) : NULL;
-    cl_mem d_dv0_acc = use_vres ? buf_create_f32(ocl.ctx, (size_t)N_tok * kv_dim, NULL) : NULL;
-
-    cl_int err = 0;
-    cl_mem d_in_toks  = g_ocl.clCreateBuffer(ocl.ctx, CL_MEM_READ_ONLY, (size_t)N_tok * sizeof(int32_t), NULL, &err);
-    cl_mem d_tgt_toks = g_ocl.clCreateBuffer(ocl.ctx, CL_MEM_READ_ONLY, (size_t)N_tok * sizeof(int32_t), NULL, &err);
-    cl_mem d_doc_ids  = g_ocl.clCreateBuffer(ocl.ctx, CL_MEM_READ_ONLY, (size_t)N_tok * sizeof(int32_t), NULL, &err);
     cl_mem d_partial  = buf_create_f32(ocl.ctx, (size_t)(2 + 11 * L + 8) * 8u, NULL);
     cl_mem d_scale_norm = buf_create_f32(ocl.ctx, 2, NULL);
 
@@ -1344,26 +2015,13 @@ SilModel* train_model_gt740m(const SilConfig* cfg, const int32_t* tokens, size_t
         d_mu_inv = buf_create_f32(ocl.ctx, 1, NULL);
     }
 
-    int32_t half_hd = fcfg.head_dim / 2;
-    float* rcos = (float*)malloc((size_t)S * half_hd * sizeof(float));
-    float* rsin = (float*)malloc((size_t)S * half_hd * sizeof(float));
-    for (int s = 0; s < S; s++) {
-        for (int i = 0; i < half_hd; i++) {
-            float freq = 1.0f / powf(fcfg.rope_theta, (float)(2 * i) / (float)fcfg.head_dim);
-            rcos[s * half_hd + i] = cosf((float)s * freq);
-            rsin[s * half_hd + i] = sinf((float)s * freq);
-        }
-    }
-    cl_mem d_rcos = buf_create_f32(ocl.ctx, (size_t)S * half_hd, rcos);
-    cl_mem d_rsin = buf_create_f32(ocl.ctx, (size_t)S * half_hd, rsin);
-    free(rcos); free(rsin);
+    int grad_accum = (opts->grad_accum > 1) ? opts->grad_accum : 1;
+    int32_t* h_in_all  = (int32_t*)malloc((size_t)grad_accum * N_tok * sizeof(int32_t));
+    int32_t* h_tgt_all = (int32_t*)malloc((size_t)grad_accum * N_tok * sizeof(int32_t));
+    int32_t* h_doc_all = (int32_t*)malloc((size_t)grad_accum * N_tok * sizeof(int32_t));
+    int*     active_tgts_all = (int*)malloc((size_t)grad_accum * sizeof(int));
 
-    int32_t* h_in  = (int32_t*)malloc((size_t)N_tok * sizeof(int32_t));
-    int32_t* h_tgt = (int32_t*)malloc((size_t)N_tok * sizeof(int32_t));
-    int32_t* h_doc = (int32_t*)malloc((size_t)N_tok * sizeof(int32_t));
-    float* h_losses = (float*)malloc((size_t)N_tok * sizeof(float));
-
-    size_t max_elems = p_emb.elems;
+    size_t max_elems = nv.p_emb.elems;
     if ((size_t)d_ff * d > max_elems) max_elems = (size_t)d_ff * d;
     if ((size_t)q_dim * d > max_elems) max_elems = (size_t)q_dim * d;
     float* ckpt_stage = (float*)malloc(max_elems * sizeof(float));
@@ -1376,16 +2034,73 @@ SilModel* train_model_gt740m(const SilConfig* cfg, const int32_t* tokens, size_t
 
     if (opts->resume_path) {
         if (load_checkpoint(opts->resume_path, &ocl, &fcfg, &start_step, &rng, &best_val_loss, &prior_elapsed,
-                            &p_emb, &p_rms_final, tlayers, ckpt_stage) != 0) {
-            free(ckpt_stage); free(h_in); free(h_tgt); free(h_doc); free(h_losses);
-            g_ocl.clReleaseMemObject(d_in_toks); g_ocl.clReleaseMemObject(d_tgt_toks); g_ocl.clReleaseMemObject(d_doc_ids);
+                            &nv.p_emb, &nv.p_rms_final, nv.tlayers, ckpt_stage) != 0) {
+            free(ckpt_stage); free(h_in_all); free(h_tgt_all); free(h_doc_all); free(active_tgts_all);
+            free_dev_ctx(&nv);
             sil_model_free(m);
             free_train_ocl(&ocl);
             return NULL;
         }
     }
 
-    int grad_accum = (opts->grad_accum > 1) ? opts->grad_accum : 1;
+    /* Optional Dual-GPU asymmetric data-parallel setup (GT 740M + Intel HD 4000) */
+    int dual_active = 0, dual_auto_bal = 0, ga_i = 0, ga_nv = grad_accum;
+    double ema_nv_mb = 0.0, ema_hd_mb = 0.0;
+    int bal_cooldown = 0;
+    TrainOcl ocl_i;
+    TrainDevCtx hd;
+    DualParamSlot* slots = NULL;
+    int n_slots = 0;
+    size_t pack_elems = 0, emb_q_pack_off = 0;
+    float* h_pack = NULL;
+    cl_mem d_dw_rx = NULL;
+    if (opts->dual_gpu) {
+        if (grad_accum < 2 || subln || arch_flags != 0) {
+            printf("[DUAL-GPU] Falling back to single GPU (requires grad_accum>=2, subln=0, flags=0)\n");
+        } else if (init_train_ocl_dev(&ocl_i, SIL_DEV_INTEL_GPU, kernel_dir, 0, 0) == 0) {
+            if (opts->hd4000_ga > 0 && opts->hd4000_ga < grad_accum) {
+                ga_i = opts->hd4000_ga;
+                dual_auto_bal = 0;
+            } else {
+                ga_i = (grad_accum >= 8) ? ((grad_accum * 3) / 8)
+                     : ((grad_accum >= 4) ? (grad_accum / 3) : 1);
+                if (ga_i < 1) ga_i = 1;
+                if (ga_i >= grad_accum) ga_i = grad_accum - 1;
+                dual_auto_bal = (grad_accum >= 3) ? 1 : 0;
+            }
+            ga_nv = grad_accum - ga_i;
+            init_dev_ctx(&hd, &ocl_i, &fcfg, m, B, S, qat, 1);
+            n_slots = 2 + 9 * L;
+            slots = (DualParamSlot*)malloc((size_t)n_slots * sizeof(DualParamSlot));
+            int si = 0;
+            slots[si++] = (DualParamSlot){ &nv.p_emb,       &hd.p_emb,       0, nv.p_emb.elems,       1, 0 };
+            slots[si++] = (DualParamSlot){ &nv.p_rms_final, &hd.p_rms_final, 0, nv.p_rms_final.elems, 0, 1 };
+            for (int l = 0; l < L; l++) {
+                TrainLayer* NTL = &nv.tlayers[l], *HTL = &hd.tlayers[l];
+                slots[si++] = (DualParamSlot){ &NTL->rms_att, &HTL->rms_att, 0, NTL->rms_att.elems, 0, 1 };
+                slots[si++] = (DualParamSlot){ &NTL->rms_ffn, &HTL->rms_ffn, 0, NTL->rms_ffn.elems, 0, 1 };
+                slots[si++] = (DualParamSlot){ &NTL->wq, &HTL->wq, 0, NTL->wq.elems, 0, 0 };
+                slots[si++] = (DualParamSlot){ &NTL->wk, &HTL->wk, 0, NTL->wk.elems, 0, 0 };
+                slots[si++] = (DualParamSlot){ &NTL->wv, &HTL->wv, 0, NTL->wv.elems, 0, 0 };
+                slots[si++] = (DualParamSlot){ &NTL->wo, &HTL->wo, 0, NTL->wo.elems, 0, 0 };
+                slots[si++] = (DualParamSlot){ &NTL->w1, &HTL->w1, 0, NTL->w1.elems, 0, 0 };
+                slots[si++] = (DualParamSlot){ &NTL->w3, &HTL->w3, 0, NTL->w3.elems, 0, 0 };
+                slots[si++] = (DualParamSlot){ &NTL->w2, &HTL->w2, 0, NTL->w2.elems, 0, 0 };
+            }
+            for (int s = 0; s < n_slots; s++) {
+                slots[s].off = pack_elems;
+                pack_elems += slots[s].elems;
+            }
+            if (qat) {
+                emb_q_pack_off = pack_elems;
+                pack_elems += nv.p_emb.elems;
+            }
+            h_pack  = (float*)malloc(pack_elems * sizeof(float));
+            d_dw_rx = buf_create_f32(ocl.ctx, max_elems, NULL);
+            dual_active = 1;
+        }
+    }
+
     int qat_after  = (opts->qat_after > 0) ? opts->qat_after : 0;
     size_t max_start = (n_tokens > (size_t)(S + 1)) ? (n_tokens - (size_t)S - 1) : 1;
     int prof_target_step = 0;
@@ -1400,9 +2115,15 @@ SilModel* train_model_gt740m(const SilConfig* cfg, const int32_t* tokens, size_t
     double overhead_sec = 0.0;
     float last_loss = 0.0f;
 
-    printf("[TRAIN] Config: B=%d S=%d ga=%d d=%d L=%d qat=%d (after=%d) eot=%d subln=%d flags=0x%x sft=%d opt=%s sched=%s steps=%d\n",
-           B, S, grad_accum, d, L, qat, qat_after, (int)opts->eot_id, subln, arch_flags, opts->sft_mode ? 1 : 0,
-           opts->use_muon ? "muon" : "adamw", opts->lr_sched ? "wsd" : "cosine", opts->steps);
+    printf("[TRAIN] Config: B=%d S=%d ga=%d%s d=%d L=%d qat=%d (after=%d) eot=%d subln=%d flags=0x%x sft=%d opt=%s sched=%s steps=%d\n",
+           B, S, grad_accum, dual_active ? " [DUAL-GPU]" : "", d, L, qat, qat_after, (int)opts->eot_id,
+           subln, arch_flags, opts->sft_mode ? 1 : 0, opts->use_muon ? "muon" : "adamw",
+           opts->lr_sched ? "wsd" : "cosine", opts->steps);
+    if (dual_active) {
+        printf("[DUAL-GPU] Active: GT 740M = %d microbatches, Intel HD 4000 = %d microbatches (%s, %.1f MB pack sync/step)\n",
+               ga_nv, ga_i, dual_auto_bal ? "auto-rebalance" : "fixed",
+               (double)pack_elems * sizeof(float) / (1024.0 * 1024.0));
+    }
     fflush(stdout);
 
     for (int step = start_step + 1; step <= opts->steps; step++) {
@@ -1414,20 +2135,22 @@ SilModel* train_model_gt740m(const SilConfig* cfg, const int32_t* tokens, size_t
         int eval_due = (opts->eval_every > 0 && opts->bpe && opts->corpus_path &&
                         (step % opts->eval_every == 0 || step == opts->steps));
         int ckpt_due = (opts->out_prefix && ((opts->ckpt_every > 0 && step % opts->ckpt_every == 0) || step == opts->steps));
+        int read_loss = (log_due || eval_due);
 
         if (step_qat) {
-            ste_quant(&ocl, &p_emb, pp);
+            ste_quant(&ocl, &nv.p_emb, pp);
             for (int l = 0; l < L; l++) {
-                ste_quant(&ocl, &tlayers[l].wq, pp); ste_quant(&ocl, &tlayers[l].wk, pp);
-                ste_quant(&ocl, &tlayers[l].wv, pp); ste_quant(&ocl, &tlayers[l].wo, pp);
-                ste_quant(&ocl, &tlayers[l].w1, pp); ste_quant(&ocl, &tlayers[l].w3, pp);
-                ste_quant(&ocl, &tlayers[l].w2, pp);
+                ste_quant(&ocl, &nv.tlayers[l].wq, pp); ste_quant(&ocl, &nv.tlayers[l].wk, pp);
+                ste_quant(&ocl, &nv.tlayers[l].wv, pp); ste_quant(&ocl, &nv.tlayers[l].wo, pp);
+                ste_quant(&ocl, &nv.tlayers[l].w1, pp); ste_quant(&ocl, &nv.tlayers[l].w3, pp);
+                ste_quant(&ocl, &nv.tlayers[l].w2, pp);
             }
         }
 
-        double loss_accum = 0.0;
         for (int ga = 0; ga < grad_accum; ga++) {
-            float dw_beta = (ga == 0) ? 0.0f : 1.0f;
+            int32_t* h_in  = h_in_all  + (size_t)ga * N_tok;
+            int32_t* h_tgt = h_tgt_all + (size_t)ga * N_tok;
+            int32_t* h_doc = h_doc_all + (size_t)ga * N_tok;
             int active_tgts = 0;
             if (opts->sft_mode && opts->sft_in && opts->sft_tgt && opts->sft_n_seqs > 0) {
                 for (int b = 0; b < B; b++) {
@@ -1465,480 +2188,104 @@ SilModel* train_model_gt740m(const SilConfig* cfg, const int32_t* tokens, size_t
                 }
             }
             if (active_tgts < 1) active_tgts = 1;
-            g_ocl.clEnqueueWriteBuffer(ocl.queue, d_in_toks,  CL_FALSE, 0, (size_t)N_tok * sizeof(int32_t), h_in,  0, NULL, NULL);
-            g_ocl.clEnqueueWriteBuffer(ocl.queue, d_tgt_toks, CL_FALSE, 0, (size_t)N_tok * sizeof(int32_t), h_tgt, 0, NULL, NULL);
-            g_ocl.clEnqueueWriteBuffer(ocl.queue, d_doc_ids,  CL_FALSE, 0, (size_t)N_tok * sizeof(int32_t), h_doc, 0, NULL, NULL);
-
-            /* Embed fwd */
-            g_ocl.clSetKernelArg(ocl.k_emb_fwd, 0, sizeof(cl_mem), &p_emb.w);
-            g_ocl.clSetKernelArg(ocl.k_emb_fwd, 1, sizeof(cl_mem), &d_in_toks);
-            g_ocl.clSetKernelArg(ocl.k_emb_fwd, 2, sizeof(cl_mem), &d_x_act[0]);
-            g_ocl.clSetKernelArg(ocl.k_emb_fwd, 3, sizeof(int), &N_tok);
-            g_ocl.clSetKernelArg(ocl.k_emb_fwd, 4, sizeof(int), &d);
-            size_t l_ef = 256, g_ef = ((size_t)(N_tok * d + 255) / 256) * 256;
-            enqueue_k(&ocl, ocl.k_emb_fwd, 1, &g_ef, &l_ef, pp, PROF_ELEM);
-
-            for (int l = 0; l < L; l++) {
-                TrainLayer* TL = &tlayers[l];
-                cl_mem wq = step_qat ? TL->wq.q : TL->wq.w;
-                cl_mem wk = step_qat ? TL->wk.q : TL->wk.w;
-                cl_mem wv = step_qat ? TL->wv.q : TL->wv.w;
-                cl_mem wo = step_qat ? TL->wo.q : TL->wo.w;
-                cl_mem w1 = step_qat ? TL->w1.q : TL->w1.w;
-                cl_mem w3 = step_qat ? TL->w3.q : TL->w3.w;
-                cl_mem w2 = step_qat ? TL->w2.q : TL->w2.w;
-
-            /* RMSNorm att */
-            g_ocl.clSetKernelArg(ocl.k_rms_fwd, 0, sizeof(cl_mem), &d_x_act[l]);
-            g_ocl.clSetKernelArg(ocl.k_rms_fwd, 1, sizeof(cl_mem), &TL->rms_att.w);
-            g_ocl.clSetKernelArg(ocl.k_rms_fwd, 2, sizeof(cl_mem), &TL->xb_att);
-            g_ocl.clSetKernelArg(ocl.k_rms_fwd, 3, sizeof(cl_mem), &TL->inv_att);
-            g_ocl.clSetKernelArg(ocl.k_rms_fwd, 4, sizeof(int), &N_tok);
-            g_ocl.clSetKernelArg(ocl.k_rms_fwd, 5, sizeof(int), &d);
-            g_ocl.clSetKernelArg(ocl.k_rms_fwd, 6, sizeof(float), &fcfg.rms_eps);
-            size_t l_rf = 128, g_rf = (size_t)N_tok * 128;
-            enqueue_k(&ocl, ocl.k_rms_fwd, 1, &g_rf, &l_rf, pp, PROF_ELEM);
-
-            run_sgemm(&ocl, SGEMM_NT, TL->xb_att, wq, TL->q, TL->q, N_tok, q_dim,  d, 0.0f, pp, PROF_SGEMM_NT);
-            run_sgemm(&ocl, SGEMM_NT, TL->xb_att, wk, TL->k, TL->k, N_tok, kv_dim, d, 0.0f, pp, PROF_SGEMM_NT);
-            run_sgemm(&ocl, SGEMM_NT, TL->xb_att, wv, TL->v, TL->v, N_tok, kv_dim, d, 0.0f, pp, PROF_SGEMM_NT);
-
-            int is_bwd = 0;
-            g_ocl.clSetKernelArg(ocl.k_rope, 0, sizeof(cl_mem), &TL->q);
-            g_ocl.clSetKernelArg(ocl.k_rope, 1, sizeof(cl_mem), &d_rcos);
-            g_ocl.clSetKernelArg(ocl.k_rope, 2, sizeof(cl_mem), &d_rsin);
-            g_ocl.clSetKernelArg(ocl.k_rope, 3, sizeof(int), &B);
-            g_ocl.clSetKernelArg(ocl.k_rope, 4, sizeof(int), &S);
-            g_ocl.clSetKernelArg(ocl.k_rope, 5, sizeof(int), &fcfg.n_heads);
-            g_ocl.clSetKernelArg(ocl.k_rope, 6, sizeof(int), &fcfg.head_dim);
-            g_ocl.clSetKernelArg(ocl.k_rope, 7, sizeof(int), &is_bwd);
-            size_t l_rp = 128, g_rpq = ((size_t)(N_tok * q_dim / 2 + 127) / 128) * 128;
-            enqueue_k(&ocl, ocl.k_rope, 1, &g_rpq, &l_rp, pp, PROF_ELEM);
-
-            g_ocl.clSetKernelArg(ocl.k_rope, 0, sizeof(cl_mem), &TL->k);
-            g_ocl.clSetKernelArg(ocl.k_rope, 5, sizeof(int), &fcfg.n_kv_heads);
-            size_t g_rpk = ((size_t)(N_tok * kv_dim / 2 + 127) / 128) * 128;
-            enqueue_k(&ocl, ocl.k_rope, 1, &g_rpk, &l_rp, pp, PROF_ELEM);
-
-            if (use_qknorm) {
-                g_ocl.clSetKernelArg(ocl.k_qknorm_fwd, 0, sizeof(cl_mem), &TL->q);
-                g_ocl.clSetKernelArg(ocl.k_qknorm_fwd, 1, sizeof(cl_mem), &TL->inv_q);
-                g_ocl.clSetKernelArg(ocl.k_qknorm_fwd, 2, sizeof(int), &N_tok);
-                g_ocl.clSetKernelArg(ocl.k_qknorm_fwd, 3, sizeof(int), &fcfg.n_heads);
-                g_ocl.clSetKernelArg(ocl.k_qknorm_fwd, 4, sizeof(int), &fcfg.head_dim);
-                g_ocl.clSetKernelArg(ocl.k_qknorm_fwd, 5, sizeof(float), &fcfg.rms_eps);
-                size_t l32 = 32, g_qk = (size_t)N_tok * fcfg.n_heads * 32u;
-                enqueue_k(&ocl, ocl.k_qknorm_fwd, 1, &g_qk, &l32, pp, PROF_ELEM);
-
-                g_ocl.clSetKernelArg(ocl.k_qknorm_fwd, 0, sizeof(cl_mem), &TL->k);
-                g_ocl.clSetKernelArg(ocl.k_qknorm_fwd, 1, sizeof(cl_mem), &TL->inv_k);
-                g_ocl.clSetKernelArg(ocl.k_qknorm_fwd, 3, sizeof(int), &fcfg.n_kv_heads);
-                size_t g_kk = (size_t)N_tok * fcfg.n_kv_heads * 32u;
-                enqueue_k(&ocl, ocl.k_qknorm_fwd, 1, &g_kk, &l32, pp, PROF_ELEM);
-            }
-            if (use_vres && l > 0) {
-                int vrn = N_tok * kv_dim;
-                g_ocl.clSetKernelArg(ocl.k_vres_fwd, 0, sizeof(cl_mem), &TL->v);
-                g_ocl.clSetKernelArg(ocl.k_vres_fwd, 1, sizeof(cl_mem), &tlayers[0].v);
-                g_ocl.clSetKernelArg(ocl.k_vres_fwd, 2, sizeof(int), &vrn);
-                size_t l256 = 256, g256 = ((size_t)(vrn + 255) / 256) * 256;
-                enqueue_k(&ocl, ocl.k_vres_fwd, 1, &g256, &l256, pp, PROF_ELEM);
-            }
-
-            cl_kernel k_af = (fcfg.head_dim <= 32 && S <= 128) ? ocl.k_attn_fwd : ocl.k_attn_fwd_s256;
-            int a = 0;
-            g_ocl.clSetKernelArg(k_af, a++, sizeof(cl_mem), &TL->q);
-            g_ocl.clSetKernelArg(k_af, a++, sizeof(cl_mem), &TL->k);
-            g_ocl.clSetKernelArg(k_af, a++, sizeof(cl_mem), &TL->v);
-            g_ocl.clSetKernelArg(k_af, a++, sizeof(cl_mem), &TL->att_out);
-            g_ocl.clSetKernelArg(k_af, a++, sizeof(cl_mem), &TL->p_probs);
-            g_ocl.clSetKernelArg(k_af, a++, sizeof(cl_mem), &d_doc_ids);
-            g_ocl.clSetKernelArg(k_af, a++, sizeof(int), &B);
-            g_ocl.clSetKernelArg(k_af, a++, sizeof(int), &S);
-            g_ocl.clSetKernelArg(k_af, a++, sizeof(int), &fcfg.n_heads);
-            g_ocl.clSetKernelArg(k_af, a++, sizeof(int), &fcfg.n_kv_heads);
-            g_ocl.clSetKernelArg(k_af, a++, sizeof(int), &fcfg.head_dim);
-            size_t l_af = 256, g_af = (size_t)B * fcfg.n_heads * (((size_t)S + 15u) / 16u) * 256u;
-            enqueue_k(&ocl, k_af, 1, &g_af, &l_af, pp, PROF_ATTN_FWD);
-
-            if (subln) {
-                g_ocl.clSetKernelArg(ocl.k_rms_fwd, 0, sizeof(cl_mem), &TL->att_out);
-                g_ocl.clSetKernelArg(ocl.k_rms_fwd, 1, sizeof(cl_mem), &TL->rms_sub_att.w);
-                g_ocl.clSetKernelArg(ocl.k_rms_fwd, 2, sizeof(cl_mem), &TL->att_sub);
-                g_ocl.clSetKernelArg(ocl.k_rms_fwd, 3, sizeof(cl_mem), &TL->inv_sub_att);
-                g_ocl.clSetKernelArg(ocl.k_rms_fwd, 4, sizeof(int), &N_tok);
-                g_ocl.clSetKernelArg(ocl.k_rms_fwd, 5, sizeof(int), &q_dim);
-                g_ocl.clSetKernelArg(ocl.k_rms_fwd, 6, sizeof(float), &fcfg.rms_eps);
-                enqueue_k(&ocl, ocl.k_rms_fwd, 1, &g_rf, &l_rf, pp, PROF_ELEM);
-            }
-            run_sgemm(&ocl, SGEMM_NT, subln ? TL->att_sub : TL->att_out, wo, d_x_act[l], TL->x_mid, N_tok, d, q_dim, 1.0f, pp, PROF_SGEMM_NT);
-
-            /* RMSNorm FFN */
-            g_ocl.clSetKernelArg(ocl.k_rms_fwd, 0, sizeof(cl_mem), &TL->x_mid);
-            g_ocl.clSetKernelArg(ocl.k_rms_fwd, 1, sizeof(cl_mem), &TL->rms_ffn.w);
-            g_ocl.clSetKernelArg(ocl.k_rms_fwd, 2, sizeof(cl_mem), &TL->xb_ffn);
-            g_ocl.clSetKernelArg(ocl.k_rms_fwd, 3, sizeof(cl_mem), &TL->inv_ffn);
-            g_ocl.clSetKernelArg(ocl.k_rms_fwd, 4, sizeof(int), &N_tok);
-            g_ocl.clSetKernelArg(ocl.k_rms_fwd, 5, sizeof(int), &d);
-            g_ocl.clSetKernelArg(ocl.k_rms_fwd, 6, sizeof(float), &fcfg.rms_eps);
-            enqueue_k(&ocl, ocl.k_rms_fwd, 1, &g_rf, &l_rf, pp, PROF_ELEM);
-
-            run_sgemm(&ocl, SGEMM_NT, TL->xb_ffn, w1, TL->h1, TL->h1, N_tok, d_ff, d, 0.0f, pp, PROF_SGEMM_NT);
-            run_sgemm(&ocl, SGEMM_NT, TL->xb_ffn, w3, TL->h3, TL->h3, N_tok, d_ff, d, 0.0f, pp, PROF_SGEMM_NT);
-
-            int total_ff = N_tok * d_ff;
-            if ((total_ff & 3) == 0) {
-                int n4 = total_ff >> 2;
-                g_ocl.clSetKernelArg(ocl.k_swiglu_fwd_f4, 0, sizeof(cl_mem), &TL->h1);
-                g_ocl.clSetKernelArg(ocl.k_swiglu_fwd_f4, 1, sizeof(cl_mem), &TL->h3);
-                g_ocl.clSetKernelArg(ocl.k_swiglu_fwd_f4, 2, sizeof(cl_mem), &TL->h_silu);
-                g_ocl.clSetKernelArg(ocl.k_swiglu_fwd_f4, 3, sizeof(int), &n4);
-                size_t l_sf = 256, g_sf = ((size_t)(n4 + 255) / 256) * 256;
-                enqueue_k(&ocl, ocl.k_swiglu_fwd_f4, 1, &g_sf, &l_sf, pp, PROF_ELEM);
-            } else {
-                g_ocl.clSetKernelArg(ocl.k_swiglu_fwd, 0, sizeof(cl_mem), &TL->h1);
-                g_ocl.clSetKernelArg(ocl.k_swiglu_fwd, 1, sizeof(cl_mem), &TL->h3);
-                g_ocl.clSetKernelArg(ocl.k_swiglu_fwd, 2, sizeof(cl_mem), &TL->h_silu);
-                g_ocl.clSetKernelArg(ocl.k_swiglu_fwd, 3, sizeof(int), &total_ff);
-                size_t l_sf = 256, g_sf = ((size_t)(total_ff + 255) / 256) * 256;
-                enqueue_k(&ocl, ocl.k_swiglu_fwd, 1, &g_sf, &l_sf, pp, PROF_ELEM);
-            }
-
-            if (subln) {
-                g_ocl.clSetKernelArg(ocl.k_rms_fwd, 0, sizeof(cl_mem), &TL->h_silu);
-                g_ocl.clSetKernelArg(ocl.k_rms_fwd, 1, sizeof(cl_mem), &TL->rms_sub_ffn.w);
-                g_ocl.clSetKernelArg(ocl.k_rms_fwd, 2, sizeof(cl_mem), &TL->ffn_sub);
-                g_ocl.clSetKernelArg(ocl.k_rms_fwd, 3, sizeof(cl_mem), &TL->inv_sub_ffn);
-                g_ocl.clSetKernelArg(ocl.k_rms_fwd, 4, sizeof(int), &N_tok);
-                g_ocl.clSetKernelArg(ocl.k_rms_fwd, 5, sizeof(int), &d_ff);
-                g_ocl.clSetKernelArg(ocl.k_rms_fwd, 6, sizeof(float), &fcfg.rms_eps);
-                enqueue_k(&ocl, ocl.k_rms_fwd, 1, &g_rf, &l_rf, pp, PROF_ELEM);
-            }
-            run_sgemm(&ocl, SGEMM_NT, subln ? TL->ffn_sub : TL->h_silu, w2, TL->x_mid, d_x_act[l + 1], N_tok, d, d_ff, 1.0f, pp, PROF_SGEMM_NT);
+            active_tgts_all[ga] = active_tgts;
         }
 
-        /* Final RMSNorm + LM Head + Cross Entropy */
-        g_ocl.clSetKernelArg(ocl.k_rms_fwd, 0, sizeof(cl_mem), &d_x_act[L]);
-        g_ocl.clSetKernelArg(ocl.k_rms_fwd, 1, sizeof(cl_mem), &p_rms_final.w);
-        g_ocl.clSetKernelArg(ocl.k_rms_fwd, 2, sizeof(cl_mem), &d_xb_final);
-        g_ocl.clSetKernelArg(ocl.k_rms_fwd, 3, sizeof(cl_mem), &d_inv_final);
-        g_ocl.clSetKernelArg(ocl.k_rms_fwd, 4, sizeof(int), &N_tok);
-        g_ocl.clSetKernelArg(ocl.k_rms_fwd, 5, sizeof(int), &d);
-        g_ocl.clSetKernelArg(ocl.k_rms_fwd, 6, sizeof(float), &fcfg.rms_eps);
-        size_t l_rf = 128, g_rf = (size_t)N_tok * 128;
-        enqueue_k(&ocl, ocl.k_rms_fwd, 1, &g_rf, &l_rf, pp, PROF_ELEM);
+        double loss_accum = 0.0;
+        double d_wsync_ms = 0.0, d_nv_ms = 0.0, d_hd_ms = 0.0, d_gsync_ms = 0.0;
+        if (dual_active) {
+            double ts0 = t_now();
+            for (int s = 0; s < n_slots; s++) {
+                cl_mem src = (!slots[s].is_emb && !slots[s].is_norm && step_qat) ? slots[s].nv->q : slots[s].nv->w;
+                g_ocl.clEnqueueReadBuffer(ocl.queue, src, CL_FALSE, 0, slots[s].elems * sizeof(float), h_pack + slots[s].off, 0, NULL, NULL);
+            }
+            if (step_qat) {
+                g_ocl.clEnqueueReadBuffer(ocl.queue, nv.p_emb.q, CL_FALSE, 0, nv.p_emb.elems * sizeof(float), h_pack + emb_q_pack_off, 0, NULL, NULL);
+            }
+            g_ocl.clFinish(ocl.queue);
+            for (int s = 0; s < n_slots; s++) {
+                g_ocl.clEnqueueWriteBuffer(ocl_i.queue, slots[s].hd->w, CL_FALSE, 0, slots[s].elems * sizeof(float), h_pack + slots[s].off, 0, NULL, NULL);
+            }
+            if (step_qat) {
+                g_ocl.clEnqueueWriteBuffer(ocl_i.queue, hd.p_emb.q, CL_FALSE, 0, nv.p_emb.elems * sizeof(float), h_pack + emb_q_pack_off, 0, NULL, NULL);
+            }
+            g_ocl.clFinish(ocl_i.queue);
+            d_wsync_ms = (t_now() - ts0) * 1000.0;
 
-        cl_mem w_lm = step_qat ? p_emb.q : p_emb.w;
-        run_sgemm(&ocl, SGEMM_NT, d_xb_final, w_lm, d_logits, d_logits, N_tok, V, d, 0.0f, pp, PROF_SGEMM_NT);
+            Hd4kWorkerArgs wargs = { &hd, h_in_all, h_tgt_all, h_doc_all, active_tgts_all,
+                                     ga_nv, ga_i, grad_accum, step_qat, read_loss, 0.0, 0.0, CL_SUCCESS };
+            SilThread th = sil_thread_create(hd4k_worker_fn, &wargs);
 
-        float inv_N = 1.0f / (float)(active_tgts * grad_accum);
-        g_ocl.clSetKernelArg(ocl.k_ce_fwd_bwd, 0, sizeof(cl_mem), &d_logits);
-        g_ocl.clSetKernelArg(ocl.k_ce_fwd_bwd, 1, sizeof(cl_mem), &d_tgt_toks);
-        g_ocl.clSetKernelArg(ocl.k_ce_fwd_bwd, 2, sizeof(cl_mem), &d_losses);
-        g_ocl.clSetKernelArg(ocl.k_ce_fwd_bwd, 3, sizeof(int), &N_tok);
-        g_ocl.clSetKernelArg(ocl.k_ce_fwd_bwd, 4, sizeof(int), &V);
-        g_ocl.clSetKernelArg(ocl.k_ce_fwd_bwd, 5, sizeof(float), &inv_N);
-        g_ocl.clSetKernelArg(ocl.k_ce_fwd_bwd, 6, sizeof(float), &softcap);
-        size_t l_ce = 256, g_ce = (size_t)N_tok * 256;
-        enqueue_k(&ocl, ocl.k_ce_fwd_bwd, 1, &g_ce, &l_ce, pp, PROF_CE);
+            double tnv0 = t_now();
+            for (int ga = 0; ga < ga_nv; ga++) {
+                float dw_beta = (ga == 0) ? 0.0f : 1.0f;
+                double ml = 0.0;
+                run_fwd_bwd_microbatch(&nv,
+                                       h_in_all  + (size_t)ga * N_tok,
+                                       h_tgt_all + (size_t)ga * N_tok,
+                                       h_doc_all + (size_t)ga * N_tok,
+                                       active_tgts_all[ga], grad_accum, step_qat, dw_beta, 0, read_loss, &ml, pp);
+                loss_accum += ml;
+            }
+            g_ocl.clFinish(ocl.queue);
+            d_nv_ms = (t_now() - tnv0) * 1000.0;
 
-        /* Backward: LM Head -> Final RMSNorm -> Layers -> Embed */
-        run_sgemm(&ocl, SGEMM_NN, d_logits, w_lm, d_xb, d_xb, N_tok, d, V, 0.0f, pp, PROF_SGEMM_NN);
-        run_sgemm(&ocl, SGEMM_TN, d_logits, d_xb_final, p_emb.dw, p_emb.dw, V, d, N_tok, dw_beta, pp, PROF_SGEMM_TN);
+            sil_thread_join(th);
+            d_hd_ms = wargs.elapsed_ms;
+            if (wargs.err != CL_SUCCESS || d_hd_ms < 5.0) {
+                fprintf(stderr, "[DUAL-GPU] ERROR: Intel HD 4000 worker failed (err=%d, hd4k=%.1fms) - aborting training!\n",
+                        (int)wargs.err, d_hd_ms);
+                break;
+            }
+            loss_accum += wargs.loss_accum;
 
-        int zero_n = N_tok * d;
-        g_ocl.clSetKernelArg(ocl.k_zero, 0, sizeof(cl_mem), &d_x_cur);
-        g_ocl.clSetKernelArg(ocl.k_zero, 1, sizeof(int), &zero_n);
-        size_t lz = 256, gz = ((size_t)(zero_n + 255) / 256) * 256;
-        enqueue_k(&ocl, ocl.k_zero, 1, &gz, &lz, pp, PROF_ELEM);
-
-        g_ocl.clSetKernelArg(ocl.k_rms_bwd_dx, 0, sizeof(cl_mem), &d_xb);
-        g_ocl.clSetKernelArg(ocl.k_rms_bwd_dx, 1, sizeof(cl_mem), &d_x_act[L]);
-        g_ocl.clSetKernelArg(ocl.k_rms_bwd_dx, 2, sizeof(cl_mem), &p_rms_final.w);
-        g_ocl.clSetKernelArg(ocl.k_rms_bwd_dx, 3, sizeof(cl_mem), &d_inv_final);
-        g_ocl.clSetKernelArg(ocl.k_rms_bwd_dx, 4, sizeof(cl_mem), &d_x_cur);
-        g_ocl.clSetKernelArg(ocl.k_rms_bwd_dx, 5, sizeof(int), &N_tok);
-        g_ocl.clSetKernelArg(ocl.k_rms_bwd_dx, 6, sizeof(int), &d);
-        enqueue_k(&ocl, ocl.k_rms_bwd_dx, 1, &g_rf, &l_rf, pp, PROF_ELEM);
-
-        g_ocl.clSetKernelArg(ocl.k_rms_bwd_dw, 0, sizeof(cl_mem), &d_xb);
-        g_ocl.clSetKernelArg(ocl.k_rms_bwd_dw, 1, sizeof(cl_mem), &d_x_act[L]);
-        g_ocl.clSetKernelArg(ocl.k_rms_bwd_dw, 2, sizeof(cl_mem), &d_inv_final);
-        g_ocl.clSetKernelArg(ocl.k_rms_bwd_dw, 3, sizeof(cl_mem), &p_rms_final.dw);
-        g_ocl.clSetKernelArg(ocl.k_rms_bwd_dw, 4, sizeof(int), &N_tok);
-        g_ocl.clSetKernelArg(ocl.k_rms_bwd_dw, 5, sizeof(int), &d);
-        size_t l_dw[2] = { 32, 8 };
-        size_t g_dw[2] = { ((size_t)(d + 31) / 32) * 32, 8 };
-        enqueue_k(&ocl, ocl.k_rms_bwd_dw, 2, g_dw, l_dw, pp, PROF_ELEM);
-
-        if (use_vres) {
-            int vrn = N_tok * kv_dim;
-            g_ocl.clSetKernelArg(ocl.k_zero, 0, sizeof(cl_mem), &d_dv0_acc);
-            g_ocl.clSetKernelArg(ocl.k_zero, 1, sizeof(int), &vrn);
-            size_t lzv = 256, gzv = ((size_t)(vrn + 255) / 256) * 256;
-            enqueue_k(&ocl, ocl.k_zero, 1, &gzv, &lzv, pp, PROF_ELEM);
+            double tg0 = t_now();
+            for (int s = 0; s < n_slots; s++) {
+                g_ocl.clEnqueueReadBuffer(ocl_i.queue, slots[s].hd->dw, CL_FALSE, 0, slots[s].elems * sizeof(float), h_pack + slots[s].off, 0, NULL, NULL);
+            }
+            g_ocl.clFinish(ocl_i.queue);
+            for (int s = 0; s < n_slots; s++) {
+                int ne = (int)slots[s].elems;
+                g_ocl.clEnqueueWriteBuffer(ocl.queue, d_dw_rx, CL_FALSE, 0, slots[s].elems * sizeof(float), h_pack + slots[s].off, 0, NULL, NULL);
+                g_ocl.clSetKernelArg(ocl.k_vec_add, 0, sizeof(cl_mem), &slots[s].nv->dw);
+                g_ocl.clSetKernelArg(ocl.k_vec_add, 1, sizeof(cl_mem), &d_dw_rx);
+                g_ocl.clSetKernelArg(ocl.k_vec_add, 2, sizeof(int), &ne);
+                size_t l256 = 256, g256 = ((size_t)(ne + 255) / 256) * 256;
+                enqueue_k(&ocl, ocl.k_vec_add, 1, &g256, &l256, pp, PROF_ELEM);
+            }
+            if (log_due) g_ocl.clFinish(ocl.queue);
+            d_gsync_ms = (t_now() - tg0) * 1000.0;
+        } else {
+            for (int ga = 0; ga < grad_accum; ga++) {
+                float dw_beta = (ga == 0) ? 0.0f : 1.0f;
+                double ml = 0.0;
+                run_fwd_bwd_microbatch(&nv,
+                                       h_in_all  + (size_t)ga * N_tok,
+                                       h_tgt_all + (size_t)ga * N_tok,
+                                       h_doc_all + (size_t)ga * N_tok,
+                                       active_tgts_all[ga], grad_accum, step_qat, dw_beta, 0, read_loss, &ml, pp);
+                loss_accum += ml;
+            }
         }
-
-        for (int l = L - 1; l >= 0; l--) {
-            TrainLayer* TL = &tlayers[l];
-            cl_mem wq = step_qat ? TL->wq.q : TL->wq.w;
-            cl_mem wk = step_qat ? TL->wk.q : TL->wk.w;
-            cl_mem wv = step_qat ? TL->wv.q : TL->wv.w;
-            cl_mem wo = step_qat ? TL->wo.q : TL->wo.w;
-            cl_mem w1 = step_qat ? TL->w1.q : TL->w1.w;
-            cl_mem w3 = step_qat ? TL->w3.q : TL->w3.w;
-            cl_mem w2 = step_qat ? TL->w2.q : TL->w2.w;
-
-            /* FFN bwd */
-            if (subln) {
-                run_sgemm(&ocl, SGEMM_NN, d_x_cur, w2, d_ffn_sub, d_ffn_sub, N_tok, d_ff, d, 0.0f, pp, PROF_SGEMM_NN);
-                run_sgemm(&ocl, SGEMM_TN, d_x_cur, TL->ffn_sub, TL->w2.dw, TL->w2.dw, d, d_ff, N_tok, dw_beta, pp, PROF_SGEMM_TN);
-                int total_ff_z = N_tok * d_ff;
-                g_ocl.clSetKernelArg(ocl.k_zero, 0, sizeof(cl_mem), &d_h_silu);
-                g_ocl.clSetKernelArg(ocl.k_zero, 1, sizeof(int), &total_ff_z);
-                size_t lz_ff = 256, gz_ff = ((size_t)(total_ff_z + 255) / 256) * 256;
-                enqueue_k(&ocl, ocl.k_zero, 1, &gz_ff, &lz_ff, pp, PROF_ELEM);
-
-                g_ocl.clSetKernelArg(ocl.k_rms_bwd_dx, 0, sizeof(cl_mem), &d_ffn_sub);
-                g_ocl.clSetKernelArg(ocl.k_rms_bwd_dx, 1, sizeof(cl_mem), &TL->h_silu);
-                g_ocl.clSetKernelArg(ocl.k_rms_bwd_dx, 2, sizeof(cl_mem), &TL->rms_sub_ffn.w);
-                g_ocl.clSetKernelArg(ocl.k_rms_bwd_dx, 3, sizeof(cl_mem), &TL->inv_sub_ffn);
-                g_ocl.clSetKernelArg(ocl.k_rms_bwd_dx, 4, sizeof(cl_mem), &d_h_silu);
-                g_ocl.clSetKernelArg(ocl.k_rms_bwd_dx, 5, sizeof(int), &N_tok);
-                g_ocl.clSetKernelArg(ocl.k_rms_bwd_dx, 6, sizeof(int), &d_ff);
-                enqueue_k(&ocl, ocl.k_rms_bwd_dx, 1, &g_rf, &l_rf, pp, PROF_ELEM);
-
-                g_ocl.clSetKernelArg(ocl.k_rms_bwd_dw, 0, sizeof(cl_mem), &d_ffn_sub);
-                g_ocl.clSetKernelArg(ocl.k_rms_bwd_dw, 1, sizeof(cl_mem), &TL->h_silu);
-                g_ocl.clSetKernelArg(ocl.k_rms_bwd_dw, 2, sizeof(cl_mem), &TL->inv_sub_ffn);
-                g_ocl.clSetKernelArg(ocl.k_rms_bwd_dw, 3, sizeof(cl_mem), &TL->rms_sub_ffn.dw);
-                g_ocl.clSetKernelArg(ocl.k_rms_bwd_dw, 4, sizeof(int), &N_tok);
-                g_ocl.clSetKernelArg(ocl.k_rms_bwd_dw, 5, sizeof(int), &d_ff);
-                size_t g_dw_ff[2] = { ((size_t)(d_ff + 31) / 32) * 32, 8 };
-                enqueue_k(&ocl, ocl.k_rms_bwd_dw, 2, g_dw_ff, l_dw, pp, PROF_ELEM);
-            } else {
-                run_sgemm(&ocl, SGEMM_NN, d_x_cur, w2, d_h_silu, d_h_silu, N_tok, d_ff, d, 0.0f, pp, PROF_SGEMM_NN);
-                run_sgemm(&ocl, SGEMM_TN, d_x_cur, TL->h_silu, TL->w2.dw, TL->w2.dw, d, d_ff, N_tok, dw_beta, pp, PROF_SGEMM_TN);
-            }
-
-            int total_ff = N_tok * d_ff;
-            if ((total_ff & 3) == 0) {
-                int n4 = total_ff >> 2;
-                g_ocl.clSetKernelArg(ocl.k_swiglu_bwd_f4, 0, sizeof(cl_mem), &TL->h1);
-                g_ocl.clSetKernelArg(ocl.k_swiglu_bwd_f4, 1, sizeof(cl_mem), &TL->h3);
-                g_ocl.clSetKernelArg(ocl.k_swiglu_bwd_f4, 2, sizeof(cl_mem), &d_h_silu);
-                g_ocl.clSetKernelArg(ocl.k_swiglu_bwd_f4, 3, sizeof(cl_mem), &d_h1);
-                g_ocl.clSetKernelArg(ocl.k_swiglu_bwd_f4, 4, sizeof(cl_mem), &d_h3);
-                g_ocl.clSetKernelArg(ocl.k_swiglu_bwd_f4, 5, sizeof(int), &n4);
-                size_t l_sf = 256, g_sf = ((size_t)(n4 + 255) / 256) * 256;
-                enqueue_k(&ocl, ocl.k_swiglu_bwd_f4, 1, &g_sf, &l_sf, pp, PROF_ELEM);
-            } else {
-                g_ocl.clSetKernelArg(ocl.k_swiglu_bwd, 0, sizeof(cl_mem), &TL->h1);
-                g_ocl.clSetKernelArg(ocl.k_swiglu_bwd, 1, sizeof(cl_mem), &TL->h3);
-                g_ocl.clSetKernelArg(ocl.k_swiglu_bwd, 2, sizeof(cl_mem), &d_h_silu);
-                g_ocl.clSetKernelArg(ocl.k_swiglu_bwd, 3, sizeof(cl_mem), &d_h1);
-                g_ocl.clSetKernelArg(ocl.k_swiglu_bwd, 4, sizeof(cl_mem), &d_h3);
-                g_ocl.clSetKernelArg(ocl.k_swiglu_bwd, 5, sizeof(int), &total_ff);
-                size_t l_sf = 256, g_sf = ((size_t)(total_ff + 255) / 256) * 256;
-                enqueue_k(&ocl, ocl.k_swiglu_bwd, 1, &g_sf, &l_sf, pp, PROF_ELEM);
-            }
-
-            run_sgemm(&ocl, SGEMM_NN, d_h1, w1, d_xb, d_xb, N_tok, d, d_ff, 0.0f, pp, PROF_SGEMM_NN);
-            run_sgemm(&ocl, SGEMM_NN, d_h3, w3, d_xb, d_xb, N_tok, d, d_ff, 1.0f, pp, PROF_SGEMM_NN);
-            run_sgemm(&ocl, SGEMM_TN, d_h1, TL->xb_ffn, TL->w1.dw, TL->w1.dw, d_ff, d, N_tok, dw_beta, pp, PROF_SGEMM_TN);
-            run_sgemm(&ocl, SGEMM_TN, d_h3, TL->xb_ffn, TL->w3.dw, TL->w3.dw, d_ff, d, N_tok, dw_beta, pp, PROF_SGEMM_TN);
-
-            g_ocl.clSetKernelArg(ocl.k_rms_bwd_dx, 0, sizeof(cl_mem), &d_xb);
-            g_ocl.clSetKernelArg(ocl.k_rms_bwd_dx, 1, sizeof(cl_mem), &TL->x_mid);
-            g_ocl.clSetKernelArg(ocl.k_rms_bwd_dx, 2, sizeof(cl_mem), &TL->rms_ffn.w);
-            g_ocl.clSetKernelArg(ocl.k_rms_bwd_dx, 3, sizeof(cl_mem), &TL->inv_ffn);
-            g_ocl.clSetKernelArg(ocl.k_rms_bwd_dx, 4, sizeof(cl_mem), &d_x_cur);
-            g_ocl.clSetKernelArg(ocl.k_rms_bwd_dx, 5, sizeof(int), &N_tok);
-            g_ocl.clSetKernelArg(ocl.k_rms_bwd_dx, 6, sizeof(int), &d);
-            enqueue_k(&ocl, ocl.k_rms_bwd_dx, 1, &g_rf, &l_rf, pp, PROF_ELEM);
-
-            g_ocl.clSetKernelArg(ocl.k_rms_bwd_dw, 0, sizeof(cl_mem), &d_xb);
-            g_ocl.clSetKernelArg(ocl.k_rms_bwd_dw, 1, sizeof(cl_mem), &TL->x_mid);
-            g_ocl.clSetKernelArg(ocl.k_rms_bwd_dw, 2, sizeof(cl_mem), &TL->inv_ffn);
-            g_ocl.clSetKernelArg(ocl.k_rms_bwd_dw, 3, sizeof(cl_mem), &TL->rms_ffn.dw);
-            g_ocl.clSetKernelArg(ocl.k_rms_bwd_dw, 4, sizeof(int), &N_tok);
-            g_ocl.clSetKernelArg(ocl.k_rms_bwd_dw, 5, sizeof(int), &d);
-            enqueue_k(&ocl, ocl.k_rms_bwd_dw, 2, g_dw, l_dw, pp, PROF_ELEM);
-
-            /* Attention bwd */
-            if (subln) {
-                run_sgemm(&ocl, SGEMM_NN, d_x_cur, wo, d_att_sub, d_att_sub, N_tok, q_dim, d, 0.0f, pp, PROF_SGEMM_NN);
-                run_sgemm(&ocl, SGEMM_TN, d_x_cur, TL->att_sub, TL->wo.dw, TL->wo.dw, d, q_dim, N_tok, dw_beta, pp, PROF_SGEMM_TN);
-                int total_att_z = N_tok * q_dim;
-                g_ocl.clSetKernelArg(ocl.k_zero, 0, sizeof(cl_mem), &d_att_out);
-                g_ocl.clSetKernelArg(ocl.k_zero, 1, sizeof(int), &total_att_z);
-                size_t lz_at = 256, gz_at = ((size_t)(total_att_z + 255) / 256) * 256;
-                enqueue_k(&ocl, ocl.k_zero, 1, &gz_at, &lz_at, pp, PROF_ELEM);
-
-                g_ocl.clSetKernelArg(ocl.k_rms_bwd_dx, 0, sizeof(cl_mem), &d_att_sub);
-                g_ocl.clSetKernelArg(ocl.k_rms_bwd_dx, 1, sizeof(cl_mem), &TL->att_out);
-                g_ocl.clSetKernelArg(ocl.k_rms_bwd_dx, 2, sizeof(cl_mem), &TL->rms_sub_att.w);
-                g_ocl.clSetKernelArg(ocl.k_rms_bwd_dx, 3, sizeof(cl_mem), &TL->inv_sub_att);
-                g_ocl.clSetKernelArg(ocl.k_rms_bwd_dx, 4, sizeof(cl_mem), &d_att_out);
-                g_ocl.clSetKernelArg(ocl.k_rms_bwd_dx, 5, sizeof(int), &N_tok);
-                g_ocl.clSetKernelArg(ocl.k_rms_bwd_dx, 6, sizeof(int), &q_dim);
-                enqueue_k(&ocl, ocl.k_rms_bwd_dx, 1, &g_rf, &l_rf, pp, PROF_ELEM);
-
-                g_ocl.clSetKernelArg(ocl.k_rms_bwd_dw, 0, sizeof(cl_mem), &d_att_sub);
-                g_ocl.clSetKernelArg(ocl.k_rms_bwd_dw, 1, sizeof(cl_mem), &TL->att_out);
-                g_ocl.clSetKernelArg(ocl.k_rms_bwd_dw, 2, sizeof(cl_mem), &TL->inv_sub_att);
-                g_ocl.clSetKernelArg(ocl.k_rms_bwd_dw, 3, sizeof(cl_mem), &TL->rms_sub_att.dw);
-                g_ocl.clSetKernelArg(ocl.k_rms_bwd_dw, 4, sizeof(int), &N_tok);
-                g_ocl.clSetKernelArg(ocl.k_rms_bwd_dw, 5, sizeof(int), &q_dim);
-                size_t g_dw_q[2] = { ((size_t)(q_dim + 31) / 32) * 32, 8 };
-                enqueue_k(&ocl, ocl.k_rms_bwd_dw, 2, g_dw_q, l_dw, pp, PROF_ELEM);
-            } else {
-                run_sgemm(&ocl, SGEMM_NN, d_x_cur, wo, d_att_out, d_att_out, N_tok, q_dim, d, 0.0f, pp, PROF_SGEMM_NN);
-                run_sgemm(&ocl, SGEMM_TN, d_x_cur, TL->att_out, TL->wo.dw, TL->wo.dw, d, q_dim, N_tok, dw_beta, pp, PROF_SGEMM_TN);
-            }
-
-            cl_kernel k_dq = (fcfg.head_dim <= 32 && S <= 128) ? ocl.k_attn_bwd_dq : ocl.k_attn_bwd_dq_s256;
-            int a = 0;
-            g_ocl.clSetKernelArg(k_dq, a++, sizeof(cl_mem), &d_att_out);
-            g_ocl.clSetKernelArg(k_dq, a++, sizeof(cl_mem), &TL->k);
-            g_ocl.clSetKernelArg(k_dq, a++, sizeof(cl_mem), &TL->v);
-            g_ocl.clSetKernelArg(k_dq, a++, sizeof(cl_mem), &TL->p_probs);
-            g_ocl.clSetKernelArg(k_dq, a++, sizeof(cl_mem), &d_s_buf);
-            g_ocl.clSetKernelArg(k_dq, a++, sizeof(cl_mem), &d_q);
-            g_ocl.clSetKernelArg(k_dq, a++, sizeof(cl_mem), &d_doc_ids);
-            g_ocl.clSetKernelArg(k_dq, a++, sizeof(int), &B);
-            g_ocl.clSetKernelArg(k_dq, a++, sizeof(int), &S);
-            g_ocl.clSetKernelArg(k_dq, a++, sizeof(int), &fcfg.n_heads);
-            g_ocl.clSetKernelArg(k_dq, a++, sizeof(int), &fcfg.n_kv_heads);
-            g_ocl.clSetKernelArg(k_dq, a++, sizeof(int), &fcfg.head_dim);
-            size_t l_af = 256, g_af = (size_t)B * fcfg.n_heads * (((size_t)S + 15u) / 16u) * 256u;
-            enqueue_k(&ocl, k_dq, 1, &g_af, &l_af, pp, PROF_ATTN_DQ);
-
-            a = 0;
-            g_ocl.clSetKernelArg(ocl.k_attn_bwd_dkv, a++, sizeof(cl_mem), &d_att_out);
-            g_ocl.clSetKernelArg(ocl.k_attn_bwd_dkv, a++, sizeof(cl_mem), &TL->q);
-            g_ocl.clSetKernelArg(ocl.k_attn_bwd_dkv, a++, sizeof(cl_mem), &TL->p_probs);
-            g_ocl.clSetKernelArg(ocl.k_attn_bwd_dkv, a++, sizeof(cl_mem), &d_s_buf);
-            g_ocl.clSetKernelArg(ocl.k_attn_bwd_dkv, a++, sizeof(cl_mem), &d_k);
-            g_ocl.clSetKernelArg(ocl.k_attn_bwd_dkv, a++, sizeof(cl_mem), &d_v);
-            g_ocl.clSetKernelArg(ocl.k_attn_bwd_dkv, a++, sizeof(int), &B);
-            g_ocl.clSetKernelArg(ocl.k_attn_bwd_dkv, a++, sizeof(int), &S);
-            g_ocl.clSetKernelArg(ocl.k_attn_bwd_dkv, a++, sizeof(int), &fcfg.n_heads);
-            g_ocl.clSetKernelArg(ocl.k_attn_bwd_dkv, a++, sizeof(int), &fcfg.n_kv_heads);
-            g_ocl.clSetKernelArg(ocl.k_attn_bwd_dkv, a++, sizeof(int), &fcfg.head_dim);
-            size_t l_dkv = 128, g_dkv = (size_t)B * fcfg.n_kv_heads * (((size_t)S + 15u) / 16u) * 128u;
-            enqueue_k(&ocl, ocl.k_attn_bwd_dkv, 1, &g_dkv, &l_dkv, pp, PROF_ATTN_DKV);
-
-            if (use_vres) {
-                int vrn = N_tok * kv_dim;
-                size_t l256 = 256, g256 = ((size_t)(vrn + 255) / 256) * 256;
-                if (l > 0) {
-                    g_ocl.clSetKernelArg(ocl.k_vres_bwd, 0, sizeof(cl_mem), &d_v);
-                    g_ocl.clSetKernelArg(ocl.k_vres_bwd, 1, sizeof(cl_mem), &d_dv0_acc);
-                    g_ocl.clSetKernelArg(ocl.k_vres_bwd, 2, sizeof(int), &vrn);
-                    enqueue_k(&ocl, ocl.k_vres_bwd, 1, &g256, &l256, pp, PROF_ELEM);
-                } else {
-                    g_ocl.clSetKernelArg(ocl.k_vec_add, 0, sizeof(cl_mem), &d_v);
-                    g_ocl.clSetKernelArg(ocl.k_vec_add, 1, sizeof(cl_mem), &d_dv0_acc);
-                    g_ocl.clSetKernelArg(ocl.k_vec_add, 2, sizeof(int), &vrn);
-                    enqueue_k(&ocl, ocl.k_vec_add, 1, &g256, &l256, pp, PROF_ELEM);
-                }
-            }
-            if (use_qknorm) {
-                g_ocl.clSetKernelArg(ocl.k_qknorm_bwd, 0, sizeof(cl_mem), &d_q);
-                g_ocl.clSetKernelArg(ocl.k_qknorm_bwd, 1, sizeof(cl_mem), &TL->q);
-                g_ocl.clSetKernelArg(ocl.k_qknorm_bwd, 2, sizeof(cl_mem), &TL->inv_q);
-                g_ocl.clSetKernelArg(ocl.k_qknorm_bwd, 3, sizeof(int), &N_tok);
-                g_ocl.clSetKernelArg(ocl.k_qknorm_bwd, 4, sizeof(int), &fcfg.n_heads);
-                g_ocl.clSetKernelArg(ocl.k_qknorm_bwd, 5, sizeof(int), &fcfg.head_dim);
-                size_t l32 = 32, g_qk = (size_t)N_tok * fcfg.n_heads * 32u;
-                enqueue_k(&ocl, ocl.k_qknorm_bwd, 1, &g_qk, &l32, pp, PROF_ELEM);
-
-                g_ocl.clSetKernelArg(ocl.k_qknorm_bwd, 0, sizeof(cl_mem), &d_k);
-                g_ocl.clSetKernelArg(ocl.k_qknorm_bwd, 1, sizeof(cl_mem), &TL->k);
-                g_ocl.clSetKernelArg(ocl.k_qknorm_bwd, 2, sizeof(cl_mem), &TL->inv_k);
-                g_ocl.clSetKernelArg(ocl.k_qknorm_bwd, 4, sizeof(int), &fcfg.n_kv_heads);
-                size_t g_kk = (size_t)N_tok * fcfg.n_kv_heads * 32u;
-                enqueue_k(&ocl, ocl.k_qknorm_bwd, 1, &g_kk, &l32, pp, PROF_ELEM);
-            }
-
-            int is_bwd = 1;
-            g_ocl.clSetKernelArg(ocl.k_rope, 0, sizeof(cl_mem), &d_q);
-            g_ocl.clSetKernelArg(ocl.k_rope, 1, sizeof(cl_mem), &d_rcos);
-            g_ocl.clSetKernelArg(ocl.k_rope, 2, sizeof(cl_mem), &d_rsin);
-            g_ocl.clSetKernelArg(ocl.k_rope, 3, sizeof(int), &B);
-            g_ocl.clSetKernelArg(ocl.k_rope, 4, sizeof(int), &S);
-            g_ocl.clSetKernelArg(ocl.k_rope, 5, sizeof(int), &fcfg.n_heads);
-            g_ocl.clSetKernelArg(ocl.k_rope, 6, sizeof(int), &fcfg.head_dim);
-            g_ocl.clSetKernelArg(ocl.k_rope, 7, sizeof(int), &is_bwd);
-            size_t l_rp = 128, g_rpq = ((size_t)(N_tok * q_dim / 2 + 127) / 128) * 128;
-            enqueue_k(&ocl, ocl.k_rope, 1, &g_rpq, &l_rp, pp, PROF_ELEM);
-
-            g_ocl.clSetKernelArg(ocl.k_rope, 0, sizeof(cl_mem), &d_k);
-            g_ocl.clSetKernelArg(ocl.k_rope, 5, sizeof(int), &fcfg.n_kv_heads);
-            size_t g_rpk = ((size_t)(N_tok * kv_dim / 2 + 127) / 128) * 128;
-            enqueue_k(&ocl, ocl.k_rope, 1, &g_rpk, &l_rp, pp, PROF_ELEM);
-
-            run_sgemm(&ocl, SGEMM_NN, d_q, wq, d_xb, d_xb, N_tok, d, q_dim,  0.0f, pp, PROF_SGEMM_NN);
-            run_sgemm(&ocl, SGEMM_NN, d_k, wk, d_xb, d_xb, N_tok, d, kv_dim, 1.0f, pp, PROF_SGEMM_NN);
-            run_sgemm(&ocl, SGEMM_NN, d_v, wv, d_xb, d_xb, N_tok, d, kv_dim, 1.0f, pp, PROF_SGEMM_NN);
-            run_sgemm(&ocl, SGEMM_TN, d_q, TL->xb_att, TL->wq.dw, TL->wq.dw, q_dim,  d, N_tok, dw_beta, pp, PROF_SGEMM_TN);
-            run_sgemm(&ocl, SGEMM_TN, d_k, TL->xb_att, TL->wk.dw, TL->wk.dw, kv_dim, d, N_tok, dw_beta, pp, PROF_SGEMM_TN);
-            run_sgemm(&ocl, SGEMM_TN, d_v, TL->xb_att, TL->wv.dw, TL->wv.dw, kv_dim, d, N_tok, dw_beta, pp, PROF_SGEMM_TN);
-
-            g_ocl.clSetKernelArg(ocl.k_rms_bwd_dx, 0, sizeof(cl_mem), &d_xb);
-            g_ocl.clSetKernelArg(ocl.k_rms_bwd_dx, 1, sizeof(cl_mem), &d_x_act[l]);
-            g_ocl.clSetKernelArg(ocl.k_rms_bwd_dx, 2, sizeof(cl_mem), &TL->rms_att.w);
-            g_ocl.clSetKernelArg(ocl.k_rms_bwd_dx, 3, sizeof(cl_mem), &TL->inv_att);
-            g_ocl.clSetKernelArg(ocl.k_rms_bwd_dx, 4, sizeof(cl_mem), &d_x_cur);
-            g_ocl.clSetKernelArg(ocl.k_rms_bwd_dx, 5, sizeof(int), &N_tok);
-            g_ocl.clSetKernelArg(ocl.k_rms_bwd_dx, 6, sizeof(int), &d);
-            enqueue_k(&ocl, ocl.k_rms_bwd_dx, 1, &g_rf, &l_rf, pp, PROF_ELEM);
-
-            g_ocl.clSetKernelArg(ocl.k_rms_bwd_dw, 0, sizeof(cl_mem), &d_xb);
-            g_ocl.clSetKernelArg(ocl.k_rms_bwd_dw, 1, sizeof(cl_mem), &d_x_act[l]);
-            g_ocl.clSetKernelArg(ocl.k_rms_bwd_dw, 2, sizeof(cl_mem), &TL->inv_att);
-            g_ocl.clSetKernelArg(ocl.k_rms_bwd_dw, 3, sizeof(cl_mem), &TL->rms_att.dw);
-            g_ocl.clSetKernelArg(ocl.k_rms_bwd_dw, 4, sizeof(int), &N_tok);
-            g_ocl.clSetKernelArg(ocl.k_rms_bwd_dw, 5, sizeof(int), &d);
-            enqueue_k(&ocl, ocl.k_rms_bwd_dw, 2, g_dw, l_dw, pp, PROF_ELEM);
-        }
-
-        /* Embed bwd */
-        g_ocl.clSetKernelArg(ocl.k_emb_bwd, 0, sizeof(cl_mem), &p_emb.dw);
-        g_ocl.clSetKernelArg(ocl.k_emb_bwd, 1, sizeof(cl_mem), &d_in_toks);
-        g_ocl.clSetKernelArg(ocl.k_emb_bwd, 2, sizeof(cl_mem), &d_x_cur);
-        g_ocl.clSetKernelArg(ocl.k_emb_bwd, 3, sizeof(int), &N_tok);
-        g_ocl.clSetKernelArg(ocl.k_emb_bwd, 4, sizeof(int), &d);
-        size_t l_eb = 128, g_eb = ((size_t)(d + 127) / 128) * 128;
-        enqueue_k(&ocl, ocl.k_emb_bwd, 1, &g_eb, &l_eb, pp, PROF_ELEM);
-
-            if (log_due || eval_due) {
-                g_ocl.clEnqueueReadBuffer(ocl.queue, d_losses, CL_TRUE, 0, (size_t)N_tok * sizeof(float), h_losses, 0, NULL, NULL);
-                double sum_l = 0.0;
-                for (int i = 0; i < N_tok; i++) sum_l += h_losses[i];
-                loss_accum += (sum_l / (double)active_tgts);
-            }
-        } /* end grad_accum micro-batch loop */
 
         /* Zero-sync GPU global gradient norm clip */
         int pidx = 0;
-        pidx += enqueue_sq_norm(&ocl, &p_emb, d_partial, pidx, pp);
-        pidx += enqueue_sq_norm(&ocl, &p_rms_final, d_partial, pidx, pp);
+        pidx += enqueue_sq_norm(&ocl, &nv.p_emb, d_partial, pidx, pp);
+        pidx += enqueue_sq_norm(&ocl, &nv.p_rms_final, d_partial, pidx, pp);
         for (int l = 0; l < L; l++) {
-            pidx += enqueue_sq_norm(&ocl, &tlayers[l].rms_att, d_partial, pidx, pp);
-            pidx += enqueue_sq_norm(&ocl, &tlayers[l].rms_ffn, d_partial, pidx, pp);
+            pidx += enqueue_sq_norm(&ocl, &nv.tlayers[l].rms_att, d_partial, pidx, pp);
+            pidx += enqueue_sq_norm(&ocl, &nv.tlayers[l].rms_ffn, d_partial, pidx, pp);
             if (subln) {
-                pidx += enqueue_sq_norm(&ocl, &tlayers[l].rms_sub_att, d_partial, pidx, pp);
-                pidx += enqueue_sq_norm(&ocl, &tlayers[l].rms_sub_ffn, d_partial, pidx, pp);
+                pidx += enqueue_sq_norm(&ocl, &nv.tlayers[l].rms_sub_att, d_partial, pidx, pp);
+                pidx += enqueue_sq_norm(&ocl, &nv.tlayers[l].rms_sub_ffn, d_partial, pidx, pp);
             }
-            pidx += enqueue_sq_norm(&ocl, &tlayers[l].wq, d_partial, pidx, pp);
-            pidx += enqueue_sq_norm(&ocl, &tlayers[l].wk, d_partial, pidx, pp);
-            pidx += enqueue_sq_norm(&ocl, &tlayers[l].wv, d_partial, pidx, pp);
-            pidx += enqueue_sq_norm(&ocl, &tlayers[l].wo, d_partial, pidx, pp);
-            pidx += enqueue_sq_norm(&ocl, &tlayers[l].w1, d_partial, pidx, pp);
-            pidx += enqueue_sq_norm(&ocl, &tlayers[l].w3, d_partial, pidx, pp);
-            pidx += enqueue_sq_norm(&ocl, &tlayers[l].w2, d_partial, pidx, pp);
+            pidx += enqueue_sq_norm(&ocl, &nv.tlayers[l].wq, d_partial, pidx, pp);
+            pidx += enqueue_sq_norm(&ocl, &nv.tlayers[l].wk, d_partial, pidx, pp);
+            pidx += enqueue_sq_norm(&ocl, &nv.tlayers[l].wv, d_partial, pidx, pp);
+            pidx += enqueue_sq_norm(&ocl, &nv.tlayers[l].wo, d_partial, pidx, pp);
+            pidx += enqueue_sq_norm(&ocl, &nv.tlayers[l].w1, d_partial, pidx, pp);
+            pidx += enqueue_sq_norm(&ocl, &nv.tlayers[l].w3, d_partial, pidx, pp);
+            pidx += enqueue_sq_norm(&ocl, &nv.tlayers[l].w2, d_partial, pidx, pp);
         }
         g_ocl.clSetKernelArg(ocl.k_grad_scale, 0, sizeof(cl_mem), &d_partial);
         g_ocl.clSetKernelArg(ocl.k_grad_scale, 1, sizeof(int), &pidx);
@@ -1970,31 +2317,31 @@ SilModel* train_model_gt740m(const SilConfig* cfg, const int32_t* tokens, size_t
         float bc1_inv = 1.0f / (1.0f - powf(0.9f, (float)step));
         float bc2_inv = 1.0f / (1.0f - powf(0.999f, (float)step));
 
-        apply_adamw(&ocl, &p_emb, lr, opts->weight_decay, bc1_inv, bc2_inv, d_scale_norm, pp);
-        apply_adamw(&ocl, &p_rms_final, lr, 0.0f, bc1_inv, bc2_inv, d_scale_norm, pp);
+        apply_adamw(&ocl, &nv.p_emb, lr, opts->weight_decay, bc1_inv, bc2_inv, d_scale_norm, pp);
+        apply_adamw(&ocl, &nv.p_rms_final, lr, 0.0f, bc1_inv, bc2_inv, d_scale_norm, pp);
         for (int l = 0; l < L; l++) {
-            apply_adamw(&ocl, &tlayers[l].rms_att, lr, 0.0f, bc1_inv, bc2_inv, d_scale_norm, pp);
-            apply_adamw(&ocl, &tlayers[l].rms_ffn, lr, 0.0f, bc1_inv, bc2_inv, d_scale_norm, pp);
+            apply_adamw(&ocl, &nv.tlayers[l].rms_att, lr, 0.0f, bc1_inv, bc2_inv, d_scale_norm, pp);
+            apply_adamw(&ocl, &nv.tlayers[l].rms_ffn, lr, 0.0f, bc1_inv, bc2_inv, d_scale_norm, pp);
             if (subln) {
-                apply_adamw(&ocl, &tlayers[l].rms_sub_att, lr, 0.0f, bc1_inv, bc2_inv, d_scale_norm, pp);
-                apply_adamw(&ocl, &tlayers[l].rms_sub_ffn, lr, 0.0f, bc1_inv, bc2_inv, d_scale_norm, pp);
+                apply_adamw(&ocl, &nv.tlayers[l].rms_sub_att, lr, 0.0f, bc1_inv, bc2_inv, d_scale_norm, pp);
+                apply_adamw(&ocl, &nv.tlayers[l].rms_sub_ffn, lr, 0.0f, bc1_inv, bc2_inv, d_scale_norm, pp);
             }
             if (opts->use_muon) {
-                apply_muon(&ocl, &tlayers[l].wq, lr, opts->weight_decay, d_scale_norm, d_partial, d_mu_inv, d_mu_X, d_mu_X2, d_mu_A, d_mu_A2, d_mu_B, pp);
-                apply_muon(&ocl, &tlayers[l].wk, lr, opts->weight_decay, d_scale_norm, d_partial, d_mu_inv, d_mu_X, d_mu_X2, d_mu_A, d_mu_A2, d_mu_B, pp);
-                apply_muon(&ocl, &tlayers[l].wv, lr, opts->weight_decay, d_scale_norm, d_partial, d_mu_inv, d_mu_X, d_mu_X2, d_mu_A, d_mu_A2, d_mu_B, pp);
-                apply_muon(&ocl, &tlayers[l].wo, lr, opts->weight_decay, d_scale_norm, d_partial, d_mu_inv, d_mu_X, d_mu_X2, d_mu_A, d_mu_A2, d_mu_B, pp);
-                apply_muon(&ocl, &tlayers[l].w1, lr, opts->weight_decay, d_scale_norm, d_partial, d_mu_inv, d_mu_X, d_mu_X2, d_mu_A, d_mu_A2, d_mu_B, pp);
-                apply_muon(&ocl, &tlayers[l].w3, lr, opts->weight_decay, d_scale_norm, d_partial, d_mu_inv, d_mu_X, d_mu_X2, d_mu_A, d_mu_A2, d_mu_B, pp);
-                apply_muon(&ocl, &tlayers[l].w2, lr, opts->weight_decay, d_scale_norm, d_partial, d_mu_inv, d_mu_X, d_mu_X2, d_mu_A, d_mu_A2, d_mu_B, pp);
+                apply_muon(&ocl, &nv.tlayers[l].wq, lr, opts->weight_decay, d_scale_norm, d_partial, d_mu_inv, d_mu_X, d_mu_X2, d_mu_A, d_mu_A2, d_mu_B, pp);
+                apply_muon(&ocl, &nv.tlayers[l].wk, lr, opts->weight_decay, d_scale_norm, d_partial, d_mu_inv, d_mu_X, d_mu_X2, d_mu_A, d_mu_A2, d_mu_B, pp);
+                apply_muon(&ocl, &nv.tlayers[l].wv, lr, opts->weight_decay, d_scale_norm, d_partial, d_mu_inv, d_mu_X, d_mu_X2, d_mu_A, d_mu_A2, d_mu_B, pp);
+                apply_muon(&ocl, &nv.tlayers[l].wo, lr, opts->weight_decay, d_scale_norm, d_partial, d_mu_inv, d_mu_X, d_mu_X2, d_mu_A, d_mu_A2, d_mu_B, pp);
+                apply_muon(&ocl, &nv.tlayers[l].w1, lr, opts->weight_decay, d_scale_norm, d_partial, d_mu_inv, d_mu_X, d_mu_X2, d_mu_A, d_mu_A2, d_mu_B, pp);
+                apply_muon(&ocl, &nv.tlayers[l].w3, lr, opts->weight_decay, d_scale_norm, d_partial, d_mu_inv, d_mu_X, d_mu_X2, d_mu_A, d_mu_A2, d_mu_B, pp);
+                apply_muon(&ocl, &nv.tlayers[l].w2, lr, opts->weight_decay, d_scale_norm, d_partial, d_mu_inv, d_mu_X, d_mu_X2, d_mu_A, d_mu_A2, d_mu_B, pp);
             } else {
-                apply_adamw(&ocl, &tlayers[l].wq, lr, opts->weight_decay, bc1_inv, bc2_inv, d_scale_norm, pp);
-                apply_adamw(&ocl, &tlayers[l].wk, lr, opts->weight_decay, bc1_inv, bc2_inv, d_scale_norm, pp);
-                apply_adamw(&ocl, &tlayers[l].wv, lr, opts->weight_decay, bc1_inv, bc2_inv, d_scale_norm, pp);
-                apply_adamw(&ocl, &tlayers[l].wo, lr, opts->weight_decay, bc1_inv, bc2_inv, d_scale_norm, pp);
-                apply_adamw(&ocl, &tlayers[l].w1, lr, opts->weight_decay, bc1_inv, bc2_inv, d_scale_norm, pp);
-                apply_adamw(&ocl, &tlayers[l].w3, lr, opts->weight_decay, bc1_inv, bc2_inv, d_scale_norm, pp);
-                apply_adamw(&ocl, &tlayers[l].w2, lr, opts->weight_decay, bc1_inv, bc2_inv, d_scale_norm, pp);
+                apply_adamw(&ocl, &nv.tlayers[l].wq, lr, opts->weight_decay, bc1_inv, bc2_inv, d_scale_norm, pp);
+                apply_adamw(&ocl, &nv.tlayers[l].wk, lr, opts->weight_decay, bc1_inv, bc2_inv, d_scale_norm, pp);
+                apply_adamw(&ocl, &nv.tlayers[l].wv, lr, opts->weight_decay, bc1_inv, bc2_inv, d_scale_norm, pp);
+                apply_adamw(&ocl, &nv.tlayers[l].wo, lr, opts->weight_decay, bc1_inv, bc2_inv, d_scale_norm, pp);
+                apply_adamw(&ocl, &nv.tlayers[l].w1, lr, opts->weight_decay, bc1_inv, bc2_inv, d_scale_norm, pp);
+                apply_adamw(&ocl, &nv.tlayers[l].w3, lr, opts->weight_decay, bc1_inv, bc2_inv, d_scale_norm, pp);
+                apply_adamw(&ocl, &nv.tlayers[l].w2, lr, opts->weight_decay, bc1_inv, bc2_inv, d_scale_norm, pp);
             }
         }
 
@@ -2017,6 +2364,10 @@ SilModel* train_model_gt740m(const SilConfig* cfg, const int32_t* tokens, size_t
                 double tok_s = ((double)(step - start_step) * N_tok * (double)grad_accum) / train_elapsed;
                 printf("[TRAIN%s] step %4d/%d | loss=%.4f | gnorm=%.3f | lr=%.2e | %.0f tok/s | %.1fs\n",
                        step_qat ? "-QAT" : "", step, opts->steps, last_loss, sn[1], lr, tok_s, total_elapsed);
+                if (dual_active) {
+                    printf("[DUAL-GPU] split=%d+%d | nv=%.0fms hd4k=%.0fms sync=%.0fms (w=%.0f+g=%.0f)\n",
+                           ga_nv, ga_i, d_nv_ms, d_hd_ms, d_wsync_ms + d_gsync_ms, d_wsync_ms, d_gsync_ms);
+                }
                 fflush(stdout);
             }
             if (isnan(last_loss) || isinf(last_loss)) {
@@ -2025,10 +2376,52 @@ SilModel* train_model_gt740m(const SilConfig* cfg, const int32_t* tokens, size_t
             }
         }
 
+        if (dual_active && dual_auto_bal) {
+            double cur_nv_mb = d_nv_ms / (double)ga_nv;
+            double cur_hd_mb = d_hd_ms / (double)ga_i;
+            if (cur_nv_mb >= 10.0 && cur_hd_mb >= 10.0) {
+                if (ema_nv_mb <= 0.0) {
+                    ema_nv_mb = cur_nv_mb;
+                    ema_hd_mb = cur_hd_mb;
+                } else {
+                    ema_nv_mb = 0.75 * ema_nv_mb + 0.25 * cur_nv_mb;
+                    ema_hd_mb = 0.75 * ema_hd_mb + 0.25 * cur_hd_mb;
+                }
+                if (bal_cooldown > 0) bal_cooldown--;
+                if (bal_cooldown == 0 && (step - start_step) >= 5) {
+                    double cur_mk = (ga_nv * ema_nv_mb > ga_i * ema_hd_mb)
+                                  ? (ga_nv * ema_nv_mb) : (ga_i * ema_hd_mb);
+                    int best_i = ga_i;
+                    double best_mk = cur_mk;
+                    for (int ci = 1; ci < grad_accum; ci++) {
+                        double p_nv = (double)(grad_accum - ci) * ema_nv_mb;
+                        double p_hd = (double)ci * ema_hd_mb;
+                        double mk = (p_nv > p_hd) ? p_nv : p_hd;
+                        if (mk < best_mk) {
+                            best_mk = mk;
+                            best_i = ci;
+                        }
+                    }
+                    if (best_i != ga_i && best_mk < cur_mk * 0.94) {
+                        int next_i = ga_i + ((best_i > ga_i) ? 1 : -1);
+                        int next_nv = grad_accum - next_i;
+                        double next_mk = (next_nv * ema_nv_mb > next_i * ema_hd_mb)
+                                       ? (next_nv * ema_nv_mb) : (next_i * ema_hd_mb);
+                        printf("[DUAL-GPU] Rebalance after step %d: %d+%d -> %d+%d (nv=%.0fms/mb, hd4k=%.0fms/mb, pred %.0fms -> %.0fms)\n",
+                               step, ga_nv, ga_i, next_nv, next_i, ema_nv_mb, ema_hd_mb, cur_mk, next_mk);
+                        fflush(stdout);
+                        ga_i = next_i;
+                        ga_nv = next_nv;
+                        bal_cooldown = 10;
+                    }
+                }
+            }
+        }
+
         if (eval_due) {
             double ov0 = t_now();
             g_ocl.clFinish(ocl.queue);
-            read_weights_to_model(&ocl, &p_emb, &p_rms_final, tlayers, m);
+            read_weights_to_model(&ocl, &nv.p_emb, &nv.p_rms_final, nv.tlayers, m);
             SilModel* eval_m = qat ? sil_model_quantize(m, SIL_QUANT_T158) : m;
             SilEvalResult er;
             if (eval_model_cpu(eval_m, opts->bpe, opts->corpus_path, &er) == 0) {
@@ -2069,18 +2462,16 @@ SilModel* train_model_gt740m(const SilConfig* cfg, const int32_t* tokens, size_t
             double ov0 = t_now();
             double total_elapsed = prior_elapsed + ((t_now() - t_start) - overhead_sec);
             save_checkpoint(opts->out_prefix, &ocl, &fcfg, step, opts->steps, qat, opts->lr_sched, rng,
-                            best_val_loss, total_elapsed, &p_emb, &p_rms_final, tlayers, ckpt_stage, 0);
+                            best_val_loss, total_elapsed, &nv.p_emb, &nv.p_rms_final, nv.tlayers, ckpt_stage, 0);
             overhead_sec += (t_now() - ov0);
         }
     }
 
     /* Read final trained weights back to SilModel */
-    read_weights_to_model(&ocl, &p_emb, &p_rms_final, tlayers, m);
+    read_weights_to_model(&ocl, &nv.p_emb, &nv.p_rms_final, nv.tlayers, m);
 
     /* Cleanup */
-    free(ckpt_stage); free(h_in); free(h_tgt); free(h_doc); free(h_losses);
-    g_ocl.clReleaseMemObject(d_rcos); g_ocl.clReleaseMemObject(d_rsin);
-    g_ocl.clReleaseMemObject(d_in_toks); g_ocl.clReleaseMemObject(d_tgt_toks); g_ocl.clReleaseMemObject(d_doc_ids);
+    free(ckpt_stage); free(h_in_all); free(h_tgt_all); free(h_doc_all); free(active_tgts_all);
     g_ocl.clReleaseMemObject(d_partial);
     g_ocl.clReleaseMemObject(d_scale_norm);
     if (d_mu_X) {
@@ -2088,40 +2479,14 @@ SilModel* train_model_gt740m(const SilConfig* cfg, const int32_t* tokens, size_t
         g_ocl.clReleaseMemObject(d_mu_A);  g_ocl.clReleaseMemObject(d_mu_A2);
         g_ocl.clReleaseMemObject(d_mu_B);  g_ocl.clReleaseMemObject(d_mu_inv);
     }
-    g_ocl.clReleaseMemObject(d_xb_final); g_ocl.clReleaseMemObject(d_inv_final);
-    g_ocl.clReleaseMemObject(d_logits); g_ocl.clReleaseMemObject(d_losses);
-    g_ocl.clReleaseMemObject(d_x_cur); g_ocl.clReleaseMemObject(d_xb);
-    g_ocl.clReleaseMemObject(d_q); g_ocl.clReleaseMemObject(d_k); g_ocl.clReleaseMemObject(d_v);
-    g_ocl.clReleaseMemObject(d_att_out); g_ocl.clReleaseMemObject(d_s_buf);
-    g_ocl.clReleaseMemObject(d_h1); g_ocl.clReleaseMemObject(d_h3); g_ocl.clReleaseMemObject(d_h_silu);
-    if (d_att_sub) g_ocl.clReleaseMemObject(d_att_sub);
-    if (d_ffn_sub) g_ocl.clReleaseMemObject(d_ffn_sub);
-    if (d_dv0_acc) g_ocl.clReleaseMemObject(d_dv0_acc);
-    for (int l = 0; l <= L; l++) g_ocl.clReleaseMemObject(d_x_act[l]);
-    free(d_x_act);
-    for (int l = 0; l < L; l++) {
-        TrainLayer* TL = &tlayers[l];
-        free_param(&TL->rms_att); free_param(&TL->rms_ffn);
-        if (subln) {
-            free_param(&TL->rms_sub_att); free_param(&TL->rms_sub_ffn);
-            g_ocl.clReleaseMemObject(TL->att_sub); g_ocl.clReleaseMemObject(TL->inv_sub_att);
-            g_ocl.clReleaseMemObject(TL->ffn_sub); g_ocl.clReleaseMemObject(TL->inv_sub_ffn);
-        }
-        free_param(&TL->wq); free_param(&TL->wk); free_param(&TL->wv); free_param(&TL->wo);
-        free_param(&TL->w1); free_param(&TL->w3); free_param(&TL->w2);
-        g_ocl.clReleaseMemObject(TL->x_mid); g_ocl.clReleaseMemObject(TL->xb_att);
-        g_ocl.clReleaseMemObject(TL->xb_ffn); g_ocl.clReleaseMemObject(TL->inv_att);
-        g_ocl.clReleaseMemObject(TL->inv_ffn);
-        if (TL->inv_q) g_ocl.clReleaseMemObject(TL->inv_q);
-        if (TL->inv_k) g_ocl.clReleaseMemObject(TL->inv_k);
-        g_ocl.clReleaseMemObject(TL->q);
-        g_ocl.clReleaseMemObject(TL->k); g_ocl.clReleaseMemObject(TL->v);
-        g_ocl.clReleaseMemObject(TL->att_out); g_ocl.clReleaseMemObject(TL->p_probs);
-        g_ocl.clReleaseMemObject(TL->h1); g_ocl.clReleaseMemObject(TL->h3); g_ocl.clReleaseMemObject(TL->h_silu);
+    if (dual_active) {
+        free(h_pack);
+        free(slots);
+        g_ocl.clReleaseMemObject(d_dw_rx);
+        free_dev_ctx(&hd);
+        free_train_ocl(&ocl_i);
     }
-    free(tlayers);
-    free_param(&p_emb);
-    free_param(&p_rms_final);
+    free_dev_ctx(&nv);
     free_train_ocl(&ocl);
 
     if (isnan(last_loss) || isinf(last_loss)) {
@@ -2135,6 +2500,11 @@ SilModel* train_model_gt740m(const SilConfig* cfg, const int32_t* tokens, size_t
 int train_sanity_check(const char* kernel_dir) {
     (void)kernel_dir;
     fprintf(stderr, "[TRAIN-CHECK] Built with SIL_NO_OPENCL; OpenCL training kernels disabled.\n");
+    return -1;
+}
+int train_sanity_check_hd4000(const char* kernel_dir) {
+    (void)kernel_dir;
+    fprintf(stderr, "[HD4000-CHECK] Built with SIL_NO_OPENCL; OpenCL training kernels disabled.\n");
     return -1;
 }
 SilModel* train_model_gt740m(const SilConfig* cfg, const int32_t* train_tokens, size_t n_tokens,

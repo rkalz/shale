@@ -2,7 +2,8 @@ param(
     [switch]$DownloadOnly,
     [switch]$BuildOnly,
     [switch]$KeepRaw,
-    [switch]$Force
+    [switch]$Force,
+    [switch]$V2
 )
 
 $ErrorActionPreference = "Stop"
@@ -39,57 +40,94 @@ function Fetch-File {
     Write-Host ("[FETCH] Saved : {0} ({1:N2} MB)" -f (Split-Path -Leaf $DestPath), ($len / 1MB))
 }
 
-$wikiRaw     = Join-Path $rawDir "simple_wiki.txt"
-$gutRaw      = Join-Path $rawDir "gutenberg.txt"
-$bncRaw      = Join-Path $rawDir "babylm_bnc_spoken.txt"
-$childesRaw  = Join-Path $rawDir "babylm_childes.txt"
-$subsRaw     = Join-Path $rawDir "babylm_open_subtitles.txt"
-$switchRaw   = Join-Path $rawDir "babylm_switchboard.txt"
-$wt103Raw    = Join-Path $rawDir "wikitext103_valid_raw.txt"
-$dollyRaw    = Join-Path $rawDir "dolly15k.jsonl"
-$oasst2Raw   = Join-Path $rawDir "oasst2_ready.trees.jsonl.gz"
+function Fetch-FileWithFallback {
+    param(
+        [string[]]$Urls,
+        [string]$DestPath,
+        [int64]$MinBytes
+    )
+    if (-not $Force -and (Test-Path $DestPath) -and ((Get-Item $DestPath).Length -ge $MinBytes)) {
+        Write-Host ("[FETCH] Cached: {0} ({1:N2} MB)" -f (Split-Path -Leaf $DestPath), ((Get-Item $DestPath).Length / 1MB))
+        return
+    }
+    foreach ($u in $Urls) {
+        try {
+            Fetch-File $u $DestPath $MinBytes
+            return
+        } catch {
+            Write-Host "[FETCH] Fallback after failing $u : $_"
+        }
+    }
+    throw "All fallback URLs failed for $DestPath"
+}
+
+function Fetch-WikiText103Split {
+    param(
+        [string]$Split,
+        [string]$DestPath,
+        [int]$DefaultTotal
+    )
+    if (-not $Force -and (Test-Path $DestPath) -and ((Get-Item $DestPath).Length -ge 500KB)) {
+        Write-Host ("[FETCH] Cached: {0} ({1:N2} MB)" -f (Split-Path -Leaf $DestPath), ((Get-Item $DestPath).Length / 1MB))
+        return
+    }
+    Write-Host "[FETCH] Downloading official WikiText-103 (wikitext-103-raw-v1) $Split split..."
+    $sb = [System.Text.StringBuilder]::new()
+    $offset = 0
+    $total = $DefaultTotal
+    while ($offset -lt $total) {
+        $url = "https://datasets-server.huggingface.co/rows?dataset=Salesforce%2Fwikitext&config=wikitext-103-raw-v1&split=$Split&offset=$offset&length=100"
+        $jsonStr = $null
+        for ($try = 0; $try -lt 4; $try++) {
+            $jsonStr = & curl.exe -fL -sS -A $userAgent $url
+            if ($LASTEXITCODE -eq 0 -and $jsonStr) { break }
+            Start-Sleep -Seconds 2
+        }
+        if (-not $jsonStr) { throw "Failed to fetch WikiText-103 $Split page at offset=$offset" }
+        $obj = $jsonStr | ConvertFrom-Json
+        if ($obj.num_rows_total) { $total = [int]$obj.num_rows_total }
+        foreach ($r in $obj.rows) {
+            [void]$sb.AppendLine($r.row.text)
+        }
+        $offset += $obj.rows.Count
+        if ($obj.rows.Count -eq 0) { break }
+    }
+    $tmpWt = "$DestPath.tmp"
+    [System.IO.File]::WriteAllText($tmpWt, $sb.ToString(), [System.Text.UTF8Encoding]::new($false))
+    if ((Get-Item $tmpWt).Length -lt 500KB) {
+        throw "WikiText-103 $Split output unexpectedly small."
+    }
+    Move-Item -Force $tmpWt $DestPath
+    Write-Host ("[FETCH] Saved : {0} ({1:N2} MB)" -f (Split-Path -Leaf $DestPath), ((Get-Item $DestPath).Length / 1MB))
+}
+
+$wikiRaw      = Join-Path $rawDir "simple_wiki.txt"
+$gutRaw       = Join-Path $rawDir "gutenberg.txt"
+$bncRaw       = Join-Path $rawDir "babylm_bnc_spoken.txt"
+$childesRaw   = Join-Path $rawDir "babylm_childes.txt"
+$subsRaw      = Join-Path $rawDir "babylm_open_subtitles.txt"
+$switchRaw    = Join-Path $rawDir "babylm_switchboard.txt"
+$wt103Raw     = Join-Path $rawDir "wikitext103_valid_raw.txt"
+$wt103TestRaw = Join-Path $rawDir "wikitext103_test_raw.txt"
+$dollyRaw     = Join-Path $rawDir "dolly15k.jsonl"
+$oasst2Raw    = Join-Path $rawDir "oasst2_ready.trees.jsonl.gz"
 
 if (-not $BuildOnly) {
     # 1. Pretraining organic corpora (BabyLM 2026 human-written datasets)
-    Fetch-File "https://huggingface.co/datasets/BabyLM-community/BabyLM-2026-Strict/resolve/main/simple_wiki.train.txt"      $wikiRaw    50MB
-    Fetch-File "https://huggingface.co/datasets/BabyLM-community/BabyLM-2026-Strict/resolve/main/gutenberg.train.txt"        $gutRaw     100MB
-    Fetch-File "https://huggingface.co/datasets/BabyLM-community/BabyLM-2026-Strict-Small/resolve/main/bnc_spoken.train.txt" $bncRaw    1MB
-    Fetch-File "https://huggingface.co/datasets/BabyLM-community/BabyLM-2026-Strict-Small/resolve/main/childes.train.txt"    $childesRaw 5MB
-    Fetch-File "https://huggingface.co/datasets/BabyLM-community/BabyLM-2026-Strict-Small/resolve/main/open_subtitles.train.txt" $subsRaw 5MB
-    Fetch-File "https://huggingface.co/datasets/BabyLM-community/BabyLM-2026-Strict-Small/resolve/main/switchboard.train.txt" $switchRaw 50KB
-
-    # 2. Official WikiText-103 validation split (3,760 rows via Hugging Face datasets-server API)
-    if (-not $Force -and (Test-Path $wt103Raw) -and ((Get-Item $wt103Raw).Length -ge 500KB)) {
-        Write-Host ("[FETCH] Cached: wikitext103_valid_raw.txt ({0:N2} MB)" -f ((Get-Item $wt103Raw).Length / 1MB))
+    Fetch-File "https://huggingface.co/datasets/BabyLM-community/BabyLM-2026-Strict/resolve/main/simple_wiki.train.txt" $wikiRaw 50MB
+    Fetch-File "https://huggingface.co/datasets/BabyLM-community/BabyLM-2026-Strict/resolve/main/gutenberg.train.txt"   $gutRaw  100MB
+    if ($V2) {
+        Fetch-FileWithFallback @("https://huggingface.co/datasets/BabyLM-community/BabyLM-2026-Strict/resolve/main/bnc_spoken.train.txt", "https://huggingface.co/datasets/BabyLM-community/BabyLM-2026-Strict-Small/resolve/main/bnc_spoken.train.txt") $bncRaw 1MB
+        Fetch-FileWithFallback @("https://huggingface.co/datasets/BabyLM-community/BabyLM-2026-Strict/resolve/main/childes.train.txt", "https://huggingface.co/datasets/BabyLM-community/BabyLM-2026-Strict-Small/resolve/main/childes.train.txt") $childesRaw 5MB
+        Fetch-FileWithFallback @("https://huggingface.co/datasets/BabyLM-community/BabyLM-2026-Strict/resolve/main/open_subtitles.train.txt", "https://huggingface.co/datasets/BabyLM-community/BabyLM-2026-Strict-Small/resolve/main/open_subtitles.train.txt") $subsRaw 5MB
+        Fetch-FileWithFallback @("https://huggingface.co/datasets/BabyLM-community/BabyLM-2026-Strict/resolve/main/switchboard.train.txt", "https://huggingface.co/datasets/BabyLM-community/BabyLM-2026-Strict-Small/resolve/main/switchboard.train.txt") $switchRaw 50KB
+        Fetch-WikiText103Split "test" $wt103TestRaw 4358
     } else {
-        Write-Host "[FETCH] Downloading official WikiText-103 (wikitext-103-raw-v1) validation split..."
-        $sb = [System.Text.StringBuilder]::new()
-        $offset = 0
-        $total = 3760
-        while ($offset -lt $total) {
-            $url = "https://datasets-server.huggingface.co/rows?dataset=Salesforce%2Fwikitext&config=wikitext-103-raw-v1&split=validation&offset=$offset&length=100"
-            $jsonStr = $null
-            for ($try = 0; $try -lt 4; $try++) {
-                $jsonStr = & curl.exe -fL -sS -A $userAgent $url
-                if ($LASTEXITCODE -eq 0 -and $jsonStr) { break }
-                Start-Sleep -Seconds 2
-            }
-            if (-not $jsonStr) { throw "Failed to fetch WikiText-103 page at offset=$offset" }
-            $obj = $jsonStr | ConvertFrom-Json
-            if ($obj.num_rows_total) { $total = [int]$obj.num_rows_total }
-            foreach ($r in $obj.rows) {
-                [void]$sb.AppendLine($r.row.text)
-            }
-            $offset += $obj.rows.Count
-            if ($obj.rows.Count -eq 0) { break }
-        }
-        $tmpWt = "$wt103Raw.tmp"
-        [System.IO.File]::WriteAllText($tmpWt, $sb.ToString(), [System.Text.UTF8Encoding]::new($false))
-        if ((Get-Item $tmpWt).Length -lt 500KB) {
-            throw "WikiText-103 validation output unexpectedly small."
-        }
-        Move-Item -Force $tmpWt $wt103Raw
-        Write-Host ("[FETCH] Saved : wikitext103_valid_raw.txt ({0:N2} MB)" -f ((Get-Item $wt103Raw).Length / 1MB))
+        Fetch-File "https://huggingface.co/datasets/BabyLM-community/BabyLM-2026-Strict-Small/resolve/main/bnc_spoken.train.txt" $bncRaw 1MB
+        Fetch-File "https://huggingface.co/datasets/BabyLM-community/BabyLM-2026-Strict-Small/resolve/main/childes.train.txt" $childesRaw 5MB
+        Fetch-File "https://huggingface.co/datasets/BabyLM-community/BabyLM-2026-Strict-Small/resolve/main/open_subtitles.train.txt" $subsRaw 5MB
+        Fetch-File "https://huggingface.co/datasets/BabyLM-community/BabyLM-2026-Strict-Small/resolve/main/switchboard.train.txt" $switchRaw 50KB
+        Fetch-WikiText103Split "validation" $wt103Raw 3760
     }
 
     # 3. 100% Human-Authored SFT datasets (Databricks Dolly 15k + OpenAssistant OASST2)
@@ -101,7 +139,8 @@ if (-not $BuildOnly) {
     }
 }
 
-foreach ($req in @($wikiRaw, $gutRaw, $bncRaw, $childesRaw, $subsRaw, $switchRaw, $wt103Raw, $dollyRaw, $oasst2Raw)) {
+$reqList = if ($V2) { @($wikiRaw, $gutRaw, $bncRaw, $childesRaw, $subsRaw, $switchRaw, $wt103TestRaw, $dollyRaw, $oasst2Raw) } else { @($wikiRaw, $gutRaw, $bncRaw, $childesRaw, $subsRaw, $switchRaw, $wt103Raw, $dollyRaw, $oasst2Raw) }
+foreach ($req in $reqList) {
     if (-not (Test-Path $req)) {
         throw "Missing required raw file: $req. Run with -DownloadOnly first."
     }
@@ -437,21 +476,235 @@ public static class OrganicSuiteBuilder {
             "[CORPUS] organic_sft.txt -> {0:F2} MB ({1} total human pairs: {2} Dolly 15k + {3} OASST2)",
             new FileInfo(sftOut).Length / (1024.0 * 1024.0), sftBlocks.Count, dollyCount, oasstCount));
     }
+
+    private static List<string> ChunkTextClean(string text, int targetBytes, bool filterStubs) {
+        List<string> raw = new List<string>();
+        StringBuilder cur = new StringBuilder();
+        using (StringReader sr = new StringReader(text)) {
+            string line;
+            while ((line = sr.ReadLine()) != null) {
+                string clean = NormalizePunct(line).Trim();
+                if (filterStubs && clean.StartsWith("=") && clean.EndsWith("=")) continue;
+                if (clean.Length == 0) {
+                    if (cur.Length > 0 && cur.Length >= targetBytes) {
+                        raw.Add(cur.ToString().Trim());
+                        cur.Length = 0;
+                    } else if (cur.Length > 0 && !cur.ToString().EndsWith("\n\n")) {
+                        cur.Append("\n\n");
+                    }
+                    continue;
+                }
+                if (cur.Length > 0 && cur.Length + 1 + clean.Length > targetBytes + 1024 && cur.Length >= targetBytes / 2) {
+                    raw.Add(cur.ToString().Trim());
+                    cur.Length = 0;
+                }
+                if (cur.Length > 0 && !cur.ToString().EndsWith("\n")) cur.Append('\n');
+                cur.Append(clean);
+                if (cur.Length >= targetBytes) {
+                    raw.Add(cur.ToString().Trim());
+                    cur.Length = 0;
+                }
+            }
+        }
+        if (cur.Length >= 400) raw.Add(cur.ToString().Trim());
+
+        if (!filterStubs) return raw;
+        List<string> kept = new List<string>(raw.Count);
+        foreach (string c in raw) {
+            if (c.Length < 400) continue;
+            if (c.Contains("is a commune in") || c.Contains("is a municipality in") ||
+                c.Contains("is a village in") || c.Contains("is a parish in") ||
+                c.Contains("is an asteroid")) continue;
+            kept.Add(c);
+        }
+        return kept;
+    }
+
+    private static bool HasCleanSftLengthV2(string p, string r) {
+        if (p.Length < 4 || p.Length > 240 || r.Length < 15 || r.Length > 460) return false;
+        if (p.Contains("http://") || p.Contains("https://") || p.Contains("```")) return false;
+        if (r.Contains("http://") || r.Contains("https://") || r.Contains("```")) return false;
+        return true;
+    }
+
+    public static void BuildV2(
+        string wikiPath, string gutPath, string[] babylmPaths,
+        string wt103TestRawPath, string dollyPath, string oasst2GzPath,
+        string trainV2Out, string wt103TestOut, string sftV2Out)
+    {
+        string wt, wv, gt, gv;
+        SplitTrainValidText(wikiPath, out wt, out wv);
+        SplitTrainValidText(gutPath,  out gt, out gv);
+
+        List<string> wikiChunks = ChunkTextClean(wt, 3500, true);
+        List<string> gutChunks  = ChunkTextClean(gt, 3500, true);
+        List<string> babyChunks = new List<string>();
+        foreach (string bp in babylmPaths) {
+            string bt, bv;
+            SplitTrainValidText(bp, out bt, out bv);
+            babyChunks.AddRange(ChunkTextClean(bt, 3500, false));
+        }
+
+        Shuffle(wikiChunks, new Random(202620));
+        Shuffle(gutChunks,  new Random(202621));
+        Shuffle(babyChunks, new Random(202622));
+
+        long bWiki = 0, bGut = 0, bBaby = 0;
+        List<string> selBaby = TakeUpToBytes(babyChunks, 24L * 1024L * 1024L, out bBaby);
+        long rem = (108L * 1024L * 1024L) - bBaby;
+        long wikiCap = Math.Min(40L * 1024L * 1024L, rem / 2L);
+        List<string> selWiki = TakeUpToBytes(wikiChunks, wikiCap, out bWiki);
+        long gutCap = (108L * 1024L * 1024L) - bBaby - bWiki;
+        List<string> selGut  = TakeUpToBytes(gutChunks,  gutCap,  out bGut);
+
+        List<string> allTrain = new List<string>(selWiki.Count + selGut.Count + selBaby.Count);
+        allTrain.AddRange(selWiki);
+        allTrain.AddRange(selGut);
+        allTrain.AddRange(selBaby);
+        Shuffle(allTrain, new Random(202623));
+
+        using (StreamWriter sw = new StreamWriter(trainV2Out, false, Utf8NoBom)) {
+            for (int i = 0; i < allTrain.Count; i++) {
+                if (i > 0) sw.Write("\n<|endoftext|>\n");
+                sw.Write(allTrain[i]);
+            }
+            sw.Write('\n');
+        }
+
+        string wtRawText = File.ReadAllText(wt103TestRawPath, Encoding.UTF8).Replace("\r\n", "\n").Replace("\r", "\n");
+        StringBuilder wtClean = new StringBuilder(wtRawText.Length);
+        int blankRun = 0;
+        using (StringReader sr = new StringReader(wtRawText)) {
+            string line;
+            while ((line = sr.ReadLine()) != null) {
+                string t = NormalizePunct(line).Trim();
+                if (t.Length == 0) {
+                    blankRun++;
+                    if (blankRun <= 1 && wtClean.Length > 0) wtClean.Append('\n');
+                } else {
+                    blankRun = 0;
+                    wtClean.Append(t).Append('\n');
+                }
+            }
+        }
+        File.WriteAllText(wt103TestOut, wtClean.ToString(), Utf8NoBom);
+
+        JavaScriptSerializer js = new JavaScriptSerializer();
+        js.MaxJsonLength = int.MaxValue;
+        List<string> sftBlocks = new List<string>();
+        int dollyCount = 0, oasstCount = 0, replayCount = 0;
+
+        foreach (string line in File.ReadLines(dollyPath, Encoding.UTF8)) {
+            if (string.IsNullOrWhiteSpace(line)) continue;
+            Dictionary<string, object> row = js.DeserializeObject(line) as Dictionary<string, object>;
+            if (row == null) continue;
+            string instr = SanitizeSingleBlock(GetStr(row, "instruction"));
+            string ctx   = SanitizeSingleBlock(GetStr(row, "context"));
+            string resp  = SanitizeSingleBlock(GetStr(row, "response"));
+            if (ctx.Length > 240) continue;
+            string prompt = (ctx.Length > 0) ? ("Context: " + ctx + "\n" + instr) : instr;
+            if (!HasCleanSftLengthV2(prompt, resp)) continue;
+            sftBlocks.Add("User: " + prompt + "\nAssistant: " + resp);
+            dollyCount++;
+        }
+
+        using (FileStream fs = File.OpenRead(oasst2GzPath))
+        using (GZipStream gz = new GZipStream(fs, CompressionMode.Decompress))
+        using (StreamReader sr = new StreamReader(gz, Encoding.UTF8)) {
+            string line;
+            while ((line = sr.ReadLine()) != null) {
+                if (string.IsNullOrWhiteSpace(line)) continue;
+                Dictionary<string, object> tree = js.DeserializeObject(line) as Dictionary<string, object>;
+                if (tree == null || !tree.ContainsKey("prompt")) continue;
+                Dictionary<string, object> u1 = tree["prompt"] as Dictionary<string, object>;
+                if (u1 == null || GetBool(u1, "deleted") || GetBool(u1, "synthetic")) continue;
+                string lang1 = GetStr(u1, "lang");
+                if (!string.IsNullOrEmpty(lang1) && !string.Equals(lang1, "en", StringComparison.OrdinalIgnoreCase)) continue;
+
+                Dictionary<string, object> a1 = PickBestReply(u1, "assistant");
+                if (a1 == null) continue;
+                string su1 = SanitizeSingleBlock(GetStr(u1, "text"));
+                string sa1 = SanitizeSingleBlock(GetStr(a1, "text"));
+                if (!HasCleanSftLengthV2(su1, sa1)) continue;
+                sftBlocks.Add("User: " + su1 + "\nAssistant: " + sa1);
+                oasstCount++;
+
+                Dictionary<string, object> u2 = PickBestReply(a1, "prompter");
+                if (u2 != null) {
+                    Dictionary<string, object> a2 = PickBestReply(u2, "assistant");
+                    if (a2 != null) {
+                        string su2 = SanitizeSingleBlock(GetStr(u2, "text"));
+                        string sa2 = SanitizeSingleBlock(GetStr(a2, "text"));
+                        if (HasCleanSftLengthV2(su2, sa2) && (su1.Length + sa1.Length + su2.Length + sa2.Length) <= 720) {
+                            sftBlocks.Add("User: " + su1 + "\nAssistant: " + sa1 + "\nUser: " + su2 + "\nAssistant: " + sa2);
+                            oasstCount++;
+                        }
+                    }
+                }
+            }
+        }
+
+        int targetReplay = Math.Max(500, sftBlocks.Count / 4);
+        for (int ci = 0; ci < allTrain.Count && replayCount < targetReplay; ci++) {
+            string blk = SanitizeSingleBlock(allTrain[ci]);
+            int dot1 = blk.IndexOf(". ");
+            if (dot1 < 40 || dot1 > 160) continue;
+            string s1 = blk.Substring(0, dot1 + 1).Trim();
+            string rest = blk.Substring(dot1 + 2).Trim();
+            if (rest.Length < 100) continue;
+            int cut = Math.Min(360, rest.Length);
+            int dot2 = rest.LastIndexOf('.', cut - 1);
+            if (dot2 < 80) continue;
+            string cont = rest.Substring(0, dot2 + 1).Trim();
+            sftBlocks.Add("User: Continue this passage:\n" + s1 + "\nAssistant: " + cont);
+            replayCount++;
+        }
+
+        Shuffle(sftBlocks, new Random(202624));
+        using (StreamWriter sw = new StreamWriter(sftV2Out, false, Utf8NoBom)) {
+            for (int i = 0; i < sftBlocks.Count; i++) {
+                sw.Write(sftBlocks[i]);
+                sw.Write("\n\n");
+            }
+        }
+
+        Console.WriteLine(string.Format(
+            "[CORPUS-V2] organic_train_v2.txt -> {0:F2} MB (SimpleWiki {1:F2} MB + Gutenberg {2:F2} MB + BabyLM {3:F2} MB | {4} clean chunks)",
+            new FileInfo(trainV2Out).Length / (1024.0 * 1024.0),
+            bWiki / (1024.0 * 1024.0), bGut / (1024.0 * 1024.0), bBaby / (1024.0 * 1024.0), allTrain.Count));
+        Console.WriteLine(string.Format(
+            "[CORPUS-V2] wikitext103_test.txt -> {0:F2} MB (official Salesforce/wikitext test split)",
+            new FileInfo(wt103TestOut).Length / (1024.0 * 1024.0)));
+        Console.WriteLine(string.Format(
+            "[CORPUS-V2] organic_sft_v2.txt -> {0:F2} MB ({1} pairs: {2} Dolly + {3} OASST2 + {4} organic replay)",
+            new FileInfo(sftV2Out).Length / (1024.0 * 1024.0), sftBlocks.Count, dollyCount, oasstCount, replayCount));
+    }
 }
 '@
 
 Add-Type -TypeDefinition $code -Language CSharp -ReferencedAssemblies @("System.Web.Extensions")
 
-$trainOut = Join-Path $root "data\organic_train.txt"
-$validOut = Join-Path $root "data\organic_valid.txt"
-$wt103Out = Join-Path $root "data\wikitext103_valid.txt"
-$sftOut   = Join-Path $root "data\organic_sft.txt"
-$babyArr  = @($bncRaw, $childesRaw, $subsRaw, $switchRaw)
+$trainOut     = Join-Path $root "data\organic_train.txt"
+$validOut     = Join-Path $root "data\organic_valid.txt"
+$wt103Out     = Join-Path $root "data\wikitext103_valid.txt"
+$sftOut       = Join-Path $root "data\organic_sft.txt"
+$trainV2Out   = Join-Path $root "data\organic_train_v2.txt"
+$wt103TestOut = Join-Path $root "data\wikitext103_test.txt"
+$sftV2Out     = Join-Path $root "data\organic_sft_v2.txt"
+$babyArr      = @($bncRaw, $childesRaw, $subsRaw, $switchRaw)
 
-Write-Host "[BUILD] Processing 100% organic datasets (strict 93%/7% zero-leakage splits + Dolly/OASST2 SFT)..."
-[OrganicSuiteBuilder]::BuildAll($wikiRaw, $gutRaw, $babyArr, $wt103Raw, $dollyRaw, $oasst2Raw, $trainOut, $validOut, $wt103Out, $sftOut)
-
-if (-not $KeepRaw -and (Test-Path $trainOut) -and (Test-Path $validOut) -and (Test-Path $wt103Out) -and (Test-Path $sftOut)) {
-    Write-Host "[CLEAN] Removing raw organic download cache $rawDir (pass -KeepRaw to preserve)..."
-    Remove-Item -LiteralPath $rawDir -Recurse -Force
+if ($V2) {
+    Write-Host "[BUILD-V2] Processing stub-filtered ~100 MB organic_train_v2 + WikiText-103 test + replay-mixed SFT v2..."
+    [OrganicSuiteBuilder]::BuildV2($wikiRaw, $gutRaw, $babyArr, $wt103TestRaw, $dollyRaw, $oasst2Raw, $trainV2Out, $wt103TestOut, $sftV2Out)
+    if (-not $KeepRaw -and (Test-Path $trainV2Out) -and (Test-Path $wt103TestOut) -and (Test-Path $sftV2Out)) {
+        Write-Host "[CLEAN] Removing raw organic download cache $rawDir (pass -KeepRaw to preserve)..."
+        Remove-Item -LiteralPath $rawDir -Recurse -Force
+    }
+} else {
+    Write-Host "[BUILD] Processing 100% organic datasets (strict 93%/7% zero-leakage splits + Dolly/OASST2 SFT)..."
+    [OrganicSuiteBuilder]::BuildAll($wikiRaw, $gutRaw, $babyArr, $wt103Raw, $dollyRaw, $oasst2Raw, $trainOut, $validOut, $wt103Out, $sftOut)
+    if (-not $KeepRaw -and (Test-Path $trainOut) -and (Test-Path $validOut) -and (Test-Path $wt103Out) -and (Test-Path $sftOut)) {
+        Write-Host "[CLEAN] Removing raw organic download cache $rawDir (pass -KeepRaw to preserve)..."
+        Remove-Item -LiteralPath $rawDir -Recurse -Force
+    }
 }
