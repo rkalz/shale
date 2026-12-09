@@ -275,6 +275,33 @@ static char* ReadTextFile(const char* path, size_t* out_sz) {
     return buf;
 }
 
+static uint8_t* ReadBinaryFile(const char* path, size_t* out_sz) {
+    FILE* f = fopen(path, "rb");
+    if (!f) return nullptr;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (sz < 32 || sz > 16 * 1024 * 1024) { fclose(f); return nullptr; }
+    uint8_t* buf = (uint8_t*)malloc((size_t)sz);
+    if (!buf) { fclose(f); return nullptr; }
+    size_t nr = fread(buf, 1, (size_t)sz, f);
+    fclose(f);
+    if (nr != (size_t)sz || memcmp(buf, "DXBC", 4) != 0) {
+        free(buf);
+        return nullptr;
+    }
+    if (out_sz) *out_sz = nr;
+    return buf;
+}
+
+static void WriteBinaryFile(const char* path, const void* data, size_t sz) {
+    if (!path || !data || sz < 32) return;
+    FILE* f = fopen(path, "wb");
+    if (!f) return;
+    fwrite(data, 1, sz, f);
+    fclose(f);
+}
+
 extern "C" char* sil_d3d12_read_hlsl(const char* kernel_dir, const char* filename, size_t* out_sz) {
     if (!filename || !filename[0]) return nullptr;
     char path[560];
@@ -396,20 +423,37 @@ static SilThreadRet SIL_THREAD_CALL batch_compile_worker(void* arg) {
     return (SilThreadRet)0;
 }
 
+static void InsertDxbcCacheLocked(const char* key, uint64_t shash, uint8_t* data, size_t size,
+                                  const uint8_t** out_ptr, size_t* out_size) {
+    int slot = -1;
+    for (int c = 0; c < g_dxbc_count; c++) {
+        if (strcmp(g_dxbc_cache[c].key, key) == 0) { slot = c; break; }
+    }
+    if (slot < 0 && g_dxbc_count < 64) slot = g_dxbc_count++;
+    if (slot >= 0) {
+        free(g_dxbc_cache[slot].data);
+        snprintf(g_dxbc_cache[slot].key, sizeof(g_dxbc_cache[slot].key), "%s", key);
+        g_dxbc_cache[slot].src_hash = shash;
+        g_dxbc_cache[slot].data = data;
+        g_dxbc_cache[slot].size = size;
+    }
+    if (out_ptr) *out_ptr = data;
+    if (out_size) *out_size = size;
+}
+
 extern "C" int sil_d3d12_compile_batch(const char* src, size_t src_len, const char* file_tag,
                                        const char* const* entries, int n_entries,
                                        const uint8_t** out_ptrs, size_t* out_sizes) {
     if (!src || !entries || n_entries <= 0 || n_entries > 64 || !out_ptrs || !out_sizes) return 0;
-    auto fn_compile = (PFN_ShaleD3DCompile)sil_d3d12_get_compile_fn();
-    if (!fn_compile) {
-        printf("[D3D12] sil_d3d12_compile_batch: D3DCompile unavailable\n");
-        fflush(stdout);
-        return 0;
-    }
 
+    double t_start = sil_now_sec();
     uint64_t shash = fnv1a_64(src, src_len);
-    int miss_idx[64];
-    int n_miss = 0;
+    char shash_hex[17];
+    snprintf(shash_hex, sizeof(shash_hex), "%016llx", (unsigned long long)shash);
+
+    int ram_miss_idx[64];
+    int n_ram_miss = 0;
+    int n_ram_hit = 0;
 
     while (InterlockedCompareExchange(&g_dxbc_lock, 1, 0) != 0) {}
     for (int i = 0; i < n_entries; i++) {
@@ -421,14 +465,57 @@ extern "C" int sil_d3d12_compile_batch(const char* src, size_t src_len, const ch
             if (g_dxbc_cache[c].src_hash == shash && strcmp(g_dxbc_cache[c].key, k) == 0) {
                 out_ptrs[i] = g_dxbc_cache[c].data;
                 out_sizes[i] = g_dxbc_cache[c].size;
+                n_ram_hit++;
                 break;
             }
         }
-        if (!out_ptrs[i]) miss_idx[n_miss++] = i;
+        if (!out_ptrs[i]) ram_miss_idx[n_ram_miss++] = i;
     }
     InterlockedExchange(&g_dxbc_lock, 0);
 
-    if (n_miss == 0) return 1;
+    if (n_ram_miss == 0) return 1;
+
+    int miss_idx[64];
+    int n_miss = 0;
+    int n_disk_hit = 0;
+    for (int m = 0; m < n_ram_miss; m++) {
+        int ei = ram_miss_idx[m];
+        uint8_t* disk_data = nullptr;
+        size_t disk_sz = 0;
+        char cpath[600];
+        if (g_d3d12_default_kernel_dir[0]) {
+            snprintf(cpath, sizeof(cpath), "%s\\cso\\%s_%s.cso", g_d3d12_default_kernel_dir, entries[ei], shash_hex);
+            disk_data = ReadBinaryFile(cpath, &disk_sz);
+        }
+        if (!disk_data && g_d3d12_override_kernel_dir[0]) {
+            snprintf(cpath, sizeof(cpath), "%s\\dxbc_cache\\%s_%s.cso", g_d3d12_override_kernel_dir, entries[ei], shash_hex);
+            disk_data = ReadBinaryFile(cpath, &disk_sz);
+        }
+        if (disk_data) {
+            char k[128];
+            snprintf(k, sizeof(k), "%s:%s", file_tag ? file_tag : "hlsl", entries[ei]);
+            while (InterlockedCompareExchange(&g_dxbc_lock, 1, 0) != 0) {}
+            InsertDxbcCacheLocked(k, shash, disk_data, disk_sz, &out_ptrs[ei], &out_sizes[ei]);
+            InterlockedExchange(&g_dxbc_lock, 0);
+            n_disk_hit++;
+        } else {
+            miss_idx[n_miss++] = ei;
+        }
+    }
+
+    if (n_miss == 0) {
+        printf("[D3D12] %s shaders: %d ram, %d cso/disk, 0 compiled (%.1f ms)\n",
+               file_tag ? file_tag : "hlsl", n_ram_hit, n_disk_hit, (sil_now_sec() - t_start) * 1000.0);
+        fflush(stdout);
+        return 1;
+    }
+
+    auto fn_compile = (PFN_ShaleD3DCompile)sil_d3d12_get_compile_fn();
+    if (!fn_compile) {
+        printf("[D3D12] sil_d3d12_compile_batch: D3DCompile unavailable (missed %d)\n", n_miss);
+        fflush(stdout);
+        return 0;
+    }
 
     uint8_t* miss_data[64] = {};
     size_t   miss_size[64] = {};
@@ -436,13 +523,6 @@ extern "C" int sil_d3d12_compile_batch(const char* src, size_t src_len, const ch
                               entries, miss_idx, n_miss, miss_data, miss_size, 0, 0 };
     int n_threads = (n_miss < 4) ? n_miss : 4;
     SilThread ths[4];
-    BatchCompileTask wtasks[4];
-    for (int t = 1; t < n_threads; t++) {
-        wtasks[t] = task;
-        wtasks[t].tid = t;
-        /* share next_item via pointer? No, use a single task pointer! */
-    }
-    (void)wtasks;
     struct WorkerWrap { BatchCompileTask* t; int tid; } wraps[4];
     auto worker_fn = [](void* p) -> SilThreadRet {
         WorkerWrap* w = (WorkerWrap*)p;
@@ -502,7 +582,14 @@ extern "C" int sil_d3d12_compile_batch(const char* src, size_t src_len, const ch
     worker_fn(&wraps[0]);
     for (int t = 1; t < n_threads; t++) sil_thread_join(ths[t]);
 
+    if (g_d3d12_override_kernel_dir[0]) {
+        char cdir[560];
+        snprintf(cdir, sizeof(cdir), "%s\\dxbc_cache", g_d3d12_override_kernel_dir);
+        CreateDirectoryA(cdir, nullptr);
+    }
+
     int all_ok = 1;
+    int n_compiled = 0;
     while (InterlockedCompareExchange(&g_dxbc_lock, 1, 0) != 0) {}
     for (int m = 0; m < n_miss; m++) {
         int ei = miss_idx[m];
@@ -510,27 +597,20 @@ extern "C" int sil_d3d12_compile_batch(const char* src, size_t src_len, const ch
             all_ok = 0;
             continue;
         }
+        n_compiled++;
+        if (g_d3d12_override_kernel_dir[0]) {
+            char cpath[600];
+            snprintf(cpath, sizeof(cpath), "%s\\dxbc_cache\\%s_%s.cso", g_d3d12_override_kernel_dir, entries[ei], shash_hex);
+            WriteBinaryFile(cpath, miss_data[m], miss_size[m]);
+        }
         char k[128];
         snprintf(k, sizeof(k), "%s:%s", file_tag ? file_tag : "hlsl", entries[ei]);
-        int slot = -1;
-        for (int c = 0; c < g_dxbc_count; c++) {
-            if (strcmp(g_dxbc_cache[c].key, k) == 0) { slot = c; break; }
-        }
-        if (slot < 0 && g_dxbc_count < 64) slot = g_dxbc_count++;
-        if (slot >= 0) {
-            free(g_dxbc_cache[slot].data);
-            snprintf(g_dxbc_cache[slot].key, sizeof(g_dxbc_cache[slot].key), "%s", k);
-            g_dxbc_cache[slot].src_hash = shash;
-            g_dxbc_cache[slot].data = miss_data[m];
-            g_dxbc_cache[slot].size = miss_size[m];
-            out_ptrs[ei] = miss_data[m];
-            out_sizes[ei] = miss_size[m];
-        } else {
-            out_ptrs[ei] = miss_data[m];
-            out_sizes[ei] = miss_size[m];
-        }
+        InsertDxbcCacheLocked(k, shash, miss_data[m], miss_size[m], &out_ptrs[ei], &out_sizes[ei]);
     }
     InterlockedExchange(&g_dxbc_lock, 0);
+    printf("[D3D12] %s shaders: %d ram, %d cso/disk, %d compiled (%.1f ms)\n",
+           file_tag ? file_tag : "hlsl", n_ram_hit, n_disk_hit, n_compiled, (sil_now_sec() - t_start) * 1000.0);
+    fflush(stdout);
     return all_ok;
 }
 

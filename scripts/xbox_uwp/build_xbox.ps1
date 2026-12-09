@@ -177,6 +177,32 @@ Copy-Item (Join-Path $RootDir "src\ui\xbox_uwp\Assets\*.png") (Join-Path $StageD
 Copy-Item $InferHlsl (Join-Path $StageDir "kernels\")
 Copy-Item $TrainHlsl (Join-Path $StageDir "kernels\")
 
+Add-Type -TypeDefinition @"
+public static class ShaleHash {
+    public static string Fnv1a64Hex(byte[] data) {
+        unchecked {
+            ulong h = 14695981039346656037UL;
+            for (int i = 0; i < data.Length; i++) {
+                h ^= data[i];
+                h *= 1099511628211UL;
+            }
+            return h.ToString("x16");
+        }
+    }
+}
+"@
+$CsoStageDir = Join-Path $StageDir "kernels\cso"
+New-Item -ItemType Directory -Force -Path $CsoStageDir | Out-Null
+$InferHash = [ShaleHash]::Fnv1a64Hex([System.IO.File]::ReadAllBytes($InferHlsl))
+$TrainHash = [ShaleHash]::Fnv1a64Hex([System.IO.File]::ReadAllBytes($TrainHlsl))
+foreach ($e in $InferEntries) {
+    Copy-Item (Join-Path $FxcDir "$e.cso") (Join-Path $CsoStageDir "${e}_${InferHash}.cso")
+}
+foreach ($e in $TrainEntries) {
+    Copy-Item (Join-Path $FxcDir "$e.cso") (Join-Path $CsoStageDir "${e}_${TrainHash}.cso")
+}
+Write-Host "  Staged $($InferEntries.Count + $TrainEntries.Count) pre-compiled .cso shaders (infer=$InferHash train=$TrainHash)."
+
 $MsixOut = Join-Path $BuildDir "shale_xbox_unsigned.msix"
 & $MakeAppx pack /d $StageDir /p $MsixOut /o
 if ($LASTEXITCODE -ne 0) { throw "MakeAppx pack failed" }

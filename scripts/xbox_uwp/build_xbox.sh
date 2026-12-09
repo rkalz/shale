@@ -164,6 +164,11 @@ echo "[MSIX] Staged AppxManifest.xml Version=1.0.0.${REV}"
 cp "$ROOT_DIR/src/ui/xbox_uwp/Assets/"*.png "$STAGE_DIR/Assets/"
 cp "$ROOT_DIR/kernels/gcn1_infer.hlsl" "$STAGE_DIR/kernels/"
 cp "$ROOT_DIR/kernels/gcn1_train.hlsl" "$STAGE_DIR/kernels/"
+if [ -d "$ROOT_DIR/build/xbox/cso" ] && compgen -G "$ROOT_DIR/build/xbox/cso/*.cso" >/dev/null; then
+  mkdir -p "$STAGE_DIR/kernels/cso"
+  cp "$ROOT_DIR/build/xbox/cso/"*.cso "$STAGE_DIR/kernels/cso/"
+  echo "[MSIX] Staged $(ls -1 "$STAGE_DIR/kernels/cso/"*.cso | wc -l | tr -d ' ') pre-compiled .cso shaders."
+fi
 
 UNSIGNED_MSIX="$BUILD_DIR/shale_xbox_unsigned.msix"
 SIGNED_MSIX="$BUILD_DIR/shale_xbox.msix"
