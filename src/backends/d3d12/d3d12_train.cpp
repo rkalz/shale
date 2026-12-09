@@ -63,6 +63,9 @@ struct D3d12TrainCtx {
     ID3D12PipelineState* pso_sgemm_nn = nullptr;
     ID3D12PipelineState* pso_sgemm_nt = nullptr;
     ID3D12PipelineState* pso_sgemm_tn = nullptr;
+    ID3D12PipelineState* pso_sgemm_nn_128 = nullptr;
+    ID3D12PipelineState* pso_sgemm_nt_128 = nullptr;
+    ID3D12PipelineState* pso_sgemm_tn_128 = nullptr;
     ID3D12PipelineState* pso_ste_t158 = nullptr;
     ID3D12PipelineState* pso_emb_fwd = nullptr;
     ID3D12PipelineState* pso_emb_bwd = nullptr;
@@ -73,12 +76,16 @@ struct D3d12TrainCtx {
     ID3D12PipelineState* pso_attn_fwd = nullptr;
     ID3D12PipelineState* pso_attn_dq = nullptr;
     ID3D12PipelineState* pso_attn_dkv = nullptr;
+    ID3D12PipelineState* pso_attn_fwd_64 = nullptr;
+    ID3D12PipelineState* pso_attn_dq_64 = nullptr;
+    ID3D12PipelineState* pso_attn_dkv_64 = nullptr;
     ID3D12PipelineState* pso_glu_fwd = nullptr;
     ID3D12PipelineState* pso_glu_bwd = nullptr;
     ID3D12PipelineState* pso_vec_add = nullptr;
     ID3D12PipelineState* pso_zero = nullptr;
     ID3D12PipelineState* pso_ce = nullptr;
     ID3D12PipelineState* pso_adamw = nullptr;
+    bool                 device_removed = false;
 };
 
 static char* ReadTrainHlsl(const char* kernel_dir, size_t* out_len) {
@@ -163,15 +170,38 @@ static bool AllocSharedTrainBuf(D3d12TrainCtx* c, uint64_t bytes, TrainBuf* out)
 }
 
 static void SyncSubmit(D3d12TrainCtx* c) {
+    if (c->device_removed) return;
+    if (c->fence->GetCompletedValue() == UINT64_MAX) {
+        c->device_removed = true;
+        printf("[D3D12-TRAIN] GPU device already removed (reason=0x%08X)\n",
+               (unsigned)c->dev->GetDeviceRemovedReason());
+        fflush(stdout);
+        return;
+    }
     c->list->Close();
     ID3D12CommandList* lists[] = { c->list };
     sil_d3d12_gpu_begin();
     c->queue->ExecuteCommandLists(1, lists);
     c->fence_val++;
     c->queue->Signal(c->fence, c->fence_val);
-    if (c->fence->GetCompletedValue() < c->fence_val) {
+    UINT64 done = c->fence->GetCompletedValue();
+    if (done == UINT64_MAX) {
+        c->device_removed = true;
+        printf("[D3D12-TRAIN] GPU device lost during submit (reason=0x%08X)\n",
+               (unsigned)c->dev->GetDeviceRemovedReason());
+        fflush(stdout);
+        sil_d3d12_gpu_end();
+        return;
+    }
+    if (done < c->fence_val) {
         c->fence->SetEventOnCompletion(c->fence_val, c->fence_ev);
-        WaitForSingleObject(c->fence_ev, 10000);
+        DWORD wr = WaitForSingleObject(c->fence_ev, 10000);
+        if (wr == WAIT_TIMEOUT || c->fence->GetCompletedValue() == UINT64_MAX) {
+            c->device_removed = true;
+            printf("[D3D12-TRAIN] GPU wait failed/removed (wr=%lu, reason=0x%08X)\n",
+                   (unsigned long)wr, (unsigned)c->dev->GetDeviceRemovedReason());
+            fflush(stdout);
+        }
     }
     sil_d3d12_gpu_end();
 }
@@ -308,9 +338,14 @@ extern "C" void sil_d3d12_read_hybrid_stats(int* out_ga_gpu, int* out_ga_cpu, do
     if (out_cpu_ms) *out_cpu_ms = (double)InterlockedCompareExchange(&g_hyb_cpu_ms_x10, 0, 0) * 0.1;
 }
 
+static void FreeTrainCtx(D3d12TrainCtx* c);
+
 static D3d12TrainCtx* CreateTrainCtx(const char* kernel_dir) {
     IDXGIFactory4* fac = nullptr;
-    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory4), (void**)&fac))) return nullptr;
+    if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory4), (void**)&fac))) {
+        printf("[D3D12-TRAIN] CreateDXGIFactory1 failed\n"); fflush(stdout);
+        return nullptr;
+    }
     IDXGIAdapter1* best_ad = nullptr;
     char dev_name[128] = "D3D12";
     for (UINT i = 0; ; i++) {
@@ -326,13 +361,21 @@ static D3d12TrainCtx* CreateTrainCtx(const char* kernel_dir) {
         ad->Release();
     }
     fac->Release();
-    if (!best_ad) return nullptr;
+    if (!best_ad) {
+        printf("[D3D12-TRAIN] No hardware DXGI adapter found\n"); fflush(stdout);
+        return nullptr;
+    }
 
+    double t_dev0 = sil_now_sec();
     auto fn_create = (PFN_ShaleD3D12CreateDeviceT)sil_d3d12_get_create_device_fn();
     ID3D12Device* dev = nullptr;
     HRESULT hr = fn_create ? fn_create(best_ad, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), (void**)&dev) : E_FAIL;
+    double create_ms = (sil_now_sec() - t_dev0) * 1000.0;
     best_ad->Release();
-    if (FAILED(hr) || !dev) return nullptr;
+    if (FAILED(hr) || !dev) {
+        printf("[D3D12-TRAIN] D3D12CreateDevice failed (hr=0x%08X, %.0fms)\n", (unsigned)hr, create_ms); fflush(stdout);
+        return nullptr;
+    }
 
     D3d12TrainCtx* c = (D3d12TrainCtx*)calloc(1, sizeof(D3d12TrainCtx));
     c->dev = dev;
@@ -345,24 +388,45 @@ static D3d12TrainCtx* CreateTrainCtx(const char* kernel_dir) {
         }
     }
 
-    D3D12_COMMAND_LIST_TYPE qtype = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    double t_q0 = sil_now_sec();
+    D3D12_COMMAND_LIST_TYPE qtype = D3D12_COMMAND_LIST_TYPE_DIRECT;
     D3D12_COMMAND_QUEUE_DESC qd = {};
     qd.Type = qtype;
     if (FAILED(dev->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), (void**)&c->queue)) ||
         FAILED(dev->CreateCommandAllocator(qtype, __uuidof(ID3D12CommandAllocator), (void**)&c->alloc)) ||
         FAILED(dev->CreateCommandList(0, qtype, c->alloc, nullptr, __uuidof(ID3D12GraphicsCommandList), (void**)&c->list))) {
         SafeRelT(c->list); SafeRelT(c->alloc); SafeRelT(c->queue);
-        qtype = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        qtype = D3D12_COMMAND_LIST_TYPE_COMPUTE;
         qd.Type = qtype;
         if (FAILED(dev->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), (void**)&c->queue)) ||
             FAILED(dev->CreateCommandAllocator(qtype, __uuidof(ID3D12CommandAllocator), (void**)&c->alloc)) ||
             FAILED(dev->CreateCommandList(0, qtype, c->alloc, nullptr, __uuidof(ID3D12GraphicsCommandList), (void**)&c->list))) {
+            printf("[D3D12-TRAIN] CreateCommandQueue/Alloc/List failed\n"); fflush(stdout);
+            FreeTrainCtx(c);
             return nullptr;
         }
     }
-    if (FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void**)&c->fence))) {
+    double queue_ms = (sil_now_sec() - t_q0) * 1000.0;
+    HRESULT hr_fence = dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void**)&c->fence);
+    if (FAILED(hr_fence)) {
+        HRESULT rem = dev->GetDeviceRemovedReason();
+        printf("[D3D12-TRAIN] CreateFence failed hr=0x%08X removed=0x%08X (create=%.0fms, queue=%.0fms)\n",
+               (unsigned)hr_fence, (unsigned)rem, create_ms, queue_ms);
+        fflush(stdout);
+        FreeTrainCtx(c);
         return nullptr;
     }
+    HRESULT rem_init = dev->GetDeviceRemovedReason();
+    if (FAILED(rem_init)) {
+        printf("[D3D12-TRAIN] Device removed during init (reason=0x%08X, create=%.0fms, queue=%.0fms)\n",
+               (unsigned)rem_init, create_ms, queue_ms);
+        fflush(stdout);
+        FreeTrainCtx(c);
+        return nullptr;
+    }
+    printf("[D3D12-TRAIN] D3D12 %s queue ready (create=%.0fms, queue=%.0fms)\n",
+           (qtype == D3D12_COMMAND_LIST_TYPE_DIRECT) ? "DIRECT" : "COMPUTE", create_ms, queue_ms);
+    fflush(stdout);
     c->list->Close();
     c->fence_ev = CreateEventA(nullptr, FALSE, FALSE, nullptr);
 
@@ -389,8 +453,10 @@ static D3d12TrainCtx* CreateTrainCtx(const char* kernel_dir) {
         FAILED(fn_ser(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rsb, &rse)) ||
         FAILED(dev->CreateRootSignature(0, rsb->GetBufferPointer(), rsb->GetBufferSize(),
                                         __uuidof(ID3D12RootSignature), (void**)&c->rs))) {
+        printf("[D3D12-TRAIN] CreateRootSignature failed (fn_ser=%p)\n", (void*)fn_ser); fflush(stdout);
         if (rse) rse->Release();
         SafeRelT(rsb);
+        FreeTrainCtx(c);
         return nullptr;
     }
     SafeRelT(rse);
@@ -399,45 +465,64 @@ static D3d12TrainCtx* CreateTrainCtx(const char* kernel_dir) {
     size_t slen = 0;
     char* src = ReadTrainHlsl(kernel_dir, &slen);
     if (!src) {
-        fprintf(stderr, "[D3D12-TRAIN] Cannot read gcn1_train.hlsl\n");
+        printf("[D3D12-TRAIN] Cannot read gcn1_train.hlsl (kernel_dir=%s)\n", kernel_dir ? kernel_dir : "(null)");
+        fflush(stdout);
+        FreeTrainCtx(c);
         return nullptr;
     }
-    static const char* const k_train_entries[19] = {
-        "sgemm_nn_gcn", "sgemm_nt_gcn", "sgemm_tn_gcn", "quantize_ste_t158_gcn",
+    printf("[D3D12-TRAIN] Read gcn1_train.hlsl (%zu bytes), compiling 25 shaders...\n", slen);
+    fflush(stdout);
+    static const char* const k_train_entries[25] = {
+        "sgemm_nn_gcn", "sgemm_nt_gcn", "sgemm_tn_gcn",
+        "sgemm_nn_128_gcn", "sgemm_nt_128_gcn", "sgemm_tn_128_gcn",
+        "quantize_ste_t158_gcn",
         "embed_fwd_gcn", "embed_bwd_gcn", "rmsnorm_fwd_gcn", "rmsnorm_bwd_dx_gcn",
         "rmsnorm_bwd_dw_gcn", "rope_fwd_bwd_gcn", "attn_fwd_gcn", "attn_bwd_dq_gcn",
-        "attn_bwd_dkv_gcn", "relu2_glu_fwd_gcn", "relu2_glu_bwd_gcn", "vec_add_gcn",
+        "attn_bwd_dkv_gcn", "attn_fwd_64_gcn", "attn_bwd_dq_64_gcn", "attn_bwd_dkv_64_gcn",
+        "relu2_glu_fwd_gcn", "relu2_glu_bwd_gcn", "vec_add_gcn",
         "zero_buf_gcn", "cross_entropy_fwd_bwd_gcn", "adamw_step_gcn"
     };
-    const uint8_t* bc_ptrs[19] = {};
-    size_t         bc_sizes[19] = {};
-    bool ok = sil_d3d12_compile_batch(src, slen, "gcn1_train.hlsl", k_train_entries, 19, bc_ptrs, bc_sizes) != 0;
+    const uint8_t* bc_ptrs[25] = {};
+    size_t         bc_sizes[25] = {};
+    bool ok = sil_d3d12_compile_batch(src, slen, "gcn1_train.hlsl", k_train_entries, 25, bc_ptrs, bc_sizes) != 0;
     free(src);
+    if (!ok) {
+        printf("[D3D12-TRAIN] sil_d3d12_compile_batch failed\n"); fflush(stdout);
+    }
     if (ok) {
-        ID3D12PipelineState** psos[19] = {
-            &c->pso_sgemm_nn, &c->pso_sgemm_nt, &c->pso_sgemm_tn, &c->pso_ste_t158,
+        ID3D12PipelineState** psos[25] = {
+            &c->pso_sgemm_nn, &c->pso_sgemm_nt, &c->pso_sgemm_tn,
+            &c->pso_sgemm_nn_128, &c->pso_sgemm_nt_128, &c->pso_sgemm_tn_128,
+            &c->pso_ste_t158,
             &c->pso_emb_fwd, &c->pso_emb_bwd, &c->pso_rms_fwd, &c->pso_rms_dx,
             &c->pso_rms_dw, &c->pso_rope, &c->pso_attn_fwd, &c->pso_attn_dq,
-            &c->pso_attn_dkv, &c->pso_glu_fwd, &c->pso_glu_bwd, &c->pso_vec_add,
+            &c->pso_attn_dkv, &c->pso_attn_fwd_64, &c->pso_attn_dq_64, &c->pso_attn_dkv_64,
+            &c->pso_glu_fwd, &c->pso_glu_bwd, &c->pso_vec_add,
             &c->pso_zero, &c->pso_ce, &c->pso_adamw
         };
-        for (int i = 0; i < 19; i++) {
+        for (int i = 0; i < 25; i++) {
             if (!CreateTrainPSOFromBC(dev, c->rs, bc_ptrs[i], bc_sizes[i], psos[i])) {
+                printf("[D3D12-TRAIN] CreateComputePipelineState failed for %s\n", k_train_entries[i]); fflush(stdout);
                 ok = false;
                 break;
             }
         }
     }
-    if (!ok) return nullptr;
+    if (!ok) {
+        FreeTrainCtx(c);
+        return nullptr;
+    }
     return c;
 }
 
 static void FreeTrainCtx(D3d12TrainCtx* c) {
     if (!c) return;
     SafeRelT(c->pso_sgemm_nn); SafeRelT(c->pso_sgemm_nt); SafeRelT(c->pso_sgemm_tn);
+    SafeRelT(c->pso_sgemm_nn_128); SafeRelT(c->pso_sgemm_nt_128); SafeRelT(c->pso_sgemm_tn_128);
     SafeRelT(c->pso_ste_t158); SafeRelT(c->pso_emb_fwd); SafeRelT(c->pso_emb_bwd);
     SafeRelT(c->pso_rms_fwd); SafeRelT(c->pso_rms_dx); SafeRelT(c->pso_rms_dw);
     SafeRelT(c->pso_rope); SafeRelT(c->pso_attn_fwd); SafeRelT(c->pso_attn_dq); SafeRelT(c->pso_attn_dkv);
+    SafeRelT(c->pso_attn_fwd_64); SafeRelT(c->pso_attn_dq_64); SafeRelT(c->pso_attn_dkv_64);
     SafeRelT(c->pso_glu_fwd); SafeRelT(c->pso_glu_bwd); SafeRelT(c->pso_vec_add);
     SafeRelT(c->pso_zero); SafeRelT(c->pso_ce); SafeRelT(c->pso_adamw);
     if (c->fence_ev) CloseHandle(c->fence_ev);
@@ -452,15 +537,19 @@ static void DispatchSgemmEx(D3d12TrainCtx* c, int trans_a, int trans_b,
     TrainRC rc = {};
     rc.p0 = M; rc.p1 = N; rc.p2 = K;
     rc.f0 = alpha; rc.f1 = beta;
-    ID3D12PipelineState* pso = c->pso_sgemm_nn;
-    if (trans_a && !trans_b) pso = c->pso_sgemm_tn;
-    else if (!trans_a && trans_b) pso = c->pso_sgemm_nt;
+    uint32_t tiles128 = ((M + 127u) / 128u) * ((N + 127u) / 128u);
+    int use128 = (tiles128 >= 24u && K >= 64u && (M & 3u) == 0u && (N & 3u) == 0u && (K & 7u) == 0u &&
+                  c->pso_sgemm_nn_128 && c->pso_sgemm_nt_128 && c->pso_sgemm_tn_128);
+    ID3D12PipelineState* pso = use128 ? c->pso_sgemm_nn_128 : c->pso_sgemm_nn;
+    if (trans_a && !trans_b) pso = use128 ? c->pso_sgemm_tn_128 : c->pso_sgemm_tn;
+    else if (!trans_a && trans_b) pso = use128 ? c->pso_sgemm_nt_128 : c->pso_sgemm_nt;
     c->list->SetPipelineState(pso);
     c->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
     c->list->SetComputeRootShaderResourceView(1, A->va);
     c->list->SetComputeRootShaderResourceView(2, B->va);
     c->list->SetComputeRootUnorderedAccessView(5, C->va);
-    c->list->Dispatch((N + 63u) / 64u, (M + 63u) / 64u, 1u);
+    if (use128) c->list->Dispatch((N + 127u) / 128u, (M + 127u) / 128u, 1u);
+    else        c->list->Dispatch((N + 63u) / 64u, (M + 63u) / 64u, 1u);
     if (barrier) TUavBarrier(c, C->res);
 }
 
@@ -522,14 +611,145 @@ int d3d12_train_sanity_check(const char* kernel_dir) {
             if (err > max_err) max_err = err;
         }
     }
-    printf("  [PASS] GCN 1.1 SGEMM 512x512 | %.2f GFLOP/s (%.2f ms) | max_err=%.6f\n",
-           gflops, dt * 1000.0, max_err);
+    printf("  [%s] GCN 1.1 SGEMM 512x512 | %.2f GFLOP/s (%.2f ms) | max_err=%.6f\n",
+           (!c->device_removed && max_err < 1e-3f) ? "PASS" : "FAIL", gflops, dt * 1000.0, max_err);
+
+    /* Verify NT and TN 128x128 SGEMM paths (M=1024, N=512 -> 32 tiles >= 24) */
+    const uint32_t MV = 1024, NV = 512, KV = 512;
+    size_t bytes_a = (size_t)MV * KV * sizeof(float), bytes_b = (size_t)KV * NV * sizeof(float), bytes_c = (size_t)MV * NV * sizeof(float);
+    float* hAV = (float*)malloc(bytes_a); float* hBV = (float*)malloc(bytes_b); float* hCV = (float*)malloc(bytes_c);
+    for (uint32_t i = 0; i < MV * KV; i++) hAV[i] = ((float)((i * 37) % 19) - 9.0f) * 0.05f;
+    for (uint32_t i = 0; i < KV * NV; i++) hBV[i] = ((float)((i * 53) % 17) - 8.0f) * 0.05f;
+    TrainBuf dAV, dBV, dCV;
+    AllocTrainBuf(c, bytes_a, &dAV); AllocTrainBuf(c, bytes_b, &dBV); AllocTrainBuf(c, bytes_c, &dCV);
+    UploadTrainBytes(c, hAV, bytes_a, &dAV); UploadTrainBytes(c, hBV, bytes_b, &dBV);
+    float max_err_nt = 0.0f, max_err_tn = 0.0f;
+    c->alloc->Reset(); c->list->Reset(c->alloc, nullptr); c->list->SetComputeRootSignature(c->rs);
+    DispatchSgemm(c, 0, 1, MV, NV, KV, &dAV, &dBV, &dCV, 1.0f, 0.0f); SyncSubmit(c);
+    ReadbackTrainBytes(c, &dCV, bytes_c, hCV);
+    for (uint32_t r = 0; r < 16; r++) for (uint32_t col = 0; col < 16; col++) {
+        float ref = 0.0f; for (uint32_t k = 0; k < KV; k++) ref += hAV[r * KV + k] * hBV[col * KV + k];
+        float err = fabsf(hCV[r * NV + col] - ref); if (err > max_err_nt) max_err_nt = err;
+    }
+    c->alloc->Reset(); c->list->Reset(c->alloc, nullptr); c->list->SetComputeRootSignature(c->rs);
+    DispatchSgemm(c, 1, 0, MV, NV, KV, &dAV, &dBV, &dCV, 1.0f, 0.0f); SyncSubmit(c);
+    ReadbackTrainBytes(c, &dCV, bytes_c, hCV);
+    for (uint32_t r = 0; r < 16; r++) for (uint32_t col = 0; col < 16; col++) {
+        float ref = 0.0f; for (uint32_t k = 0; k < KV; k++) ref += hAV[k * MV + r] * hBV[k * NV + col];
+        float err = fabsf(hCV[r * NV + col] - ref); if (err > max_err_tn) max_err_tn = err;
+    }
+    printf("  [%s] GCN 1.1 SGEMM NT/TN 1024x512 | max_err_nt=%.6f max_err_tn=%.6f\n",
+           (!c->device_removed && max_err_nt < 1e-3f && max_err_tn < 1e-3f) ? "PASS" : "FAIL", max_err_nt, max_err_tn);
+    FreeTrainBuf(&dAV); FreeTrainBuf(&dBV); FreeTrainBuf(&dCV);
+    free(hAV); free(hBV); free(hCV);
+
+    /* Verify TN 4096x160x512 with beta=1.0f + non-128-multiple N=160 */
+    float max_err_tn_b1 = 0.0f;
+    {
+        const uint32_t MT = 4096, NT = 160, KT = 512;
+        float* hAT = (float*)malloc((size_t)KT * MT * sizeof(float));
+        float* hBT = (float*)malloc((size_t)KT * NT * sizeof(float));
+        float* hCT = (float*)malloc((size_t)MT * NT * sizeof(float));
+        for (size_t i = 0; i < (size_t)KT * MT; i++) hAT[i] = ((float)((i * 29) % 13) - 6.0f) * 0.03f;
+        for (size_t i = 0; i < (size_t)KT * NT; i++) hBT[i] = ((float)((i * 41) % 11) - 5.0f) * 0.03f;
+        for (size_t i = 0; i < (size_t)MT * NT; i++) hCT[i] = 0.25f;
+        TrainBuf dAT, dBT, dCT;
+        AllocTrainBuf(c, (size_t)KT * MT * 4u, &dAT);
+        AllocTrainBuf(c, (size_t)KT * NT * 4u, &dBT);
+        AllocTrainBuf(c, (size_t)MT * NT * 4u, &dCT);
+        UploadTrainBytes(c, hAT, (size_t)KT * MT * 4u, &dAT);
+        UploadTrainBytes(c, hBT, (size_t)KT * NT * 4u, &dBT);
+        UploadTrainBytes(c, hCT, (size_t)MT * NT * 4u, &dCT);
+        c->alloc->Reset(); c->list->Reset(c->alloc, nullptr); c->list->SetComputeRootSignature(c->rs);
+        DispatchSgemm(c, 1, 0, MT, NT, KT, &dAT, &dBT, &dCT, 1.0f, 1.0f); SyncSubmit(c);
+        ReadbackTrainBytes(c, &dCT, (size_t)MT * NT * 4u, hCT);
+        uint32_t chk_cols[4] = { 0, 127, 128, 159 };
+        for (uint32_t r = 0; r < 4; r++) for (int ci = 0; ci < 4; ci++) {
+            uint32_t col = chk_cols[ci];
+            float ref = 0.25f;
+            for (uint32_t k = 0; k < KT; k++) ref += hAT[(size_t)k * MT + r] * hBT[(size_t)k * NT + col];
+            float err = fabsf(hCT[(size_t)r * NT + col] - ref);
+            if (err > max_err_tn_b1) max_err_tn_b1 = err;
+        }
+        FreeTrainBuf(&dAT); FreeTrainBuf(&dBT); FreeTrainBuf(&dCT);
+        free(hAT); free(hBT); free(hCT);
+    }
+    printf("  [%s] GCN 1.1 SGEMM TN 4096x160 b1| max_err=%.6f\n",
+           (!c->device_removed && max_err_tn_b1 < 1e-3f) ? "PASS" : "FAIL", max_err_tn_b1);
+
+    /* Verify 64-lane wavefront attn_fwd_64_gcn (B=1, S=16, H=2, KV=1, hd=64) */
+    float max_err_att64 = 0.0f;
+    {
+        const uint32_t BS = 16, HH = 2, HKV = 1, HD = 64;
+        size_t qsz = (size_t)BS * HH * HD, kvsz = (size_t)BS * HKV * HD, psz = (size_t)BS * HH * BS;
+        float* hQ = (float*)malloc(qsz * 4u); float* hK = (float*)malloc(kvsz * 4u);
+        float* hV = (float*)malloc(kvsz * 4u); float* hO = (float*)malloc(qsz * 4u);
+        for (size_t i = 0; i < qsz; i++)  hQ[i] = ((float)((i * 19) % 15) - 7.0f) * 0.1f;
+        for (size_t i = 0; i < kvsz; i++) { hK[i] = ((float)((i * 23) % 17) - 8.0f) * 0.1f; hV[i] = ((float)((i * 31) % 13) - 6.0f) * 0.1f; }
+        TrainBuf dQ, dK, dV, dO, dP;
+        AllocTrainBuf(c, qsz * 4u, &dQ); AllocTrainBuf(c, kvsz * 4u, &dK); AllocTrainBuf(c, kvsz * 4u, &dV);
+        AllocTrainBuf(c, qsz * 4u, &dO); AllocTrainBuf(c, psz * 4u, &dP);
+        UploadTrainBytes(c, hQ, qsz * 4u, &dQ); UploadTrainBytes(c, hK, kvsz * 4u, &dK); UploadTrainBytes(c, hV, kvsz * 4u, &dV);
+        TrainRC arc = {};
+        arc.p0 = 1; arc.p1 = BS; arc.p2 = HH; arc.p3 = HKV; arc.p4 = HD; arc.f0 = 1.0f / sqrtf((float)HD);
+        c->alloc->Reset(); c->list->Reset(c->alloc, nullptr); c->list->SetComputeRootSignature(c->rs);
+        c->list->SetPipelineState(c->pso_attn_fwd_64);
+        c->list->SetComputeRoot32BitConstants(0, 8, &arc, 0);
+        c->list->SetComputeRootShaderResourceView(1, dQ.va);
+        c->list->SetComputeRootShaderResourceView(2, dK.va);
+        c->list->SetComputeRootShaderResourceView(3, dV.va);
+        c->list->SetComputeRootUnorderedAccessView(5, dO.va);
+        c->list->SetComputeRootUnorderedAccessView(6, dP.va);
+        c->list->Dispatch(BS * HH, 1, 1);
+        SyncSubmit(c);
+        ReadbackTrainBytes(c, &dO, qsz * 4u, hO);
+        for (uint32_t s = 0; s < BS; s++) for (uint32_t h = 0; h < HH; h++) {
+            float scores[16], mx = -1e30f;
+            for (uint32_t j = 0; j <= s; j++) {
+                float dt = 0.0f;
+                for (uint32_t d = 0; d < HD; d++) dt += hQ[(s * HH + h) * HD + d] * hK[j * HD + d];
+                scores[j] = dt * arc.f0;
+                if (scores[j] > mx) mx = scores[j];
+            }
+            float lsum = 0.0f;
+            for (uint32_t j = 0; j <= s; j++) { scores[j] = expf(scores[j] - mx); lsum += scores[j]; }
+            for (uint32_t d = 0; d < HD; d++) {
+                float ref = 0.0f;
+                for (uint32_t j = 0; j <= s; j++) ref += (scores[j] / lsum) * hV[j * HD + d];
+                float err = fabsf(hO[(s * HH + h) * HD + d] - ref);
+                if (err > max_err_att64) max_err_att64 = err;
+            }
+        }
+        FreeTrainBuf(&dQ); FreeTrainBuf(&dK); FreeTrainBuf(&dV); FreeTrainBuf(&dO); FreeTrainBuf(&dP);
+        free(hQ); free(hK); free(hV); free(hO);
+    }
+    printf("  [%s] GCN 1.1 AttnFwd hd=64 64L| max_err=%.6f\n",
+           (!c->device_removed && max_err_att64 < 1e-4f) ? "PASS" : "FAIL", max_err_att64);
+
+    /* Benchmark 1024x1024 SGEMM */
+    const uint32_t M2 = 1024;
+    size_t bytes2 = (size_t)M2 * M2 * sizeof(float);
+    TrainBuf dA2, dB2, dC2;
+    AllocTrainBuf(c, bytes2, &dA2); AllocTrainBuf(c, bytes2, &dB2); AllocTrainBuf(c, bytes2, &dC2);
+    c->alloc->Reset(); c->list->Reset(c->alloc, nullptr); c->list->SetComputeRootSignature(c->rs);
+    DispatchSgemm(c, 0, 0, M2, M2, M2, &dA2, &dB2, &dC2, 1.0f, 0.0f); SyncSubmit(c);
+    double t2 = sil_now_sec();
+    for (int it = 0; it < 5; it++) {
+        c->alloc->Reset(); c->list->Reset(c->alloc, nullptr); c->list->SetComputeRootSignature(c->rs);
+        DispatchSgemm(c, 0, 0, M2, M2, M2, &dA2, &dB2, &dC2, 1.0f, 0.0f); SyncSubmit(c);
+    }
+    double dt2 = (sil_now_sec() - t2) / 5.0;
+    double gflops2 = (2.0 * (double)M2 * (double)M2 * (double)M2) / (dt2 * 1e9);
+    printf("  [%s] GCN 1.1 SGEMM 1024x1024| %.2f GFLOP/s (%.2f ms)\n",
+           !c->device_removed ? "PASS" : "FAIL", gflops2, dt2 * 1000.0);
+    FreeTrainBuf(&dA2); FreeTrainBuf(&dB2); FreeTrainBuf(&dC2);
     printf("  [INFO] Hybrid CPU+GPU UMA L0 Trainer | Ready (Jaguar 5T + GCN 1.1 Split)\n");
 
+    bool dev_ok = !c->device_removed;
     FreeTrainBuf(&dA); FreeTrainBuf(&dB); FreeTrainBuf(&dC);
     free(hA); free(hB); free(hC);
     FreeTrainCtx(c);
-    return (max_err < 1e-3f) ? 0 : 1;
+    return (dev_ok && max_err < 1e-3f && max_err_nt < 1e-3f && max_err_tn < 1e-3f && max_err_tn_b1 < 1e-3f && max_err_att64 < 1e-4f) ? 0 : 1;
 }
 
 typedef struct {
@@ -2195,14 +2415,15 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
                 memset(&rc, 0, sizeof(rc));
                 rc.p0 = (uint32_t)B; rc.p1 = (uint32_t)S; rc.p2 = (uint32_t)cfg->n_heads; rc.p3 = (uint32_t)cfg->n_kv_heads; rc.p4 = (uint32_t)cfg->head_dim;
                 rc.f0 = 1.0f / sqrtf((float)cfg->head_dim);
-                c->list->SetPipelineState(c->pso_attn_fwd);
+                int use_att64 = ((cfg->head_dim == 64 || cfg->head_dim == 128) && c->pso_attn_fwd_64);
+                c->list->SetPipelineState(use_att64 ? c->pso_attn_fwd_64 : c->pso_attn_fwd);
                 c->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
                 c->list->SetComputeRootShaderResourceView(1, la[l].q.va);
                 c->list->SetComputeRootShaderResourceView(2, la[l].k.va);
                 c->list->SetComputeRootShaderResourceView(3, la[l].v.va);
                 c->list->SetComputeRootUnorderedAccessView(5, la[l].att_out.va);
                 c->list->SetComputeRootUnorderedAccessView(6, la[l].probs.va);
-                c->list->Dispatch((uint32_t)((N_tok * cfg->n_heads + 63) / 64), 1, 1);
+                c->list->Dispatch(use_att64 ? (uint32_t)(N_tok * cfg->n_heads) : (uint32_t)((N_tok * cfg->n_heads + 63) / 64), 1, 1);
                 TUavBarrier(c, la[l].att_out.res);
 
                 c->list->CopyBufferRegion(la[l].x_mid.res, 0, x_cur->res, 0, (UINT64)N_tok * d * 4ull);
@@ -2369,7 +2590,8 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
                 memset(&rc, 0, sizeof(rc));
                 rc.p0 = (uint32_t)B; rc.p1 = (uint32_t)S; rc.p2 = (uint32_t)cfg->n_heads; rc.p3 = (uint32_t)cfg->n_kv_heads; rc.p4 = (uint32_t)cfg->head_dim;
                 rc.f0 = 1.0f / sqrtf((float)cfg->head_dim);
-                c->list->SetPipelineState(c->pso_attn_dq);
+                int use_att64 = ((cfg->head_dim == 64 || cfg->head_dim == 128) && c->pso_attn_dq_64 && c->pso_attn_dkv_64);
+                c->list->SetPipelineState(use_att64 ? c->pso_attn_dq_64 : c->pso_attn_dq);
                 c->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
                 c->list->SetComputeRootShaderResourceView(1, d_h1.va);
                 c->list->SetComputeRootShaderResourceView(2, la[l].q.va);
@@ -2378,15 +2600,15 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
                 c->list->SetComputeRootUnorderedAccessView(5, la[l].probs.va);
                 c->list->SetComputeRootUnorderedAccessView(6, dq.va);
                 c->list->SetComputeRootUnorderedAccessView(7, d_attn_dot.va);
-                c->list->Dispatch((uint32_t)((N_tok * cfg->n_heads + 63) / 64), 1, 1);
+                c->list->Dispatch(use_att64 ? (uint32_t)(N_tok * cfg->n_heads) : (uint32_t)((N_tok * cfg->n_heads + 63) / 64), 1, 1);
                 TUavBarrier(c, d_attn_dot.res);
 
-                c->list->SetPipelineState(c->pso_attn_dkv);
+                c->list->SetPipelineState(use_att64 ? c->pso_attn_dkv_64 : c->pso_attn_dkv);
                 c->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
                 c->list->SetComputeRootShaderResourceView(3, d_attn_dot.va);
                 c->list->SetComputeRootUnorderedAccessView(6, dk.va);
                 c->list->SetComputeRootUnorderedAccessView(7, dv.va);
-                c->list->Dispatch((uint32_t)((N_tok * cfg->n_kv_heads + 63) / 64), 1, 1);
+                c->list->Dispatch(use_att64 ? (uint32_t)(N_tok * cfg->n_kv_heads) : (uint32_t)((N_tok * cfg->n_kv_heads + 63) / 64), 1, 1);
                 TUavBarrier(c, dq.res); TUavBarrier(c, dk.res); TUavBarrier(c, dv.res);
 
                 memset(&rc, 0, sizeof(rc));

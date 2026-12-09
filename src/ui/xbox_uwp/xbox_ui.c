@@ -391,8 +391,8 @@ void xbox_ui_handle_pad(const XboxPadEvents* pad) {
         }
         if (pad->start) xbox_runner_start_job(XBOX_JOB_SELF_TEST, NULL, NULL, NULL, NULL, NULL, 0, 0);
     } else if (g_tab == 1) {
-        if (pad->up)   g_perf_sel = (g_perf_sel + 5) % 6;
-        if (pad->down) g_perf_sel = (g_perf_sel + 1) % 6;
+        if (pad->up)   g_perf_sel = (g_perf_sel + 4) % 5;
+        if (pad->down) g_perf_sel = (g_perf_sel + 1) % 5;
     } else if (g_tab == 2) {
         if (pad->up)   g_chat_focus = (g_chat_focus + 7) % 8;
         if (pad->down) g_chat_focus = (g_chat_focus + 1) % 8;
@@ -503,36 +503,36 @@ static void render_performance_tab(uint32_t* fb, int w, int h, const XboxRunnerS
     float cur_tps = latest_sample(ph->tok_s_hist, ph->hist_head, ph->hist_count);
     float mem_lim = (ph->mem_limit_mb > 0) ? (float)ph->mem_limit_mb : 5120.0f;
 
-    /* Left Resource List (Win11 Task Manager style - 6 resources) */
-    const char* rnames[6] = { "CPU (Jaguar 6C)", "Memory (DDR3)", "Mem BW (68.3GB/s)", "GPU 0 (GCN 1.1)", "Network (LAN)", "Shale Engine" };
-    uint32_t rcols[6]  = { TM_CPU_LINE, TM_MEM_LINE, TM_BW_LINE, TM_GPU_LINE, TM_NET_LINE, TM_SHALE_LINE };
-    uint32_t rfills[6] = { TM_CPU_FILL, TM_MEM_FILL, TM_BW_FILL, TM_GPU_FILL, TM_NET_FILL, TM_SHALE_FILL };
-    const float* rarrs[6] = { ph->cpu_total_pct, ph->mem_used_mb, ph->mem_bw_gbps, ph->gpu_compute_pct, ph->net_mb_s, ph->tok_s_hist };
-    float rmaxs[6] = { 100.0f, mem_lim, 68.3f, 100.0f, 10.0f, 100.0f };
+    /* Left Resource List (Win11 Task Manager style - 5 resources; DDR3 BW coupled with Memory) */
+    if (g_perf_sel >= 5) g_perf_sel = 4;
+    const char* rnames[5] = { "CPU (Jaguar 6C)", "Memory (DDR3)", "GPU 0 (GCN 1.1)", "Network (LAN)", "Shale Engine" };
+    uint32_t rcols[5]  = { TM_CPU_LINE, TM_MEM_LINE, TM_GPU_LINE, TM_NET_LINE, TM_SHALE_LINE };
+    uint32_t rfills[5] = { TM_CPU_FILL, TM_MEM_FILL, TM_GPU_FILL, TM_NET_FILL, TM_SHALE_FILL };
+    const float* rarrs[5] = { ph->cpu_total_pct, ph->mem_used_mb, ph->gpu_compute_pct, ph->net_mb_s, ph->tok_s_hist };
+    float rmaxs[5] = { 100.0f, mem_lim, 100.0f, 10.0f, 100.0f };
     for (int i = 0; i < ph->hist_count; i++) {
         float nv = ph->net_mb_s[i];
         float tv = ph->tok_s_hist[i];
-        if (nv > rmaxs[4]) rmaxs[4] = nv * 1.2f;
-        if (tv > rmaxs[5]) rmaxs[5] = tv * 1.2f;
+        if (nv > rmaxs[3]) rmaxs[3] = nv * 1.2f;
+        if (tv > rmaxs[4]) rmaxs[4] = tv * 1.2f;
     }
 
-    char rsubs[6][64];
+    char rsubs[5][64];
     snprintf(rsubs[0], 64, "%.1f%% | 1.75 GHz", cur_cpu);
-    snprintf(rsubs[1], 64, "%.0f / %.0f MB", cur_mem, mem_lim);
-    snprintf(rsubs[2], 64, "%.1f GB/s (%.0f%%)", cur_bw, (cur_bw / 68.3f) * 100.0f);
-    snprintf(rsubs[3], 64, "%.1f%% | %.0f MB", cur_gpu, cur_vram);
-    snprintf(rsubs[4], 64, "%.2f MB/s | %d act", cur_net, snap->io_active_count);
-    snprintf(rsubs[5], 64, "%.1f tok/s", cur_tps);
+    snprintf(rsubs[1], 64, "%.0f MB | %.1f GB/s", cur_mem, cur_bw);
+    snprintf(rsubs[2], 64, "%.1f%% | %.0f MB", cur_gpu, cur_vram);
+    snprintf(rsubs[3], 64, "%.2f MB/s | %d act", cur_net, snap->io_active_count);
+    snprintf(rsubs[4], 64, "%.1f tok/s", cur_tps);
 
-    for (int i = 0; i < 6; i++) {
-        int cy = 126 + i * 85;
+    for (int i = 0; i < 5; i++) {
+        int cy = 128 + i * 102;
         int sel = (g_perf_sel == i);
-        fill_rect(fb, w, h, 64, cy, 300, 80, sel ? COL_PANEL_ALT : COL_PANEL);
-        draw_border(fb, w, h, 64, cy, 300, 80, sel ? rcols[i] : COL_BORDER);
-        draw_tm_graph(fb, w, h, 70, cy + 16, 86, 56, rarrs[i], ph->hist_head, ph->hist_count,
+        fill_rect(fb, w, h, 64, cy, 300, 96, sel ? COL_PANEL_ALT : COL_PANEL);
+        draw_border(fb, w, h, 64, cy, 300, 96, sel ? rcols[i] : COL_BORDER);
+        draw_tm_graph(fb, w, h, 70, cy + 16, 86, 64, rarrs[i], ph->hist_head, ph->hist_count,
                       rmaxs[i], rcols[i], rfills[i], "", "");
-        draw_text(fb, w, h, 166, cy + 18, rnames[i], sel ? COL_TEXT : COL_MUTED);
-        draw_text(fb, w, h, 166, cy + 42, rsubs[i], rcols[i]);
+        draw_text(fb, w, h, 166, cy + 20, rnames[i], sel ? COL_TEXT : COL_MUTED);
+        draw_text(fb, w, h, 166, cy + 48, rsubs[i], rcols[i]);
     }
 
     /* Right Detail Pane */
@@ -561,24 +561,22 @@ static void render_performance_tab(uint32_t* fb, int w, int h, const XboxRunnerS
         draw_text(fb, w, h, dx + 16, dy + 378, "Cluster 0 (Cores 0-3): Exclusive UWP Game Cores (Shared 2MB L2)", COL_MUTED);
         draw_text(fb, w, h, dx + 16, dy + 400, "Cluster 1 (Cores 4-5): Shared Game Cores (64B L2-padded barrier active)", COL_MUTED);
     } else if (g_perf_sel == 1) {
-        draw_text(fb, w, h, dx + 16, dy + 14, "Memory: Unified DDR3 (Xbox One S 5120 MB Game Mode)", TM_MEM_LINE);
-        snprintf(info, sizeof(info), "%.0f / %.0f MB", cur_mem, mem_lim);
-        draw_tm_graph(fb, w, h, dx + 16, dy + 48, dw - 32, 300, ph->mem_used_mb, ph->hist_head, ph->hist_count,
-                      mem_lim, TM_MEM_LINE, TM_MEM_FILL, "AppMemoryUsage (Windows.System.MemoryManager)", info);
-        snprintf(info, sizeof(info), "In Use: %.1f MB | OS Limit: %u MB (%s)",
-                 cur_mem, ph->mem_limit_mb, (ph->mem_limit_mb >= 3000u) ? "Game Mode 5GB" : "App Mode Restricted");
-        draw_text(fb, w, h, dx + 16, dy + 372, info, COL_TEXT);
-    } else if (g_perf_sel == 2) {
-        draw_text(fb, w, h, dx + 16, dy + 14, "Memory Bandwidth: Unified DDR3-2133 Bus (68.3 GB/s Peak)", TM_BW_LINE);
-        char bsub[48];
+        draw_text(fb, w, h, dx + 16, dy + 14, "Memory & Bus: Unified DDR3-2133 (5120 MB Game Mode | 68.3 GB/s Peak)", TM_MEM_LINE);
+        char msub[48], bsub[48];
+        snprintf(msub, sizeof(msub), "%.0f / %.0f MB", cur_mem, mem_lim);
         snprintf(bsub, sizeof(bsub), "%.2f / 68.3 GB/s", cur_bw);
-        draw_tm_graph(fb, w, h, dx + 16, dy + 48, dw - 32, 300, ph->mem_bw_gbps, ph->hist_head, ph->hist_count,
-                      68.3f, TM_BW_LINE, TM_BW_FILL, "Active Weight + KV + Training DDR3 Traffic (GB/s)", bsub);
-        snprintf(info, sizeof(info), "Current: %.2f GB/s (%.1f%% of 68.3 GB/s) | Session Peak: %.2f GB/s (%.1f%%)",
-                 cur_bw, (cur_bw / 68.3f) * 100.0f, ph->mem_bw_peak_gbps, (ph->mem_bw_peak_gbps / 68.3f) * 100.0f);
-        draw_text(fb, w, h, dx + 16, dy + 372, info, COL_TEXT);
-        draw_text(fb, w, h, dx + 16, dy + 398, "Aggregates GCN 1.1 D3D12 + Jaguar 6C active inference and training memory traffic.", COL_MUTED);
-    } else if (g_perf_sel == 3) {
+        draw_tm_graph(fb, w, h, dx + 16, dy + 48, dw - 32, 165, ph->mem_used_mb, ph->hist_head, ph->hist_count,
+                      mem_lim, TM_MEM_LINE, TM_MEM_FILL, "AppMemoryUsage (Windows.System.MemoryManager)", msub);
+        draw_tm_graph(fb, w, h, dx + 16, dy + 226, dw - 32, 165, ph->mem_bw_gbps, ph->hist_head, ph->hist_count,
+                      68.3f, TM_BW_LINE, TM_BW_FILL, "DDR3-2133 Bus Bandwidth (68.3 GB/s Peak)", bsub);
+        snprintf(info, sizeof(info), "In Use: %.1f / %u MB (%s) | Bus: %.2f GB/s (%.1f%%)",
+                 cur_mem, ph->mem_limit_mb, (ph->mem_limit_mb >= 3000u) ? "Game Mode 5GB" : "App Mode",
+                 cur_bw, (cur_bw / 68.3f) * 100.0f);
+        draw_text(fb, w, h, dx + 16, dy + 410, info, COL_TEXT);
+        snprintf(info, sizeof(info), "Session Peak BW: %.2f GB/s (%.1f%% of 68.3 GB/s DDR3-2133)",
+                 ph->mem_bw_peak_gbps, (ph->mem_bw_peak_gbps / 68.3f) * 100.0f);
+        draw_text(fb, w, h, dx + 16, dy + 436, info, COL_MUTED);
+    } else if (g_perf_sel == 2) {
         draw_text(fb, w, h, dx + 16, dy + 14, "GPU 0: AMD GCN 1.1 Durango (12 CUs / 768 Shaders @ 914 MHz)", TM_GPU_LINE);
         char gsub[32], vsub[32];
         snprintf(gsub, sizeof(gsub), "%.1f%%", cur_gpu);
@@ -591,12 +589,12 @@ static void render_performance_tab(uint32_t* fb, int w, int h, const XboxRunnerS
         snprintf(info, sizeof(info), "Adapter: %s | D3D12 HW: %s | Compute: SM 5.1 Wave64",
                  snap->hw.gpu_name, snap->hw.d3d12_hw_ok ? "ACTIVE" : "OFF (App Mode)");
         draw_text(fb, w, h, dx + 16, dy + 410, info, COL_TEXT);
-    } else if (g_perf_sel == 4) {
+    } else if (g_perf_sel == 3) {
         draw_text(fb, w, h, dx + 16, dy + 14, "Network: LAN HTTP Control & Parallel Transfer Throughput", TM_NET_LINE);
         char nsub[48];
         snprintf(nsub, sizeof(nsub), "%.2f MB/s", cur_net);
         draw_tm_graph(fb, w, h, dx + 16, dy + 48, dw - 32, 300, ph->net_mb_s, ph->hist_head, ph->hist_count,
-                      rmaxs[4], TM_NET_LINE, TM_NET_FILL, "LAN Receive Throughput (/upload & /fetch MB/s)", nsub);
+                      rmaxs[3], TM_NET_LINE, TM_NET_FILL, "LAN Receive Throughput (/upload & /fetch MB/s)", nsub);
         snprintf(info, sizeof(info), "Current: %.2f MB/s | Peak: %.2f MB/s | Active Transfers: %d/4 | Total Rx: %.1f MB",
                  cur_net, ph->net_peak_mb_s, snap->io_active_count, ph->net_total_mb);
         draw_text(fb, w, h, dx + 16, dy + 372, info, COL_TEXT);
@@ -609,7 +607,7 @@ static void render_performance_tab(uint32_t* fb, int w, int h, const XboxRunnerS
         char ssub[32];
         snprintf(ssub, sizeof(ssub), "%.2f tok/s", cur_tps);
         draw_tm_graph(fb, w, h, dx + 16, dy + 48, dw - 32, 300, ph->tok_s_hist, ph->hist_head, ph->hist_count,
-                      rmaxs[5], TM_SHALE_LINE, TM_SHALE_FILL, "Tokens / Second", ssub);
+                      rmaxs[4], TM_SHALE_LINE, TM_SHALE_FILL, "Tokens / Second", ssub);
         snprintf(info, sizeof(info), "Job: %s | Last Speed: %.2f tok/s | FFN Sparsity: %.1f%% | Gen Tokens: %d",
                  xbox_job_name(snap->active_job), snap->last_tok_s, snap->last_sparsity * 100.0, snap->gen_tokens);
         draw_text(fb, w, h, dx + 16, dy + 372, info, COL_TEXT);

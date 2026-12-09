@@ -8,8 +8,12 @@ OBJ_DIR="$BUILD_DIR/obj"
 STAGE_DIR="$BUILD_DIR/stage"
 
 CLANG_CL="${CLANG_CL:-/opt/homebrew/opt/llvm/bin/clang-cl}"
-if [ -x "/opt/homebrew/opt/lld@22/bin/lld-link" ]; then
+if [ -x "/opt/homebrew/opt/lld/bin/lld-link" ]; then
+  LLD_LINK="${LLD_LINK:-/opt/homebrew/opt/lld/bin/lld-link}"
+elif [ -x "/opt/homebrew/opt/lld@22/bin/lld-link" ]; then
   LLD_LINK="${LLD_LINK:-/opt/homebrew/opt/lld@22/bin/lld-link}"
+elif command -v lld-link >/dev/null 2>&1; then
+  LLD_LINK="${LLD_LINK:-$(command -v lld-link)}"
 else
   LLD_LINK="${LLD_LINK:-/opt/homebrew/opt/llvm/bin/lld-link}"
 fi

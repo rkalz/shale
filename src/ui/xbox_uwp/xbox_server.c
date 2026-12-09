@@ -398,15 +398,29 @@ static void handle_client(SOCKET cs) {
                 act_cnt++;
             }
         }
+        extern volatile LONG g_xbox_ui_frame;
+        extern volatile LONG g_xbox_pad_count;
+        extern volatile LONG g_xbox_pad_events;
+        extern volatile LONG g_xbox_win_active;
+        extern volatile LONG g_xbox_win_visible;
+        extern volatile LONG g_xbox_last_pres_hr;
+        long ui_fr = InterlockedCompareExchange(&g_xbox_ui_frame, 0, 0);
+        long pad_cnt = InterlockedCompareExchange(&g_xbox_pad_count, 0, 0);
+        long pad_ev = InterlockedCompareExchange(&g_xbox_pad_events, 0, 0);
+        long win_act = InterlockedCompareExchange(&g_xbox_win_active, 0, 0);
+        long win_vis = InterlockedCompareExchange(&g_xbox_win_visible, 0, 0);
+        long pres_hr = InterlockedCompareExchange(&g_xbox_last_pres_hr, 0, 0);
         int rn = snprintf(resp, 4096,
-                          "{\"busy\":%s,\"job\":\"%s\",\"status\":\"%s\",\"rc\":%d,"
+                          "{\"busy\":%s,\"job\":\"%s\",\"status\":\"%s\",\"rc\":%d,\"ui_frame\":%ld,"
+                          "\"pad_count\":%ld,\"pad_events\":%ld,\"win_active\":%ld,\"win_visible\":%ld,\"pres_hr\":%ld,"
                           "\"tok_s\":%.3f,\"prefill_tok_s\":%.3f,\"sparsity\":%.4f,\"gen_tokens\":%d,"
                           "\"cpu_pct\":%.1f,\"gpu_pct\":%.1f,\"mem_used_mb\":%.1f,\"mem_limit_mb\":%u,\"gpu_vram_mb\":%.1f,\"mem_bw_gbps\":%.2f,\"net_mb_s\":%.2f,"
                           "\"train_step\":%d,\"train_loss\":%.4f,\"train_split_gpu\":%d,\"train_split_cpu\":%d,"
                           "\"io_active\":%s,\"io_active_count\":%d,\"io_mb_s\":%.1f,\"io_op\":\"%s\",\"io_name\":\"%s\",\"io_bytes\":%llu,\"io_total\":%llu,"
                           "\"d3d12_hw\":%s,\"gpu\":\"%s\",\"cpu_cores\":%d,\"threads\":%d,"
                           "\"models\":%d,\"bpes\":%d,\"corpora\":%d,\"transcript\":\"%s\"}",
-                          snap->busy ? "true" : "false", xbox_job_name(snap->active_job), est, snap->last_rc,
+                          snap->busy ? "true" : "false", xbox_job_name(snap->active_job), est, snap->last_rc, ui_fr,
+                          pad_cnt, pad_ev, win_act, win_vis, pres_hr,
                           snap->last_tok_s, snap->last_prefill_tok_s, snap->last_sparsity, snap->gen_tokens,
                           cpu_pct, gpu_pct, mem_mb, snap->perf.mem_limit_mb, vram_mb, mbw_gbps, net_mbs,
                           snap->train_cur_step, snap->train_loss, snap->train_split_gpu, snap->train_split_cpu,

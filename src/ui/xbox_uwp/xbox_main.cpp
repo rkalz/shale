@@ -21,6 +21,7 @@
 #include <d3d11.h>
 #include <dxgi1_4.h>
 
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,6 +33,84 @@
 #include "ui/xbox_uwp/xbox_runner.h"
 #include "ui/xbox_uwp/xbox_server.h"
 #include "ui/xbox_uwp/xbox_ui.h"
+
+extern "C" volatile LONG g_xbox_ui_frame = 0;
+extern "C" volatile LONG g_xbox_pad_count = 0;
+extern "C" volatile LONG g_xbox_pad_events = 0;
+extern "C" volatile LONG g_xbox_win_active = 1;
+extern "C" volatile LONG g_xbox_win_visible = 1;
+extern "C" volatile LONG g_xbox_last_pres_hr = 0;
+
+typedef BOOL (WINAPI *PFN_GetSysCpuSets)(PSYSTEM_CPU_SET_INFORMATION, ULONG, PULONG, HANDLE, ULONG);
+typedef BOOL (WINAPI *PFN_SetThrCpuSets)(HANDLE, const ULONG*, ULONG);
+static LONG                g_cpuset_init = 0;
+static ULONG               g_cpu_set_ids[64] = {};
+static int                 g_n_cpu_sets = 0;
+static PFN_SetThrCpuSets   g_fn_set_thr_cpu_sets = nullptr;
+
+static void init_xbox_cpu_sets(void) {
+    if (InterlockedCompareExchange(&g_cpuset_init, 1, 0) != 0) {
+        while (InterlockedCompareExchange(&g_cpuset_init, 2, 2) != 2) Sleep(1);
+        return;
+    }
+    HMODULE hm = GetModuleHandleA("kernelbase.dll");
+    if (!hm) hm = GetModuleHandleA("kernel32.dll");
+    PFN_GetSysCpuSets fn_get = hm ? (PFN_GetSysCpuSets)GetProcAddress(hm, "GetSystemCpuSetInformation") : nullptr;
+    PFN_SetThrCpuSets fn_set = hm ? (PFN_SetThrCpuSets)GetProcAddress(hm, "SetThreadSelectedCpuSets") : nullptr;
+    if (!fn_get || !fn_set) {
+        HMODULE hm2 = LoadLibraryA("api-ms-win-core-processthreads-l1-1-3.dll");
+        if (hm2) {
+            if (!fn_get) fn_get = (PFN_GetSysCpuSets)GetProcAddress(hm2, "GetSystemCpuSetInformation");
+            if (!fn_set) fn_set = (PFN_SetThrCpuSets)GetProcAddress(hm2, "SetThreadSelectedCpuSets");
+        }
+    }
+    g_fn_set_thr_cpu_sets = fn_set;
+    if (fn_get) {
+        ULONG needed = 0;
+        fn_get(nullptr, 0, &needed, GetCurrentProcess(), 0);
+        if (needed > 0 && needed < 65536) {
+            uint8_t* buf = (uint8_t*)malloc(needed);
+            if (buf && fn_get((PSYSTEM_CPU_SET_INFORMATION)buf, needed, &needed, GetCurrentProcess(), 0)) {
+                ULONG off = 0;
+                while (off + sizeof(DWORD) <= needed && g_n_cpu_sets < 64) {
+                    PSYSTEM_CPU_SET_INFORMATION info = (PSYSTEM_CPU_SET_INFORMATION)(buf + off);
+                    if (info->Size == 0) break;
+                    if (info->Type == CpuSetInformation) {
+                        g_cpu_set_ids[g_n_cpu_sets++] = info->CpuSet.Id;
+                    }
+                    off += info->Size;
+                }
+            }
+            free(buf);
+        }
+    }
+    if (g_n_cpu_sets >= 2 && g_fn_set_thr_cpu_sets) {
+        xbox_log_printf("[XBOX] CPU Sets discovered: %d (UI -> id=%lu [core 0], compute -> %d cores [1..%d])\n",
+                        g_n_cpu_sets, (unsigned long)g_cpu_set_ids[0], g_n_cpu_sets - 1, g_n_cpu_sets - 1);
+    } else {
+        xbox_log_printf("[XBOX] CPU Sets unavailable (n=%d, set_fn=%p); using thread priority isolation only\n",
+                        g_n_cpu_sets, (void*)g_fn_set_thr_cpu_sets);
+    }
+    InterlockedExchange(&g_cpuset_init, 2);
+}
+
+extern "C" void sil_xbox_pin_ui_thread(void) {
+    init_xbox_cpu_sets();
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    if (g_n_cpu_sets >= 2 && g_fn_set_thr_cpu_sets) {
+        g_fn_set_thr_cpu_sets(GetCurrentThread(), &g_cpu_set_ids[0], 1);
+    }
+}
+
+extern "C" void sil_xbox_pin_compute_thread(void* hthread, int worker_idx) {
+    (void)worker_idx;
+    init_xbox_cpu_sets();
+    HANDLE h = hthread ? (HANDLE)hthread : GetCurrentThread();
+    SetThreadPriority(h, THREAD_PRIORITY_BELOW_NORMAL);
+    if (g_n_cpu_sets >= 2 && g_fn_set_thr_cpu_sets) {
+        g_fn_set_thr_cpu_sets(h, &g_cpu_set_ids[1], (ULONG)(g_n_cpu_sets - 1));
+    }
+}
 
 namespace CoreApp = ABI::Windows::ApplicationModel::Core;
 namespace AppModel = ABI::Windows::ApplicationModel;
@@ -148,6 +227,7 @@ static void QueryUwpPaths(char* local_dir, size_t local_sz, char* install_dir, s
 /* ---------------- D3D12 + D3D11 Fallback Presenter ---------------- */
 struct XboxPresenter {
     bool use_d3d12 = false;
+    bool d3d12_hw_avail = false;
     bool ready = false;
     char gpu_name[128] = {0};
     uint32_t vram_mb = 0;
@@ -155,28 +235,21 @@ struct XboxPresenter {
 
     IDXGIFactory4*          factory = nullptr;
     IDXGIAdapter3*          adapter3 = nullptr;
-    IDXGISwapChain3*        swapchain3 = nullptr;
     IDXGISwapChain1*        swapchain1 = nullptr;
+    IUnknown*               core_window_ref = nullptr;
+    HRESULT                 prev_pres_hr = S_OK;
 
-    /* D3D12 */
-    ID3D12Device*           d3d12_dev = nullptr;
-    ID3D12CommandQueue*     d3d12_queue = nullptr;
-    ID3D12CommandAllocator* d3d12_alloc = nullptr;
-    ID3D12GraphicsCommandList* d3d12_list = nullptr;
-    ID3D12Resource*         d3d12_rt[2] = { nullptr, nullptr };
-    ID3D12Resource*         d3d12_upload = nullptr;
-    uint8_t*                d3d12_upload_ptr = nullptr;
-    uint32_t                d3d12_row_pitch = 0;
-    ID3D12Fence*            d3d12_fence = nullptr;
-    UINT64                  d3d12_fence_val = 0;
-    HANDLE                  d3d12_event = nullptr;
-
-    /* D3D11 fallback */
+    /* D3D11 UI presenter (isolated from D3D12 compute/train device) */
     ID3D11Device*           d3d11_dev = nullptr;
     ID3D11DeviceContext*    d3d11_ctx = nullptr;
     ID3D11Texture2D*        d3d11_bb = nullptr;
 
     bool Init(IUnknown* core_window) {
+        if (core_window) {
+            core_window->AddRef();
+            SafeRelease(core_window_ref);
+            core_window_ref = core_window;
+        }
         if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory4), (void**)&factory))) return false;
 
         IDXGIAdapter1* best_ad = nullptr;
@@ -197,12 +270,12 @@ struct XboxPresenter {
 
         if (best_ad) {
             best_ad->QueryInterface(__uuidof(IDXGIAdapter3), (void**)&adapter3);
-        }
-        if (best_ad && InitD3D12(best_ad, core_window)) {
-            use_d3d12 = true;
-            ready = true;
-            best_ad->Release();
-            return true;
+            typedef HRESULT (WINAPI *PFN_D3D12CreateDev)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
+            auto fn_create = (PFN_D3D12CreateDev)sil_d3d12_get_create_device_fn();
+            if (fn_create) {
+                HRESULT hr = fn_create(best_ad, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), nullptr);
+                d3d12_hw_avail = SUCCEEDED(hr);
+            }
         }
 
         if (InitD3D11(best_ad, core_window)) {
@@ -215,113 +288,29 @@ struct XboxPresenter {
         return false;
     }
 
-    bool InitD3D12(IDXGIAdapter1* ad, IUnknown* core_window) {
-        typedef HRESULT (WINAPI *PFN_D3D12CreateDev)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
-        auto fn_create = (PFN_D3D12CreateDev)sil_d3d12_get_create_device_fn();
-        if (!fn_create) {
-            xbox_log_printf("[XBOX] d3d12.dll not available (likely App Mode)\n");
-            return false;
+    bool ReinitD3D11() {
+        SafeRelease(d3d11_bb);
+        SafeRelease(swapchain1);
+        SafeRelease(d3d11_ctx);
+        SafeRelease(d3d11_dev);
+        SafeRelease(adapter3);
+        SafeRelease(factory);
+        if (!core_window_ref) return false;
+        if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory4), (void**)&factory))) return false;
+        IDXGIAdapter1* best_ad = nullptr;
+        for (UINT i = 0; ; i++) {
+            IDXGIAdapter1* ad = nullptr;
+            if (factory->EnumAdapters1(i, &ad) == DXGI_ERROR_NOT_FOUND) break;
+            DXGI_ADAPTER_DESC1 desc;
+            ad->GetDesc1(&desc);
+            if (!(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) { best_ad = ad; break; }
+            ad->Release();
         }
-        HRESULT hr = fn_create(ad, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), (void**)&d3d12_dev);
-        if (FAILED(hr)) {
-            xbox_log_printf("[XBOX] D3D12CreateDevice failed hr=0x%08lX\n", (unsigned long)hr);
-            return false;
-        }
-
-        D3D12_COMMAND_QUEUE_DESC qd = {};
-        qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-        qd.Priority = D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
-        hr = d3d12_dev->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), (void**)&d3d12_queue);
-        if (FAILED(hr)) {
-            qd.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
-            hr = d3d12_dev->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), (void**)&d3d12_queue);
-        }
-        if (FAILED(hr)) {
-            xbox_log_printf("[XBOX] CreateCommandQueue failed hr=0x%08lX\n", (unsigned long)hr);
-            SafeRelease(d3d12_dev);
-            return false;
-        }
-
-        DXGI_SWAP_CHAIN_DESC1 scd = {};
-        scd.Width = XBOX_FB_W;
-        scd.Height = XBOX_FB_H;
-        scd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-        scd.SampleDesc.Count = 1;
-        scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-        scd.BufferCount = 2;
-        scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-
-        hr = factory->CreateSwapChainForCoreWindow(d3d12_queue, core_window, &scd, nullptr, &swapchain1);
-        if (FAILED(hr)) {
-            xbox_log_printf("[XBOX] D3D12 CreateSwapChainForCoreWindow failed hr=0x%08lX\n", (unsigned long)hr);
-            SafeRelease(d3d12_queue);
-            SafeRelease(d3d12_dev);
-            return false;
-        }
-        hr = swapchain1->QueryInterface(__uuidof(IDXGISwapChain3), (void**)&swapchain3);
-        if (FAILED(hr)) {
-            SafeRelease(swapchain1);
-            SafeRelease(d3d12_queue);
-            SafeRelease(d3d12_dev);
-            return false;
-        }
-
-        for (UINT i = 0; i < 2; i++) {
-            hr = swapchain3->GetBuffer(i, __uuidof(ID3D12Resource), (void**)&d3d12_rt[i]);
-            if (FAILED(hr)) {
-                SafeRelease(d3d12_rt[0]);
-                SafeRelease(swapchain3);
-                SafeRelease(swapchain1);
-                SafeRelease(d3d12_queue);
-                SafeRelease(d3d12_dev);
-                return false;
-            }
-        }
-
-        if (FAILED(d3d12_dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), (void**)&d3d12_alloc)) ||
-            FAILED(d3d12_dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, d3d12_alloc, nullptr, __uuidof(ID3D12GraphicsCommandList), (void**)&d3d12_list))) {
-            SafeRelease(d3d12_list);
-            SafeRelease(d3d12_alloc);
-            SafeRelease(d3d12_rt[0]);
-            SafeRelease(d3d12_rt[1]);
-            SafeRelease(swapchain3);
-            SafeRelease(swapchain1);
-            SafeRelease(d3d12_queue);
-            SafeRelease(d3d12_dev);
-            return false;
-        }
-        d3d12_list->Close();
-
-        d3d12_row_pitch = (XBOX_FB_W * 4u + 255u) & ~255u;
-        UINT64 up_size = (UINT64)d3d12_row_pitch * XBOX_FB_H;
-        D3D12_HEAP_PROPERTIES hp = {};
-        hp.Type = D3D12_HEAP_TYPE_UPLOAD;
-        D3D12_RESOURCE_DESC rd = {};
-        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        rd.Width = up_size;
-        rd.Height = 1;
-        rd.DepthOrArraySize = 1;
-        rd.MipLevels = 1;
-        rd.SampleDesc.Count = 1;
-        rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        if (FAILED(d3d12_dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, __uuidof(ID3D12Resource), (void**)&d3d12_upload)) ||
-            FAILED(d3d12_upload->Map(0, nullptr, (void**)&d3d12_upload_ptr)) ||
-            FAILED(d3d12_dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void**)&d3d12_fence))) {
-            SafeRelease(d3d12_fence);
-            if (d3d12_upload && d3d12_upload_ptr) { d3d12_upload->Unmap(0, nullptr); d3d12_upload_ptr = nullptr; }
-            SafeRelease(d3d12_upload);
-            SafeRelease(d3d12_list);
-            SafeRelease(d3d12_alloc);
-            SafeRelease(d3d12_rt[0]);
-            SafeRelease(d3d12_rt[1]);
-            SafeRelease(swapchain3);
-            SafeRelease(swapchain1);
-            SafeRelease(d3d12_queue);
-            SafeRelease(d3d12_dev);
-            return false;
-        }
-        d3d12_event = CreateEventA(nullptr, FALSE, FALSE, nullptr);
-        return d3d12_event != nullptr;
+        if (best_ad) best_ad->QueryInterface(__uuidof(IDXGIAdapter3), (void**)&adapter3);
+        bool ok = InitD3D11(best_ad, core_window_ref);
+        if (best_ad) best_ad->Release();
+        ready = ok;
+        return ok;
     }
 
     bool InitD3D11(IDXGIAdapter1* ad, IUnknown* core_window) {
@@ -355,157 +344,35 @@ struct XboxPresenter {
 
     void Present(const uint32_t* fb_bgra) {
         if (!ready || !fb_bgra) return;
-        if (use_d3d12) {
-            for (int y = 0; y < XBOX_FB_H; y++) {
-                memcpy(d3d12_upload_ptr + (size_t)y * d3d12_row_pitch, fb_bgra + (size_t)y * XBOX_FB_W, XBOX_FB_W * 4u);
-            }
-            UINT idx = swapchain3->GetCurrentBackBufferIndex();
-            ID3D12Resource* bb = d3d12_rt[idx];
-
-            d3d12_alloc->Reset();
-            d3d12_list->Reset(d3d12_alloc, nullptr);
-
-            D3D12_RESOURCE_BARRIER b1 = {};
-            b1.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            b1.Transition.pResource = bb;
-            b1.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-            b1.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
-            b1.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
-            d3d12_list->ResourceBarrier(1, &b1);
-
-            D3D12_TEXTURE_COPY_LOCATION src = {};
-            src.pResource = d3d12_upload;
-            src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-            src.PlacedFootprint.Footprint.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-            src.PlacedFootprint.Footprint.Width = XBOX_FB_W;
-            src.PlacedFootprint.Footprint.Height = XBOX_FB_H;
-            src.PlacedFootprint.Footprint.Depth = 1;
-            src.PlacedFootprint.Footprint.RowPitch = d3d12_row_pitch;
-
-            D3D12_TEXTURE_COPY_LOCATION dst = {};
-            dst.pResource = bb;
-            dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-            dst.SubresourceIndex = 0;
-            d3d12_list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
-
-            D3D12_RESOURCE_BARRIER b2 = b1;
-            b2.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-            b2.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
-            d3d12_list->ResourceBarrier(1, &b2);
-
-            d3d12_list->Close();
-            ID3D12CommandList* lists[] = { d3d12_list };
-            d3d12_queue->ExecuteCommandLists(1, lists);
-            swapchain3->Present(1, 0);
-
-            d3d12_fence_val++;
-            d3d12_queue->Signal(d3d12_fence, d3d12_fence_val);
-            if (d3d12_fence->GetCompletedValue() < d3d12_fence_val) {
-                d3d12_fence->SetEventOnCompletion(d3d12_fence_val, d3d12_event);
-                WaitForSingleObject(d3d12_event, 100);
-            }
-        } else if (d3d11_ctx && d3d11_bb) {
+        if (d3d11_ctx && d3d11_bb && swapchain1) {
             d3d11_ctx->UpdateSubresource(d3d11_bb, 0, nullptr, fb_bgra, XBOX_FB_W * 4u, 0);
-            swapchain1->Present(1, 0);
+            HRESULT hr = swapchain1->Present(1, 0);
+            InterlockedExchange(&g_xbox_last_pres_hr, (LONG)hr);
+            if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
+                HRESULT rem = d3d11_dev ? d3d11_dev->GetDeviceRemovedReason() : S_OK;
+                xbox_log_printf("[PRESENT] D3D11 device lost hr=0x%08lX reason=0x%08lX -> recreating presenter\n",
+                                (unsigned long)hr, (unsigned long)rem);
+                ReinitD3D11();
+                prev_pres_hr = hr;
+            } else if (hr != prev_pres_hr) {
+                if (FAILED(hr) || hr == DXGI_STATUS_OCCLUDED) {
+                    xbox_log_printf("[PRESENT] D3D11 hr=0x%08lX\n", (unsigned long)hr);
+                }
+                prev_pres_hr = hr;
+            }
         }
     }
 
     void Shutdown() {
-        if (d3d12_upload && d3d12_upload_ptr) { d3d12_upload->Unmap(0, nullptr); d3d12_upload_ptr = nullptr; }
-        if (d3d12_event) { CloseHandle(d3d12_event); d3d12_event = nullptr; }
-        SafeRelease(d3d12_fence);
-        SafeRelease(d3d12_upload);
-        SafeRelease(d3d12_list);
-        SafeRelease(d3d12_alloc);
-        SafeRelease(d3d12_rt[0]);
-        SafeRelease(d3d12_rt[1]);
-        SafeRelease(d3d12_queue);
-        SafeRelease(d3d12_dev);
         SafeRelease(d3d11_bb);
         SafeRelease(d3d11_ctx);
         SafeRelease(d3d11_dev);
-        SafeRelease(swapchain3);
         SafeRelease(swapchain1);
         SafeRelease(adapter3);
         SafeRelease(factory);
+        SafeRelease(core_window_ref);
         ready = false;
     }
-};
-
-/* ---------------- Gamepad Poller ---------------- */
-struct GamepadPoller {
-    GamingInput::IGamepadStatics* statics = nullptr;
-    uint32_t prev_buttons = 0;
-    int prev_dx = 0, prev_dy = 0;
-    int repeat_ctr = 0;
-
-    void Init() {
-        HSTRING cls = nullptr;
-        MakeHString(L"Windows.Gaming.Input.Gamepad", &cls);
-        RoGetActivationFactory(cls, __uuidof(GamingInput::IGamepadStatics), (void**)&statics);
-        if (cls) WindowsDeleteString(cls);
-    }
-
-    void Poll(XboxPadEvents* ev) {
-        memset(ev, 0, sizeof(*ev));
-        if (!statics) return;
-
-        Coll::IVectorView<GamingInput::Gamepad*>* pads = nullptr;
-        if (FAILED(statics->get_Gamepads(&pads)) || !pads) return;
-        UINT32 count = 0;
-        pads->get_Size(&count);
-        if (count == 0) { pads->Release(); return; }
-
-        GamingInput::IGamepad* pad = nullptr;
-        if (SUCCEEDED(pads->GetAt(0, &pad)) && pad) {
-            GamingInput::GamepadReading r = {};
-            if (SUCCEEDED(pad->GetCurrentReading(&r))) {
-                uint32_t b = (uint32_t)r.Buttons;
-                uint32_t edge = b & ~prev_buttons;
-
-                int dx = 0, dy = 0;
-                if (b & GamingInput::GamepadButtons_DPadUp) dy = -1;
-                else if (b & GamingInput::GamepadButtons_DPadDown) dy = 1;
-                else if (r.LeftThumbstickY > 0.5) dy = -1;
-                else if (r.LeftThumbstickY < -0.5) dy = 1;
-
-                if (b & GamingInput::GamepadButtons_DPadLeft) dx = -1;
-                else if (b & GamingInput::GamepadButtons_DPadRight) dx = 1;
-                else if (r.LeftThumbstickX < -0.5) dx = -1;
-                else if (r.LeftThumbstickX > 0.5) dx = 1;
-
-                bool trig_dir = (dx != prev_dx || dy != prev_dy);
-                if (dx != 0 || dy != 0) {
-                    repeat_ctr++;
-                    if (repeat_ctr > 18 && (repeat_ctr % 4) == 0) trig_dir = true;
-                } else {
-                    repeat_ctr = 0;
-                }
-                if (trig_dir) {
-                    if (dy < 0) ev->up = 1;
-                    if (dy > 0) ev->down = 1;
-                    if (dx < 0) ev->left = 1;
-                    if (dx > 0) ev->right = 1;
-                }
-                prev_dx = dx;
-                prev_dy = dy;
-
-                ev->a     = (edge & GamingInput::GamepadButtons_A) ? 1 : 0;
-                ev->b     = (edge & GamingInput::GamepadButtons_B) ? 1 : 0;
-                ev->x     = (edge & GamingInput::GamepadButtons_X) ? 1 : 0;
-                ev->y     = (edge & GamingInput::GamepadButtons_Y) ? 1 : 0;
-                ev->lb    = (edge & GamingInput::GamepadButtons_LeftShoulder) ? 1 : 0;
-                ev->rb    = (edge & GamingInput::GamepadButtons_RightShoulder) ? 1 : 0;
-                ev->start = (edge & GamingInput::GamepadButtons_Menu) ? 1 : 0;
-                ev->view  = (edge & GamingInput::GamepadButtons_View) ? 1 : 0;
-                prev_buttons = b;
-            }
-            pad->Release();
-        }
-        pads->Release();
-    }
-
-    void Shutdown() { SafeRelease(statics); }
 };
 
 /* ---------------- WinRT Event Handlers ---------------- */
@@ -538,11 +405,146 @@ static HandlerIface* MakeTypedHandler(Fn f) {
     return new TypedHandler<HandlerIface, Sender, Args, Fn>(f);
 }
 
+/* ---------------- Gamepad Poller ---------------- */
+struct GamepadPoller {
+    GamingInput::IGamepadStatics* statics = nullptr;
+    uint32_t prev_buttons = 0;
+    int prev_dx = 0, prev_dy = 0;
+    int repeat_ctr = 0;
+    UINT32 last_count = (UINT32)-1;
+    LARGE_INTEGER last_wgi_event_qpc = {};
+
+    void ResetState() {
+        prev_buttons = 0;
+        prev_dx = 0;
+        prev_dy = 0;
+        repeat_ctr = 0;
+    }
+
+    void Init() {
+        HSTRING cls = nullptr;
+        MakeHString(L"Windows.Gaming.Input.Gamepad", &cls);
+        RoGetActivationFactory(cls, __uuidof(GamingInput::IGamepadStatics), (void**)&statics);
+        if (cls) WindowsDeleteString(cls);
+        if (statics) {
+            EventRegistrationToken tok = {};
+            auto* add_cb = MakeTypedHandler<
+                Found::IEventHandler<GamingInput::Gamepad*>,
+                IInspectable, GamingInput::IGamepad>(
+                [this](IInspectable*, GamingInput::IGamepad*) -> HRESULT {
+                    ResetState();
+                    xbox_log_printf("[PAD] GamepadAdded\n");
+                    return S_OK;
+                });
+            statics->add_GamepadAdded(add_cb, &tok);
+            add_cb->Release();
+            auto* rem_cb = MakeTypedHandler<
+                Found::IEventHandler<GamingInput::Gamepad*>,
+                IInspectable, GamingInput::IGamepad>(
+                [this](IInspectable*, GamingInput::IGamepad*) -> HRESULT {
+                    ResetState();
+                    xbox_log_printf("[PAD] GamepadRemoved\n");
+                    return S_OK;
+                });
+            statics->add_GamepadRemoved(rem_cb, &tok);
+            rem_cb->Release();
+        }
+    }
+
+    void Poll(XboxPadEvents* ev) {
+        memset(ev, 0, sizeof(*ev));
+        if (!statics) return;
+
+        Coll::IVectorView<GamingInput::Gamepad*>* pads = nullptr;
+        if (FAILED(statics->get_Gamepads(&pads)) || !pads) return;
+        UINT32 count = 0;
+        pads->get_Size(&count);
+        InterlockedExchange(&g_xbox_pad_count, (LONG)count);
+        if (count != last_count) {
+            if (last_count != (UINT32)-1) {
+                xbox_log_printf("[PAD] Gamepad count changed: %u -> %u\n", (unsigned)last_count, (unsigned)count);
+            }
+            last_count = count;
+        }
+        if (count == 0) { pads->Release(); return; }
+
+        uint32_t b = 0;
+        double lx = 0.0, ly = 0.0;
+        bool got_reading = false;
+        for (UINT32 pi = 0; pi < count; pi++) {
+            GamingInput::IGamepad* pad = nullptr;
+            if (SUCCEEDED(pads->GetAt(pi, &pad)) && pad) {
+                GamingInput::GamepadReading r = {};
+                if (SUCCEEDED(pad->GetCurrentReading(&r))) {
+                    got_reading = true;
+                    b |= (uint32_t)r.Buttons;
+                    if (fabs(r.LeftThumbstickX) > fabs(lx)) lx = r.LeftThumbstickX;
+                    if (fabs(r.LeftThumbstickY) > fabs(ly)) ly = r.LeftThumbstickY;
+                }
+                pad->Release();
+            }
+        }
+        pads->Release();
+        if (!got_reading) return;
+
+        uint32_t edge = b & ~prev_buttons;
+
+        int dx = 0, dy = 0;
+        if (b & GamingInput::GamepadButtons_DPadUp) dy = -1;
+        else if (b & GamingInput::GamepadButtons_DPadDown) dy = 1;
+        else if (ly > 0.5) dy = -1;
+        else if (ly < -0.5) dy = 1;
+
+        if (b & GamingInput::GamepadButtons_DPadLeft) dx = -1;
+        else if (b & GamingInput::GamepadButtons_DPadRight) dx = 1;
+        else if (lx < -0.5) dx = -1;
+        else if (lx > 0.5) dx = 1;
+
+        bool trig_dir = (dx != prev_dx || dy != prev_dy);
+        if (dx != 0 || dy != 0) {
+            repeat_ctr++;
+            if (repeat_ctr > 18 && (repeat_ctr % 4) == 0) trig_dir = true;
+        } else {
+            repeat_ctr = 0;
+        }
+        if (trig_dir) {
+            if (dy < 0) ev->up = 1;
+            if (dy > 0) ev->down = 1;
+            if (dx < 0) ev->left = 1;
+            if (dx > 0) ev->right = 1;
+        }
+        prev_dx = dx;
+        prev_dy = dy;
+
+        ev->a     = (edge & GamingInput::GamepadButtons_A) ? 1 : 0;
+        ev->b     = (edge & GamingInput::GamepadButtons_B) ? 1 : 0;
+        ev->x     = (edge & GamingInput::GamepadButtons_X) ? 1 : 0;
+        ev->y     = (edge & GamingInput::GamepadButtons_Y) ? 1 : 0;
+        ev->lb    = (edge & GamingInput::GamepadButtons_LeftShoulder) ? 1 : 0;
+        ev->rb    = (edge & GamingInput::GamepadButtons_RightShoulder) ? 1 : 0;
+        ev->start = (edge & GamingInput::GamepadButtons_Menu) ? 1 : 0;
+        ev->view  = (edge & GamingInput::GamepadButtons_View) ? 1 : 0;
+        prev_buttons = b;
+
+        if (ev->up || ev->down || ev->left || ev->right ||
+            ev->a || ev->b || ev->x || ev->y ||
+            ev->lb || ev->rb || ev->start || ev->view) {
+            InterlockedIncrement(&g_xbox_pad_events);
+            QueryPerformanceCounter(&last_wgi_event_qpc);
+        }
+    }
+
+    void Shutdown() { SafeRelease(statics); }
+};
+
 /* ---------------- IFrameworkView + IFrameworkViewSource ---------------- */
 class ShaleApp final : public CoreApp::IFrameworkViewSource, public CoreApp::IFrameworkView {
     LONG ref_ = 1;
     UICore::ICoreWindow* window_ = nullptr;
     bool closed_ = false;
+    bool win_active_ = true;
+    bool win_visible_ = true;
+    LARGE_INTEGER app_qpc_freq_ = {};
     XboxPresenter presenter_;
     GamepadPoller gamepad_;
     uint32_t* fb_ = nullptr;
@@ -661,15 +663,77 @@ public:
         auto* key_cb = MakeTypedHandler<
             Found::ITypedEventHandler<UICore::CoreWindow*, UICore::KeyEventArgs*>,
             UICore::ICoreWindow, UICore::IKeyEventArgs>(
-            [](UICore::ICoreWindow*, UICore::IKeyEventArgs* args) -> HRESULT {
+            [this](UICore::ICoreWindow*, UICore::IKeyEventArgs* args) -> HRESULT {
                 ABI::Windows::System::VirtualKey vk;
                 if (args && SUCCEEDED(args->get_VirtualKey(&vk))) {
-                    xbox_ui_handle_key((int)vk);
+                    int ivk = (int)vk;
+                    if (ivk >= 195 && ivk <= 214) {
+                        LARGE_INTEGER now = {};
+                        QueryPerformanceCounter(&now);
+                        double since_wgi_ms = (app_qpc_freq_.QuadPart > 0 && gamepad_.last_wgi_event_qpc.QuadPart > 0)
+                            ? ((double)(now.QuadPart - gamepad_.last_wgi_event_qpc.QuadPart) * 1000.0 / (double)app_qpc_freq_.QuadPart)
+                            : 1e9;
+                        if (InterlockedCompareExchange(&g_xbox_pad_count, 0, 0) == 0 || since_wgi_ms > 250.0) {
+                            XboxPadEvents kev = {};
+                            if (ivk == 195) kev.a = 1;
+                            else if (ivk == 196) kev.b = 1;
+                            else if (ivk == 197) kev.x = 1;
+                            else if (ivk == 198) kev.y = 1;
+                            else if (ivk == 199) kev.rb = 1;
+                            else if (ivk == 200) kev.lb = 1;
+                            else if (ivk == 203 || ivk == 211) kev.up = 1;
+                            else if (ivk == 204 || ivk == 212) kev.down = 1;
+                            else if (ivk == 205 || ivk == 214) kev.left = 1;
+                            else if (ivk == 206 || ivk == 213) kev.right = 1;
+                            else if (ivk == 207) kev.start = 1;
+                            else if (ivk == 208) kev.view = 1;
+                            InterlockedIncrement(&g_xbox_pad_events);
+                            xbox_ui_handle_pad(&kev);
+                        }
+                    } else {
+                        xbox_ui_handle_key(ivk);
+                    }
                 }
                 return S_OK;
             });
         window_->add_KeyDown(key_cb, &tok);
         key_cb->Release();
+
+        auto* act_win_cb = MakeTypedHandler<
+            Found::ITypedEventHandler<UICore::CoreWindow*, UICore::WindowActivatedEventArgs*>,
+            UICore::ICoreWindow, UICore::IWindowActivatedEventArgs>(
+            [this](UICore::ICoreWindow*, UICore::IWindowActivatedEventArgs* args) -> HRESULT {
+                if (args) {
+                    UICore::CoreWindowActivationState st = UICore::CoreWindowActivationState_CodeActivated;
+                    if (SUCCEEDED(args->get_WindowActivationState(&st))) {
+                        win_active_ = (st != UICore::CoreWindowActivationState_Deactivated);
+                        InterlockedExchange(&g_xbox_win_active, win_active_ ? 1 : 0);
+                        gamepad_.ResetState();
+                        xbox_log_printf("[WIN] Activated state=%d\n", (int)st);
+                    }
+                }
+                return S_OK;
+            });
+        window_->add_Activated(act_win_cb, &tok);
+        act_win_cb->Release();
+
+        auto* vis_cb = MakeTypedHandler<
+            Found::ITypedEventHandler<UICore::CoreWindow*, UICore::VisibilityChangedEventArgs*>,
+            UICore::ICoreWindow, UICore::IVisibilityChangedEventArgs>(
+            [this](UICore::ICoreWindow*, UICore::IVisibilityChangedEventArgs* args) -> HRESULT {
+                if (args) {
+                    boolean vis = TRUE;
+                    if (SUCCEEDED(args->get_Visible(&vis))) {
+                        win_visible_ = (vis != 0);
+                        InterlockedExchange(&g_xbox_win_visible, win_visible_ ? 1 : 0);
+                        gamepad_.ResetState();
+                        xbox_log_printf("[WIN] Visible=%d\n", win_visible_ ? 1 : 0);
+                    }
+                }
+                return S_OK;
+            });
+        window_->add_VisibilityChanged(vis_cb, &tok);
+        vis_cb->Release();
 
         auto* char_cb = MakeTypedHandler<
             Found::ITypedEventHandler<UICore::CoreWindow*, UICore::CharacterReceivedEventArgs*>,
@@ -719,9 +783,9 @@ public:
         GetNativeSystemInfo(&si);
         int cores = (int)si.dwNumberOfProcessors;
         xbox_runner_set_hw_info(presenter_.gpu_name, presenter_.vram_mb, presenter_.shared_mb,
-                                presenter_.use_d3d12 ? 1 : 0, cores);
-        xbox_log_printf("[XBOX] Adapter: %s (D3D12=%s, CPU=%d logical cores)\n",
-                        presenter_.gpu_name, presenter_.use_d3d12 ? "YES" : "NO (Fallback D3D11)", cores);
+                                presenter_.d3d12_hw_avail ? 1 : 0, cores);
+        xbox_log_printf("[XBOX] Adapter: %s (D3D12=%s [UI=D3D11], CPU=%d logical cores)\n",
+                        presenter_.gpu_name, presenter_.d3d12_hw_avail ? "YES" : "NO (App Mode)", cores);
         return S_OK;
     }
 
@@ -732,7 +796,7 @@ public:
 
     HRESULT STDMETHODCALLTYPE Run() override {
         if (!window_) return E_FAIL;
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        sil_xbox_pin_ui_thread();
         xbox_log_printf("[BOOT] Run -> window_->Activate()\n");
         window_->Activate();
 
@@ -753,6 +817,7 @@ public:
         LARGE_INTEGER qpc_freq = {}, prev_wall = {}, cur_wall = {};
         QueryPerformanceFrequency(&qpc_freq);
         if (qpc_freq.QuadPart <= 0) qpc_freq.QuadPart = 1;
+        app_qpc_freq_ = qpc_freq;
         QueryPerformanceCounter(&prev_wall);
         sil_jaguar_read_core_qpc(prev_qpc, nullptr);
         sil_d3d12_read_gpu_qpc(&prev_gpu_qpc, nullptr);
@@ -775,12 +840,16 @@ public:
 
         int frame = 0;
         while (!closed_) {
-            if (disp) {
-                disp->ProcessEvents(UICore::CoreProcessEventsOption_ProcessAllIfPresent);
-            }
+            LARGE_INTEGER lp0 = {}, lp1 = {}, lp2 = {};
+            QueryPerformanceCounter(&lp0);
             XboxPadEvents ev;
             gamepad_.Poll(&ev);
             xbox_ui_handle_pad(&ev);
+            QueryPerformanceCounter(&lp1);
+            if (disp) {
+                disp->ProcessEvents(UICore::CoreProcessEventsOption_ProcessAllIfPresent);
+            }
+            QueryPerformanceCounter(&lp2);
 
             if ((frame % 15) == 0) {
                 QueryPerformanceCounter(&cur_wall);
@@ -851,7 +920,7 @@ public:
                 prev_wall = cur_wall;
 
                 float mem_used_mb = 0.0f;
-                uint32_t mem_limit_mb = presenter_.use_d3d12 ? 5120u : 1024u;
+                uint32_t mem_limit_mb = presenter_.d3d12_hw_avail ? 5120u : 1024u;
                 if (mem_stat) {
                     UINT64 mu = 0, ml = 0;
                     if (SUCCEEDED(mem_stat->get_AppMemoryUsage(&mu))) mem_used_mb = (float)((double)mu / (1024.0 * 1024.0));
@@ -887,12 +956,29 @@ public:
                 }
             }
 
-            if (fb_) {
+            if (fb_ && win_visible_) {
+                LARGE_INTEGER t0 = {}, t1 = {}, t2 = {};
+                QueryPerformanceCounter(&t0);
                 xbox_ui_render(fb_, XBOX_FB_W, XBOX_FB_H, frame++);
+                QueryPerformanceCounter(&t1);
                 presenter_.Present(fb_);
+                InterlockedIncrement(&g_xbox_ui_frame);
+                QueryPerformanceCounter(&t2);
+                double pad_ms = (double)(lp1.QuadPart - lp0.QuadPart) * 1000.0 / (double)qpc_freq.QuadPart;
+                double ev_ms  = (double)(lp2.QuadPart - lp1.QuadPart) * 1000.0 / (double)qpc_freq.QuadPart;
+                double ren_ms = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)qpc_freq.QuadPart;
+                double pres_ms = (double)(t2.QuadPart - t1.QuadPart) * 1000.0 / (double)qpc_freq.QuadPart;
+                double dt_ms = pad_ms + ev_ms + ren_ms + pres_ms;
+                if (dt_ms > 200.0) {
+                    long phr = InterlockedCompareExchange(&g_xbox_last_pres_hr, 0, 0);
+                    xbox_log_printf("[UI-STALL] frame=%d pad=%.1fms ev=%.1fms ren=%.1fms pres=%.1fms hr=0x%08lX\n",
+                                    frame, pad_ms, ev_ms, ren_ms, pres_ms, (unsigned long)phr);
+                }
                 if (frame == 1) xbox_log_printf("[BOOT] First frame presented!\n");
+                if ((ren_ms + pres_ms) < 4.0) Sleep(8);
+            } else {
+                Sleep(33);
             }
-            Sleep(16);
         }
         sil_xbox_set_mem_stat(nullptr);
         SafeRelease(mem_stat);

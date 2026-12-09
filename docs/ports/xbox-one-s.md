@@ -2,15 +2,15 @@
 
 > **Target**: Retail **Xbox One S** (`Durango` / `Edmonton` SoC) in Developer Mode (`UWP` AppContainer, `5120 MB` Game Mode)  
 > **Build Host**: Apple Silicon MacBook Pro (`arm64` macOS) — 100% cross-compiled, packed, and signed on macOS with **zero Windows host**  
-> **Peak Observed Performance**: **`807.22 tok/s`** (`Shale-13M` `T158` `generate`, Jaguar `6T SSSE3 INT8`), **`727.65 tok/s`** (`Shale-13M` `T158` `generate`, GCN 1.1 `d3d12_burst`), **`311.53 tok/s`** (`SmolLM2-135M` `T158` `2-Stream Aggr`), **`138.1 tok/s` prefill / `131.62 tok/s` decode** (`SmolLM2-135M` `Q4_0`), **`30.55 GB/s` (`44.7%` DDR3 BW)** (`Qwen2.5-1.5B` `Q4_0`), **`14.80–14.98 tok/s`** (`Mistral-7B` `T158`), **`352.40–372.90 GFLOP/s`** (`512x512` `SGEMM` on GCN 1.1 `D3D12`), and **`17,577.2 tok/s`** (`Hybrid 11G+1C` `ga=12`) / **`16,653.4 tok/s`** (`GPU-only`) on-console `2M QAT` training (`3,378.8 tok/s` `13M QAT`).
+> **Peak Observed Performance**: **`807.22 tok/s`** (`Shale-13M` `T158` `generate`, Jaguar `6T SSSE3 INT8`), **`727.65 tok/s`** (`Shale-13M` `T158` `generate`, GCN 1.1 `d3d12_burst`), **`311.53 tok/s`** (`SmolLM2-135M` `T158` `2-Stream Aggr`), **`138.1 tok/s` prefill / `131.62 tok/s` decode** (`SmolLM2-135M` `Q4_0`), **`30.55 GB/s` (`44.7%` DDR3 BW)** (`Qwen2.5-1.5B` `Q4_0`), **`14.80–14.98 tok/s`** (`Mistral-7B` `T158`), **`532.07 GFLOP/s`** (`1024x1024` `SGEMM` on GCN 1.1 `D3D12`), and **`17,577.2 tok/s`** (`Hybrid 11G+1C` `ga=12`) / **`15,289.6 tok/s`** (`GPU-only ga=4`) on-console `2M QAT` training (**`3,056.0 tok/s`** `13M QAT` 100-step).
 
 ---
 
-## 1. Wave 0 -> Wave 5 Snapshot (`SraKmd` GCN 1.1 + Jaguar `6C`)
+## 1. Wave 0 -> Wave 6 Snapshot (`SraKmd` GCN 1.1 + Jaguar `6C`)
 
-| Workload / Model | Wave 0 (Bring-Up) | Wave 2 | **Wave 5 Peak** | Total Speedup |
+| Workload / Model | Wave 0 (Bring-Up) | Wave 2 | **Wave 5–6 Peak** | Total Speedup |
 |---|---:|---:|---:|---:|
-| **`train-check` `512x512` `SGEMM`** | `292.62 GFLOP/s` | `352.40–372.90 GFLOP/s` | `352.40–372.90 GFLOP/s` | `1.20x–1.27x` |
+| **`train-check` `512x512` / `1024x1024` `SGEMM`** | `292.62 GFLOP/s` | `352.40–372.90 GFLOP/s` | **`532.07 GFLOP/s`** (`1024^2`) | `1.82x` |
 | **`Shale-13M` (`T158`) `bench` / `generate`** | `160.99` / `170.93` | **`597.13`** / **`727.65 tok/s`** | **`597.13`** / **`727.65 tok/s`** | **`3.71x` / `4.26x`** |
 | **`SmolLM2-135M` (`T158` / `Q4_0`) `bench-shapes`** | `21.33` / `55.12` | `201.14` / `157.89` | **`311.53`** (`2-Stream`) / **`205.04 tok/s`** | **`14.61x` / `3.72x`** |
 | **`SmolLM2-360M` (`T158` / `Q4_0`) `bench-shapes`** | `9.21` / `25.90` | `132.49` / `76.86` | **`176.83`** (`2-Stream`) / **`103.69 tok/s`** (`Burst`) | **`19.20x` / `4.00x`** |
@@ -30,6 +30,7 @@
 - [04 — Wave 3: Hybrid CPU+GPU Training & UMA `L0`](xbox-one-s/04-wave3-hybrid-cpu-gpu-training.md)
 - [05 — Wave 4: Register-Resident Attention, Prefill & `1.5B–7B` Models](xbox-one-s/05-wave4-gcn1-attention-prefill-and-large-models.md)
 - [06 — Wave 5: DDR3 Bandwidth, Hybrid Benchmarks, OOM Guard & Perf Telemetry](xbox-one-s/06-wave5-ddr3-bandwidth-hybrid-bench-and-perf-telemetry.md)
+- [07 — Wave 6: `128x128` (`8x8`) SGEMM, `64`-Lane `hd=64` Attention, D3D11 UI + Core 0 Isolation, & `Shale-13M` QAT](xbox-one-s/07-wave6-8x8-sgemm-hd64-attn-and-13m-training.md)
 
 ---
 

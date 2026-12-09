@@ -96,6 +96,29 @@ jobs:
           path: build/xbox/shale_xbox_unsigned.msix
           retention-days: 14
 
+  macos-arm64-xbox-cross:
+    name: macOS ARM64 (Portable + Xbox UWP Cross-Compile)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build & test native macOS ARM64 portable C99 (-Werror)
+        run: |
+          make PORTABLE=1 WERROR=1
+          ./build/shale_portable --backends
+          ./build/shale_portable --self-test
+      - name: Install Xbox UWP cross-compile toolchain (llvm, lld, xwin, osslsigncode)
+        run: brew install llvm lld xwin osslsigncode
+      - name: Splat xwin Windows SDK + CRT
+        run: xwin --accept-license --arch x86_64 splat --output "$HOME/.xwin"
+      - name: Cross-compile & sign Xbox UWP MSIX from macOS ARM64
+        run: ./scripts/xbox_uwp/build_xbox.sh
+      - name: Upload macOS-built Xbox UWP MSIX artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: shale-xbox-uwp-msix-macos-arm64
+          path: build/xbox/shale_xbox.msix
+          retention-days: 14
+
   docs-lint:
     name: Mermaid Chart Syntax Lint
     runs-on: ubuntu-latest

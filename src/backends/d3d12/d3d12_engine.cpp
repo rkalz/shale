@@ -401,7 +401,11 @@ extern "C" int sil_d3d12_compile_batch(const char* src, size_t src_len, const ch
                                        const uint8_t** out_ptrs, size_t* out_sizes) {
     if (!src || !entries || n_entries <= 0 || n_entries > 64 || !out_ptrs || !out_sizes) return 0;
     auto fn_compile = (PFN_ShaleD3DCompile)sil_d3d12_get_compile_fn();
-    if (!fn_compile) return 0;
+    if (!fn_compile) {
+        printf("[D3D12] sil_d3d12_compile_batch: D3DCompile unavailable\n");
+        fflush(stdout);
+        return 0;
+    }
 
     uint64_t shash = fnv1a_64(src, src_len);
     int miss_idx[64];
@@ -430,19 +434,24 @@ extern "C" int sil_d3d12_compile_batch(const char* src, size_t src_len, const ch
     size_t   miss_size[64] = {};
     BatchCompileTask task = { fn_compile, src, src_len, file_tag ? file_tag : "hlsl",
                               entries, miss_idx, n_miss, miss_data, miss_size, 0, 0 };
-    int n_threads = (n_miss < 6) ? n_miss : 6;
-    SilThread ths[6];
-    BatchCompileTask wtasks[6];
+    int n_threads = (n_miss < 4) ? n_miss : 4;
+    SilThread ths[4];
+    BatchCompileTask wtasks[4];
     for (int t = 1; t < n_threads; t++) {
         wtasks[t] = task;
         wtasks[t].tid = t;
         /* share next_item via pointer? No, use a single task pointer! */
     }
     (void)wtasks;
-    struct WorkerWrap { BatchCompileTask* t; int tid; } wraps[6];
+    struct WorkerWrap { BatchCompileTask* t; int tid; } wraps[4];
     auto worker_fn = [](void* p) -> SilThreadRet {
         WorkerWrap* w = (WorkerWrap*)p;
         BatchCompileTask* bt = w->t;
+#if defined(SIL_XBOX_UWP)
+        sil_xbox_pin_compute_thread((void*)GetCurrentThread(), w->tid);
+#else
+        if (w->tid > 0) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+#endif
 #if SIL_HAVE_JAGUAR
         SIL_JAGUAR_TIME_BEGIN();
 #endif
@@ -456,10 +465,14 @@ extern "C" int sil_d3d12_compile_batch(const char* src, size_t src_len, const ch
                                         bt->entries[ei], "cs_5_1", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &cs, &err);
             if (FAILED(hr) || !cs) {
                 if (err) {
-                    fprintf(stderr, "[D3D12] Shader '%s' compile failed:\n%s\n",
-                            bt->entries[ei], (const char*)err->GetBufferPointer());
+                    printf("[D3D12] Shader '%s' compile failed:\n%s\n",
+                           bt->entries[ei], (const char*)err->GetBufferPointer());
                     err->Release();
+                } else {
+                    printf("[D3D12] Shader '%s' compile failed (hr=0x%08X)\n",
+                           bt->entries[ei], (unsigned)hr);
                 }
+                fflush(stdout);
                 SafeRel(cs);
             } else {
                 if (err) err->Release();
@@ -483,7 +496,6 @@ extern "C" int sil_d3d12_compile_batch(const char* src, size_t src_len, const ch
         wraps[t].t = &task;
         wraps[t].tid = t;
         ths[t] = sil_thread_create(+worker_fn, &wraps[t]);
-        sil_thread_pin_and_boost(ths[t], t);
     }
     wraps[0].t = &task;
     wraps[0].tid = 0;

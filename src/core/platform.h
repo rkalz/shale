@@ -276,6 +276,16 @@ static inline void sil_thread_join(SilThread t) {
         CloseHandle(t);
     }
 }
+#if defined(SIL_XBOX_UWP)
+#ifdef __cplusplus
+extern "C" {
+#endif
+void sil_xbox_pin_compute_thread(void* hthread, int worker_idx);
+#ifdef __cplusplus
+}
+#endif
+#endif
+
 static inline void sil_thread_pin_and_boost(SilThread t, int core_id) {
     if (t) {
 #if !defined(SIL_XBOX_UWP)
@@ -284,9 +294,8 @@ static inline void sil_thread_pin_and_boost(SilThread t, int core_id) {
         }
         SetThreadPriority(t, THREAD_PRIORITY_HIGHEST);
 #else
-        (void)core_id;
-        /* Keep compute workers below UI presenter priority so 6-core load never starves the UI */
-        SetThreadPriority(t, THREAD_PRIORITY_BELOW_NORMAL);
+        /* Reserve Core 0 exclusively for the UI presenter; compute workers share Cores 1..N-1 */
+        sil_xbox_pin_compute_thread((void*)t, core_id);
 #endif
     }
 }
