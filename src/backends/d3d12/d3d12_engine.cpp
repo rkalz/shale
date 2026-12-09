@@ -173,7 +173,9 @@ struct SilD3d12State {
     ID3D12PipelineState* pso_rmsnorm = nullptr;
     ID3D12PipelineState* pso_gemv_fp32 = nullptr;
     ID3D12PipelineState* pso_gemv_q4 = nullptr;
+    ID3D12PipelineState* pso_gemv_q4_glu = nullptr;
     ID3D12PipelineState* pso_gemv_t158 = nullptr;
+    ID3D12PipelineState* pso_gemv_t158_glu = nullptr;
     ID3D12PipelineState* pso_rope_kv = nullptr;
     ID3D12PipelineState* pso_gqa_attn = nullptr;
     ID3D12PipelineState* pso_ffn_act = nullptr;
@@ -194,6 +196,7 @@ struct SilD3d12State {
 
     ID3D12Resource* rb_tok = nullptr;
     ID3D12Resource* rb_logits = nullptr;
+    ID3D12Resource* rb_burst = nullptr;
 };
 
 static char* ReadTextFile(const char* path, size_t* out_sz) {
@@ -359,7 +362,7 @@ static void DispatchGemvEx(SilD3d12State* g, const GpuMatrix* w, const GpuBuf* x
         g->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
         g->list->SetComputeRootShaderResourceView(1, w->qs.va);
         g->list->SetComputeRootShaderResourceView(2, x->va);
-        g->list->SetComputeRootUnorderedAccessView(5, y->va);
+        g->list->SetComputeRootUnorderedAccessView(6, y->va);
         g->list->Dispatch((UINT)w->rows, 1, 1);
     } else if (w->quant_type == SIL_QUANT_Q4_0) {
         g->list->SetPipelineState(g->pso_gemv_q4);
@@ -367,7 +370,7 @@ static void DispatchGemvEx(SilD3d12State* g, const GpuMatrix* w, const GpuBuf* x
         g->list->SetComputeRootShaderResourceView(1, w->qs.va);
         g->list->SetComputeRootShaderResourceView(2, w->scales.va);
         g->list->SetComputeRootShaderResourceView(3, x->va);
-        g->list->SetComputeRootUnorderedAccessView(5, y->va);
+        g->list->SetComputeRootUnorderedAccessView(6, y->va);
         g->list->Dispatch((UINT)((w->rows + 31) / 32), 1, 1);
     } else {
         g->list->SetPipelineState(g->pso_gemv_t158);
@@ -375,7 +378,7 @@ static void DispatchGemvEx(SilD3d12State* g, const GpuMatrix* w, const GpuBuf* x
         g->list->SetComputeRootShaderResourceView(1, w->qs.va);
         g->list->SetComputeRootShaderResourceView(2, w->scales.va);
         g->list->SetComputeRootShaderResourceView(3, x->va);
-        g->list->SetComputeRootUnorderedAccessView(5, y->va);
+        g->list->SetComputeRootUnorderedAccessView(6, y->va);
         g->list->Dispatch((UINT)((w->rows + 63) / 64), 1, 1);
     }
     if (do_barrier) UavBarrier(g->list, y->res);
@@ -444,21 +447,21 @@ SilD3d12State* d3d12_state_create_kv(const SilModel* m, SilKvType kv_type, const
     g->list->Close();
     g->fence_ev = CreateEventA(nullptr, FALSE, FALSE, nullptr);
 
-    /* Root Signature: [0]=8x 32-bit constants (b0), [1..4]=SRV (t0..t3), [5..7]=UAV (u0..u2) */
-    D3D12_ROOT_PARAMETER params[8] = {};
+    /* Root Signature: [0]=8x 32-bit constants (b0), [1..5]=SRV (t0..t4), [6..8]=UAV (u0..u2) */
+    D3D12_ROOT_PARAMETER params[9] = {};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     params[0].Constants.ShaderRegister = 0;
     params[0].Constants.Num32BitValues = 8;
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 5; i++) {
         params[1 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
         params[1 + i].Descriptor.ShaderRegister = (UINT)i;
     }
     for (int i = 0; i < 3; i++) {
-        params[5 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
-        params[5 + i].Descriptor.ShaderRegister = (UINT)i;
+        params[6 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+        params[6 + i].Descriptor.ShaderRegister = (UINT)i;
     }
     D3D12_ROOT_SIGNATURE_DESC rsd = {};
-    rsd.NumParameters = 8;
+    rsd.NumParameters = 9;
     rsd.pParameters = params;
     ID3DBlob* rs_blob = nullptr;
     ID3DBlob* rs_err = nullptr;
@@ -488,7 +491,9 @@ SilD3d12State* d3d12_state_create_kv(const SilModel* m, SilKvType kv_type, const
         CompileComputePSO(dev, g->rs, src, src_len, "rmsnorm_gcn",        &g->pso_rmsnorm) &&
         CompileComputePSO(dev, g->rs, src, src_len, "gemv_fp32_gcn",      &g->pso_gemv_fp32) &&
         CompileComputePSO(dev, g->rs, src, src_len, "gemv_q4_0_gcn",      &g->pso_gemv_q4) &&
+        CompileComputePSO(dev, g->rs, src, src_len, "gemv_q4_0_glu_gcn",  &g->pso_gemv_q4_glu) &&
         CompileComputePSO(dev, g->rs, src, src_len, "gemv_t158_gcn",      &g->pso_gemv_t158) &&
+        CompileComputePSO(dev, g->rs, src, src_len, "gemv_t158_glu_gcn",  &g->pso_gemv_t158_glu) &&
         CompileComputePSO(dev, g->rs, src, src_len, "rope_kv_write_gcn",  &g->pso_rope_kv) &&
         CompileComputePSO(dev, g->rs, src, src_len, "gqa_attn_gcn",       &g->pso_gqa_attn) &&
         CompileComputePSO(dev, g->rs, src, src_len, "ffn_act_gcn",        &g->pso_ffn_act) &&
@@ -561,6 +566,7 @@ SilD3d12State* d3d12_state_create_kv(const SilModel* m, SilKvType kv_type, const
 
     CreateReadbackBuf(dev, 64u, &g->rb_tok);
     CreateReadbackBuf(dev, (uint64_t)c->vocab_size * 4u, &g->rb_logits);
+    CreateReadbackBuf(dev, 256u * 4u, &g->rb_burst);
     return g;
 }
 
@@ -568,6 +574,7 @@ void d3d12_state_free(SilD3d12State* g) {
     if (!g) return;
     SafeRel(g->rb_tok);
     SafeRel(g->rb_logits);
+    SafeRel(g->rb_burst);
     if (g->k_caches && g->m) {
         for (int32_t l = 0; l < g->m->cfg.n_layers; l++) {
             SafeRel(g->k_caches[l].res);
@@ -602,7 +609,8 @@ void d3d12_state_free(SilD3d12State* g) {
     SafeRel(g->lm_head.qs.res); SafeRel(g->lm_head.scales.res);
 
     SafeRel(g->pso_embed); SafeRel(g->pso_rmsnorm);
-    SafeRel(g->pso_gemv_fp32); SafeRel(g->pso_gemv_q4); SafeRel(g->pso_gemv_t158);
+    SafeRel(g->pso_gemv_fp32); SafeRel(g->pso_gemv_q4); SafeRel(g->pso_gemv_q4_glu);
+    SafeRel(g->pso_gemv_t158); SafeRel(g->pso_gemv_t158_glu);
     SafeRel(g->pso_rope_kv); SafeRel(g->pso_gqa_attn); SafeRel(g->pso_ffn_act);
     SafeRel(g->pso_softcap); SafeRel(g->pso_argmax);
 
@@ -620,29 +628,25 @@ void d3d12_state_reset_kv(SilD3d12State* g) {
     (void)g; /* pos=0 overwrites KV sequentially */
 }
 
-int32_t d3d12_forward_token(SilD3d12State* g, int32_t token, int32_t pos, float* out_logits) {
-    if (!g || !g->m) return 0;
+static void RecordForwardStep(SilD3d12State* g, int32_t token, int use_indirect_tok, int32_t pos) {
     const SilConfig* c = &g->m->cfg;
-    if (token < 0 || token >= c->vocab_size) token = 0;
-    if (pos < 0) pos = 0;
-    if (pos >= c->max_seq_len) pos = c->max_seq_len - 1;
-
     int32_t q_dim = c->n_heads * c->head_dim;
     int use_silu = (c->arch_flags & SIL_FLAG_SILU) ? 1 : 0;
-
-    g->alloc->Reset();
-    g->list->Reset(g->alloc, nullptr);
-    g->list->SetComputeRootSignature(g->rs);
 
     /* 1. Embed lookup -> x */
     {
         RootConsts rc = {};
         rc.p0 = (uint32_t)token;
         rc.p1 = (uint32_t)c->d_model;
+        rc.p2 = use_indirect_tok ? 1u : 0u;
+        rc.p3 = (uint32_t)c->vocab_size;
         g->list->SetPipelineState(g->pso_embed);
         g->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
         g->list->SetComputeRootShaderResourceView(1, g->token_emb.va);
-        g->list->SetComputeRootUnorderedAccessView(5, g->x.va);
+        if (use_indirect_tok) {
+            g->list->SetComputeRootShaderResourceView(2, g->out_tok.va);
+        }
+        g->list->SetComputeRootUnorderedAccessView(6, g->x.va);
         g->list->Dispatch((UINT)((c->d_model + 63) / 64), 1, 1);
         UavBarrier(g->list, g->x.res);
     }
@@ -658,7 +662,7 @@ int32_t d3d12_forward_token(SilD3d12State* g, int32_t token, int32_t pos, float*
         g->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
         g->list->SetComputeRootShaderResourceView(1, g->x.va);
         g->list->SetComputeRootShaderResourceView(2, gl->rms_att.va);
-        g->list->SetComputeRootUnorderedAccessView(5, g->xb.va);
+        g->list->SetComputeRootUnorderedAccessView(6, g->xb.va);
         g->list->Dispatch(1, 1, 1);
         UavBarrier(g->list, g->xb.res);
 
@@ -683,9 +687,9 @@ int32_t d3d12_forward_token(SilD3d12State* g, int32_t token, int32_t pos, float*
         g->list->SetComputeRootShaderResourceView(2, g->rope_sin.va);
         g->list->SetComputeRootShaderResourceView(3, g->k.va);
         g->list->SetComputeRootShaderResourceView(4, g->v.va);
-        g->list->SetComputeRootUnorderedAccessView(5, g->q.va);
-        g->list->SetComputeRootUnorderedAccessView(6, g->k_caches[l].va);
-        g->list->SetComputeRootUnorderedAccessView(7, g->v_caches[l].va);
+        g->list->SetComputeRootUnorderedAccessView(6, g->q.va);
+        g->list->SetComputeRootUnorderedAccessView(7, g->k_caches[l].va);
+        g->list->SetComputeRootUnorderedAccessView(8, g->v_caches[l].va);
         g->list->Dispatch((UINT)((q_dim + 63) / 64), 1, 1);
         {
             ID3D12Resource* rope_res[3] = { g->q.res, g->k_caches[l].res, g->v_caches[l].res };
@@ -705,7 +709,7 @@ int32_t d3d12_forward_token(SilD3d12State* g, int32_t token, int32_t pos, float*
         g->list->SetComputeRootShaderResourceView(1, g->q.va);
         g->list->SetComputeRootShaderResourceView(2, g->k_caches[l].va);
         g->list->SetComputeRootShaderResourceView(3, g->v_caches[l].va);
-        g->list->SetComputeRootUnorderedAccessView(5, g->xb2.va);
+        g->list->SetComputeRootUnorderedAccessView(6, g->xb2.va);
         g->list->Dispatch((UINT)c->n_heads, 1, 1);
         UavBarrier(g->list, g->xb2.res);
 
@@ -720,27 +724,47 @@ int32_t d3d12_forward_token(SilD3d12State* g, int32_t token, int32_t pos, float*
         g->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
         g->list->SetComputeRootShaderResourceView(1, g->x.va);
         g->list->SetComputeRootShaderResourceView(2, gl->rms_ffn.va);
-        g->list->SetComputeRootUnorderedAccessView(5, g->xb.va);
+        g->list->SetComputeRootUnorderedAccessView(6, g->xb.va);
         g->list->Dispatch(1, 1, 1);
         UavBarrier(g->list, g->xb.res);
 
-        /* W1 -> hb, W3 -> hb2, Act -> hb, W2 + res -> x */
-        DispatchGemvEx(g, &gl->w1, &g->xb, &g->hb, 0, 0);
-        DispatchGemvEx(g, &gl->w3, &g->xb, &g->hb2, 0, 0);
-        {
-            ID3D12Resource* ffn_res[2] = { g->hb.res, g->hb2.res };
-            UavBarrierBatch(g->list, ffn_res, 2);
-        }
+        /* Fused W1+W3+Act -> hb (for Q4_0 & T158), else fallback to separate dispatches */
+        if (gl->w1.quant_type == gl->w3.quant_type &&
+            (gl->w1.quant_type == SIL_QUANT_T158 || gl->w1.quant_type == SIL_QUANT_Q4_0)) {
+            memset(&rc, 0, sizeof(rc));
+            rc.p0 = (uint32_t)gl->w1.rows;
+            rc.p1 = (uint32_t)gl->w1.padded_cols;
+            rc.p2 = (uint32_t)use_silu;
+            g->list->SetPipelineState((gl->w1.quant_type == SIL_QUANT_Q4_0) ? g->pso_gemv_q4_glu : g->pso_gemv_t158_glu);
+            g->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
+            g->list->SetComputeRootShaderResourceView(1, gl->w1.qs.va);
+            g->list->SetComputeRootShaderResourceView(2, gl->w1.scales.va);
+            g->list->SetComputeRootShaderResourceView(3, gl->w3.qs.va);
+            g->list->SetComputeRootShaderResourceView(4, gl->w3.scales.va);
+            g->list->SetComputeRootShaderResourceView(5, g->xb.va);
+            g->list->SetComputeRootUnorderedAccessView(6, g->hb.va);
+            g->list->Dispatch((gl->w1.quant_type == SIL_QUANT_Q4_0)
+                              ? (UINT)((gl->w1.rows + 31) / 32)
+                              : (UINT)((gl->w1.rows + 63) / 64), 1, 1);
+            UavBarrier(g->list, g->hb.res);
+        } else {
+            DispatchGemvEx(g, &gl->w1, &g->xb, &g->hb, 0, 0);
+            DispatchGemvEx(g, &gl->w3, &g->xb, &g->hb2, 0, 0);
+            {
+                ID3D12Resource* ffn_res[2] = { g->hb.res, g->hb2.res };
+                UavBarrierBatch(g->list, ffn_res, 2);
+            }
 
-        memset(&rc, 0, sizeof(rc));
-        rc.p0 = (uint32_t)c->d_ff;
-        rc.p1 = (uint32_t)use_silu;
-        g->list->SetPipelineState(g->pso_ffn_act);
-        g->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
-        g->list->SetComputeRootShaderResourceView(1, g->hb2.va);
-        g->list->SetComputeRootUnorderedAccessView(5, g->hb.va);
-        g->list->Dispatch((UINT)((c->d_ff + 63) / 64), 1, 1);
-        UavBarrier(g->list, g->hb.res);
+            memset(&rc, 0, sizeof(rc));
+            rc.p0 = (uint32_t)c->d_ff;
+            rc.p1 = (uint32_t)use_silu;
+            g->list->SetPipelineState(g->pso_ffn_act);
+            g->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
+            g->list->SetComputeRootShaderResourceView(1, g->hb2.va);
+            g->list->SetComputeRootUnorderedAccessView(6, g->hb.va);
+            g->list->Dispatch((UINT)((c->d_ff + 63) / 64), 1, 1);
+            UavBarrier(g->list, g->hb.res);
+        }
 
         DispatchGemv(g, &gl->w2, &g->hb, &g->x, 1);
     }
@@ -754,7 +778,7 @@ int32_t d3d12_forward_token(SilD3d12State* g, int32_t token, int32_t pos, float*
         g->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
         g->list->SetComputeRootShaderResourceView(1, g->x.va);
         g->list->SetComputeRootShaderResourceView(2, g->rms_final.va);
-        g->list->SetComputeRootUnorderedAccessView(5, g->xb.va);
+        g->list->SetComputeRootUnorderedAccessView(6, g->xb.va);
         g->list->Dispatch(1, 1, 1);
         UavBarrier(g->list, g->xb.res);
     }
@@ -768,7 +792,7 @@ int32_t d3d12_forward_token(SilD3d12State* g, int32_t token, int32_t pos, float*
         rc.f0 = 30.0f;
         g->list->SetPipelineState(g->pso_softcap);
         g->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
-        g->list->SetComputeRootUnorderedAccessView(5, g->logits.va);
+        g->list->SetComputeRootUnorderedAccessView(6, g->logits.va);
         g->list->Dispatch((UINT)((c->vocab_size + 63) / 64), 1, 1);
         UavBarrier(g->list, g->logits.res);
     }
@@ -780,10 +804,24 @@ int32_t d3d12_forward_token(SilD3d12State* g, int32_t token, int32_t pos, float*
         g->list->SetPipelineState(g->pso_argmax);
         g->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
         g->list->SetComputeRootShaderResourceView(1, g->logits.va);
-        g->list->SetComputeRootUnorderedAccessView(5, g->out_tok.va);
+        g->list->SetComputeRootUnorderedAccessView(6, g->out_tok.va);
         g->list->Dispatch(1, 1, 1);
         UavBarrier(g->list, g->out_tok.res);
     }
+}
+
+int32_t d3d12_forward_token(SilD3d12State* g, int32_t token, int32_t pos, float* out_logits) {
+    if (!g || !g->m) return 0;
+    const SilConfig* c = &g->m->cfg;
+    if (token < 0 || token >= c->vocab_size) token = 0;
+    if (pos < 0) pos = 0;
+    if (pos >= c->max_seq_len) pos = c->max_seq_len - 1;
+
+    g->alloc->Reset();
+    g->list->Reset(g->alloc, nullptr);
+    g->list->SetComputeRootSignature(g->rs);
+
+    RecordForwardStep(g, token, 0, pos);
 
     g->list->CopyBufferRegion(g->rb_tok, 0, g->out_tok.res, 0, 4);
     if (out_logits) {
@@ -820,6 +858,56 @@ int32_t d3d12_forward_token(SilD3d12State* g, int32_t token, int32_t pos, float*
         }
     }
     return next_tok;
+}
+
+int d3d12_decode_burst(SilD3d12State* g, int32_t start_tok, int32_t start_pos, int n_steps, int32_t* out_toks) {
+    if (!g || !g->m || n_steps <= 0 || !out_toks) return 0;
+    const SilConfig* c = &g->m->cfg;
+    if (start_tok < 0 || start_tok >= c->vocab_size) start_tok = 0;
+
+    int done = 0;
+    int32_t cur_tok = start_tok;
+    while (done < n_steps) {
+        int chunk = n_steps - done;
+        if (chunk > 16) chunk = 16;
+
+        g->alloc->Reset();
+        g->list->Reset(g->alloc, nullptr);
+        g->list->SetComputeRootSignature(g->rs);
+
+        for (int s = 0; s < chunk; s++) {
+            int32_t pos = (start_pos + done + s) % (c->max_seq_len > 1 ? (c->max_seq_len - 1) : 1);
+            RecordForwardStep(g, (s == 0) ? cur_tok : 0, (s > 0) ? 1 : 0, pos);
+            g->list->CopyBufferRegion(g->rb_burst, (UINT64)s * 4ull, g->out_tok.res, 0, 4);
+        }
+        g->list->Close();
+
+        LARGE_INTEGER qt0, qt1;
+        QueryPerformanceCounter(&qt0);
+        ID3D12CommandList* lists[] = { g->list };
+        g->queue->ExecuteCommandLists(1, lists);
+        g->fence_val++;
+        g->queue->Signal(g->fence, g->fence_val);
+        if (g->fence->GetCompletedValue() < g->fence_val) {
+            g->fence->SetEventOnCompletion(g->fence_val, g->fence_ev);
+            WaitForSingleObject(g->fence_ev, 10000);
+        }
+        QueryPerformanceCounter(&qt1);
+        record_gpu_qpc(qt0, qt1);
+
+        void* p = nullptr;
+        if (SUCCEEDED(g->rb_burst->Map(0, nullptr, &p)) && p) {
+            const int32_t* rtoks = (const int32_t*)p;
+            for (int s = 0; s < chunk; s++) {
+                out_toks[done + s] = rtoks[s];
+            }
+            D3D12_RANGE empty = { 0, 0 };
+            g->rb_burst->Unmap(0, &empty);
+        }
+        cur_tok = out_toks[done + chunk - 1];
+        done += chunk;
+    }
+    return done;
 }
 
 int d3d12_prefill_tokens(SilD3d12State* g, const int32_t* tokens, int n_tokens, int32_t start_pos) {

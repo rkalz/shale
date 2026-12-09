@@ -54,19 +54,25 @@ void sgemm_nn_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint col0 = gid.x * 64u + lx * 4u;
     uint tid = ly * 16u + lx;
     bool b_aligned = ((p1 & 3u) == 0u) && ((gid.x * 64u + 64u) <= p1);
+    bool a_k_aligned = ((p2 & 3u) == 0u);
 
     float acc[4][4];
     [unroll] for (uint i = 0; i < 4; i++) [unroll] for (uint j = 0; j < 4; j++) acc[i][j] = 0.0f;
 
     for (uint k0 = 0u; k0 < p2; k0 += 16u) {
-        if (b_aligned && (k0 + 16u) <= p2) {
-            uint ar = tid >> 4u, ac = tid & 15u;
-            uint gr = gid.y * 64u + ar, gc = k0 + ac;
-            [unroll]
-            for (uint ap = 0u; ap < 4u; ap++) {
-                uint r_off = ap * 16u;
-                uint g_row = gr + r_off;
-                s_A[ac][ar + r_off] = (g_row < p0) ? r_f32(srv0, g_row * p2 + gc) : 0.0f;
+        if (b_aligned && a_k_aligned && (k0 + 16u) <= p2) {
+            uint r_loc = tid >> 2u;
+            uint k_loc = (tid & 3u) * 4u;
+            uint gr = gid.y * 64u + r_loc;
+            if (gr < p0) {
+                uint4 av = srv0.Load4((gr * p2 + k0 + k_loc) * 4u);
+                s_A[k_loc + 0u][r_loc] = asfloat(av.x);
+                s_A[k_loc + 1u][r_loc] = asfloat(av.y);
+                s_A[k_loc + 2u][r_loc] = asfloat(av.z);
+                s_A[k_loc + 3u][r_loc] = asfloat(av.w);
+            } else {
+                s_A[k_loc + 0u][r_loc] = 0.0f; s_A[k_loc + 1u][r_loc] = 0.0f;
+                s_A[k_loc + 2u][r_loc] = 0.0f; s_A[k_loc + 3u][r_loc] = 0.0f;
             }
             uint br = tid >> 4u, bc4 = (tid & 15u) * 4u;
             uint4 bv = srv1.Load4(((k0 + br) * p1 + (gid.x * 64u + bc4)) * 4u);
@@ -100,15 +106,25 @@ void sgemm_nn_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         GroupMemoryBarrierWithGroupSync();
     }
 
-    for (uint oi = 0u; oi < 4u; oi++) {
-        uint gr = row0 + oi;
-        if (gr >= p0) continue;
-        for (uint oj = 0u; oj < 4u; oj++) {
-            uint gc = col0 + oj;
-            if (gc >= p1) continue;
-            float v = f0 * acc[oi][oj];
-            if (f1 != 0.0f) v += f1 * rw_f32(uav0, gr * p1 + gc);
-            w_f32(uav0, gr * p1 + gc, v);
+    if (((p1 & 3u) == 0u) && ((col0 + 4u) <= p1) && (f1 == 0.0f)) {
+        for (uint oi = 0u; oi < 4u; oi++) {
+            uint gr = row0 + oi;
+            if (gr >= p0) continue;
+            uint4 ov = uint4(asuint(f0 * acc[oi][0]), asuint(f0 * acc[oi][1]),
+                             asuint(f0 * acc[oi][2]), asuint(f0 * acc[oi][3]));
+            uav0.Store4((gr * p1 + col0) * 4u, ov);
+        }
+    } else {
+        for (uint oi2 = 0u; oi2 < 4u; oi2++) {
+            uint gr = row0 + oi2;
+            if (gr >= p0) continue;
+            for (uint oj = 0u; oj < 4u; oj++) {
+                uint gc = col0 + oj;
+                if (gc >= p1) continue;
+                float v = f0 * acc[oi2][oj];
+                if (f1 != 0.0f) v += f1 * rw_f32(uav0, gr * p1 + gc);
+                w_f32(uav0, gr * p1 + gc, v);
+            }
         }
     }
 }
@@ -177,15 +193,25 @@ void sgemm_nt_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         GroupMemoryBarrierWithGroupSync();
     }
 
-    for (uint oi = 0u; oi < 4u; oi++) {
-        uint gr = row0 + oi;
-        if (gr >= p0) continue;
-        for (uint oj = 0u; oj < 4u; oj++) {
-            uint gc = col0 + oj;
-            if (gc >= p1) continue;
-            float v = f0 * acc[oi][oj];
-            if (f1 != 0.0f) v += f1 * rw_f32(uav0, gr * p1 + gc);
-            w_f32(uav0, gr * p1 + gc, v);
+    if (((p1 & 3u) == 0u) && ((col0 + 4u) <= p1) && (f1 == 0.0f)) {
+        for (uint oi = 0u; oi < 4u; oi++) {
+            uint gr = row0 + oi;
+            if (gr >= p0) continue;
+            uint4 ov = uint4(asuint(f0 * acc[oi][0]), asuint(f0 * acc[oi][1]),
+                             asuint(f0 * acc[oi][2]), asuint(f0 * acc[oi][3]));
+            uav0.Store4((gr * p1 + col0) * 4u, ov);
+        }
+    } else {
+        for (uint oi2 = 0u; oi2 < 4u; oi2++) {
+            uint gr = row0 + oi2;
+            if (gr >= p0) continue;
+            for (uint oj = 0u; oj < 4u; oj++) {
+                uint gc = col0 + oj;
+                if (gc >= p1) continue;
+                float v = f0 * acc[oi2][oj];
+                if (f1 != 0.0f) v += f1 * rw_f32(uav0, gr * p1 + gc);
+                w_f32(uav0, gr * p1 + gc, v);
+            }
         }
     }
 }
@@ -243,15 +269,25 @@ void sgemm_tn_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         GroupMemoryBarrierWithGroupSync();
     }
 
-    for (uint oi = 0u; oi < 4u; oi++) {
-        uint gr = row0 + oi;
-        if (gr >= p0) continue;
-        for (uint oj = 0u; oj < 4u; oj++) {
-            uint gc = col0 + oj;
-            if (gc >= p1) continue;
-            float v = f0 * acc[oi][oj];
-            if (f1 != 0.0f) v += f1 * rw_f32(uav0, gr * p1 + gc);
-            w_f32(uav0, gr * p1 + gc, v);
+    if (((p1 & 3u) == 0u) && ((col0 + 4u) <= p1) && (f1 == 0.0f)) {
+        for (uint oi = 0u; oi < 4u; oi++) {
+            uint gr = row0 + oi;
+            if (gr >= p0) continue;
+            uint4 ov = uint4(asuint(f0 * acc[oi][0]), asuint(f0 * acc[oi][1]),
+                             asuint(f0 * acc[oi][2]), asuint(f0 * acc[oi][3]));
+            uav0.Store4((gr * p1 + col0) * 4u, ov);
+        }
+    } else {
+        for (uint oi2 = 0u; oi2 < 4u; oi2++) {
+            uint gr = row0 + oi2;
+            if (gr >= p0) continue;
+            for (uint oj = 0u; oj < 4u; oj++) {
+                uint gc = col0 + oj;
+                if (gc >= p1) continue;
+                float v = f0 * acc[oi2][oj];
+                if (f1 != 0.0f) v += f1 * rw_f32(uav0, gr * p1 + gc);
+                w_f32(uav0, gr * p1 + gc, v);
+            }
         }
     }
 }

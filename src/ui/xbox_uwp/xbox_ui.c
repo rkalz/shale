@@ -3,6 +3,13 @@
 #include "ui/xbox_uwp/xbox_runner.h"
 #include "ui/xbox_uwp/xbox_log.h"
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -45,6 +52,13 @@ static int g_osk_col = 0;
 static int g_osk_shift = 0;
 static int g_log_scroll = 0;
 static XboxRunnerSnapshot g_ui_snap;
+#if defined(_WIN32)
+static volatile LONG g_req_tab = -1;
+static volatile LONG g_req_perf_sel = -1;
+#else
+static volatile int g_req_tab = -1;
+static volatile int g_req_perf_sel = -1;
+#endif
 
 static const char* g_presets[4] = {
     "Once upon a time, there was a little ",
@@ -213,6 +227,88 @@ static float latest_sample(const float* arr, int head, int count) {
     return arr[idx];
 }
 
+static void apply_pending_view(void) {
+#if defined(_WIN32)
+    LONG rt = InterlockedExchange(&g_req_tab, -1);
+    LONG rp = InterlockedExchange(&g_req_perf_sel, -1);
+#else
+    int rt = g_req_tab; g_req_tab = -1;
+    int rp = g_req_perf_sel; g_req_perf_sel = -1;
+#endif
+    if (rt >= 0 && rt < 5) {
+        g_tab = (int)rt;
+        g_osk_open = 0;
+    }
+    if (rp >= 0 && rp < 4) {
+        g_perf_sel = (int)rp;
+    }
+}
+
+void xbox_ui_set_tab(int tab, int perf_sel) {
+#if defined(_WIN32)
+    if (perf_sel >= 0 && perf_sel < 4) InterlockedExchange(&g_req_perf_sel, (LONG)perf_sel);
+    if (tab >= 0 && tab < 5) InterlockedExchange(&g_req_tab, (LONG)tab);
+#else
+    if (perf_sel >= 0 && perf_sel < 4) g_req_perf_sel = perf_sel;
+    if (tab >= 0 && tab < 5) g_req_tab = tab;
+#endif
+}
+
+static int str_eq_ci(const char* a, const char* b) {
+    if (!a || !b) return 0;
+    while (*a && *b) {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return 0;
+        a++; b++;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+int xbox_ui_set_view(const char* name) {
+    if (!name || !name[0]) return -1;
+    const char* s = name;
+    if (strncmp(s, "--view=", 7) == 0) s += 7;
+    else if (strncmp(s, "view=", 5) == 0) s += 5;
+    if (strncmp(s, "shale://", 8) == 0) s += 8;
+    while (*s == '/') s++;
+    char buf[64];
+    size_t j = 0;
+    while (s[j] && s[j] != '/' && s[j] != '?' && s[j] != ' ' && j + 1 < sizeof(buf)) {
+        buf[j] = s[j];
+        j++;
+    }
+    buf[j] = '\0';
+    if (!buf[0]) return -1;
+
+    if (str_eq_ci(buf, "dashboard") || str_eq_ci(buf, "dash") || str_eq_ci(buf, "home") || str_eq_ci(buf, "0")) {
+        xbox_ui_set_tab(0, -1); return 0;
+    }
+    if (str_eq_ci(buf, "performance") || str_eq_ci(buf, "perf") || str_eq_ci(buf, "1")) {
+        xbox_ui_set_tab(1, 0); return 0;
+    }
+    if (str_eq_ci(buf, "perf-cpu") || str_eq_ci(buf, "cpu")) {
+        xbox_ui_set_tab(1, 0); return 0;
+    }
+    if (str_eq_ci(buf, "perf-mem") || str_eq_ci(buf, "memory") || str_eq_ci(buf, "mem")) {
+        xbox_ui_set_tab(1, 1); return 0;
+    }
+    if (str_eq_ci(buf, "perf-gpu") || str_eq_ci(buf, "gpu")) {
+        xbox_ui_set_tab(1, 2); return 0;
+    }
+    if (str_eq_ci(buf, "perf-shale") || str_eq_ci(buf, "shale")) {
+        xbox_ui_set_tab(1, 3); return 0;
+    }
+    if (str_eq_ci(buf, "chat") || str_eq_ci(buf, "models") || str_eq_ci(buf, "2")) {
+        xbox_ui_set_tab(2, -1); return 0;
+    }
+    if (str_eq_ci(buf, "train") || str_eq_ci(buf, "3")) {
+        xbox_ui_set_tab(3, -1); return 0;
+    }
+    if (str_eq_ci(buf, "logs") || str_eq_ci(buf, "log") || str_eq_ci(buf, "4")) {
+        xbox_ui_set_tab(4, -1); return 0;
+    }
+    return -1;
+}
+
 void xbox_ui_init(void) {
     g_tab = 0;
     g_dash_row = 0;
@@ -220,9 +316,11 @@ void xbox_ui_init(void) {
     g_chat_focus = 0;
     g_train_focus = 0;
     g_osk_open = 0;
+    apply_pending_view();
 }
 
 void xbox_ui_handle_pad(const XboxPadEvents* pad) {
+    apply_pending_view();
     if (!pad) return;
     xbox_runner_get_snapshot(&g_ui_snap);
 
@@ -454,6 +552,7 @@ static void render_performance_tab(uint32_t* fb, int w, int h, const XboxRunnerS
 }
 
 void xbox_ui_render(uint32_t* fb, int w, int h, int frame_idx) {
+    apply_pending_view();
     xbox_runner_get_snapshot(&g_ui_snap);
     fill_rect(fb, w, h, 0, 0, w, h, COL_BG);
 

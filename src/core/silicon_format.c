@@ -1,5 +1,8 @@
 #include "core/silicon_format.h"
 #include "core/platform.h"
+#if SIL_HAVE_JAGUAR
+#include "backends/cpu/cpu_jaguar.h"
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -335,6 +338,45 @@ static void fill_direct_quant_mat(SilMatrix* mat, float scale_f32, uint32_t* rng
     }
 }
 
+static void fill_synth_layer(SilModel* m, int32_t l, uint32_t base_seed, float sc, float w2_sc) {
+    SilLayer* L = &m->layers[l];
+    uint32_t ls = base_seed ^ (0x9E3779B9u * (uint32_t)(l + 1));
+    if (!ls) ls = 1u;
+    for (int32_t i = 0; i < m->cfg.d_model; i++) { L->rms_att[i] = 1.0f; L->rms_ffn[i] = 1.0f; }
+    fill_direct_quant_mat(&L->wq, sc, &ls);
+    fill_direct_quant_mat(&L->wk, sc, &ls);
+    fill_direct_quant_mat(&L->wv, sc, &ls);
+    fill_direct_quant_mat(&L->wo, sc * 0.5f, &ls);
+    fill_direct_quant_mat(&L->w1, sc, &ls);
+    fill_direct_quant_mat(&L->w3, sc, &ls);
+    fill_direct_quant_mat(&L->w2, w2_sc, &ls);
+}
+
+#if !defined(SIL_SINGLE_THREAD)
+typedef struct {
+    SilModel* m;
+    uint32_t  base_seed;
+    float     sc;
+    float     w2_sc;
+    int       tid;
+    int       nthreads;
+} SynthLayerTask;
+
+static SilThreadRet SIL_THREAD_CALL synth_layer_worker(void* arg) {
+    SynthLayerTask* task = (SynthLayerTask*)arg;
+#if SIL_HAVE_JAGUAR
+    SIL_JAGUAR_TIME_BEGIN();
+#endif
+    for (int32_t l = task->tid; l < task->m->cfg.n_layers; l += task->nthreads) {
+        fill_synth_layer(task->m, l, task->base_seed, task->sc, task->w2_sc);
+    }
+#if SIL_HAVE_JAGUAR
+    SIL_JAGUAR_TIME_END(task->tid);
+#endif
+    return (SilThreadRet)0;
+}
+#endif
+
 SilModel* sil_model_create_synthetic_direct(const SilConfig* cfg, uint32_t seed) {
     if (!cfg || cfg->quant_type == SIL_QUANT_FP32) return sil_model_create_synthetic(cfg, seed);
     SilModel* m = sil_model_create(cfg);
@@ -345,16 +387,28 @@ SilModel* sil_model_create_synthetic_direct(const SilConfig* cfg, uint32_t seed)
     fill_direct_quant_mat(&m->lm_head, 0.04f, &s);
     float sc = 1.0f / sqrtf((float)cfg->d_model);
     float w2_sc = 0.5f / sqrtf((float)cfg->d_ff);
+#if !defined(SIL_SINGLE_THREAD)
+    if (cfg->n_layers >= 4) {
+        int nthreads = SIL_HAVE_JAGUAR ? 6 : 4;
+        if (nthreads > cfg->n_layers) nthreads = cfg->n_layers;
+        SynthLayerTask tasks[6];
+        SilThread threads[6];
+        for (int t = 0; t < nthreads; t++) {
+            tasks[t].m = m;
+            tasks[t].base_seed = s;
+            tasks[t].sc = sc;
+            tasks[t].w2_sc = w2_sc;
+            tasks[t].tid = t;
+            tasks[t].nthreads = nthreads;
+            if (t > 0) threads[t] = sil_thread_create(synth_layer_worker, &tasks[t]);
+        }
+        synth_layer_worker(&tasks[0]);
+        for (int t = 1; t < nthreads; t++) sil_thread_join(threads[t]);
+        return m;
+    }
+#endif
     for (int32_t l = 0; l < cfg->n_layers; l++) {
-        SilLayer* L = &m->layers[l];
-        for (int32_t i = 0; i < cfg->d_model; i++) { L->rms_att[i] = 1.0f; L->rms_ffn[i] = 1.0f; }
-        fill_direct_quant_mat(&L->wq, sc, &s);
-        fill_direct_quant_mat(&L->wk, sc, &s);
-        fill_direct_quant_mat(&L->wv, sc, &s);
-        fill_direct_quant_mat(&L->wo, sc * 0.5f, &s);
-        fill_direct_quant_mat(&L->w1, sc, &s);
-        fill_direct_quant_mat(&L->w3, sc, &s);
-        fill_direct_quant_mat(&L->w2, w2_sc, &s);
+        fill_synth_layer(m, l, s, sc, w2_sc);
     }
     return m;
 }

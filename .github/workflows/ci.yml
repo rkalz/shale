@@ -103,7 +103,7 @@ jobs:
       - uses: actions/checkout@v7
       - name: Check xychart-beta series arrays have no quoted labels
         run: |
-          if grep -rnE '^    (bar|line) "' *.md docs/*.md docs/ports/*.md; then
+          if grep -rnE '^    (bar|line) "' *.md docs/*.md docs/ports/*.md docs/ports/*/*.md; then
             echo "Found quoted bar/line series labels in Mermaid xychart-beta!"
             exit 1
           fi

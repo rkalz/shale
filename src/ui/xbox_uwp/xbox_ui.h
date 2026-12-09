@@ -26,6 +26,8 @@ typedef struct {
 } XboxPadEvents;
 
 void xbox_ui_init(void);
+void xbox_ui_set_tab(int tab, int perf_sel);
+int  xbox_ui_set_view(const char* name);
 void xbox_ui_handle_pad(const XboxPadEvents* pad);
 void xbox_ui_handle_char(uint32_t ch);
 void xbox_ui_handle_key(int vk_code);

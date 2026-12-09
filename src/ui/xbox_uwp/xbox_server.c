@@ -1,6 +1,7 @@
 #include "ui/xbox_uwp/xbox_server.h"
 #include "ui/xbox_uwp/xbox_runner.h"
 #include "ui/xbox_uwp/xbox_log.h"
+#include "ui/xbox_uwp/xbox_ui.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -535,6 +536,18 @@ static void handle_client(SOCKET cs) {
             } else {
                 send_http(cs, 409, "application/json", "{\"error\":\"runner busy\"}", 23);
             }
+        }
+    } else if (strcmp(target, "/view") == 0 && (strcmp(method, "POST") == 0 || strcmp(method, "GET") == 0)) {
+        char vname[64] = {0};
+        if (body && body[0]) json_str_field(body, "view", vname, sizeof(vname));
+        if (!vname[0]) query_param(query, "name", vname, sizeof(vname));
+        if (!vname[0]) query_param(query, "view", vname, sizeof(vname));
+        if (xbox_ui_set_view(vname) == 0) {
+            char resp[128];
+            int rn = snprintf(resp, sizeof(resp), "{\"ok\":true,\"view\":\"%s\"}", vname);
+            send_http(cs, 200, "application/json", resp, (size_t)rn);
+        } else {
+            send_http(cs, 400, "application/json", "{\"error\":\"unknown view\"}", 24);
         }
     } else {
         send_http(cs, 404, "application/json", "{\"error\":\"not found\"}", 21);

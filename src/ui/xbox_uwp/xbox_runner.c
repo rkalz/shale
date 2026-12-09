@@ -230,6 +230,85 @@ static int run_interactive_generate(const PendingJob* pj) {
     int32_t tok = ptoks[n_pre];
     int gen = 0;
     double t0 = sil_now_sec();
+#if SIL_HAVE_D3D12
+    if (strcmp(pj->backend, "d3d12") == 0) {
+        sil_engine_free(eng);
+        eng = NULL;
+        SilD3d12State* dg = d3d12_state_create_kv(m, SIL_KV_FP16, kdir);
+        if (dg) {
+            if (n_pre > 0) {
+                double tp0 = sil_now_sec();
+                d3d12_prefill_tokens(dg, ptoks, n_pre, 0);
+                dt_pre = sil_now_sec() - tp0;
+            }
+            t0 = sil_now_sec();
+            while (gen < pj->max_tokens && pos < m->cfg.max_seq_len - 1) {
+                EnterCriticalSection(&g_run_cs);
+                int cancel = g_state.cancel_requested;
+                LeaveCriticalSection(&g_run_cs);
+                if (cancel || InterlockedCompareExchange(&g_shutdown, 0, 0)) break;
+
+                int want = pj->max_tokens - gen;
+                if (want > 8) want = 8;
+                if (pos + want >= m->cfg.max_seq_len) want = (m->cfg.max_seq_len - 1) - pos;
+                if (want <= 0) break;
+
+                int32_t btoks[8];
+                int got = d3d12_decode_burst(dg, tok, pos, want, btoks);
+                if (got <= 0) break;
+
+                int hit_stop = 0;
+                for (int bi = 0; bi < got; bi++) {
+                    int32_t next = btoks[bi];
+                    pos++;
+                    gen++;
+                    if (bpe_is_stop(bpe, next)) { hit_stop = 1; break; }
+                    int32_t len = 0;
+                    const char* s = bpe_decode_token(bpe, next, &len);
+                    if (s && len > 0) append_transcript(s, (size_t)len);
+                    tok = next;
+                }
+                double dt = sil_now_sec() - t0;
+                double tps = (dt > 1e-6) ? ((double)gen / dt) : 0.0;
+                EnterCriticalSection(&g_run_cs);
+                g_state.last_tok_s = tps;
+                g_state.gen_tokens = gen;
+                if (dt_pre > 1e-9 && n_pre > 0) g_state.last_prefill_tok_s = (double)n_pre / dt_pre;
+                snprintf(g_state.status_text, sizeof(g_state.status_text),
+                         "Generating (d3d12 burst): %d tok | %.1f tok/s", gen, tps);
+                LeaveCriticalSection(&g_run_cs);
+                if (hit_stop) break;
+            }
+            double dt = sil_now_sec() - t0;
+            double tps = (dt > 1e-6) ? ((double)gen / dt) : 0.0;
+            xbox_log_printf("[GEN] %d tokens in %.3fs (%.2f tok/s | backend=d3d12_burst | threads=6 | sparsity=0.0%%)\n",
+                            gen, dt, tps);
+            append_transcript("\n", 1);
+            EnterCriticalSection(&g_run_cs);
+            g_state.last_tok_s = tps;
+            g_state.last_sparsity = 0.0;
+            g_state.gen_tokens = gen;
+            LeaveCriticalSection(&g_run_cs);
+            d3d12_state_free(dg);
+            free(ptoks);
+            bpe_free(bpe);
+            sil_model_free(m);
+            return 0;
+        }
+        eng = sil_engine_create_ex(m, "jaguar_int8", pj->threads, 1, SIL_KV_FP16, kdir);
+        if (!eng) {
+            free(ptoks);
+            bpe_free(bpe);
+            sil_model_free(m);
+            return 1;
+        }
+        if (n_pre > 0) {
+            double tp0 = sil_now_sec();
+            sil_engine_prefill(eng, ptoks, n_pre, 0);
+            dt_pre = sil_now_sec() - tp0;
+        }
+    }
+#endif
     for (int i = 0; i < pj->max_tokens && pos < m->cfg.max_seq_len - 1; i++) {
         EnterCriticalSection(&g_run_cs);
         int cancel = g_state.cancel_requested;

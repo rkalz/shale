@@ -54,4 +54,7 @@
 
 ## 3. Target Porting Logs (`docs/ports/`)
 
-- [Xbox One S (`UWP` — AMD Jaguar `6C` + GCN 1.1 `D3D12`)](ports/xbox-one-s.md) — Zero-Windows macOS cross-compile & `makemsix` pipeline, UWP Game Mode (`5120 MB`), `cpu_jaguar` + `gcn1_{infer,train}.hlsl`, Async Compute UI responsiveness, and verified hardware benchmarks (`807.22 tok/s` `13M`, `46.68 tok/s` `SmolLM2-135M`, `292.62 GFLOP/s` `SGEMM`, `156.6 tok/s` on-console `QAT`)
+- [Xbox One S (`UWP` — AMD Jaguar `6C` + GCN 1.1 `D3D12`)](ports/xbox-one-s.md) — Zero-Windows macOS cross-compile & `makemsix` pipeline, UWP Game Mode (`5120 MB`), `cpu_jaguar` + `gcn1_{infer,train}.hlsl`, and verified hardware peaks (**`807.22 tok/s`** `13M` Jaguar INT8, **`727.65 tok/s`** `13M` `d3d12_burst`, **`115.28 tok/s`** `SmolLM2-135M`, **`352.40–372.90 GFLOP/s`** `SGEMM`, **`2,281.0 tok/s`** on-console `QAT`)
+  - [01 — Wave 0: UWP Bring-Up, macOS Cross-Compile Pipeline & Baselines](ports/xbox-one-s/01-uwp-bringup-and-baselines.md) — Hardware profile, `clang-cl -march=btver2` + `makemsix`, `9` UWP/AppContainer/`Q4_0`/Async Compute fixes, & baselines
+  - [02 — Wave 1: GCN 1.1 `T2+T3` GEMV, `O(S^2)` `attn_bwd_dkv`, Zero-Reupload Workflow & Zero-Warning CI](ports/xbox-one-s/02-wave1-gcn1-gemv-and-attn-bwd.md) — `3.07x`–`21.13x` GPU inference (`493.60` `13M`, `66.98` `1.1B`), `14.57x` `2M QAT` (`2,281.0 tok/s`), & `fxc /WX` CI
+  - [03 — Wave 2: Fused GLU Kernels, `16-Tok` GPU Decode Burst, Multi-Core Setup & `--view` Launch Parameter](ports/xbox-one-s/03-wave2-fused-glu-and-decode-burst.md) — Fused `W1+W3+Act` GLU, `16-tok` `d3d12_decode_burst` (`597.13` `13M` `bench`, `727.65` `generate`, `157.89` `135M`), `Load4`/`Store4` SGEMM, parallel CPU init, & `--view` / `shale://` UI routing

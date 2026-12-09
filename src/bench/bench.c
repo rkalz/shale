@@ -508,6 +508,19 @@ static void bench_one_model(const SilModel* m, const char* label, int n_tokens) 
             double pct = (gbps / 68.3) * 100.0;
             printf("  %-32s | %7.2f tok/s | %6.2f ms/tok | %5.2f GB/s (%4.1f%% DDR3 BW)\n",
                    "GCN 1.1 D3D12 Compute (12 CU)", tps, 1000.0 / tps, gbps, pct);
+            {
+                int32_t* btoks = (int32_t*)calloc((size_t)n_tokens, sizeof(int32_t));
+                if (btoks) {
+                    double bt0 = wall_sec();
+                    int got = d3d12_decode_burst(dg, 1, 0, n_tokens, btoks);
+                    double bdt = wall_sec() - bt0;
+                    double btps = (bdt > 1e-9 && got > 0) ? ((double)got / bdt) : 0.0;
+                    double bgbps = btps * active_gb;
+                    printf("  %-32s | %7.2f tok/s | %6.2f ms/tok | %5.2f GB/s (%4.1f%% DDR3 BW)\n",
+                           "GCN 1.1 D3D12 Burst (16-tok)", btps, (btps > 0.0) ? (1000.0 / btps) : 0.0, bgbps, (bgbps / 68.3) * 100.0);
+                    free(btoks);
+                }
+            }
             d3d12_state_free(dg);
         } else {
             printf("  %-32s | SKIP (D3D12 HW unavailable)\n", "GCN 1.1 D3D12 Compute (12 CU)");
@@ -1211,6 +1224,17 @@ int cmd_bench_shapes(void) {
                     double gbps = tps * active_gb;
                     printf("  %-32s | %7.2f tok/s | %7.2f ms/tok | %5.2f GB/s (%4.1f%% DDR3 BW)\n",
                            "GCN 1.1 D3D12 Compute (12 CU)", tps, 1000.0 / tps, gbps, (gbps / 68.3) * 100.0);
+                    {
+                        int32_t btoks[64];
+                        int bcnt = (sp->n_toks <= 64) ? sp->n_toks : 64;
+                        double bt0 = wall_sec();
+                        int got = d3d12_decode_burst(dg, 1, 0, bcnt, btoks);
+                        double bdt = wall_sec() - bt0;
+                        double btps = (bdt > 1e-9 && got > 0) ? ((double)got / bdt) : 0.0;
+                        double bgbps = btps * active_gb;
+                        printf("  %-32s | %7.2f tok/s | %7.2f ms/tok | %5.2f GB/s (%4.1f%% DDR3 BW)\n",
+                               "GCN 1.1 D3D12 Burst (16-tok)", btps, (btps > 0.0) ? (1000.0 / btps) : 0.0, bgbps, (bgbps / 68.3) * 100.0);
+                    }
                     d3d12_state_free(dg);
                 }
             }

@@ -38,6 +38,11 @@
         <uap:DefaultTile Wide310x150Logo="Assets\WideLogo.png" />
         <uap:SplashScreen Image="Assets\SplashScreen.png" BackgroundColor="#0e1117" />
       </uap:VisualElements>
+      <Extensions>
+        <uap:Extension Category="windows.protocol">
+          <uap:Protocol Name="shale" />
+        </uap:Extension>
+      </Extensions>
     </Application>
   </Applications>
 

@@ -11,6 +11,7 @@
 #include <winstring.h>
 #include <windows.foundation.h>
 #include <windows.applicationmodel.h>
+#include <windows.applicationmodel.activation.h>
 #include <windows.applicationmodel.core.h>
 #include <windows.ui.core.h>
 #include <windows.storage.h>
@@ -60,6 +61,27 @@ static void HStringToUtf8(HSTRING hs, char* out, size_t out_sz) {
 
 static HRESULT MakeHString(const wchar_t* ws, HSTRING* out) {
     return WindowsCreateString(ws, (UINT32)wcslen(ws), out);
+}
+
+static void ApplyLaunchViewArgs(const char* args) {
+    if (!args || !args[0]) return;
+    char copy[512];
+    snprintf(copy, sizeof(copy), "%s", args);
+    const char* tok = strtok(copy, " \t\r\n");
+    int next_is_view = 0;
+    while (tok) {
+        if (next_is_view) {
+            if (xbox_ui_set_view(tok) == 0) {
+                xbox_log_printf("[BOOT] Launch view -> %s\n", tok);
+            }
+            next_is_view = 0;
+        } else if (strcmp(tok, "--view") == 0 || strcmp(tok, "-view") == 0) {
+            next_is_view = 1;
+        } else if (xbox_ui_set_view(tok) == 0) {
+            xbox_log_printf("[BOOT] Launch view -> %s\n", tok);
+        }
+        tok = strtok(nullptr, " \t\r\n");
+    }
 }
 
 static void QueryUwpPaths(char* local_dir, size_t local_sz, char* install_dir, size_t install_sz) {
@@ -562,7 +584,44 @@ public:
     }
 
     HRESULT STDMETHODCALLTYPE Initialize(CoreApp::ICoreApplicationView* appView) override {
-        (void)appView;
+        if (appView) {
+            EventRegistrationToken tok = {};
+            auto* act_cb = MakeTypedHandler<
+                Found::ITypedEventHandler<CoreApp::CoreApplicationView*, AppModel::Activation::IActivatedEventArgs*>,
+                CoreApp::ICoreApplicationView, AppModel::Activation::IActivatedEventArgs>(
+                [](CoreApp::ICoreApplicationView*, AppModel::Activation::IActivatedEventArgs* args) -> HRESULT {
+                    if (!args) return S_OK;
+                    AppModel::Activation::ILaunchActivatedEventArgs* largs = nullptr;
+                    if (SUCCEEDED(args->QueryInterface(__uuidof(AppModel::Activation::ILaunchActivatedEventArgs), (void**)&largs)) && largs) {
+                        HSTRING hs = nullptr;
+                        if (SUCCEEDED(largs->get_Arguments(&hs)) && hs) {
+                            char abuf[512];
+                            HStringToUtf8(hs, abuf, sizeof(abuf));
+                            ApplyLaunchViewArgs(abuf);
+                            WindowsDeleteString(hs);
+                        }
+                        largs->Release();
+                    }
+                    AppModel::Activation::IProtocolActivatedEventArgs* pargs = nullptr;
+                    if (SUCCEEDED(args->QueryInterface(__uuidof(AppModel::Activation::IProtocolActivatedEventArgs), (void**)&pargs)) && pargs) {
+                        Found::IUriRuntimeClass* uri = nullptr;
+                        if (SUCCEEDED(pargs->get_Uri(&uri)) && uri) {
+                            HSTRING hs = nullptr;
+                            if (SUCCEEDED(uri->get_RawUri(&hs)) && hs) {
+                                char ubuf[512];
+                                HStringToUtf8(hs, ubuf, sizeof(ubuf));
+                                ApplyLaunchViewArgs(ubuf);
+                                WindowsDeleteString(hs);
+                            }
+                            uri->Release();
+                        }
+                        pargs->Release();
+                    }
+                    return S_OK;
+                });
+            appView->add_Activated(act_cb, &tok);
+            act_cb->Release();
+        }
         xbox_log_init();
         char local_dir[512], install_dir[512];
         QueryUwpPaths(local_dir, sizeof(local_dir), install_dir, sizeof(install_dir));
@@ -729,6 +788,23 @@ public:
                     if (os_total_pct > cpu_total) {
                         cpu_total = os_total_pct;
                         float rem = (float)(os_cores_active * 100.0) - cpu_sum;
+                        /* Spread unaccounted OS CPU time evenly across active cores first */
+                        for (int pass = 0; pass < 6 && rem > 0.01f; pass++) {
+                            int n_elig = 0;
+                            for (int ci = 0; ci < 6; ci++) {
+                                if (core_pct[ci] > 0.5f && core_pct[ci] < 99.99f) n_elig++;
+                            }
+                            if (n_elig == 0) break;
+                            float share = rem / (float)n_elig;
+                            for (int ci = 0; ci < 6 && rem > 0.0f; ci++) {
+                                if (core_pct[ci] > 0.5f && core_pct[ci] < 99.99f) {
+                                    float room = 100.0f - core_pct[ci];
+                                    float add = (share < room) ? share : room;
+                                    core_pct[ci] += add;
+                                    rem -= add;
+                                }
+                            }
+                        }
                         for (int ci = 0; ci < 6 && rem > 0.0f; ci++) {
                             float room = 100.0f - core_pct[ci];
                             if (room > 0.0f) {
@@ -794,7 +870,12 @@ public:
     }
 };
 
-int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
+int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR cmdLine, int) {
+    if (cmdLine && cmdLine[0]) {
+        char abuf[512];
+        WideCharToMultiByte(CP_UTF8, 0, cmdLine, -1, abuf, sizeof(abuf), nullptr, nullptr);
+        ApplyLaunchViewArgs(abuf);
+    }
     HRESULT hr = RoInitialize(RO_INIT_MULTITHREADED);
     if (FAILED(hr)) return 1;
 

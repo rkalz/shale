@@ -140,7 +140,7 @@ static void cpu_init_os_tuning(int num_threads) {
     sil_os_tune_process(num_threads);
 }
 
-static void pack_t158_int8(const SilMatrix* w, SilT158Int8Mat* dst) {
+static void pack_t158_int8_init(const SilMatrix* w, SilT158Int8Mat* dst) {
     int32_t pcols = ((w->cols + 79) / 80) * 80;
     if (w->padded_cols > pcols) pcols = w->padded_cols;
     dst->rows     = w->rows;
@@ -150,10 +150,14 @@ static void pack_t158_int8(const SilMatrix* w, SilT158Int8Mat* dst) {
     size_t qbytes = (size_t)dst->n_rb * (size_t)dst->n_quads * 16u;
     dst->qs = (uint8_t*)sil_alloc_aligned(qbytes);
     memset(dst->qs, 0x44, qbytes); /* 0x44 = pair (4,4) -> (0,0,0,0) for padded lanes */
+}
 
+static void pack_t158_int8_range(const SilMatrix* w, SilT158Int8Mat* dst, int32_t r0, int32_t r1) {
+    int32_t pcols = dst->n_quads * 4;
     int8_t* trits = (int8_t*)calloc((size_t)pcols, sizeof(int8_t));
     int32_t ng = w->padded_cols / 5;
-    for (int32_t r = 0; r < w->rows; r++) {
+    if (r1 > w->rows) r1 = w->rows;
+    for (int32_t r = r0; r < r1; r++) {
         memset(trits, 0, (size_t)pcols);
         const uint8_t* qrow = w->qs + (size_t)r * ng;
         for (int32_t g = 0; g < ng; g++) {
@@ -173,6 +177,68 @@ static void pack_t158_int8(const SilMatrix* w, SilT158Int8Mat* dst) {
         }
     }
     free(trits);
+}
+
+static void pack_t158_int8(const SilMatrix* w, SilT158Int8Mat* dst) {
+    pack_t158_int8_init(w, dst);
+    pack_t158_int8_range(w, dst, 0, w->rows);
+}
+
+typedef struct {
+    const SilModel* m;
+    SilCpuState*    st;
+} CpuInitTaskCtx;
+
+static void w2_col_unpack_worker(void* vctx, int tid, int nthreads) {
+    CpuInitTaskCtx* ctx = (CpuInitTaskCtx*)vctx;
+    const SilModel* m = ctx->m;
+    SilCpuState* st = ctx->st;
+    const SilConfig* c = &m->cfg;
+    for (int32_t l = tid; l < c->n_layers; l += nthreads) {
+        const SilMatrix* w2 = &m->layers[l].w2;
+        size_t col_bytes = (size_t)c->d_ff * (size_t)st->w2_col_stride;
+        int8_t* wt = (int8_t*)sil_alloc_aligned(col_bytes);
+        memset(wt, 0, col_bytes);
+        int32_t ng = w2->padded_cols / 5;
+        for (int32_t r = 0; r < c->d_model; r++) {
+            const uint8_t* qrow = w2->qs + (size_t)r * ng;
+            for (int32_t g = 0; g < ng; g++) {
+                uint8_t b = qrow[g];
+                for (int32_t k = 0; k < 5; k++) {
+                    int32_t col = g * 5 + k;
+                    int8_t w = (int8_t)((b % 3u) - 1);
+                    b /= 3u;
+                    if (col < c->d_ff) wt[(size_t)col * st->w2_col_stride + r] = w;
+                }
+            }
+        }
+        st->w2_col_t158[l] = wt;
+    }
+}
+
+static void pack_layers_int8_worker(void* vctx, int tid, int nthreads) {
+    CpuInitTaskCtx* ctx = (CpuInitTaskCtx*)vctx;
+    const SilModel* m = ctx->m;
+    SilCpuState* st = ctx->st;
+    int32_t total = m->cfg.n_layers * 7;
+    for (int32_t idx = tid; idx < total; idx += nthreads) {
+        int32_t l = idx / 7;
+        int32_t k = idx % 7;
+        const SilLayer* L = &m->layers[l];
+        const SilMatrix* mats[7] = { &L->wq, &L->wk, &L->wv, &L->wo, &L->w1, &L->w3, &L->w2 };
+        pack_t158_int8(mats[k], &st->p_layers[idx]);
+    }
+}
+
+static void pack_lm_head_int8_worker(void* vctx, int tid, int nthreads) {
+    CpuInitTaskCtx* ctx = (CpuInitTaskCtx*)vctx;
+    const SilMatrix* w = &ctx->m->lm_head;
+    SilT158Int8Mat* dst = &ctx->st->p_lm_head;
+    int32_t rb0 = (dst->n_rb * tid) / nthreads;
+    int32_t rb1 = (dst->n_rb * (tid + 1)) / nthreads;
+    if (rb1 > rb0) {
+        pack_t158_int8_range(w, dst, rb0 * 16, rb1 * 16);
+    }
 }
 
 SilCpuState* cpu_state_create_opts(const SilModel* m, int num_threads, int fast_int8, SilKvType kv_type) {
@@ -223,45 +289,29 @@ SilCpuState* cpu_state_create_opts(const SilModel* m, int num_threads, int fast_
         st->v_cache = (float*)sil_alloc_aligned(kv_elems * sizeof(float));
     }
 
+    for (int t = 1; t < num_threads; t++) {
+        st->workers[t].tid = t;
+        st->workers[t].owner = st;
+        st->workers[t].thread = sil_thread_create(cpu_worker_proc, &st->workers[t]);
+        sil_thread_pin_and_boost(st->workers[t].thread, (num_threads == 2) ? 2 : t);
+    }
+
+    CpuInitTaskCtx ictx = { m, st };
     st->nz_idx = (int32_t*)sil_alloc_aligned((size_t)c->d_ff * sizeof(int32_t));
     st->nz_val = (float*)sil_alloc_aligned((size_t)c->d_ff * sizeof(float));
     if (c->quant_type == SIL_QUANT_T158) {
         st->w2_col_stride = (c->d_model + 7) & ~7;
         st->w2_col_t158 = (int8_t**)calloc((size_t)c->n_layers, sizeof(int8_t*));
-        for (int32_t l = 0; l < c->n_layers; l++) {
-            const SilMatrix* w2 = &m->layers[l].w2;
-            size_t col_bytes = (size_t)c->d_ff * (size_t)st->w2_col_stride;
-            int8_t* wt = (int8_t*)sil_alloc_aligned(col_bytes);
-            memset(wt, 0, col_bytes);
-            int32_t ng = w2->padded_cols / 5;
-            for (int32_t r = 0; r < c->d_model; r++) {
-                const uint8_t* qrow = w2->qs + (size_t)r * ng;
-                for (int32_t g = 0; g < ng; g++) {
-                    uint8_t b = qrow[g];
-                    for (int32_t k = 0; k < 5; k++) {
-                        int32_t col = g * 5 + k;
-                        int8_t w = (int8_t)((b % 3u) - 1);
-                        b /= 3u;
-                        if (col < c->d_ff) wt[(size_t)col * st->w2_col_stride + r] = w;
-                    }
-                }
-            }
-            st->w2_col_t158[l] = wt;
-        }
+        cpu_parallel_for(st, w2_col_unpack_worker, &ictx);
     }
 
     if (st->fast_int8) {
         st->t158_lut_u8     = (uint8_t*)sil_alloc_aligned((size_t)(max_pcols / 80) * 640u);
         st->t158_act_scales = (float*)sil_alloc_aligned((size_t)(max_pcols / 80) * sizeof(float));
         st->p_layers        = (SilT158Int8Mat*)calloc((size_t)c->n_layers * 7u, sizeof(SilT158Int8Mat));
-        for (int32_t l = 0; l < c->n_layers; l++) {
-            const SilLayer* L = &m->layers[l];
-            const SilMatrix* mats[7] = { &L->wq, &L->wk, &L->wv, &L->wo, &L->w1, &L->w3, &L->w2 };
-            for (int k = 0; k < 7; k++) {
-                pack_t158_int8(mats[k], &st->p_layers[l * 7 + k]);
-            }
-        }
-        pack_t158_int8(&m->lm_head, &st->p_lm_head);
+        cpu_parallel_for(st, pack_layers_int8_worker, &ictx);
+        pack_t158_int8_init(&m->lm_head, &st->p_lm_head);
+        cpu_parallel_for(st, pack_lm_head_int8_worker, &ictx);
     }
 
     int32_t half_hd = c->head_dim / 2;
@@ -269,12 +319,6 @@ SilCpuState* cpu_state_create_opts(const SilModel* m, int num_threads, int fast_
     st->rope_sin = (float*)sil_alloc_aligned((size_t)c->max_seq_len * half_hd * sizeof(float));
     sil_layer_rope_build_tables(st->rope_cos, st->rope_sin, c->max_seq_len, c->head_dim, c->rope_theta);
 
-    for (int t = 1; t < num_threads; t++) {
-        st->workers[t].tid = t;
-        st->workers[t].owner = st;
-        st->workers[t].thread = sil_thread_create(cpu_worker_proc, &st->workers[t]);
-        sil_thread_pin_and_boost(st->workers[t].thread, (num_threads == 2) ? 2 : t);
-    }
     return st;
 }
 

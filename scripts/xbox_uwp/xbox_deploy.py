@@ -143,6 +143,18 @@ def cmd_launch(args) -> int:
         print(f"[WDP] Launch failed (HTTP {e.code}): {err_body}", file=sys.stderr)
         return 1
     print(f"[WDP] Launched {target}")
+    if getattr(args, "view", None):
+        deadline = time.time() + 15.0
+        while time.time() < deadline:
+            try:
+                lan_request(args.ip, args.port, "GET", "/status")
+                res = lan_request(args.ip, args.port, "POST", "/view", body=json.dumps({"view": args.view}).encode("utf-8"))
+                print(f"[LAN] Set launch view -> {res.decode('utf-8', 'replace')}")
+                break
+            except Exception:
+                time.sleep(0.5)
+        else:
+            print(f"[WARN] Could not reach LAN server to set view={args.view}", file=sys.stderr)
     return 0
 
 
@@ -224,6 +236,12 @@ def main() -> int:
 
     p_lch = sub.add_parser("launch", help="Launch Shale on Xbox via Device Portal")
     add_wdp_args(p_lch)
+    p_lch.add_argument("--port", type=int, default=8080, help="Shale LAN HTTP port")
+    p_lch.add_argument("--view", default=None, help="Initial UI view (e.g. performance, dashboard, chat, train, logs)")
+
+    p_vw = sub.add_parser("view", help="Switch active TV UI view via Shale LAN /view")
+    add_lan_args(p_vw)
+    p_vw.add_argument("view_name", help="View name (dashboard, performance, perf-cpu, perf-gpu, chat, train, logs)")
 
     p_fgm = sub.add_parser("force-game-mode", help="Set DefaultUWPContentTypeToGame=true on Xbox")
     add_wdp_args(p_fgm)
@@ -261,6 +279,9 @@ def main() -> int:
         return cmd_deploy(args)
     if args.subcmd == "launch":
         return cmd_launch(args)
+    if args.subcmd == "view":
+        print(lan_request(args.ip, args.port, "POST", "/view", body=json.dumps({"view": args.view_name}).encode("utf-8")).decode("utf-8", "replace"))
+        return 0
     if args.subcmd == "force-game-mode":
         return cmd_force_game_mode(args)
     if args.subcmd == "reboot":

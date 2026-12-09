@@ -14,6 +14,7 @@ SilD3d12State* d3d12_state_create_kv(const SilModel* m, SilKvType kv_type, const
 void           d3d12_state_free(SilD3d12State* g);
 void           d3d12_state_reset_kv(SilD3d12State* g);
 int32_t        d3d12_forward_token(SilD3d12State* g, int32_t token, int32_t pos, float* out_logits);
+int            d3d12_decode_burst(SilD3d12State* g, int32_t start_tok, int32_t start_pos, int n_steps, int32_t* out_toks);
 int            d3d12_prefill_tokens(SilD3d12State* g, const int32_t* tokens, int n_tokens, int32_t start_pos);
 const char*    d3d12_device_name(const SilD3d12State* g);
 
