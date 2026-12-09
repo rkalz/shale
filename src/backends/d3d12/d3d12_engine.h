@@ -20,6 +20,11 @@ const char*    d3d12_device_name(const SilD3d12State* g);
 /* GPU active QPC telemetry for Task Manager utilization graph */
 void           sil_d3d12_read_gpu_qpc(int64_t* out_qpc, int64_t* out_freq);
 
+/* Dynamic DLL loaders (avoids hard PE imports on d3d12.dll / D3DCOMPILER_47.dll in App Mode) */
+void*          sil_d3d12_get_create_device_fn(void);
+void*          sil_d3d12_get_serialize_root_sig_fn(void);
+void*          sil_d3d12_get_compile_fn(void);
+
 /* D3D12 GCN 1.1 Training */
 typedef void (*SilD3d12TrainProgressFn)(int step, int total_steps, float loss, double tok_s, void* user);
 

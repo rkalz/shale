@@ -6,6 +6,7 @@
 #endif
 
 #include <windows.h>
+#include <objidl.h>
 #include <roapi.h>
 #include <winstring.h>
 #include <windows.foundation.h>
@@ -193,13 +194,26 @@ struct XboxPresenter {
     }
 
     bool InitD3D12(IDXGIAdapter1* ad, IUnknown* core_window) {
-        if (FAILED(D3D12CreateDevice(ad, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), (void**)&d3d12_dev))) {
+        typedef HRESULT (WINAPI *PFN_D3D12CreateDev)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
+        auto fn_create = (PFN_D3D12CreateDev)sil_d3d12_get_create_device_fn();
+        if (!fn_create) {
+            xbox_log_printf("[XBOX] d3d12.dll not available (likely App Mode)\n");
+            return false;
+        }
+        HRESULT hr = fn_create(ad, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), (void**)&d3d12_dev);
+        if (FAILED(hr)) {
+            xbox_log_printf("[XBOX] D3D12CreateDevice failed hr=0x%08lX\n", (unsigned long)hr);
             return false;
         }
 
         D3D12_COMMAND_QUEUE_DESC qd = {};
         qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-        if (FAILED(d3d12_dev->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), (void**)&d3d12_queue))) return false;
+        hr = d3d12_dev->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), (void**)&d3d12_queue);
+        if (FAILED(hr)) {
+            xbox_log_printf("[XBOX] CreateCommandQueue failed hr=0x%08lX\n", (unsigned long)hr);
+            SafeRelease(d3d12_dev);
+            return false;
+        }
 
         DXGI_SWAP_CHAIN_DESC1 scd = {};
         scd.Width = XBOX_FB_W;
@@ -208,19 +222,47 @@ struct XboxPresenter {
         scd.SampleDesc.Count = 1;
         scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
         scd.BufferCount = 2;
-        scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+        scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
 
-        if (FAILED(factory->CreateSwapChainForCoreWindow(d3d12_queue, core_window, &scd, nullptr, &swapchain1))) {
+        hr = factory->CreateSwapChainForCoreWindow(d3d12_queue, core_window, &scd, nullptr, &swapchain1);
+        if (FAILED(hr)) {
+            xbox_log_printf("[XBOX] D3D12 CreateSwapChainForCoreWindow failed hr=0x%08lX\n", (unsigned long)hr);
+            SafeRelease(d3d12_queue);
+            SafeRelease(d3d12_dev);
             return false;
         }
-        if (FAILED(swapchain1->QueryInterface(__uuidof(IDXGISwapChain3), (void**)&swapchain3))) return false;
-
-        for (UINT i = 0; i < 2; i++) {
-            if (FAILED(swapchain3->GetBuffer(i, __uuidof(ID3D12Resource), (void**)&d3d12_rt[i]))) return false;
+        hr = swapchain1->QueryInterface(__uuidof(IDXGISwapChain3), (void**)&swapchain3);
+        if (FAILED(hr)) {
+            SafeRelease(swapchain1);
+            SafeRelease(d3d12_queue);
+            SafeRelease(d3d12_dev);
+            return false;
         }
 
-        if (FAILED(d3d12_dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), (void**)&d3d12_alloc))) return false;
-        if (FAILED(d3d12_dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, d3d12_alloc, nullptr, __uuidof(ID3D12GraphicsCommandList), (void**)&d3d12_list))) return false;
+        for (UINT i = 0; i < 2; i++) {
+            hr = swapchain3->GetBuffer(i, __uuidof(ID3D12Resource), (void**)&d3d12_rt[i]);
+            if (FAILED(hr)) {
+                SafeRelease(d3d12_rt[0]);
+                SafeRelease(swapchain3);
+                SafeRelease(swapchain1);
+                SafeRelease(d3d12_queue);
+                SafeRelease(d3d12_dev);
+                return false;
+            }
+        }
+
+        if (FAILED(d3d12_dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), (void**)&d3d12_alloc)) ||
+            FAILED(d3d12_dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, d3d12_alloc, nullptr, __uuidof(ID3D12GraphicsCommandList), (void**)&d3d12_list))) {
+            SafeRelease(d3d12_list);
+            SafeRelease(d3d12_alloc);
+            SafeRelease(d3d12_rt[0]);
+            SafeRelease(d3d12_rt[1]);
+            SafeRelease(swapchain3);
+            SafeRelease(swapchain1);
+            SafeRelease(d3d12_queue);
+            SafeRelease(d3d12_dev);
+            return false;
+        }
         d3d12_list->Close();
 
         d3d12_row_pitch = (XBOX_FB_W * 4u + 255u) & ~255u;
@@ -235,10 +277,22 @@ struct XboxPresenter {
         rd.MipLevels = 1;
         rd.SampleDesc.Count = 1;
         rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        if (FAILED(d3d12_dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, __uuidof(ID3D12Resource), (void**)&d3d12_upload))) return false;
-        if (FAILED(d3d12_upload->Map(0, nullptr, (void**)&d3d12_upload_ptr))) return false;
-
-        if (FAILED(d3d12_dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void**)&d3d12_fence))) return false;
+        if (FAILED(d3d12_dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, __uuidof(ID3D12Resource), (void**)&d3d12_upload)) ||
+            FAILED(d3d12_upload->Map(0, nullptr, (void**)&d3d12_upload_ptr)) ||
+            FAILED(d3d12_dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void**)&d3d12_fence))) {
+            SafeRelease(d3d12_fence);
+            if (d3d12_upload && d3d12_upload_ptr) { d3d12_upload->Unmap(0, nullptr); d3d12_upload_ptr = nullptr; }
+            SafeRelease(d3d12_upload);
+            SafeRelease(d3d12_list);
+            SafeRelease(d3d12_alloc);
+            SafeRelease(d3d12_rt[0]);
+            SafeRelease(d3d12_rt[1]);
+            SafeRelease(swapchain3);
+            SafeRelease(swapchain1);
+            SafeRelease(d3d12_queue);
+            SafeRelease(d3d12_dev);
+            return false;
+        }
         d3d12_event = CreateEventA(nullptr, FALSE, FALSE, nullptr);
         return d3d12_event != nullptr;
     }
@@ -246,7 +300,9 @@ struct XboxPresenter {
     bool InitD3D11(IDXGIAdapter1* ad, IUnknown* core_window) {
         D3D_DRIVER_TYPE dt = ad ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE;
         D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_10_0;
-        if (FAILED(D3D11CreateDevice(ad, dt, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &d3d11_dev, &fl, &d3d11_ctx))) {
+        HRESULT hr = D3D11CreateDevice(ad, dt, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &d3d11_dev, &fl, &d3d11_ctx);
+        if (FAILED(hr)) {
+            xbox_log_printf("[XBOX] D3D11CreateDevice failed hr=0x%08lX\n", (unsigned long)hr);
             return false;
         }
         DXGI_SWAP_CHAIN_DESC1 scd = {};
@@ -256,9 +312,17 @@ struct XboxPresenter {
         scd.SampleDesc.Count = 1;
         scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
         scd.BufferCount = 2;
-        scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
-        if (FAILED(factory->CreateSwapChainForCoreWindow(d3d11_dev, core_window, &scd, nullptr, &swapchain1))) return false;
-        if (FAILED(swapchain1->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&d3d11_bb))) return false;
+        scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        hr = factory->CreateSwapChainForCoreWindow(d3d11_dev, core_window, &scd, nullptr, &swapchain1);
+        if (FAILED(hr)) {
+            xbox_log_printf("[XBOX] D3D11 CreateSwapChainForCoreWindow failed hr=0x%08lX\n", (unsigned long)hr);
+            return false;
+        }
+        hr = swapchain1->GetBuffer(0, __uuidof(ID3D11Texture2D), (void**)&d3d11_bb);
+        if (FAILED(hr)) {
+            xbox_log_printf("[XBOX] D3D11 GetBuffer failed hr=0x%08lX\n", (unsigned long)hr);
+            return false;
+        }
         return true;
     }
 
@@ -425,7 +489,7 @@ struct TypedHandler final : public HandlerIface {
     explicit TypedHandler(Fn f) : fn_(f) {}
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
-        if (riid == __uuidof(IUnknown) || riid == __uuidof(HandlerIface)) {
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IAgileObject) || riid == __uuidof(HandlerIface)) {
             *ppv = static_cast<HandlerIface*>(this);
             AddRef();
             return S_OK;
@@ -459,7 +523,8 @@ class ShaleApp final : public CoreApp::IFrameworkViewSource, public CoreApp::IFr
 public:
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
-        if (riid == __uuidof(IUnknown) || riid == __uuidof(IInspectable) || riid == __uuidof(CoreApp::IFrameworkViewSource)) {
+        if (riid == __uuidof(IUnknown) || riid == __uuidof(IInspectable) || riid == __uuidof(IAgileObject) ||
+            riid == __uuidof(CoreApp::IFrameworkViewSource)) {
             *ppv = static_cast<CoreApp::IFrameworkViewSource*>(this);
             AddRef();
             return S_OK;
@@ -496,11 +561,21 @@ public:
         xbox_log_init();
         char local_dir[512], install_dir[512];
         QueryUwpPaths(local_dir, sizeof(local_dir), install_dir, sizeof(install_dir));
+        if (local_dir[0]) {
+            char boot_log[540];
+            snprintf(boot_log, sizeof(boot_log), "%s\\boot.log", local_dir);
+            xbox_log_set_file(boot_log);
+            xbox_log_redirect_stdio(local_dir);
+        }
+        xbox_log_printf("[BOOT] Initialize local_dir=%s install_dir=%s\n", local_dir, install_dir);
         xbox_runner_init(local_dir, install_dir);
+        xbox_log_printf("[BOOT] xbox_runner_init done\n");
         xbox_server_start(8080);
+        xbox_log_printf("[BOOT] xbox_server_start(8080) done\n");
         xbox_ui_init();
         gamepad_.Init();
         fb_ = (uint32_t*)calloc((size_t)XBOX_FB_W * XBOX_FB_H, sizeof(uint32_t));
+        xbox_log_printf("[BOOT] Initialize complete (fb=%p)\n", (void*)fb_);
         return S_OK;
     }
 
@@ -547,7 +622,9 @@ public:
 
         IUnknown* unk = nullptr;
         window_->QueryInterface(__uuidof(IUnknown), (void**)&unk);
-        presenter_.Init(unk);
+        xbox_log_printf("[BOOT] SetWindow calling presenter_.Init\n");
+        bool pres_ok = presenter_.Init(unk);
+        xbox_log_printf("[BOOT] presenter_.Init -> %d\n", pres_ok ? 1 : 0);
         SafeRelease(unk);
 
         SYSTEM_INFO si;
@@ -567,6 +644,7 @@ public:
 
     HRESULT STDMETHODCALLTYPE Run() override {
         if (!window_) return E_FAIL;
+        xbox_log_printf("[BOOT] Run -> window_->Activate()\n");
         window_->Activate();
 
         UICore::ICoreDispatcher* disp = nullptr;
@@ -647,6 +725,7 @@ public:
             if (fb_) {
                 xbox_ui_render(fb_, XBOX_FB_W, XBOX_FB_H, frame++);
                 presenter_.Present(fb_);
+                if (frame == 1) xbox_log_printf("[BOOT] First frame presented!\n");
             }
             Sleep(16);
         }

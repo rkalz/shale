@@ -36,6 +36,7 @@ def main() -> None:
     write_png(os.path.join(assets, "Logo.png"), 150, 150)
     write_png(os.path.join(assets, "SmallLogo.png"), 44, 44)
     write_png(os.path.join(assets, "StoreLogo.png"), 50, 50)
+    write_png(os.path.join(assets, "WideLogo.png"), 310, 150)
     write_png(os.path.join(assets, "SplashScreen.png"), 620, 300)
     print(f"[ASSETS] Generated PNG assets in {assets}")
 

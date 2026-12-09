@@ -28,9 +28,26 @@ def wdp_headers(user: str, password: str) -> dict:
     return {"Authorization": f"Basic {tok}"}
 
 
+def wdp_get_csrf(ip: str, port: int, user: str, password: str) -> str:
+    url = f"https://{ip}:{port}/api/os/info"
+    req = urllib.request.Request(url, headers=wdp_headers(user, password), method="GET")
+    with urllib.request.urlopen(req, context=make_ssl_ctx(), timeout=30) as resp:
+        for hdr in resp.headers.get_all("Set-Cookie", []):
+            for part in hdr.split(";"):
+                part = part.strip()
+                if part.startswith("CSRF-Token="):
+                    return part.split("=", 1)[1]
+    return ""
+
+
 def wdp_request(ip: str, port: int, method: str, path: str, user: str, password: str, data: bytes = None, ctype: str = None):
     url = f"https://{ip}:{port}{path}"
     hdrs = wdp_headers(user, password)
+    if method.upper() in ("POST", "PUT", "DELETE"):
+        csrf = wdp_get_csrf(ip, port, user, password)
+        if csrf:
+            hdrs["X-CSRF-Token"] = csrf
+            hdrs["Cookie"] = f"CSRF-Token={csrf}"
     if ctype:
         hdrs["Content-Type"] = ctype
     req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
@@ -63,10 +80,20 @@ def cmd_deploy(args) -> int:
         ctype=f"multipart/form-data; boundary={boundary}",
     )
     print(f"[WDP] Upload status: HTTP {st}. Polling install state...")
-    for _ in range(60):
+    saw_empty_after_wait = False
+    for poll_idx in range(60):
         time.sleep(1.5)
         try:
-            _, raw = wdp_request(args.ip, args.wdp_port, "GET", "/api/app/packagemanager/state", args.user, args.password)
+            st_code, raw = wdp_request(args.ip, args.wdp_port, "GET", "/api/app/packagemanager/state", args.user, args.password)
+            if st_code == 204 or not raw.strip():
+                if poll_idx >= 1 or saw_empty_after_wait:
+                    _, praw = wdp_request(args.ip, args.wdp_port, "GET", "/api/app/packagemanager/packages", args.user, args.password)
+                    pkgs = json.loads(praw.decode("utf-8", "replace")).get("InstalledPackages", [])
+                    if any("ShaleXbox" in p.get("PackageFamilyName", "") for p in pkgs):
+                        print("[WDP] Install complete.")
+                        return 0
+                saw_empty_after_wait = True
+                continue
             info = json.loads(raw.decode("utf-8", "replace"))
             if not info.get("IsInstalling", False):
                 code = info.get("Code", 0)
@@ -74,8 +101,7 @@ def cmd_deploy(args) -> int:
                 return 0 if code == 0 else 1
         except urllib.error.HTTPError as e:
             if e.code == 204:
-                print("[WDP] Install complete.")
-                return 0
+                continue
             print(f"[WDP] Poll error: {e}", file=sys.stderr)
     return 0
 
@@ -92,8 +118,30 @@ def cmd_launch(args) -> int:
         print("[WDP] Rkalz.ShaleXbox not found in InstalledPackages.", file=sys.stderr)
         return 1
     appid = base64.b64encode(target.encode("utf-8")).decode("ascii")
-    wdp_request(args.ip, args.wdp_port, "POST", f"/api/taskmanager/app?appid={urllib.parse.quote(appid)}", args.user, args.password)
+    try:
+        wdp_request(args.ip, args.wdp_port, "POST", f"/api/taskmanager/app?appid={urllib.parse.quote(appid)}", args.user, args.password)
+    except urllib.error.HTTPError as e:
+        err_body = e.read().decode("utf-8", "replace")
+        print(f"[WDP] Launch failed (HTTP {e.code}): {err_body}", file=sys.stderr)
+        return 1
     print(f"[WDP] Launched {target}")
+    return 0
+
+
+def cmd_force_game_mode(args) -> int:
+    body = json.dumps({"Value": "true"}).encode("utf-8")
+    st, resp = wdp_request(
+        args.ip, args.wdp_port, "PUT",
+        "/ext/settings/DefaultUWPContentTypeToGame",
+        args.user, args.password, data=body, ctype="application/json",
+    )
+    print(f"[WDP] DefaultUWPContentTypeToGame -> HTTP {st}: {resp.decode('utf-8', 'replace')}")
+    return 0
+
+
+def cmd_reboot(args) -> int:
+    st, resp = wdp_request(args.ip, args.wdp_port, "POST", "/api/control/restart", args.user, args.password)
+    print(f"[WDP] Reboot triggered -> HTTP {st}: {resp.decode('utf-8', 'replace')}")
     return 0
 
 
@@ -159,6 +207,12 @@ def main() -> int:
     p_lch = sub.add_parser("launch", help="Launch Shale on Xbox via Device Portal")
     add_wdp_args(p_lch)
 
+    p_fgm = sub.add_parser("force-game-mode", help="Set DefaultUWPContentTypeToGame=true on Xbox")
+    add_wdp_args(p_fgm)
+
+    p_reb = sub.add_parser("reboot", help="Reboot Xbox via Device Portal")
+    add_wdp_args(p_reb)
+
     p_st = sub.add_parser("status", help="Query Shale LAN /status")
     add_lan_args(p_st)
 
@@ -189,6 +243,10 @@ def main() -> int:
         return cmd_deploy(args)
     if args.subcmd == "launch":
         return cmd_launch(args)
+    if args.subcmd == "force-game-mode":
+        return cmd_force_game_mode(args)
+    if args.subcmd == "reboot":
+        return cmd_reboot(args)
     if args.subcmd == "status":
         print(lan_request(args.ip, args.port, "GET", "/status").decode("utf-8", "replace"))
         return 0

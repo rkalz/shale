@@ -35,7 +35,7 @@
         Square44x44Logo="Assets\SmallLogo.png"
         Description="Shale LLM Training &amp; Inference Engine for Xbox One S"
         BackgroundColor="#0e1117">
-        <uap:DefaultTile Wide310x150Logo="Assets\SplashScreen.png" />
+        <uap:DefaultTile Wide310x150Logo="Assets\WideLogo.png" />
         <uap:SplashScreen Image="Assets\SplashScreen.png" BackgroundColor="#0e1117" />
       </uap:VisualElements>
     </Application>

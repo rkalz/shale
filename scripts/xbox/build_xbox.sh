@@ -82,38 +82,27 @@ done
 echo "[3/5] Linking AppContainer UWP executable..."
 "$LLD_LINK" \
   "/OUT:$BUILD_DIR/shale_xbox.exe" \
-  /SUBSYSTEM:WINDOWS \
+  /SUBSYSTEM:WINDOWS,6.02 \
+  /OSVERSION:6.02 \
   /ENTRY:wWinMainCRTStartup \
   /APPCONTAINER \
+  /NODEFAULTLIB:libucrt.lib \
   "/LIBPATH:$XWIN_DIR/crt/lib/x86_64" \
   "/LIBPATH:$XWIN_DIR/sdk/lib/ucrt/x86_64" \
   "/LIBPATH:$XWIN_DIR/sdk/lib/um/x86_64" \
   "$OBJ_DIR"/*.obj \
-  WindowsApp.lib d3d12.lib d3d11.lib dxgi.lib d3dcompiler.lib ws2_32.lib \
-  libcmt.lib libvcruntime.lib libucrt.lib
+  WindowsApp.lib d3d11.lib dxgi.lib ws2_32.lib \
+  libcmt.lib libvcruntime.lib ucrt.lib
 
 echo "[AUDIT] Checking PE COFF imports..."
 IMPORTS="$("$LLVM_READOBJ" --coff-imports "$BUILD_DIR/shale_xbox.exe" | grep 'Name:' || true)"
 echo "$IMPORTS"
-if echo "$IMPORTS" | grep -qiE "KERNEL32\.dll|USER32\.dll|GDI32\.dll|WINMM\.dll|POWRPROF\.dll|VCRUNTIME140\.dll|MSVCP140\.dll"; then
-  echo "[ERROR] Forbidden desktop DLL import detected!" >&2
+if echo "$IMPORTS" | grep -qiE "KERNEL32\.dll|USER32\.dll|GDI32\.dll|WINMM\.dll|POWRPROF\.dll|VCRUNTIME140|MSVCP140|d3d12\.dll|D3DCOMPILER_47\.dll|api-ms-win-core-console|api-ms-win-core-namedpipe"; then
+  echo "[ERROR] Forbidden desktop or non-AppMode DLL import detected!" >&2
   exit 1
 fi
 
-echo "[4/5] Staging and packing MSIX..."
-mkdir -p "$STAGE_DIR/kernels"
-cp "$BUILD_DIR/shale_xbox.exe" "$STAGE_DIR/shale_xbox.exe"
-cp "$ROOT_DIR/src/ui/xbox/AppxManifest.xml" "$STAGE_DIR/AppxManifest.xml"
-cp "$ROOT_DIR/src/ui/xbox/Assets/"*.png "$STAGE_DIR/Assets/"
-cp "$ROOT_DIR/kernels/gcn1_infer.hlsl" "$STAGE_DIR/kernels/"
-cp "$ROOT_DIR/kernels/gcn1_train.hlsl" "$STAGE_DIR/kernels/"
-
-UNSIGNED_MSIX="$BUILD_DIR/shale_xbox_unsigned.msix"
-SIGNED_MSIX="$BUILD_DIR/shale_xbox.msix"
-rm -f "$UNSIGNED_MSIX" "$SIGNED_MSIX"
-python3 "$ROOT_DIR/scripts/xbox/pack_msix.py" "$STAGE_DIR" "$UNSIGNED_MSIX"
-
-echo "[5/5] Signing MSIX with self-signed dev certificate..."
+echo "[4/5] Signing executable, generating CodeIntegrity.cat, and packing MSIX..."
 KEY_PEM="$BUILD_DIR/shale_xbox_dev.key"
 CERT_PEM="$BUILD_DIR/shale_xbox_dev.pem"
 CERT_CER="$BUILD_DIR/shale_xbox_dev.cer"
@@ -140,6 +129,46 @@ EOF
   openssl x509 -in "$CERT_PEM" -outform DER -out "$CERT_CER"
   openssl pkcs12 -export -out "$CERT_PFX" -inkey "$KEY_PEM" -in "$CERT_PEM" -passout pass:shale
 fi
+
+mkdir -p "$STAGE_DIR/kernels" "$STAGE_DIR/AppxMetadata"
+rm -f "$STAGE_DIR/shale_xbox.exe" "$STAGE_DIR/AppxMetadata/CodeIntegrity.cat" "$BUILD_DIR/CodeIntegrity_unsigned.cat"
+osslsigncode sign \
+  -pkcs12 "$CERT_PFX" \
+  -pass "shale" \
+  -h sha256 \
+  -n "Shale Xbox One S" \
+  -in "$BUILD_DIR/shale_xbox.exe" \
+  -out "$STAGE_DIR/shale_xbox.exe"
+
+python3 "$ROOT_DIR/scripts/xbox/gen_code_integrity_cat.py" "$STAGE_DIR/shale_xbox.exe" "$BUILD_DIR/CodeIntegrity_unsigned.cat"
+osslsigncode sign \
+  -pkcs12 "$CERT_PFX" \
+  -pass "shale" \
+  -h sha256 \
+  -in "$BUILD_DIR/CodeIntegrity_unsigned.cat" \
+  -out "$STAGE_DIR/AppxMetadata/CodeIntegrity.cat"
+osslsigncode verify -CAfile "$CERT_PEM" -in "$STAGE_DIR/AppxMetadata/CodeIntegrity.cat"
+
+cp "$ROOT_DIR/src/ui/xbox/AppxManifest.xml" "$STAGE_DIR/AppxManifest.xml"
+cp "$ROOT_DIR/src/ui/xbox/Assets/"*.png "$STAGE_DIR/Assets/"
+cp "$ROOT_DIR/kernels/gcn1_infer.hlsl" "$STAGE_DIR/kernels/"
+cp "$ROOT_DIR/kernels/gcn1_train.hlsl" "$STAGE_DIR/kernels/"
+
+UNSIGNED_MSIX="$BUILD_DIR/shale_xbox_unsigned.msix"
+SIGNED_MSIX="$BUILD_DIR/shale_xbox.msix"
+rm -f "$UNSIGNED_MSIX" "$SIGNED_MSIX"
+MAKEMSIX_BIN="$(command -v makemsix || true)"
+if [ -z "$MAKEMSIX_BIN" ] && [ -x "$HOME/.cache/msix-packaging/.vs/bin/makemsix" ]; then
+  MAKEMSIX_BIN="$HOME/.cache/msix-packaging/.vs/bin/makemsix"
+fi
+if [ -n "$MAKEMSIX_BIN" ]; then
+  echo "[MSIX] Packing with official makemsix: $MAKEMSIX_BIN"
+  "$MAKEMSIX_BIN" pack -d "$STAGE_DIR" -p "$UNSIGNED_MSIX"
+else
+  python3 "$ROOT_DIR/scripts/xbox/pack_msix.py" "$STAGE_DIR" "$UNSIGNED_MSIX"
+fi
+
+echo "[5/5] Signing MSIX with self-signed dev certificate..."
 
 osslsigncode sign \
   -pkcs12 "$CERT_PFX" \

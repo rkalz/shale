@@ -238,10 +238,16 @@ static void handle_client(SOCKET cs) {
             closesocket(cs);
             return;
         }
-        XboxRunnerSnapshot snap;
-        xbox_runner_get_snapshot(&snap);
+        XboxRunnerSnapshot* snap = (XboxRunnerSnapshot*)malloc(sizeof(XboxRunnerSnapshot));
+        if (!snap) {
+            send_http(cs, 500, "application/json", "{\"error\":\"oom\"}", 15);
+            closesocket(cs);
+            return;
+        }
+        xbox_runner_get_snapshot(snap);
         char dst_path[512];
-        snprintf(dst_path, sizeof(dst_path), "%s\\%s", snap.hw.local_dir, safe_name);
+        snprintf(dst_path, sizeof(dst_path), "%s\\%s", snap->hw.local_dir, safe_name);
+        free(snap);
         FILE* f = fopen(dst_path, "wb");
         if (!f) {
             send_http(cs, 500, "application/json", "{\"error\":\"open failed\"}", 23);
@@ -287,20 +293,26 @@ static void handle_client(SOCKET cs) {
     if (strcmp(target, "/") == 0) {
         send_http(cs, 200, "text/html", g_index_html, strlen(g_index_html));
     } else if (strcmp(target, "/status") == 0) {
-        XboxRunnerSnapshot snap;
-        xbox_runner_get_snapshot(&snap);
+        XboxRunnerSnapshot* snap = (XboxRunnerSnapshot*)malloc(sizeof(XboxRunnerSnapshot));
+        if (!snap) {
+            send_http(cs, 500, "application/json", "{\"error\":\"oom\"}", 15);
+            free(body);
+            closesocket(cs);
+            return;
+        }
+        xbox_runner_get_snapshot(snap);
         char est[512], egpu[256], etr[2048];
-        json_escape(snap.status_text, est, sizeof(est));
-        json_escape(snap.hw.gpu_name, egpu, sizeof(egpu));
-        size_t tlen = strlen(snap.transcript);
-        const char* ttail = (tlen > 900) ? (snap.transcript + tlen - 900) : snap.transcript;
+        json_escape(snap->status_text, est, sizeof(est));
+        json_escape(snap->hw.gpu_name, egpu, sizeof(egpu));
+        size_t tlen = strlen(snap->transcript);
+        const char* ttail = (tlen > 900) ? (snap->transcript + tlen - 900) : snap->transcript;
         json_escape(ttail, etr, sizeof(etr));
         char* resp = (char*)malloc(4096);
-        int lidx = (snap.perf.hist_head + XBOX_PERF_SAMPLES - 1) % XBOX_PERF_SAMPLES;
-        float cpu_pct = (snap.perf.hist_count > 0) ? snap.perf.cpu_total_pct[lidx] : 0.0f;
-        float gpu_pct = (snap.perf.hist_count > 0) ? snap.perf.gpu_compute_pct[lidx] : 0.0f;
-        float mem_mb  = (snap.perf.hist_count > 0) ? snap.perf.mem_used_mb[lidx] : 0.0f;
-        float vram_mb = (snap.perf.hist_count > 0) ? snap.perf.gpu_vram_mb[lidx] : 0.0f;
+        int lidx = (snap->perf.hist_head + XBOX_PERF_SAMPLES - 1) % XBOX_PERF_SAMPLES;
+        float cpu_pct = (snap->perf.hist_count > 0) ? snap->perf.cpu_total_pct[lidx] : 0.0f;
+        float gpu_pct = (snap->perf.hist_count > 0) ? snap->perf.gpu_compute_pct[lidx] : 0.0f;
+        float mem_mb  = (snap->perf.hist_count > 0) ? snap->perf.mem_used_mb[lidx] : 0.0f;
+        float vram_mb = (snap->perf.hist_count > 0) ? snap->perf.gpu_vram_mb[lidx] : 0.0f;
         int rn = snprintf(resp, 4096,
                           "{\"busy\":%s,\"job\":\"%s\",\"status\":\"%s\",\"rc\":%d,"
                           "\"tok_s\":%.3f,\"sparsity\":%.4f,\"gen_tokens\":%d,"
@@ -308,14 +320,15 @@ static void handle_client(SOCKET cs) {
                           "\"train_step\":%d,\"train_loss\":%.4f,"
                           "\"d3d12_hw\":%s,\"gpu\":\"%s\",\"cpu_cores\":%d,\"threads\":%d,"
                           "\"models\":%d,\"bpes\":%d,\"corpora\":%d,\"transcript\":\"%s\"}",
-                          snap.busy ? "true" : "false", xbox_job_name(snap.active_job), est, snap.last_rc,
-                          snap.last_tok_s, snap.last_sparsity, snap.gen_tokens,
-                          cpu_pct, gpu_pct, mem_mb, snap.perf.mem_limit_mb, vram_mb,
-                          snap.train_cur_step, snap.train_loss,
-                          snap.hw.d3d12_hw_ok ? "true" : "false", egpu, snap.hw.cpu_cores, snap.num_threads,
-                          snap.n_models, snap.n_bpes, snap.n_corpora, etr);
+                          snap->busy ? "true" : "false", xbox_job_name(snap->active_job), est, snap->last_rc,
+                          snap->last_tok_s, snap->last_sparsity, snap->gen_tokens,
+                          cpu_pct, gpu_pct, mem_mb, snap->perf.mem_limit_mb, vram_mb,
+                          snap->train_cur_step, snap->train_loss,
+                          snap->hw.d3d12_hw_ok ? "true" : "false", egpu, snap->hw.cpu_cores, snap->num_threads,
+                          snap->n_models, snap->n_bpes, snap->n_corpora, etr);
         send_http(cs, 200, "application/json", resp, (size_t)rn);
         free(resp);
+        free(snap);
     } else if (strcmp(target, "/logs") == 0) {
         char* lbuf = (char*)malloc(65536);
         int tot = 0;
@@ -323,36 +336,46 @@ static void handle_client(SOCKET cs) {
         send_http(cs, 200, "text/plain", lbuf, ln);
         free(lbuf);
     } else if (strcmp(target, "/models") == 0) {
-        XboxRunnerSnapshot snap;
-        xbox_runner_get_snapshot(&snap);
+        XboxRunnerSnapshot* snap = (XboxRunnerSnapshot*)malloc(sizeof(XboxRunnerSnapshot));
+        if (!snap) {
+            send_http(cs, 500, "application/json", "{\"error\":\"oom\"}", 15);
+            free(body);
+            closesocket(cs);
+            return;
+        }
+        xbox_runner_get_snapshot(snap);
         char* resp = (char*)malloc(16384);
         size_t pos = 0;
         pos += (size_t)snprintf(resp + pos, 16384 - pos, "{\"models\":[");
-        for (int i = 0; i < snap.n_models && pos + 256 < 16384; i++) {
+        for (int i = 0; i < snap->n_models && pos + 256 < 16384; i++) {
             char en[256];
-            json_escape(snap.models[i].name, en, sizeof(en));
+            json_escape(snap->models[i].name, en, sizeof(en));
             pos += (size_t)snprintf(resp + pos, 16384 - pos,
                                     "%s{\"name\":\"%s\",\"d_model\":%d,\"n_layers\":%d,\"quant\":\"%s\",\"bytes\":%llu}",
-                                    i ? "," : "", en, snap.models[i].d_model, snap.models[i].n_layers,
-                                    snap.models[i].quant_name, (unsigned long long)snap.models[i].size_bytes);
+                                    i ? "," : "", en, snap->models[i].d_model, snap->models[i].n_layers,
+                                    snap->models[i].quant_name, (unsigned long long)snap->models[i].size_bytes);
         }
         pos += (size_t)snprintf(resp + pos, 16384 - pos, "],\"bpes\":[");
-        for (int i = 0; i < snap.n_bpes && pos + 256 < 16384; i++) {
+        for (int i = 0; i < snap->n_bpes && pos + 256 < 16384; i++) {
             char en[256];
-            json_escape(snap.bpes[i].name, en, sizeof(en));
+            json_escape(snap->bpes[i].name, en, sizeof(en));
             pos += (size_t)snprintf(resp + pos, 16384 - pos, "%s\"%s\"", i ? "," : "", en);
         }
         pos += (size_t)snprintf(resp + pos, 16384 - pos, "]}");
         send_http(cs, 200, "application/json", resp, pos);
         free(resp);
+        free(snap);
     } else if (strcmp(target, "/download") == 0) {
         char raw_name[256] = {0}, safe_name[256] = {0};
         query_param(query, "name", raw_name, sizeof(raw_name));
         sanitize_basename(raw_name, safe_name, sizeof(safe_name));
-        XboxRunnerSnapshot snap;
-        xbox_runner_get_snapshot(&snap);
-        char src_path[512];
-        snprintf(src_path, sizeof(src_path), "%s\\%s", snap.hw.local_dir, safe_name);
+        XboxRunnerSnapshot* snap = (XboxRunnerSnapshot*)malloc(sizeof(XboxRunnerSnapshot));
+        char src_path[512] = {0};
+        if (snap) {
+            xbox_runner_get_snapshot(snap);
+            snprintf(src_path, sizeof(src_path), "%s\\%s", snap->hw.local_dir, safe_name);
+            free(snap);
+        }
         FILE* f = safe_name[0] ? fopen(src_path, "rb") : NULL;
         if (!f) {
             send_http(cs, 404, "application/json", "{\"error\":\"not found\"}", 21);

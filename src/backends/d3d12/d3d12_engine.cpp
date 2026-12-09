@@ -183,12 +183,52 @@ static char* ReadTextFile(const char* path, size_t* out_sz) {
     return buf;
 }
 
+typedef HRESULT (WINAPI *PFN_ShaleD3D12CreateDevice)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
+typedef HRESULT (WINAPI *PFN_ShaleD3D12SerializeRootSig)(const D3D12_ROOT_SIGNATURE_DESC*, D3D_ROOT_SIGNATURE_VERSION, ID3DBlob**, ID3DBlob**);
+typedef HRESULT (WINAPI *PFN_ShaleD3DCompile)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*, ID3DInclude*, LPCSTR, LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
+
+static HMODULE LoadSystemOrPackagedDll(const wchar_t* name) {
+    HMODULE h = LoadLibraryExW(name, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!h) h = LoadLibraryExW(name, nullptr, 0);
+    if (!h) h = LoadPackagedLibrary(name, 0);
+    if (!h) {
+        fprintf(stderr, "[D3D12] LoadLibrary('%ls') failed err=%lu\n", name, (unsigned long)GetLastError());
+    }
+    return h;
+}
+
+extern "C" void* sil_d3d12_get_create_device_fn(void) {
+    static HMODULE h = nullptr;
+    static PFN_ShaleD3D12CreateDevice fn = nullptr;
+    if (!h) h = LoadSystemOrPackagedDll(L"d3d12.dll");
+    if (h && !fn) fn = (PFN_ShaleD3D12CreateDevice)GetProcAddress(h, "D3D12CreateDevice");
+    return (void*)fn;
+}
+
+extern "C" void* sil_d3d12_get_serialize_root_sig_fn(void) {
+    static HMODULE h = nullptr;
+    static PFN_ShaleD3D12SerializeRootSig fn = nullptr;
+    if (!h) h = LoadSystemOrPackagedDll(L"d3d12.dll");
+    if (h && !fn) fn = (PFN_ShaleD3D12SerializeRootSig)GetProcAddress(h, "D3D12SerializeRootSignature");
+    return (void*)fn;
+}
+
+extern "C" void* sil_d3d12_get_compile_fn(void) {
+    static HMODULE h = nullptr;
+    static PFN_ShaleD3DCompile fn = nullptr;
+    if (!h) h = LoadSystemOrPackagedDll(L"d3dcompiler_47.dll");
+    if (h && !fn) fn = (PFN_ShaleD3DCompile)GetProcAddress(h, "D3DCompile");
+    return (void*)fn;
+}
+
 static bool CompileComputePSO(ID3D12Device* dev, ID3D12RootSignature* rs,
                               const char* src, size_t src_len, const char* entry,
                               ID3D12PipelineState** out_pso) {
+    auto fn_compile = (PFN_ShaleD3DCompile)sil_d3d12_get_compile_fn();
+    if (!fn_compile) return false;
     ID3DBlob* cs = nullptr;
     ID3DBlob* err = nullptr;
-    HRESULT hr = D3DCompile(src, src_len, "gcn1_infer.hlsl", nullptr, nullptr, entry, "cs_5_1",
+    HRESULT hr = fn_compile(src, src_len, "gcn1_infer.hlsl", nullptr, nullptr, entry, "cs_5_1",
                             D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &cs, &err);
     if (FAILED(hr)) {
         if (err) {
@@ -316,8 +356,9 @@ SilD3d12State* d3d12_state_create_kv(const SilModel* m, SilKvType kv_type, const
     fac->Release();
     if (!best_ad) return nullptr;
 
+    auto fn_create = (PFN_ShaleD3D12CreateDevice)sil_d3d12_get_create_device_fn();
     ID3D12Device* dev = nullptr;
-    HRESULT hr = D3D12CreateDevice(best_ad, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), (void**)&dev);
+    HRESULT hr = fn_create ? fn_create(best_ad, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), (void**)&dev) : E_FAIL;
     best_ad->Release();
     if (FAILED(hr) || !dev) return nullptr;
 
@@ -357,7 +398,9 @@ SilD3d12State* d3d12_state_create_kv(const SilModel* m, SilKvType kv_type, const
     rsd.pParameters = params;
     ID3DBlob* rs_blob = nullptr;
     ID3DBlob* rs_err = nullptr;
-    if (FAILED(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rs_blob, &rs_err)) ||
+    auto fn_ser = (PFN_ShaleD3D12SerializeRootSig)sil_d3d12_get_serialize_root_sig_fn();
+    if (!fn_ser ||
+        FAILED(fn_ser(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rs_blob, &rs_err)) ||
         FAILED(dev->CreateRootSignature(0, rs_blob->GetBufferPointer(), rs_blob->GetBufferSize(),
                                         __uuidof(ID3D12RootSignature), (void**)&g->rs))) {
         if (rs_err) rs_err->Release();

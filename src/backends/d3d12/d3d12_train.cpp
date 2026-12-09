@@ -85,11 +85,17 @@ static char* ReadTrainHlsl(const char* kernel_dir, size_t* out_len) {
     return b;
 }
 
+typedef HRESULT (WINAPI *PFN_ShaleD3D12CreateDeviceT)(IUnknown*, D3D_FEATURE_LEVEL, REFIID, void**);
+typedef HRESULT (WINAPI *PFN_ShaleD3D12SerializeRootSigT)(const D3D12_ROOT_SIGNATURE_DESC*, D3D_ROOT_SIGNATURE_VERSION, ID3DBlob**, ID3DBlob**);
+typedef HRESULT (WINAPI *PFN_ShaleD3DCompileT)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*, ID3DInclude*, LPCSTR, LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
+
 static bool CompileTrainPSO(ID3D12Device* dev, ID3D12RootSignature* rs, const char* src, size_t len,
                             const char* entry, ID3D12PipelineState** out) {
+    auto fn_compile = (PFN_ShaleD3DCompileT)sil_d3d12_get_compile_fn();
+    if (!fn_compile) return false;
     ID3DBlob* cs = nullptr;
     ID3DBlob* err = nullptr;
-    HRESULT hr = D3DCompile(src, len, "gcn1_train.hlsl", nullptr, nullptr, entry, "cs_5_1",
+    HRESULT hr = fn_compile(src, len, "gcn1_train.hlsl", nullptr, nullptr, entry, "cs_5_1",
                             D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &cs, &err);
     if (FAILED(hr)) {
         if (err) {
@@ -233,8 +239,9 @@ static D3d12TrainCtx* CreateTrainCtx(const char* kernel_dir) {
     fac->Release();
     if (!best_ad) return nullptr;
 
+    auto fn_create = (PFN_ShaleD3D12CreateDeviceT)sil_d3d12_get_create_device_fn();
     ID3D12Device* dev = nullptr;
-    HRESULT hr = D3D12CreateDevice(best_ad, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), (void**)&dev);
+    HRESULT hr = fn_create ? fn_create(best_ad, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), (void**)&dev) : E_FAIL;
     best_ad->Release();
     if (FAILED(hr) || !dev) return nullptr;
 
@@ -271,7 +278,9 @@ static D3d12TrainCtx* CreateTrainCtx(const char* kernel_dir) {
     rsd.pParameters = params;
     ID3DBlob* rsb = nullptr;
     ID3DBlob* rse = nullptr;
-    if (FAILED(D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rsb, &rse)) ||
+    auto fn_ser = (PFN_ShaleD3D12SerializeRootSigT)sil_d3d12_get_serialize_root_sig_fn();
+    if (!fn_ser ||
+        FAILED(fn_ser(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &rsb, &rse)) ||
         FAILED(dev->CreateRootSignature(0, rsb->GetBufferPointer(), rsb->GetBufferSize(),
                                         __uuidof(ID3D12RootSignature), (void**)&c->rs))) {
         if (rse) rse->Release();

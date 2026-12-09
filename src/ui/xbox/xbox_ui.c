@@ -44,6 +44,7 @@ static int g_osk_row = 1;
 static int g_osk_col = 0;
 static int g_osk_shift = 0;
 static int g_log_scroll = 0;
+static XboxRunnerSnapshot g_ui_snap;
 
 static const char* g_presets[4] = {
     "Once upon a time, there was a little ",
@@ -223,8 +224,7 @@ void xbox_ui_init(void) {
 
 void xbox_ui_handle_pad(const XboxPadEvents* pad) {
     if (!pad) return;
-    XboxRunnerSnapshot snap;
-    xbox_runner_get_snapshot(&snap);
+    xbox_runner_get_snapshot(&g_ui_snap);
 
     if (pad->lb) { g_tab = (g_tab + 4) % 5; g_osk_open = 0; }
     if (pad->rb) { g_tab = (g_tab + 1) % 5; g_osk_open = 0; }
@@ -253,7 +253,7 @@ void xbox_ui_handle_pad(const XboxPadEvents* pad) {
         return;
     }
 
-    if (pad->b && snap.busy) {
+    if (pad->b && g_ui_snap.busy) {
         xbox_runner_request_stop();
         return;
     }
@@ -277,8 +277,8 @@ void xbox_ui_handle_pad(const XboxPadEvents* pad) {
         if (pad->down) g_chat_focus = (g_chat_focus + 1) % 6;
         if (pad->left || pad->right) {
             int d = pad->right ? 1 : -1;
-            if (g_chat_focus == 0)      xbox_runner_select_model(snap.sel_model + d);
-            else if (g_chat_focus == 1) xbox_runner_select_bpe(snap.sel_bpe + d);
+            if (g_chat_focus == 0)      xbox_runner_select_model(g_ui_snap.sel_model + d);
+            else if (g_chat_focus == 1) xbox_runner_select_bpe(g_ui_snap.sel_bpe + d);
             else if (g_chat_focus == 2) xbox_runner_cycle_backend(d);
             else if (g_chat_focus == 3) xbox_runner_adjust_threads(d);
             else if (g_chat_focus == 5) {
@@ -297,8 +297,8 @@ void xbox_ui_handle_pad(const XboxPadEvents* pad) {
         if (pad->down) g_train_focus = (g_train_focus + 1) % 7;
         if (pad->left || pad->right) {
             int d = pad->right ? 1 : -1;
-            if (g_train_focus == 0)      xbox_runner_select_corpus(snap.sel_corpus + d);
-            else if (g_train_focus == 1) xbox_runner_select_bpe(snap.sel_bpe + d);
+            if (g_train_focus == 0)      xbox_runner_select_corpus(g_ui_snap.sel_corpus + d);
+            else if (g_train_focus == 1) xbox_runner_select_bpe(g_ui_snap.sel_bpe + d);
             else if (g_train_focus == 2) xbox_runner_cycle_train_size();
             else if (g_train_focus == 3) xbox_runner_cycle_train_steps(d * 50);
             else if (g_train_focus == 4) xbox_runner_toggle_train_qat();
@@ -307,9 +307,9 @@ void xbox_ui_handle_pad(const XboxPadEvents* pad) {
             if (g_train_focus == 2) xbox_runner_cycle_train_size();
             else if (g_train_focus == 4) xbox_runner_toggle_train_qat();
             else if (g_train_focus == 5) xbox_runner_start_job(XBOX_JOB_TRAIN_CHECK, NULL, NULL, NULL, NULL, NULL, 0, 0);
-            else if (g_train_focus == 6) xbox_runner_start_train(NULL, NULL, snap.train_size, snap.train_steps, snap.train_qat);
+            else if (g_train_focus == 6) xbox_runner_start_train(NULL, NULL, g_ui_snap.train_size, g_ui_snap.train_steps, g_ui_snap.train_qat);
         }
-        if (pad->start) xbox_runner_start_train(NULL, NULL, snap.train_size, snap.train_steps, snap.train_qat);
+        if (pad->start) xbox_runner_start_train(NULL, NULL, g_ui_snap.train_size, g_ui_snap.train_steps, g_ui_snap.train_qat);
     } else if (g_tab == 4) {
         if (pad->up)   g_log_scroll += 5;
         if (pad->down) { g_log_scroll -= 5; if (g_log_scroll < 0) g_log_scroll = 0; }
@@ -454,8 +454,7 @@ static void render_performance_tab(uint32_t* fb, int w, int h, const XboxRunnerS
 }
 
 void xbox_ui_render(uint32_t* fb, int w, int h, int frame_idx) {
-    XboxRunnerSnapshot snap;
-    xbox_runner_get_snapshot(&snap);
+    xbox_runner_get_snapshot(&g_ui_snap);
     fill_rect(fb, w, h, 0, 0, w, h, COL_BG);
 
     /* Top bar */
@@ -463,17 +462,17 @@ void xbox_ui_render(uint32_t* fb, int w, int h, int frame_idx) {
     draw_border(fb, w, h, 48, 20, 1184, 44, COL_BORDER);
     draw_text(fb, w, h, 64, 34, "SHALE // XBOX ONE S", COL_ACCENT_HI);
 
-    const char* mode_badge = snap.hw.d3d12_hw_ok ? "D3D12 HW (GAME)" : "APP MODE (NO D3D12)";
-    draw_text(fb, w, h, 244, 34, mode_badge, snap.hw.d3d12_hw_ok ? COL_ACCENT_HI : COL_AMBER);
+    const char* mode_badge = g_ui_snap.hw.d3d12_hw_ok ? "D3D12 HW (GAME)" : "APP MODE (NO D3D12)";
+    draw_text(fb, w, h, 244, 34, mode_badge, g_ui_snap.hw.d3d12_hw_ok ? COL_ACCENT_HI : COL_AMBER);
 
-    float cur_cpu = latest_sample(snap.perf.cpu_total_pct, snap.perf.hist_head, snap.perf.hist_count);
-    float cur_gpu = latest_sample(snap.perf.gpu_compute_pct, snap.perf.hist_head, snap.perf.hist_count);
-    float cur_mem = latest_sample(snap.perf.mem_used_mb, snap.perf.hist_head, snap.perf.hist_count);
+    float cur_cpu = latest_sample(g_ui_snap.perf.cpu_total_pct, g_ui_snap.perf.hist_head, g_ui_snap.perf.hist_count);
+    float cur_gpu = latest_sample(g_ui_snap.perf.gpu_compute_pct, g_ui_snap.perf.hist_head, g_ui_snap.perf.hist_count);
+    float cur_mem = latest_sample(g_ui_snap.perf.mem_used_mb, g_ui_snap.perf.hist_head, g_ui_snap.perf.hist_count);
     char top_stats[160];
     snprintf(top_stats, sizeof(top_stats), "CPU:%3.0f%% GPU:%3.0f%% RAM:%4.0fMB | http://%s:%d",
              cur_cpu, cur_gpu, cur_mem,
-             snap.hw.lan_ip[0] ? snap.hw.lan_ip : "0.0.0.0",
-             snap.hw.http_port > 0 ? snap.hw.http_port : 8080);
+             g_ui_snap.hw.lan_ip[0] ? g_ui_snap.hw.lan_ip : "0.0.0.0",
+             g_ui_snap.hw.http_port > 0 ? g_ui_snap.hw.http_port : 8080);
     draw_text(fb, w, h, 640, 34, top_stats, COL_CYAN);
 
     /* 5 Tabs */
@@ -494,16 +493,16 @@ void xbox_ui_render(uint32_t* fb, int w, int h, int frame_idx) {
         draw_text(fb, w, h, 72, 132, "SYSTEM & HARDWARE TELEMETRY", COL_CYAN);
         char line[256];
         snprintf(line, sizeof(line), "GPU Adapter : %s (VRAM %u MB / Shared %u MB)",
-                 snap.hw.gpu_name[0] ? snap.hw.gpu_name : "Unknown", snap.hw.gpu_vram_mb, snap.hw.gpu_shared_mb);
+                 g_ui_snap.hw.gpu_name[0] ? g_ui_snap.hw.gpu_name : "Unknown", g_ui_snap.hw.gpu_vram_mb, g_ui_snap.hw.gpu_shared_mb);
         draw_text(fb, w, h, 72, 158, line, COL_TEXT);
         draw_text(fb, w, h, 72, 180, "CPU Target  : Xbox One S AMD Jaguar 1.75GHz (2x2MB L2, AVX1/F16C/SSSE3/BMI1)", COL_TEXT);
-        snprintf(line, sizeof(line), "LocalFolder : %.100s", snap.hw.local_dir);
+        snprintf(line, sizeof(line), "LocalFolder : %.100s", g_ui_snap.hw.local_dir);
         draw_text(fb, w, h, 72, 202, line, COL_MUTED);
         snprintf(line, sizeof(line), "Discovered  : %d .sil models | %d .silbpe tokenizers | %d .txt corpora",
-                 snap.n_models, snap.n_bpes, snap.n_corpora);
+                 g_ui_snap.n_models, g_ui_snap.n_bpes, g_ui_snap.n_corpora);
         draw_text(fb, w, h, 72, 224, line, COL_TEXT);
         snprintf(line, sizeof(line), "Last Speed  : %.2f tok/s | FFN Sparsity: %.1f%% | Gen Tokens: %d",
-                 snap.last_tok_s, snap.last_sparsity * 100.0, snap.gen_tokens);
+                 g_ui_snap.last_tok_s, g_ui_snap.last_sparsity * 100.0, g_ui_snap.gen_tokens);
         draw_text(fb, w, h, 72, 246, line, COL_ACCENT_HI);
 
         draw_text(fb, w, h, 72, 286, "QUICK ACTIONS (D-Pad Up/Down + A)", COL_CYAN);
@@ -525,14 +524,14 @@ void xbox_ui_render(uint32_t* fb, int w, int h, int frame_idx) {
         draw_text(fb, w, h, 700, 286, "MAC LAN DEPLOY & UPLOAD", COL_CYAN);
         draw_text(fb, w, h, 700, 314, "Upload .sil / .silbpe / .txt from your Mac:", COL_TEXT);
         draw_text(fb, w, h, 700, 340, "python3 scripts/xbox/xbox_deploy.py \\", COL_MUTED);
-        snprintf(line, sizeof(line), "  upload --ip %s model.sil", snap.hw.lan_ip[0] ? snap.hw.lan_ip : "<XBOX_IP>");
+        snprintf(line, sizeof(line), "  upload --ip %s model.sil", g_ui_snap.hw.lan_ip[0] ? g_ui_snap.hw.lan_ip : "<XBOX_IP>");
         draw_text(fb, w, h, 700, 360, line, COL_AMBER);
         draw_text(fb, w, h, 700, 396, "Or open the LAN Web UI in your Mac browser:", COL_TEXT);
-        snprintf(line, sizeof(line), "http://%s:%d/", snap.hw.lan_ip[0] ? snap.hw.lan_ip : "<XBOX_IP>",
-                 snap.hw.http_port > 0 ? snap.hw.http_port : 8080);
+        snprintf(line, sizeof(line), "http://%s:%d/", g_ui_snap.hw.lan_ip[0] ? g_ui_snap.hw.lan_ip : "<XBOX_IP>",
+                 g_ui_snap.hw.http_port > 0 ? g_ui_snap.hw.http_port : 8080);
         draw_text(fb, w, h, 700, 418, line, COL_CYAN);
     } else if (g_tab == 1) {
-        render_performance_tab(fb, w, h, &snap);
+        render_performance_tab(fb, w, h, &g_ui_snap);
     } else if (g_tab == 2) {
         const char* bnames[4] = { "d3d12 (GCN 1.1 GPU)", "jaguar_int8 (SSSE3 6C)", "jaguar (AVX1 FP32 6C)", "scalar (ISO C99)" };
         fill_rect(fb, w, h, 64, 128, 420, 506, COL_PANEL_ALT);
@@ -542,9 +541,9 @@ void xbox_ui_render(uint32_t* fb, int w, int h, int frame_idx) {
         char row_txt[128];
         fill_rect(fb, w, h, 76, 174, 396, 54, (g_chat_focus == 0) ? COL_SEL_BG : COL_PANEL);
         draw_border(fb, w, h, 76, 174, 396, 54, (g_chat_focus == 0) ? COL_ACCENT_HI : COL_BORDER);
-        if (snap.sel_model >= 0 && snap.sel_model < snap.n_models) {
-            const XboxFileEntry* me = &snap.models[snap.sel_model];
-            snprintf(row_txt, sizeof(row_txt), "Model [%d/%d]: %.30s", snap.sel_model + 1, snap.n_models, me->name);
+        if (g_ui_snap.sel_model >= 0 && g_ui_snap.sel_model < g_ui_snap.n_models) {
+            const XboxFileEntry* me = &g_ui_snap.models[g_ui_snap.sel_model];
+            snprintf(row_txt, sizeof(row_txt), "Model [%d/%d]: %.30s", g_ui_snap.sel_model + 1, g_ui_snap.n_models, me->name);
             draw_text(fb, w, h, 84, 182, row_txt, COL_TEXT);
             snprintf(row_txt, sizeof(row_txt), "d=%d L=%d %s (%.1f MB)",
                      me->d_model, me->n_layers, me->quant_name, (double)me->size_bytes / (1024.0 * 1024.0));
@@ -555,8 +554,8 @@ void xbox_ui_render(uint32_t* fb, int w, int h, int frame_idx) {
 
         fill_rect(fb, w, h, 76, 238, 396, 40, (g_chat_focus == 1) ? COL_SEL_BG : COL_PANEL);
         draw_border(fb, w, h, 76, 238, 396, 40, (g_chat_focus == 1) ? COL_ACCENT_HI : COL_BORDER);
-        if (snap.sel_bpe >= 0 && snap.sel_bpe < snap.n_bpes) {
-            snprintf(row_txt, sizeof(row_txt), "Tokenizer: %.32s", snap.bpes[snap.sel_bpe].name);
+        if (g_ui_snap.sel_bpe >= 0 && g_ui_snap.sel_bpe < g_ui_snap.n_bpes) {
+            snprintf(row_txt, sizeof(row_txt), "Tokenizer: %.32s", g_ui_snap.bpes[g_ui_snap.sel_bpe].name);
             draw_text(fb, w, h, 84, 250, row_txt, COL_TEXT);
         } else {
             draw_text(fb, w, h, 84, 250, "Tokenizer: (none .silbpe)", COL_AMBER);
@@ -564,17 +563,17 @@ void xbox_ui_render(uint32_t* fb, int w, int h, int frame_idx) {
 
         fill_rect(fb, w, h, 76, 288, 396, 40, (g_chat_focus == 2) ? COL_SEL_BG : COL_PANEL);
         draw_border(fb, w, h, 76, 288, 396, 40, (g_chat_focus == 2) ? COL_ACCENT_HI : COL_BORDER);
-        snprintf(row_txt, sizeof(row_txt), "Backend: < %s >", bnames[snap.backend_idx % 4]);
+        snprintf(row_txt, sizeof(row_txt), "Backend: < %s >", bnames[g_ui_snap.backend_idx % 4]);
         draw_text(fb, w, h, 84, 300, row_txt, COL_TEXT);
 
         fill_rect(fb, w, h, 76, 338, 396, 40, (g_chat_focus == 3) ? COL_SEL_BG : COL_PANEL);
         draw_border(fb, w, h, 76, 338, 396, 40, (g_chat_focus == 3) ? COL_ACCENT_HI : COL_BORDER);
-        snprintf(row_txt, sizeof(row_txt), "Jaguar Threads: < %d / 6 >", snap.num_threads);
+        snprintf(row_txt, sizeof(row_txt), "Jaguar Threads: < %d / 6 >", g_ui_snap.num_threads);
         draw_text(fb, w, h, 84, 350, row_txt, COL_TEXT);
 
         fill_rect(fb, w, h, 76, 388, 396, 40, (g_chat_focus == 4) ? COL_ACCENT : COL_PANEL);
         draw_border(fb, w, h, 76, 388, 396, 40, (g_chat_focus == 4) ? COL_TEXT : COL_BORDER);
-        draw_text(fb, w, h, 84, 400, snap.busy ? "Generating... (B to Stop)" : "Run Generation (A / Start)", COL_TEXT);
+        draw_text(fb, w, h, 84, 400, g_ui_snap.busy ? "Generating... (B to Stop)" : "Run Generation (A / Start)", COL_TEXT);
 
         fill_rect(fb, w, h, 76, 438, 396, 48, (g_chat_focus == 5) ? COL_SEL_BG : COL_PANEL);
         draw_border(fb, w, h, 76, 438, 396, 48, (g_chat_focus == 5) ? COL_ACCENT_HI : COL_BORDER);
@@ -582,7 +581,7 @@ void xbox_ui_render(uint32_t* fb, int w, int h, int frame_idx) {
         draw_text(fb, w, h, 84, 454, row_txt, COL_MUTED);
 
         snprintf(row_txt, sizeof(row_txt), "Speed: %.2f tok/s | Sparsity: %.1f%%",
-                 snap.last_tok_s, snap.last_sparsity * 100.0);
+                 g_ui_snap.last_tok_s, g_ui_snap.last_sparsity * 100.0);
         draw_text(fb, w, h, 80, 504, row_txt, COL_ACCENT_HI);
         draw_text(fb, w, h, 80, 532, "Press X for Controller Keyboard", COL_CYAN);
         draw_text(fb, w, h, 80, 554, "Or type directly on USB Keyboard", COL_MUTED);
@@ -590,29 +589,29 @@ void xbox_ui_render(uint32_t* fb, int w, int h, int frame_idx) {
         fill_rect(fb, w, h, 500, 128, 716, 86, COL_PANEL_ALT);
         draw_border(fb, w, h, 500, 128, 716, 86, COL_BORDER);
         draw_text(fb, w, h, 514, 136, "PROMPT:", COL_CYAN);
-        draw_text_wrapped(fb, w, h, 514, 156, 86, 3, snap.prompt, COL_TEXT);
+        draw_text_wrapped(fb, w, h, 514, 156, 86, 3, g_ui_snap.prompt, COL_TEXT);
 
         fill_rect(fb, w, h, 500, 224, 716, 410, COL_PANEL_ALT);
         draw_border(fb, w, h, 500, 224, 716, 410, COL_BORDER);
         draw_text(fb, w, h, 514, 232, "STREAMING OUTPUT (Y: Clear):", COL_CYAN);
         draw_text_wrapped(fb, w, h, 514, 254, 86, 20,
-                          snap.transcript[0] ? snap.transcript : "(Output will stream here token-by-token...)",
-                          snap.transcript[0] ? COL_TEXT : COL_MUTED);
+                          g_ui_snap.transcript[0] ? g_ui_snap.transcript : "(Output will stream here token-by-token...)",
+                          g_ui_snap.transcript[0] ? COL_TEXT : COL_MUTED);
 
-        if (g_osk_open) render_osk_overlay(fb, w, h, &snap);
+        if (g_osk_open) render_osk_overlay(fb, w, h, &g_ui_snap);
     } else if (g_tab == 3) {
         draw_text(fb, w, h, 72, 132, "ON-CONSOLE GCN 1.1 DIRECT3D 12 TRAINING", COL_CYAN);
         char tline[128];
 
         /* Left config list */
-        const char* c_name = (snap.sel_corpus >= 0 && snap.sel_corpus < snap.n_corpora) ? snap.corpora[snap.sel_corpus].name : "(none .txt)";
-        const char* b_name = (snap.sel_bpe >= 0 && snap.sel_bpe < snap.n_bpes) ? snap.bpes[snap.sel_bpe].name : "(none .silbpe)";
+        const char* c_name = (g_ui_snap.sel_corpus >= 0 && g_ui_snap.sel_corpus < g_ui_snap.n_corpora) ? g_ui_snap.corpora[g_ui_snap.sel_corpus].name : "(none .txt)";
+        const char* b_name = (g_ui_snap.sel_bpe >= 0 && g_ui_snap.sel_bpe < g_ui_snap.n_bpes) ? g_ui_snap.bpes[g_ui_snap.sel_bpe].name : "(none .silbpe)";
         char labels[7][96];
         snprintf(labels[0], 96, "Corpus    : < %.34s >", c_name);
         snprintf(labels[1], 96, "Tokenizer : < %.34s >", b_name);
-        snprintf(labels[2], 96, "Model Size: < Shale-%dM >", snap.train_size);
-        snprintf(labels[3], 96, "Steps     : < %d >", snap.train_steps);
-        snprintf(labels[4], 96, "Quantize  : < %s >", snap.train_qat ? "BitNet T158 STE QAT" : "FP32");
+        snprintf(labels[2], 96, "Model Size: < Shale-%dM >", g_ui_snap.train_size);
+        snprintf(labels[3], 96, "Steps     : < %d >", g_ui_snap.train_steps);
+        snprintf(labels[4], 96, "Quantize  : < %s >", g_ui_snap.train_qat ? "BitNet T158 STE QAT" : "FP32");
         snprintf(labels[5], 96, "Run GCN 1.1 Train-Check (SGEMM GFLOP/s)");
         snprintf(labels[6], 96, "Start On-Console GPU Training");
 
@@ -626,11 +625,11 @@ void xbox_ui_render(uint32_t* fb, int w, int h, int frame_idx) {
 
         /* Right training loss chart */
         float max_l = 10.0f;
-        for (int i = 0; i < snap.train_loss_count; i++) {
-            if (snap.train_loss_hist[i] > max_l) max_l = snap.train_loss_hist[i] * 1.1f;
+        for (int i = 0; i < g_ui_snap.train_loss_count; i++) {
+            if (g_ui_snap.train_loss_hist[i] > max_l) max_l = g_ui_snap.train_loss_hist[i] * 1.1f;
         }
-        snprintf(tline, sizeof(tline), "step %d/%d | loss %.4f", snap.train_cur_step, snap.train_steps, snap.train_loss);
-        draw_tm_graph(fb, w, h, 560, 166, 640, 320, snap.train_loss_hist, 0, snap.train_loss_count,
+        snprintf(tline, sizeof(tline), "step %d/%d | loss %.4f", g_ui_snap.train_cur_step, g_ui_snap.train_steps, g_ui_snap.train_loss);
+        draw_tm_graph(fb, w, h, 560, 166, 640, 320, g_ui_snap.train_loss_hist, 0, g_ui_snap.train_loss_count,
                       max_l, TM_SHALE_LINE, TM_SHALE_FILL, "Training Cross-Entropy Loss (GCN 1.1 D3D12)", tline);
         draw_text(fb, w, h, 560, 504, "Exports shale_xbox_{2m,13m}_{fp32,q4,t158}.sil into LocalFolder!", COL_MUTED);
     } else {
@@ -647,7 +646,7 @@ void xbox_ui_render(uint32_t* fb, int w, int h, int frame_idx) {
     const char* spin[4] = { "|", "/", "-", "\\" };
     char st_line[256];
     snprintf(st_line, sizeof(st_line), "[%s] %s",
-             snap.busy ? spin[(frame_idx / 6) & 3] : "*", snap.status_text);
-    draw_text(fb, w, h, 64, 669, st_line, snap.busy ? COL_AMBER : COL_ACCENT_HI);
+             g_ui_snap.busy ? spin[(frame_idx / 6) & 3] : "*", g_ui_snap.status_text);
+    draw_text(fb, w, h, 64, 669, st_line, g_ui_snap.busy ? COL_AMBER : COL_ACCENT_HI);
     draw_text(fb, w, h, 740, 669, "LB/RB:Tabs | D-Pad:Nav | A:Run | X:Keys | B:Stop", COL_MUTED);
 }

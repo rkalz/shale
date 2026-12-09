@@ -11,6 +11,8 @@ extern "C" {
 #define XBOX_LOG_LINE_LEN  256
 
 void   xbox_log_init(void);
+void   xbox_log_set_file(const char* path);
+void   xbox_log_redirect_stdio(const char* dir_path);
 void   xbox_log_shutdown(void);
 void   xbox_log_printf(const char* fmt, ...);
 void   xbox_log_append_text(const char* text, size_t len);

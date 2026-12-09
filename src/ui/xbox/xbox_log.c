@@ -4,10 +4,9 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
-#include <fcntl.h>
-#include <io.h>
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static CRITICAL_SECTION g_log_cs;
@@ -18,10 +17,16 @@ static int              g_log_count = 0;
 static char             g_cur_line[XBOX_LOG_LINE_LEN];
 static int              g_cur_len = 0;
 
-static HANDLE           g_pipe_rd = INVALID_HANDLE_VALUE;
-static int              g_pipe_wr_fd = -1;
 static HANDLE           g_log_thread = NULL;
 static volatile LONG    g_log_stop = 0;
+static FILE*            g_log_file = NULL;
+static char             g_stdout_path[540] = {0};
+static char             g_stderr_path[540] = {0};
+
+static void noop_invalid_param(const wchar_t* expr, const wchar_t* func, const wchar_t* file,
+                               unsigned int line, uintptr_t reserved) {
+    (void)expr; (void)func; (void)file; (void)line; (void)reserved;
+}
 
 static void push_line_locked(const char* line, int len) {
     if (len >= XBOX_LOG_LINE_LEN) len = XBOX_LOG_LINE_LEN - 1;
@@ -33,6 +38,11 @@ static void push_line_locked(const char* line, int len) {
     }
     memcpy(g_log_lines[idx], line, (size_t)len);
     g_log_lines[idx][len] = '\0';
+    if (g_log_file) {
+        fwrite(g_log_lines[idx], 1, (size_t)len, g_log_file);
+        fputc('\n', g_log_file);
+        fflush(g_log_file);
+    }
 }
 
 void xbox_log_append_text(const char* text, size_t len) {
@@ -72,57 +82,104 @@ void xbox_log_printf(const char* fmt, ...) {
     }
 }
 
+static void tail_one_file(const char* path, long long* off) {
+    if (!path || !path[0]) return;
+    wchar_t wpath[540];
+    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, 540) <= 0) return;
+    HANDLE h = CreateFileW(wpath, GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    LARGE_INTEGER fsz = {};
+    if (GetFileSizeEx(h, &fsz) && fsz.QuadPart > *off) {
+        LARGE_INTEGER pos = {};
+        pos.QuadPart = *off;
+        if (SetFilePointerEx(h, pos, NULL, FILE_BEGIN)) {
+            char buf[1024];
+            while (*off < fsz.QuadPart) {
+                long long rem = fsz.QuadPart - *off;
+                DWORD want = (rem > (long long)(sizeof(buf) - 1)) ? (DWORD)(sizeof(buf) - 1) : (DWORD)rem;
+                DWORD nr = 0;
+                if (!ReadFile(h, buf, want, &nr, NULL) || nr == 0) break;
+                buf[nr] = '\0';
+                xbox_log_append_text(buf, (size_t)nr);
+                OutputDebugStringA(buf);
+                *off += (long long)nr;
+            }
+        }
+    }
+    CloseHandle(h);
+}
+
 static DWORD WINAPI log_reader_proc(LPVOID param) {
     (void)param;
-    char buf[1024];
+    long long off_out = 0, off_err = 0;
     while (!InterlockedCompareExchange(&g_log_stop, 0, 0)) {
-        DWORD nr = 0;
-        if (!ReadFile(g_pipe_rd, buf, (DWORD)(sizeof(buf) - 1), &nr, NULL) || nr == 0) break;
-        buf[nr] = '\0';
-        xbox_log_append_text(buf, (size_t)nr);
-        OutputDebugStringA(buf);
+        tail_one_file(g_stdout_path, &off_out);
+        tail_one_file(g_stderr_path, &off_err);
+        Sleep(100);
     }
+    tail_one_file(g_stdout_path, &off_out);
+    tail_one_file(g_stderr_path, &off_err);
     return 0;
 }
 
 void xbox_log_init(void) {
     if (g_log_inited) return;
+    _set_invalid_parameter_handler(noop_invalid_param);
     InitializeCriticalSection(&g_log_cs);
     g_log_inited = 1;
     g_log_head = 0;
     g_log_count = 0;
     g_cur_len = 0;
     g_log_stop = 0;
-
-    HANDLE hRd = INVALID_HANDLE_VALUE, hWr = INVALID_HANDLE_VALUE;
-    if (CreatePipe(&hRd, &hWr, NULL, 65536)) {
-        g_pipe_rd = hRd;
-        g_pipe_wr_fd = _open_osfhandle((intptr_t)hWr, _O_BINARY);
-        if (g_pipe_wr_fd >= 0) {
-            _dup2(g_pipe_wr_fd, _fileno(stdout));
-            _dup2(g_pipe_wr_fd, _fileno(stderr));
-            setvbuf(stdout, NULL, _IONBF, 0);
-            setvbuf(stderr, NULL, _IONBF, 0);
-            g_log_thread = CreateThread(NULL, 0, log_reader_proc, NULL, 0, NULL);
-        } else {
-            CloseHandle(hWr);
-            CloseHandle(hRd);
-            g_pipe_rd = INVALID_HANDLE_VALUE;
-        }
-    }
     xbox_log_printf("[XBOX] Shale log subsystem initialized.\n");
+}
+
+void xbox_log_redirect_stdio(const char* dir_path) {
+    if (!g_log_inited || !dir_path || !dir_path[0]) return;
+    snprintf(g_stdout_path, sizeof(g_stdout_path), "%s\\shale_stdout.log", dir_path);
+    snprintf(g_stderr_path, sizeof(g_stderr_path), "%s\\shale_stderr.log", dir_path);
+    FILE* f_out = NULL;
+    FILE* f_err = NULL;
+    freopen_s(&f_out, g_stdout_path, "w", stdout);
+    freopen_s(&f_err, g_stderr_path, "w", stderr);
+    if (f_out) setvbuf(stdout, NULL, _IONBF, 0);
+    if (f_err) setvbuf(stderr, NULL, _IONBF, 0);
+    if (!g_log_thread) {
+        g_log_thread = CreateThread(NULL, 0, log_reader_proc, NULL, 0, NULL);
+    }
+}
+
+void xbox_log_set_file(const char* path) {
+    if (!g_log_inited || !path || !path[0]) return;
+    EnterCriticalSection(&g_log_cs);
+    if (g_log_file) {
+        fclose(g_log_file);
+        g_log_file = NULL;
+    }
+    g_log_file = fopen(path, "w");
+    if (g_log_file) {
+        for (int i = 0; i < g_log_count; i++) {
+            int idx = (g_log_head + i) % XBOX_LOG_MAX_LINES;
+            fprintf(g_log_file, "%s\n", g_log_lines[idx]);
+        }
+        fflush(g_log_file);
+    }
+    LeaveCriticalSection(&g_log_cs);
 }
 
 void xbox_log_shutdown(void) {
     if (!g_log_inited) return;
     InterlockedExchange(&g_log_stop, 1);
-    if (g_pipe_wr_fd >= 0) { _close(g_pipe_wr_fd); g_pipe_wr_fd = -1; }
     if (g_log_thread) {
         WaitForSingleObject(g_log_thread, 500);
         CloseHandle(g_log_thread);
         g_log_thread = NULL;
     }
-    if (g_pipe_rd != INVALID_HANDLE_VALUE) { CloseHandle(g_pipe_rd); g_pipe_rd = INVALID_HANDLE_VALUE; }
+    EnterCriticalSection(&g_log_cs);
+    if (g_log_file) { fclose(g_log_file); g_log_file = NULL; }
+    LeaveCriticalSection(&g_log_cs);
     DeleteCriticalSection(&g_log_cs);
     g_log_inited = 0;
 }
