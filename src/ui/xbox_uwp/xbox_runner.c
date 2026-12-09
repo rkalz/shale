@@ -573,6 +573,7 @@ void xbox_runner_init(const char* local_dir, const char* install_dir) {
     g_shutdown = 0;
     g_job_event = CreateEventA(NULL, FALSE, FALSE, NULL);
     g_worker_thread = CreateThread(NULL, 0, worker_proc, NULL, 0, NULL);
+    if (g_worker_thread) SetThreadPriority(g_worker_thread, THREAD_PRIORITY_BELOW_NORMAL);
     xbox_runner_rescan_files();
 }
 

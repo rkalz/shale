@@ -134,8 +134,7 @@ static void FreeTrainBuf(TrainBuf* b) {
 static void SyncSubmit(D3d12TrainCtx* c) {
     c->list->Close();
     ID3D12CommandList* lists[] = { c->list };
-    LARGE_INTEGER t0 = {}, t1 = {};
-    QueryPerformanceCounter(&t0);
+    sil_d3d12_gpu_begin();
     c->queue->ExecuteCommandLists(1, lists);
     c->fence_val++;
     c->queue->Signal(c->fence, c->fence_val);
@@ -143,8 +142,7 @@ static void SyncSubmit(D3d12TrainCtx* c) {
         c->fence->SetEventOnCompletion(c->fence_val, c->fence_ev);
         WaitForSingleObject(c->fence_ev, 10000);
     }
-    QueryPerformanceCounter(&t1);
-    sil_d3d12_record_gpu_qpc((int64_t)(t1.QuadPart - t0.QuadPart));
+    sil_d3d12_gpu_end();
 }
 
 static bool UploadTrainBytes(D3d12TrainCtx* c, const void* src, uint64_t bytes, TrainBuf* dst) {

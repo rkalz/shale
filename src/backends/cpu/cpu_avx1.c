@@ -99,9 +99,15 @@ static SilThreadRet SIL_THREAD_CALL cpu_worker_proc(void* param) {
     SilCpuState* st = w->owner;
     int32_t last_seq = 0;
     for (;;) {
+        int spin = 0;
         while (sil_atomic_load(&st->job_seq) == last_seq) {
             if (sil_atomic_load(&st->shutdown)) return (SilThreadRet)0;
             sil_cpu_pause();
+#if defined(SIL_XBOX_UWP)
+            if ((++spin & 4095) == 0) Sleep(0);
+#else
+            (void)spin;
+#endif
         }
         if (sil_atomic_load(&st->shutdown)) return (SilThreadRet)0;
         last_seq = sil_atomic_load(&st->job_seq);

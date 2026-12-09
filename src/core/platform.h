@@ -259,10 +259,12 @@ static inline void sil_thread_pin_and_boost(SilThread t, int core_id) {
         if (core_id >= 0 && core_id < 64) {
             SetThreadAffinityMask(t, (DWORD_PTR)1ULL << core_id);
         }
+        SetThreadPriority(t, THREAD_PRIORITY_HIGHEST);
 #else
         (void)core_id;
+        /* Keep compute workers below UI presenter priority so 6-core load never starves the UI */
+        SetThreadPriority(t, THREAD_PRIORITY_BELOW_NORMAL);
 #endif
-        SetThreadPriority(t, THREAD_PRIORITY_HIGHEST);
     }
 }
 static inline void sil_os_tune_process(int num_threads) {

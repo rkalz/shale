@@ -17,20 +17,60 @@
 #include <stdlib.h>
 #include <string.h>
 
-static volatile LONG64 g_d3d12_gpu_qpc = 0;
+static volatile LONG   g_gpu_qpc_lock = 0;
+static int64_t         g_d3d12_gpu_qpc = 0;
+static int64_t         g_d3d12_inflight_start = 0;
+static int64_t         g_d3d12_last_read_total = 0;
 static char g_d3d12_default_kernel_dir[512] = {0};
 static char g_d3d12_override_kernel_dir[512] = {0};
 
+static inline void gpu_qpc_lock(void) {
+    while (InterlockedCompareExchange(&g_gpu_qpc_lock, 1, 0) != 0) {}
+}
+static inline void gpu_qpc_unlock(void) {
+    InterlockedExchange(&g_gpu_qpc_lock, 0);
+}
+
+void sil_d3d12_gpu_begin(void) {
+    LARGE_INTEGER now = {};
+    QueryPerformanceCounter(&now);
+    gpu_qpc_lock();
+    g_d3d12_inflight_start = (int64_t)now.QuadPart;
+    gpu_qpc_unlock();
+}
+
+void sil_d3d12_gpu_end(void) {
+    LARGE_INTEGER now = {};
+    QueryPerformanceCounter(&now);
+    gpu_qpc_lock();
+    if (g_d3d12_inflight_start > 0 && (int64_t)now.QuadPart > g_d3d12_inflight_start) {
+        g_d3d12_gpu_qpc += (int64_t)now.QuadPart - g_d3d12_inflight_start;
+    }
+    g_d3d12_inflight_start = 0;
+    gpu_qpc_unlock();
+}
+
 void sil_d3d12_read_gpu_qpc(int64_t* out_qpc, int64_t* out_freq) {
-    LARGE_INTEGER freq;
+    LARGE_INTEGER freq, now = {};
     QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&now);
     if (out_freq) *out_freq = (int64_t)freq.QuadPart;
-    if (out_qpc) *out_qpc = (int64_t)InterlockedCompareExchange64(&g_d3d12_gpu_qpc, 0, 0);
+    gpu_qpc_lock();
+    int64_t total = g_d3d12_gpu_qpc;
+    if (g_d3d12_inflight_start > 0 && (int64_t)now.QuadPart > g_d3d12_inflight_start) {
+        total += (int64_t)now.QuadPart - g_d3d12_inflight_start;
+    }
+    if (total < g_d3d12_last_read_total) total = g_d3d12_last_read_total;
+    g_d3d12_last_read_total = total;
+    gpu_qpc_unlock();
+    if (out_qpc) *out_qpc = total;
 }
 
 void sil_d3d12_record_gpu_qpc(int64_t dt_qpc) {
     if (dt_qpc > 0) {
-        InterlockedAdd64(&g_d3d12_gpu_qpc, dt_qpc);
+        gpu_qpc_lock();
+        g_d3d12_gpu_qpc += dt_qpc;
+        gpu_qpc_unlock();
     }
 }
 
@@ -54,11 +94,6 @@ const char* sil_d3d12_resolve_kernel_dir(const char* kernel_dir) {
     return (kernel_dir && kernel_dir[0]) ? kernel_dir : "kernels";
 }
 
-static void record_gpu_qpc(LARGE_INTEGER t0, LARGE_INTEGER t1) {
-    if (t1.QuadPart > t0.QuadPart) {
-        InterlockedAdd64(&g_d3d12_gpu_qpc, t1.QuadPart - t0.QuadPart);
-    }
-}
 
 template <typename T>
 static void SafeRel(T*& p) {
@@ -829,8 +864,7 @@ int32_t d3d12_forward_token(SilD3d12State* g, int32_t token, int32_t pos, float*
     }
     g->list->Close();
 
-    LARGE_INTEGER qt0, qt1;
-    QueryPerformanceCounter(&qt0);
+    sil_d3d12_gpu_begin();
     ID3D12CommandList* lists[] = { g->list };
     g->queue->ExecuteCommandLists(1, lists);
     g->fence_val++;
@@ -839,8 +873,7 @@ int32_t d3d12_forward_token(SilD3d12State* g, int32_t token, int32_t pos, float*
         g->fence->SetEventOnCompletion(g->fence_val, g->fence_ev);
         WaitForSingleObject(g->fence_ev, 5000);
     }
-    QueryPerformanceCounter(&qt1);
-    record_gpu_qpc(qt0, qt1);
+    sil_d3d12_gpu_end();
 
     int32_t next_tok = 0;
     void* p = nullptr;
@@ -882,8 +915,7 @@ int d3d12_decode_burst(SilD3d12State* g, int32_t start_tok, int32_t start_pos, i
         }
         g->list->Close();
 
-        LARGE_INTEGER qt0, qt1;
-        QueryPerformanceCounter(&qt0);
+        sil_d3d12_gpu_begin();
         ID3D12CommandList* lists[] = { g->list };
         g->queue->ExecuteCommandLists(1, lists);
         g->fence_val++;
@@ -892,8 +924,7 @@ int d3d12_decode_burst(SilD3d12State* g, int32_t start_tok, int32_t start_pos, i
             g->fence->SetEventOnCompletion(g->fence_val, g->fence_ev);
             WaitForSingleObject(g->fence_ev, 10000);
         }
-        QueryPerformanceCounter(&qt1);
-        record_gpu_qpc(qt0, qt1);
+        sil_d3d12_gpu_end();
 
         void* p = nullptr;
         if (SUCCEEDED(g->rb_burst->Map(0, nullptr, &p)) && p) {

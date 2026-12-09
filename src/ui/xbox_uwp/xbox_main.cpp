@@ -708,6 +708,7 @@ public:
 
     HRESULT STDMETHODCALLTYPE Run() override {
         if (!window_) return E_FAIL;
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
         xbox_log_printf("[BOOT] Run -> window_->Activate()\n");
         window_->Activate();
 

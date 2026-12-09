@@ -21,6 +21,8 @@ const char*    d3d12_device_name(const SilD3d12State* g);
 /* GPU active QPC telemetry for Task Manager utilization graph */
 void           sil_d3d12_read_gpu_qpc(int64_t* out_qpc, int64_t* out_freq);
 void           sil_d3d12_record_gpu_qpc(int64_t dt_qpc);
+void           sil_d3d12_gpu_begin(void);
+void           sil_d3d12_gpu_end(void);
 
 /* Default & override kernel directory resolution (for UWP / hot-reload HLSL) */
 void           sil_d3d12_set_default_kernel_dir(const char* dir);
