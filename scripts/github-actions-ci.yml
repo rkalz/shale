@@ -2,7 +2,7 @@ name: Shale CI
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, xbox-one ]
   pull_request:
 
 jobs:
@@ -73,6 +73,26 @@ jobs:
           .\build\shale.exe --self-test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+  xbox-uwp:
+    name: Xbox One S UWP (HLSL + Jaguar AVX1 + MSIX)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Build Xbox One S UWP (FXC HLSL check + clang-cl + Import Audit + MSIX)
+        run: pwsh -File scripts/xbox_uwp/build_xbox.ps1
+      - name: Upload unsigned Xbox UWP MSIX artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: shale-xbox-uwp-msix
+          path: build/xbox/shale_xbox_unsigned.msix
+          retention-days: 14
+
   docs-lint:
     name: Mermaid Chart Syntax Lint
     runs-on: ubuntu-latest
@@ -80,7 +100,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Check xychart-beta series arrays have no quoted labels
         run: |
-          if grep -rnE '^    (bar|line) "' *.md docs/*.md; then
+          if grep -rnE '^    (bar|line) "' *.md docs/*.md docs/ports/*.md; then
             echo "Found quoted bar/line series labels in Mermaid xychart-beta!"
             exit 1
           fi

@@ -39,7 +39,7 @@ Implemented in [`scripts/xbox_uwp/build_xbox.sh`](../../scripts/xbox_uwp/build_x
 - **CPU (`src/backends/cpu/cpu_jaguar.{h,c}`)**: Thin Jaguar specialization over `cpu_avx1.c` (zero duplicated kernels; assumes AVX1 is always present under `SIL_HAVE_JAGUAR`), adding Jaguar prefetch hints (`SIL_JAGUAR_PREFETCH_4/2`), `6`-thread Game Mode default (`4 + 2` cluster split), and per-core QPC telemetry (`sil_jaguar_read_core_qpc`).
 - **GPU (`src/backends/d3d12/`, `kernels/gcn1_{infer,train}.hlsl`)**:
   - `10` `cs_5_1` inference shaders (`embed_lookup`, `rmsnorm_gcn`, `gemv_{fp32,q4_0,t158}_gcn`, `rope_kv_write_gcn`, `gqa_attn_gcn`, `ffn_act_gcn`, `softcap_logits_gcn`, `argmax_gcn`)
-  - `19` `cs_5_1` training shaders (`sgemm_{nn,nt,tn}_gcn`, `quantize_ste_t158_gcn`, `embed_{fwd,bwd}_gcn`, `rmsnorm_{fwd,bwd_dx,bwd_dw}_gcn`, `rope_fwd_bwd_gcn`, `attn_{fwd,dq,dkv}_gcn`, `glu_{fwd,bwd}_gcn`, `vec_add_gcn`, `zero_buf_gcn`, `cross_entropy_gcn`, `adamw_step_gcn`)
+  - `19` `cs_5_1` training shaders (`sgemm_{nn,nt,tn}_gcn`, `quantize_ste_t158_gcn`, `embed_{fwd,bwd}_gcn`, `rmsnorm_{fwd,bwd_dx,bwd_dw}_gcn`, `rope_fwd_bwd_gcn`, `attn_{fwd,dq,dkv}_gcn`, `relu2_glu_{fwd,bwd}_gcn`, `vec_add_gcn`, `zero_buf_gcn`, `cross_entropy_fwd_bwd_gcn`, `adamw_step_gcn`)
   - Dynamic `LoadLibraryExW`/`LoadPackagedLibrary` resolution for `d3d12.dll` and `d3dcompiler_47.dll` so the same binary boots cleanly even if launched in App Mode (`D3D12=NO`, fallback to `jaguar_int8` + D3D11 presenter).
 - **UI & LAN Control (`src/ui/xbox_uwp/`)**:
   - `CoreApplication` / `CoreWindow` WinRT shell (`xbox_main.cpp`) + software `1280x720` renderer (`xbox_ui.c`) with Windows 11 Task Manager-style per-core CPU, Memory, GPU 0 Compute, and `tok/s` graphs, model/BPE/corpus selectors, controller QWERTY OSK + USB keyboard input, and an embedded HTTP server on `:8080` (`xbox_server.c`) for remote file upload, run triggers, `/status`, and live `/logs`.
@@ -102,7 +102,7 @@ Implemented in [`scripts/xbox_uwp/build_xbox.sh`](../../scripts/xbox_uwp/build_x
 ## 6. Quick-Start Build, Deploy & LAN Control
 
 ```bash
-# 1. Build & sign MSIX on macOS
+# 1. Build & sign MSIX on macOS (or Windows CI: pwsh -File scripts/xbox_uwp/build_xbox.ps1 via .github/workflows/ci.yml xbox-uwp job)
 ./scripts/xbox_uwp/build_xbox.sh
 
 # 2. One-time: trust build/xbox/shale_xbox_dev.cer & enable Game Mode (needs 1 reboot)
