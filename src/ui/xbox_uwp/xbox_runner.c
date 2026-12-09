@@ -57,6 +57,7 @@ static volatile LONG64    g_mem_bytes_acc = 0;
 static volatile LONG64    g_net_bytes_acc = 0;
 static double             g_last_tel_sec = 0.0;
 static PendingJob         g_pending;
+static void resolve_local_or_path(const XboxRunnerSnapshot* st, const char* arg, char* out, size_t out_sz);
 
 const char* xbox_job_name(XboxJobType job) {
     switch (job) {
@@ -67,6 +68,7 @@ const char* xbox_job_name(XboxJobType job) {
         case XBOX_JOB_BENCH:        return "BENCH";
         case XBOX_JOB_VERIFY:       return "VERIFY";
         case XBOX_JOB_EVAL:         return "EVAL";
+        case XBOX_JOB_EVAL_USEFUL:  return "EVAL-USEFUL";
         case XBOX_JOB_GENERATE:     return "GENERATE";
         case XBOX_JOB_SPEC:         return "SPEC";
         case XBOX_JOB_TRAIN_CHECK:  return "TRAIN-CHECK";
@@ -786,6 +788,34 @@ static DWORD WINAPI worker_proc(LPVOID param) {
                             int fast_int8 = (strcmp(pj.backend, "jaguar_int8") == 0) ? 1 : 0;
                             rc = eval_run_suite_cpu(pj.model_path, pj.bpe_path, pj.corpus_path, fast_int8);
                         }
+                    }
+                }
+                break;
+            case XBOX_JOB_EVAL_USEFUL:
+                if (!pj.model_path[0] || !pj.bpe_path[0]) {
+                    xbox_log_printf("[USEFUL] Requires model (.sil) and tokenizer (.silbpe).\n");
+                    rc = 1;
+                } else {
+                    XboxFileEntry me = {0}, be = {0};
+                    snprintf(me.full_path, sizeof(me.full_path), "%s", pj.model_path);
+                    snprintf(be.full_path, sizeof(be.full_path), "%s", pj.bpe_path);
+                    probe_sil_header(&me);
+                    probe_bpe_header(&be);
+                    if (me.vocab_size > 0 && be.vocab_size > 0 && me.vocab_size != be.vocab_size) {
+                        char dtl[128];
+                        snprintf(dtl, sizeof(dtl), "bpe=%d vs model=%d", be.vocab_size, me.vocab_size);
+                        xbox_log_printf("[USEFUL] Tokenizer vocab mismatch: %s\n", dtl);
+                        rc = 1;
+                    } else {
+                        char in_path[512] = {0}, ood_path[512] = {0};
+                        if (pj.corpus_path[0]) snprintf(in_path, sizeof(in_path), "%s", pj.corpus_path);
+                        else resolve_local_or_path(&g_state, "organic_valid.txt", in_path, sizeof(in_path));
+                        resolve_local_or_path(&g_state, "wikitext103_test.txt", ood_path, sizeof(ood_path));
+                        FILE* tf = fopen(ood_path, "rb");
+                        if (tf) { fclose(tf); }
+                        else { resolve_local_or_path(&g_state, "wikitext103_valid.txt", ood_path, sizeof(ood_path)); }
+                        int chat_fmt = (strstr(pj.model_path, "sft") != NULL || strstr(pj.model_path, "SFT") != NULL) ? 1 : 0;
+                        rc = eval_run_useful(pj.model_path, pj.bpe_path, in_path, ood_path, chat_fmt);
                     }
                 }
                 break;

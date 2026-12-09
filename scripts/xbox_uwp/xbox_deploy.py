@@ -463,7 +463,7 @@ def main() -> int:
     p_cso.add_argument("--out", default="build/xbox/cso", help="Output directory (default: build/xbox/cso)")
     p_cso.add_argument("--all", action="store_true", help="Pull all .cso files regardless of HLSL hash")
 
-    for cname in ("self-test", "bench-shapes", "bench", "verify", "eval", "generate", "spec", "stop"):
+    for cname in ("self-test", "bench-shapes", "bench", "verify", "eval", "eval-useful", "generate", "spec", "stop"):
         pc = sub.add_parser(cname, help=f"Trigger '{cname}' on Xbox")
         add_lan_args(pc)
         pc.add_argument("--model", default=None)

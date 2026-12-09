@@ -344,6 +344,7 @@ static const char* const g_index_parts[] = {
 "<button onclick=\"runSelCmd('bench')\">Bench</button>"
 "<button onclick=\"runSelCmd('verify')\">Verify</button>"
 "<button onclick=\"runSelCmd('eval')\">Eval</button>"
+"<button onclick=\"runSelCmd('eval-useful')\">Eval Useful</button>"
 "<button onclick=\"runSelCmd('train-check')\">Train Check</button>"
 "</div>"
 "<div class='row'>"
@@ -1279,6 +1280,7 @@ static void handle_client(SOCKET cs) {
             else if (strcmp(cmd, "bench") == 0) jt = XBOX_JOB_BENCH;
             else if (strcmp(cmd, "verify") == 0) jt = XBOX_JOB_VERIFY;
             else if (strcmp(cmd, "eval") == 0) jt = XBOX_JOB_EVAL;
+            else if (strcmp(cmd, "eval-useful") == 0) jt = XBOX_JOB_EVAL_USEFUL;
             else if (strcmp(cmd, "generate") == 0) jt = XBOX_JOB_GENERATE;
             else if (strcmp(cmd, "train-check") == 0) jt = XBOX_JOB_TRAIN_CHECK;
 

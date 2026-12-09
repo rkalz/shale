@@ -662,7 +662,7 @@ static const char* USEFUL_CHAT_PROMPTS[6] = {
     "User: Explain in simple words how a magnifying glass starts a shadow or focuses light.\nAssistant:"
 };
 
-static int eval_split_bpb_ece(SilGpuState* gpu, SilCpuState* cpu, const SilBpe* bpe, const char* path,
+static int eval_split_bpb_ece(SilGpuState* gpu, void* dg_ptr, SilCpuState* cpu, const SilBpe* bpe, const char* path,
                               int max_ctx, float* logits, int32_t V,
                               double* out_bpb, double* out_ppl, double* out_ece) {
     *out_bpb = 0.0; *out_ppl = 0.0; *out_ece = 0.0;
@@ -717,6 +717,34 @@ static int eval_split_bpb_ece(SilGpuState* gpu, SilCpuState* cpu, const SilBpe* 
                     val_toks++;
                 }
             }
+        } else if (dg_ptr) {
+#if SIL_HAVE_D3D12
+            SilD3d12State* dg = (SilD3d12State*)dg_ptr;
+            d3d12_state_reset_kv(dg);
+            for (int off = 0; off < win_len - 1; off += 8) {
+                int K = (win_len - 1) - off;
+                if (K > 8) K = 8;
+                d3d12_forward_batch_tokens(dg, enc + start + off, K, off, logits);
+                for (int j = 0; j < K; j++) {
+                    int t1 = 0; float pmax = 0.0f;
+                    int32_t tgt = enc[start + off + j + 1];
+                    float lp = compute_logprob_and_conf(logits + (size_t)j * V, V, tgt, &t1, &pmax);
+                    int32_t tlen = 0;
+                    bpe_decode_token(bpe, tgt, &tlen);
+                    if (tlen > 0) val_bytes += (size_t)tlen;
+                    sum_nll -= (double)lp;
+                    int bi = (int)(pmax * 10.0f);
+                    if (bi < 0) bi = 0;
+                    if (bi > 9) bi = 9;
+                    bin_conf[bi] += (double)pmax;
+                    bin_acc[bi]  += (double)t1;
+                    bin_cnt[bi]++;
+                    val_toks++;
+                }
+            }
+#else
+            (void)dg_ptr;
+#endif
         } else {
             cpu_state_reset_kv(cpu);
             for (int t = 0; t < win_len - 1; t++) {
@@ -756,7 +784,7 @@ static int eval_split_bpb_ece(SilGpuState* gpu, SilCpuState* cpu, const SilBpe* 
     return 0;
 }
 
-static double score_completion_bpb(SilGpuState* gpu, SilCpuState* cpu, const SilBpe* bpe,
+static double score_completion_bpb(SilGpuState* gpu, void* dg_ptr, SilCpuState* cpu, const SilBpe* bpe,
                                    const char* ctx, const char* ans,
                                    float* logits, int32_t V, int max_seq) {
     char full[1024];
@@ -776,11 +804,26 @@ static double score_completion_bpb(SilGpuState* gpu, SilCpuState* cpu, const Sil
     seq[0] = eval_bos_id(bpe);
     for (int32_t i = 0; i < n_full; i++) seq[1 + i] = full_t[i];
 
-    if (gpu) gpu_state_reset_kv(gpu); else cpu_state_reset_kv(cpu);
+    if (gpu) {
+        gpu_state_reset_kv(gpu);
+    } else if (dg_ptr) {
+#if SIL_HAVE_D3D12
+        d3d12_state_reset_kv((SilD3d12State*)dg_ptr);
+#endif
+    } else {
+        cpu_state_reset_kv(cpu);
+    }
     double sum_nll = 0.0;
     for (int32_t t = 0; t < n_full; t++) {
-        if (gpu) gpu_forward_token(gpu, seq[t], t, logits);
-        else     cpu_forward_token(cpu, seq[t], t, logits);
+        if (gpu) {
+            gpu_forward_token(gpu, seq[t], t, logits);
+        } else if (dg_ptr) {
+#if SIL_HAVE_D3D12
+            d3d12_forward_token((SilD3d12State*)dg_ptr, seq[t], t, logits);
+#endif
+        } else {
+            cpu_forward_token(cpu, seq[t], t, logits);
+        }
         if (t >= pref) {
             sum_nll -= (double)compute_logprob_and_ranks(logits, V, seq[t + 1], NULL, NULL);
         }
@@ -826,12 +869,18 @@ int eval_run_useful(const char* model_path, const char* bpe_path,
     }
 
     SilGpuState* gpu = gpu_state_create(m, SIL_BACKEND_GT740M, "kernels");
+    void* dg_ptr = NULL;
     SilCpuState* cpu = NULL;
     if (gpu) {
         gpu_warmup(gpu);
     } else {
-        cpu = cpu_state_create_ex(m, 4, 0);
-        if (!cpu) { bpe_free(bpe); sil_model_free(m); return 1; }
+#if SIL_HAVE_D3D12
+        dg_ptr = (void*)d3d12_state_create_kv(m, SIL_KV_FP16, "kernels");
+#endif
+        if (!dg_ptr) {
+            cpu = cpu_state_create_ex(m, 4, 0);
+            if (!cpu) { bpe_free(bpe); sil_model_free(m); return 1; }
+        }
     }
 
     int32_t V = m->cfg.vocab_size;
@@ -840,18 +889,18 @@ int eval_run_useful(const char* model_path, const char* bpe_path,
 
     double in_bpb = 0.0, in_ppl = 0.0, in_ece = 0.0;
     double ood_bpb = 0.0, ood_ppl = 0.0, ood_ece = 0.0;
-    eval_split_bpb_ece(gpu, cpu, bpe, in_valid_path,  max_seq, logits, V, &in_bpb,  &in_ppl,  &in_ece);
-    eval_split_bpb_ece(gpu, cpu, bpe, ood_valid_path, max_seq, logits, V, &ood_bpb, &ood_ppl, &ood_ece);
+    eval_split_bpb_ece(gpu, dg_ptr, cpu, bpe, in_valid_path,  max_seq, logits, V, &in_bpb,  &in_ppl,  &in_ece);
+    eval_split_bpb_ece(gpu, dg_ptr, cpu, bpe, ood_valid_path, max_seq, logits, V, &ood_bpb, &ood_ppl, &ood_ece);
 
     int rc_ok = 0, help_ok = 0;
     for (int i = 0; i < 16; i++) {
-        double bg = score_completion_bpb(gpu, cpu, bpe, REALUSE_RC[i].ctx, REALUSE_RC[i].good, logits, V, max_seq);
-        double bb = score_completion_bpb(gpu, cpu, bpe, REALUSE_RC[i].ctx, REALUSE_RC[i].bad,  logits, V, max_seq);
+        double bg = score_completion_bpb(gpu, dg_ptr, cpu, bpe, REALUSE_RC[i].ctx, REALUSE_RC[i].good, logits, V, max_seq);
+        double bb = score_completion_bpb(gpu, dg_ptr, cpu, bpe, REALUSE_RC[i].ctx, REALUSE_RC[i].bad,  logits, V, max_seq);
         if (bg < bb) rc_ok++;
     }
     for (int i = 0; i < 16; i++) {
-        double bg = score_completion_bpb(gpu, cpu, bpe, REALUSE_HELP[i].ctx, REALUSE_HELP[i].good, logits, V, max_seq);
-        double bb = score_completion_bpb(gpu, cpu, bpe, REALUSE_HELP[i].ctx, REALUSE_HELP[i].bad,  logits, V, max_seq);
+        double bg = score_completion_bpb(gpu, dg_ptr, cpu, bpe, REALUSE_HELP[i].ctx, REALUSE_HELP[i].good, logits, V, max_seq);
+        double bb = score_completion_bpb(gpu, dg_ptr, cpu, bpe, REALUSE_HELP[i].ctx, REALUSE_HELP[i].bad,  logits, V, max_seq);
         if (bg < bb) help_ok++;
     }
     int real_ok = rc_ok + help_ok;
@@ -867,12 +916,27 @@ int eval_run_useful(const char* model_path, const char* bpe_path,
         const char* pstr = (chat_fmt && pi >= 6) ? USEFUL_CHAT_PROMPTS[pi - 6] : USEFUL_BASE_PROMPTS[pi];
         int32_t ptoks[256];
         int32_t n_pt = bpe_encode(bpe, pstr, strlen(pstr), ptoks, 240);
-        if (gpu) gpu_state_reset_kv(gpu); else cpu_state_reset_kv(cpu);
+        if (gpu) {
+            gpu_state_reset_kv(gpu);
+        } else if (dg_ptr) {
+#if SIL_HAVE_D3D12
+            d3d12_state_reset_kv((SilD3d12State*)dg_ptr);
+#endif
+        } else {
+            cpu_state_reset_kv(cpu);
+        }
         int32_t tok = eval_bos_id(bpe);
         int pos = 0;
         for (int i = 0; i < n_pt && pos + 1 < max_seq; i++) {
-            if (gpu) gpu_forward_token(gpu, tok, pos, logits);
-            else     cpu_forward_token(cpu, tok, pos, logits);
+            if (gpu) {
+                gpu_forward_token(gpu, tok, pos, logits);
+            } else if (dg_ptr) {
+#if SIL_HAVE_D3D12
+                d3d12_forward_token((SilD3d12State*)dg_ptr, tok, pos, logits);
+#endif
+            } else {
+                cpu_forward_token(cpu, tok, pos, logits);
+            }
             tok = ptoks[i];
             pos++;
         }
@@ -884,13 +948,25 @@ int eval_run_useful(const char* model_path, const char* bpe_path,
         txt[0] = '\0';
 
         for (int g = 0; g < 64 && pos + 1 < max_seq; g++) {
-            if (gpu) gpu_forward_token(gpu, tok, pos, logits);
-            else     cpu_forward_token(cpu, tok, pos, logits);
-            pos++;
-            int32_t best = 0; float best_v = logits[0];
-            for (int32_t v = 1; v < V; v++) {
-                if (logits[v] > best_v) { best_v = logits[v]; best = v; }
+            int32_t best = 0;
+            if (gpu) {
+                gpu_forward_token(gpu, tok, pos, logits);
+                float best_v = logits[0];
+                for (int32_t v = 1; v < V; v++) {
+                    if (logits[v] > best_v) { best_v = logits[v]; best = v; }
+                }
+            } else if (dg_ptr) {
+#if SIL_HAVE_D3D12
+                best = d3d12_forward_token((SilD3d12State*)dg_ptr, tok, pos, NULL);
+#endif
+            } else {
+                cpu_forward_token(cpu, tok, pos, logits);
+                float best_v = logits[0];
+                for (int32_t v = 1; v < V; v++) {
+                    if (logits[v] > best_v) { best_v = logits[v]; best = v; }
+                }
             }
+            pos++;
             if (useful_is_stop_tok(bpe, best)) break;
             gen_t[n_gen++] = best;
             int32_t piece_len = 0;
@@ -945,6 +1021,9 @@ int eval_run_useful(const char* model_path, const char* bpe_path,
 
     free(all_bg); free(all_tg); free(logits);
     if (gpu) gpu_state_free(gpu);
+#if SIL_HAVE_D3D12
+    if (dg_ptr) d3d12_state_free((SilD3d12State*)dg_ptr);
+#endif
     if (cpu) cpu_state_free(cpu);
     bpe_free(bpe);
     sil_model_free(m);
