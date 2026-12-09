@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+XWIN_DIR="${XWIN_DIR:-$HOME/.xwin}"
+BUILD_DIR="$ROOT_DIR/build/xbox"
+OBJ_DIR="$BUILD_DIR/obj"
+STAGE_DIR="$BUILD_DIR/stage"
+
+CLANG_CL="${CLANG_CL:-/opt/homebrew/opt/llvm/bin/clang-cl}"
+if [ -x "/opt/homebrew/opt/lld@22/bin/lld-link" ]; then
+  LLD_LINK="${LLD_LINK:-/opt/homebrew/opt/lld@22/bin/lld-link}"
+else
+  LLD_LINK="${LLD_LINK:-/opt/homebrew/opt/llvm/bin/lld-link}"
+fi
+LLVM_READOBJ="${LLVM_READOBJ:-/opt/homebrew/opt/llvm/bin/llvm-readobj}"
+
+if [ ! -d "$XWIN_DIR/sdk" ]; then
+  echo "[ERROR] XWIN_DIR not found at $XWIN_DIR. Run: xwin --accept-license --arch x86_64 splat --output $XWIN_DIR" >&2
+  exit 1
+fi
+
+rm -rf "$OBJ_DIR" "$STAGE_DIR"
+mkdir -p "$OBJ_DIR" "$STAGE_DIR/Assets"
+
+echo "[1/5] Generating UWP tile assets..."
+python3 "$ROOT_DIR/scripts/xbox/gen_assets.py"
+
+COMMON_FLAGS=(
+  --target=x86_64-pc-windows-msvc
+  -march=btver2 -mtune=btver2 -mavx -mf16c -msse4.2 -mssse3 -mbmi -mpopcnt -mlzcnt
+  /O2 /MT /W3
+  "/I$ROOT_DIR/src"
+  "/imsvc$XWIN_DIR/crt/include"
+  "/imsvc$XWIN_DIR/sdk/include/ucrt"
+  "/imsvc$XWIN_DIR/sdk/include/um"
+  "/imsvc$XWIN_DIR/sdk/include/shared"
+  "/imsvc$XWIN_DIR/sdk/include/winrt"
+  -DSIL_XBOX_UWP
+  -DSIL_NO_OPENCL
+  -DSIL_HAVE_JAGUAR=1
+  -DSIL_HAVE_D3D12=1
+  -DWINAPI_FAMILY=WINAPI_FAMILY_APP
+  -D_CRT_SECURE_NO_WARNINGS
+)
+
+C_SRCS=(
+  "$ROOT_DIR/src/core/silicon_format.c"
+  "$ROOT_DIR/src/core/bpe.c"
+  "$ROOT_DIR/src/compat/gguf.c"
+  "$ROOT_DIR/src/backends/cpu/cpu_scalar.c"
+  "$ROOT_DIR/src/backends/cpu/cpu_avx1.c"
+  "$ROOT_DIR/src/backends/cpu/cpu_jaguar.c"
+  "$ROOT_DIR/src/backends/backend.c"
+  "$ROOT_DIR/src/backends/opencl/gpu_engine.c"
+  "$ROOT_DIR/src/runtime/speculative.c"
+  "$ROOT_DIR/src/eval/eval.c"
+  "$ROOT_DIR/src/bench/bench.c"
+  "$ROOT_DIR/src/train/train.c"
+  "$ROOT_DIR/src/ui/xbox/xbox_log.c"
+  "$ROOT_DIR/src/ui/xbox/xbox_runner.c"
+  "$ROOT_DIR/src/ui/xbox/xbox_ui.c"
+  "$ROOT_DIR/src/ui/xbox/xbox_server.c"
+)
+
+echo "[2/5] Cross-compiling C & C++ sources for AMD Jaguar + GCN 1.1 D3D12..."
+for src in "${C_SRCS[@]}"; do
+  obj="$OBJ_DIR/$(basename "${src%.c}").obj"
+  "$CLANG_CL" "${COMMON_FLAGS[@]}" /c "/Fo$obj" -- "$src"
+done
+
+CPP_SRCS=(
+  "$ROOT_DIR/src/backends/d3d12/d3d12_engine.cpp"
+  "$ROOT_DIR/src/backends/d3d12/d3d12_train.cpp"
+  "$ROOT_DIR/src/ui/xbox/xbox_main.cpp"
+)
+for src in "${CPP_SRCS[@]}"; do
+  obj="$OBJ_DIR/$(basename "${src%.cpp}").obj"
+  "$CLANG_CL" "${COMMON_FLAGS[@]}" /EHsc /std:c++17 /c "/Fo$obj" -- "$src"
+done
+
+echo "[3/5] Linking AppContainer UWP executable..."
+"$LLD_LINK" \
+  "/OUT:$BUILD_DIR/shale_xbox.exe" \
+  /SUBSYSTEM:WINDOWS \
+  /ENTRY:wWinMainCRTStartup \
+  /APPCONTAINER \
+  "/LIBPATH:$XWIN_DIR/crt/lib/x86_64" \
+  "/LIBPATH:$XWIN_DIR/sdk/lib/ucrt/x86_64" \
+  "/LIBPATH:$XWIN_DIR/sdk/lib/um/x86_64" \
+  "$OBJ_DIR"/*.obj \
+  WindowsApp.lib d3d12.lib d3d11.lib dxgi.lib d3dcompiler.lib ws2_32.lib \
+  libcmt.lib libvcruntime.lib libucrt.lib
+
+echo "[AUDIT] Checking PE COFF imports..."
+IMPORTS="$("$LLVM_READOBJ" --coff-imports "$BUILD_DIR/shale_xbox.exe" | grep 'Name:' || true)"
+echo "$IMPORTS"
+if echo "$IMPORTS" | grep -qiE "KERNEL32\.dll|USER32\.dll|GDI32\.dll|WINMM\.dll|POWRPROF\.dll|VCRUNTIME140\.dll|MSVCP140\.dll"; then
+  echo "[ERROR] Forbidden desktop DLL import detected!" >&2
+  exit 1
+fi
+
+echo "[4/5] Staging and packing MSIX..."
+mkdir -p "$STAGE_DIR/kernels"
+cp "$BUILD_DIR/shale_xbox.exe" "$STAGE_DIR/shale_xbox.exe"
+cp "$ROOT_DIR/src/ui/xbox/AppxManifest.xml" "$STAGE_DIR/AppxManifest.xml"
+cp "$ROOT_DIR/src/ui/xbox/Assets/"*.png "$STAGE_DIR/Assets/"
+cp "$ROOT_DIR/kernels/gcn1_infer.hlsl" "$STAGE_DIR/kernels/"
+cp "$ROOT_DIR/kernels/gcn1_train.hlsl" "$STAGE_DIR/kernels/"
+
+UNSIGNED_MSIX="$BUILD_DIR/shale_xbox_unsigned.msix"
+SIGNED_MSIX="$BUILD_DIR/shale_xbox.msix"
+rm -f "$UNSIGNED_MSIX" "$SIGNED_MSIX"
+python3 "$ROOT_DIR/scripts/xbox/pack_msix.py" "$STAGE_DIR" "$UNSIGNED_MSIX"
+
+echo "[5/5] Signing MSIX with self-signed dev certificate..."
+KEY_PEM="$BUILD_DIR/shale_xbox_dev.key"
+CERT_PEM="$BUILD_DIR/shale_xbox_dev.pem"
+CERT_CER="$BUILD_DIR/shale_xbox_dev.cer"
+CERT_PFX="$BUILD_DIR/shale_xbox_dev.pfx"
+
+if [ ! -f "$CERT_PFX" ] || [ ! -f "$CERT_CER" ]; then
+  EXT_CFG="$BUILD_DIR/codesign_ext.cnf"
+  cat > "$EXT_CFG" << 'EOF'
+[req]
+distinguished_name = dn
+x509_extensions = v3_req
+prompt = no
+
+[dn]
+CN = ShaleXboxDev
+
+[v3_req]
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, digitalSignature
+extendedKeyUsage = critical, codeSigning
+EOF
+  openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 3650 \
+    -keyout "$KEY_PEM" -out "$CERT_PEM" -config "$EXT_CFG" >/dev/null 2>&1
+  openssl x509 -in "$CERT_PEM" -outform DER -out "$CERT_CER"
+  openssl pkcs12 -export -out "$CERT_PFX" -inkey "$KEY_PEM" -in "$CERT_PEM" -passout pass:shale
+fi
+
+osslsigncode sign \
+  -pkcs12 "$CERT_PFX" \
+  -pass "shale" \
+  -h sha256 \
+  -n "Shale Xbox One S" \
+  -in "$UNSIGNED_MSIX" \
+  -out "$SIGNED_MSIX"
+
+osslsigncode verify -CAfile "$CERT_PEM" -in "$SIGNED_MSIX"
+echo "[DONE] Built & signed: $SIGNED_MSIX"
+echo "[CERT] Trust this on Xbox Device Portal if needed: $CERT_CER"

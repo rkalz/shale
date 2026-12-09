@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""Mac CLI to deploy Shale MSIX to Xbox Device Portal and control Shale's LAN server."""
+
+import argparse
+import base64
+import http.client
+import json
+import os
+import ssl
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+
+def make_ssl_ctx() -> ssl.SSLContext:
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
+def wdp_headers(user: str, password: str) -> dict:
+    if not user and not password:
+        return {}
+    tok = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
+    return {"Authorization": f"Basic {tok}"}
+
+
+def wdp_request(ip: str, port: int, method: str, path: str, user: str, password: str, data: bytes = None, ctype: str = None):
+    url = f"https://{ip}:{port}{path}"
+    hdrs = wdp_headers(user, password)
+    if ctype:
+        hdrs["Content-Type"] = ctype
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    with urllib.request.urlopen(req, context=make_ssl_ctx(), timeout=60) as resp:
+        return resp.status, resp.read()
+
+
+def cmd_deploy(args) -> int:
+    msix = os.path.abspath(args.msix)
+    if not os.path.exists(msix):
+        print(f"[ERROR] MSIX not found: {msix}", file=sys.stderr)
+        return 1
+    fname = os.path.basename(msix)
+    with open(msix, "rb") as f:
+        payload = f.read()
+
+    boundary = "----ShaleMsixBoundary7f9a"
+    body = (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="{fname}"; filename="{fname}"\r\n'
+        f"Content-Type: application/octet-stream\r\n\r\n"
+    ).encode("utf-8") + payload + f"\r\n--{boundary}--\r\n".encode("utf-8")
+
+    q = urllib.parse.quote(fname)
+    print(f"[WDP] Uploading {fname} ({len(payload)} bytes) to https://{args.ip}:{args.wdp_port} ...")
+    st, _ = wdp_request(
+        args.ip, args.wdp_port, "POST",
+        f"/api/app/packagemanager/package?package={q}",
+        args.user, args.password, data=body,
+        ctype=f"multipart/form-data; boundary={boundary}",
+    )
+    print(f"[WDP] Upload status: HTTP {st}. Polling install state...")
+    for _ in range(60):
+        time.sleep(1.5)
+        try:
+            _, raw = wdp_request(args.ip, args.wdp_port, "GET", "/api/app/packagemanager/state", args.user, args.password)
+            info = json.loads(raw.decode("utf-8", "replace"))
+            if not info.get("IsInstalling", False):
+                code = info.get("Code", 0)
+                print(f"[WDP] Install finished: {info}")
+                return 0 if code == 0 else 1
+        except urllib.error.HTTPError as e:
+            if e.code == 204:
+                print("[WDP] Install complete.")
+                return 0
+            print(f"[WDP] Poll error: {e}", file=sys.stderr)
+    return 0
+
+
+def cmd_launch(args) -> int:
+    _, raw = wdp_request(args.ip, args.wdp_port, "GET", "/api/app/packagemanager/packages", args.user, args.password)
+    pkgs = json.loads(raw.decode("utf-8", "replace")).get("InstalledPackages", [])
+    target = None
+    for p in pkgs:
+        if "ShaleXbox" in p.get("PackageFamilyName", "") or "ShaleXbox" in p.get("PackageRelativeId", ""):
+            target = p.get("PackageRelativeId")
+            break
+    if not target:
+        print("[WDP] Rkalz.ShaleXbox not found in InstalledPackages.", file=sys.stderr)
+        return 1
+    appid = base64.b64encode(target.encode("utf-8")).decode("ascii")
+    wdp_request(args.ip, args.wdp_port, "POST", f"/api/taskmanager/app?appid={urllib.parse.quote(appid)}", args.user, args.password)
+    print(f"[WDP] Launched {target}")
+    return 0
+
+
+def lan_request(ip: str, port: int, method: str, path: str, body: bytes = None) -> bytes:
+    conn = http.client.HTTPConnection(ip, port, timeout=60)
+    conn.request(method, path, body=body)
+    resp = conn.getresponse()
+    data = resp.read()
+    conn.close()
+    if resp.status >= 400:
+        raise RuntimeError(f"HTTP {resp.status}: {data.decode('utf-8', 'replace')}")
+    return data
+
+
+def cmd_upload(args) -> int:
+    path = os.path.abspath(args.file)
+    fname = os.path.basename(path)
+    with open(path, "rb") as f:
+        data = f.read()
+    print(f"[LAN] Uploading {fname} ({len(data)} bytes) to http://{args.ip}:{args.port} ...")
+    res = lan_request(args.ip, args.port, "POST", f"/upload?name={urllib.parse.quote(fname)}", body=data)
+    print(res.decode("utf-8", "replace"))
+    return 0
+
+
+def cmd_run(args, cmd_name: str) -> int:
+    payload = {"cmd": cmd_name}
+    for attr in ("model", "bpe", "corpus", "prompt", "backend", "threads", "tokens"):
+        val = getattr(args, attr, None)
+        if val is not None:
+            payload[attr] = val
+    res = lan_request(args.ip, args.port, "POST", "/run", body=json.dumps(payload).encode("utf-8"))
+    print(res.decode("utf-8", "replace"))
+    if getattr(args, "follow", False):
+        time.sleep(0.5)
+        while True:
+            st = json.loads(lan_request(args.ip, args.port, "GET", "/status").decode("utf-8"))
+            if not st.get("busy"):
+                break
+            time.sleep(1.0)
+        print(lan_request(args.ip, args.port, "GET", "/logs").decode("utf-8", "replace"))
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Shale Xbox One S deploy & LAN control CLI")
+    sub = ap.add_subparsers(dest="subcmd", required=True)
+
+    def add_wdp_args(p):
+        p.add_argument("--ip", required=True, help="Xbox One S IP address")
+        p.add_argument("--wdp-port", type=int, default=11443)
+        p.add_argument("--user", default="", help="Device Portal username")
+        p.add_argument("--password", default="", help="Device Portal password")
+
+    def add_lan_args(p):
+        p.add_argument("--ip", required=True, help="Xbox One S IP address")
+        p.add_argument("--port", type=int, default=8080)
+
+    p_dep = sub.add_parser("deploy", help="Upload and install MSIX via Device Portal")
+    add_wdp_args(p_dep)
+    p_dep.add_argument("--msix", default="build/xbox/shale_xbox.msix")
+
+    p_lch = sub.add_parser("launch", help="Launch Shale on Xbox via Device Portal")
+    add_wdp_args(p_lch)
+
+    p_st = sub.add_parser("status", help="Query Shale LAN /status")
+    add_lan_args(p_st)
+
+    p_lg = sub.add_parser("logs", help="Fetch Shale LAN /logs")
+    add_lan_args(p_lg)
+
+    p_md = sub.add_parser("models", help="List models/bpes on Xbox")
+    add_lan_args(p_md)
+
+    p_up = sub.add_parser("upload", help="Upload .sil / .silbpe / .txt to Xbox LocalFolder")
+    add_lan_args(p_up)
+    p_up.add_argument("file")
+
+    for cname in ("self-test", "bench-shapes", "bench", "verify", "generate", "stop"):
+        pc = sub.add_parser(cname, help=f"Trigger '{cname}' on Xbox")
+        add_lan_args(pc)
+        pc.add_argument("--model", default=None)
+        pc.add_argument("--bpe", default=None)
+        pc.add_argument("--corpus", default=None)
+        pc.add_argument("--prompt", default=None)
+        pc.add_argument("--backend", default=None)
+        pc.add_argument("--threads", type=int, default=None)
+        pc.add_argument("--tokens", type=int, default=None)
+        pc.add_argument("--follow", action="store_true")
+
+    args = ap.parse_args()
+    if args.subcmd == "deploy":
+        return cmd_deploy(args)
+    if args.subcmd == "launch":
+        return cmd_launch(args)
+    if args.subcmd == "status":
+        print(lan_request(args.ip, args.port, "GET", "/status").decode("utf-8", "replace"))
+        return 0
+    if args.subcmd == "logs":
+        print(lan_request(args.ip, args.port, "GET", "/logs").decode("utf-8", "replace"))
+        return 0
+    if args.subcmd == "models":
+        print(lan_request(args.ip, args.port, "GET", "/models").decode("utf-8", "replace"))
+        return 0
+    if args.subcmd == "upload":
+        return cmd_upload(args)
+    return cmd_run(args, args.subcmd)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -11,5 +11,11 @@ models/*.csv
 models/*.gguf
 *.gguf
 *.o
+*.obj
 *.exe
+*.msix
+*.appx
+*.pfx
+*.cer
+*.key
 *.tmp

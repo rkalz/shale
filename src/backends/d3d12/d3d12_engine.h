@@ -1,0 +1,36 @@
+#ifndef SIL_D3D12_ENGINE_H
+#define SIL_D3D12_ENGINE_H
+
+#include "core/silicon_format.h"
+#include "train/train.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct SilD3d12State SilD3d12State;
+
+SilD3d12State* d3d12_state_create_kv(const SilModel* m, SilKvType kv_type, const char* kernel_dir);
+void           d3d12_state_free(SilD3d12State* g);
+void           d3d12_state_reset_kv(SilD3d12State* g);
+int32_t        d3d12_forward_token(SilD3d12State* g, int32_t token, int32_t pos, float* out_logits);
+int            d3d12_prefill_tokens(SilD3d12State* g, const int32_t* tokens, int n_tokens, int32_t start_pos);
+const char*    d3d12_device_name(const SilD3d12State* g);
+
+/* GPU active QPC telemetry for Task Manager utilization graph */
+void           sil_d3d12_read_gpu_qpc(int64_t* out_qpc, int64_t* out_freq);
+
+/* D3D12 GCN 1.1 Training */
+typedef void (*SilD3d12TrainProgressFn)(int step, int total_steps, float loss, double tok_s, void* user);
+
+int            d3d12_train_sanity_check(const char* kernel_dir);
+SilModel*      d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t n_tokens,
+                                 const SilTrainOpts* opts, const char* kernel_dir,
+                                 volatile int* cancel_flag,
+                                 SilD3d12TrainProgressFn progress_cb, void* progress_user);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

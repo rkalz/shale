@@ -1,0 +1,653 @@
+#include "ui/xbox/xbox_ui.h"
+#include "ui/xbox/font8x16.h"
+#include "ui/xbox/xbox_runner.h"
+#include "ui/xbox/xbox_log.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* BGRA32 colors (little-endian 0xAARRGGBB -> B,G,R,A in memory) */
+#define COL_BG         0xFF0E1117u
+#define COL_PANEL      0xFF161B22u
+#define COL_PANEL_ALT  0xFF1C222Bu
+#define COL_CHART_BG   0xFF0B0F14u
+#define COL_GRID       0xFF1C2533u
+#define COL_BORDER     0xFF2D3542u
+#define COL_ACCENT     0xFF2EA043u
+#define COL_ACCENT_HI  0xFF3FB950u
+#define COL_AMBER      0xFFD29922u
+#define COL_RED        0xFFF85149u
+#define COL_CYAN       0xFF58A6FFu
+#define COL_TEXT       0xFFE6EDF3u
+#define COL_MUTED      0xFF8B949Eu
+#define COL_SEL_BG     0xFF1F3A2Au
+
+/* Windows 11 Task Manager Palette */
+#define TM_CPU_LINE    0xFF38BDF8u
+#define TM_CPU_FILL    0xFF132D3Eu
+#define TM_MEM_LINE    0xFFA855F7u
+#define TM_MEM_FILL    0xFF28183Cu
+#define TM_GPU_LINE    0xFF22C55Eu
+#define TM_GPU_FILL    0xFF112D1Du
+#define TM_SHALE_LINE  0xFFF59E0Bu
+#define TM_SHALE_FILL  0xFF36250Eu
+
+static int g_tab = 0; /* 0=Dashboard, 1=Performance, 2=Models&Chat, 3=Train, 4=Logs */
+static int g_dash_row = 0;
+static int g_perf_sel = 0; /* 0=CPU, 1=Memory, 2=GPU 0, 3=Shale */
+static int g_chat_focus = 0; /* 0=model, 1=bpe, 2=backend, 3=threads, 4=run, 5=preset */
+static int g_train_focus = 0; /* 0=corpus, 1=bpe, 2=size, 3=steps, 4=qat, 5=train_check, 6=train_run */
+static int g_preset_idx = 0;
+static int g_osk_open = 0;
+static int g_osk_row = 1;
+static int g_osk_col = 0;
+static int g_osk_shift = 0;
+static int g_log_scroll = 0;
+
+static const char* g_presets[4] = {
+    "Once upon a time, there was a little ",
+    "User: What is 2 + 2?\nAssistant: ",
+    "User: Tell me a short story about a robot.\nAssistant: ",
+    "The quick brown fox jumps over "
+};
+
+static const char* g_osk_lower[4][10] = {
+    {"1","2","3","4","5","6","7","8","9","0"},
+    {"q","w","e","r","t","y","u","i","o","p"},
+    {"a","s","d","f","g","h","j","k","l",":"},
+    {"z","x","c","v","b","n","m",",",".","?"}
+};
+
+static const char* g_osk_upper[4][10] = {
+    {"!","@","#","$","%","^","&","*","(",")"},
+    {"Q","W","E","R","T","Y","U","I","O","P"},
+    {"A","S","D","F","G","H","J","K","L","-"},
+    {"Z","X","C","V","B","N","M","/","_","\""}
+};
+
+static void fill_rect(uint32_t* fb, int w, int h, int x, int y, int rw, int rh, uint32_t col) {
+    if (x < 0) { rw += x; x = 0; }
+    if (y < 0) { rh += y; y = 0; }
+    if (x + rw > w) rw = w - x;
+    if (y + rh > h) rh = h - y;
+    if (rw <= 0 || rh <= 0) return;
+    for (int j = 0; j < rh; j++) {
+        uint32_t* row = fb + (size_t)(y + j) * w + x;
+        for (int i = 0; i < rw; i++) row[i] = col;
+    }
+}
+
+static void draw_border(uint32_t* fb, int w, int h, int x, int y, int rw, int rh, uint32_t col) {
+    fill_rect(fb, w, h, x, y, rw, 1, col);
+    fill_rect(fb, w, h, x, y + rh - 1, rw, 1, col);
+    fill_rect(fb, w, h, x, y, 1, rh, col);
+    fill_rect(fb, w, h, x + rw - 1, y, 1, rh, col);
+}
+
+static void draw_line_2px(uint32_t* fb, int w, int h, int x0, int y0, int x1, int y1, uint32_t col) {
+    int dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
+    int dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
+    int err = dx + dy;
+    for (;;) {
+        if (x0 >= 0 && x0 < w && y0 >= 0 && y0 < h) fb[(size_t)y0 * w + x0] = col;
+        if (x0 >= 0 && x0 < w && y0 + 1 >= 0 && y0 + 1 < h) fb[(size_t)(y0 + 1) * w + x0] = col;
+        if (x0 == x1 && y0 == y1) break;
+        int e2 = 2 * err;
+        if (e2 >= dy) { err += dy; x0 += sx; }
+        if (e2 <= dx) { err += dx; y0 += sy; }
+    }
+}
+
+static void draw_char(uint32_t* fb, int w, int h, int x, int y, char ch, uint32_t fg) {
+    unsigned char uc = (unsigned char)ch;
+    if (uc < 32 || uc > 126) uc = '?';
+    const uint8_t* glyph = g_font8x16[uc - 32];
+    for (int r = 0; r < 16; r++) {
+        int py = y + r;
+        if (py < 0 || py >= h) continue;
+        uint8_t bits = glyph[r];
+        if (!bits) continue;
+        uint32_t* row = fb + (size_t)py * w;
+        for (int c = 0; c < 8; c++) {
+            int px = x + c;
+            if (px >= 0 && px < w && (bits & (0x80u >> c))) row[px] = fg;
+        }
+    }
+}
+
+static void draw_text(uint32_t* fb, int w, int h, int x, int y, const char* s, uint32_t fg) {
+    if (!s) return;
+    int cx = x;
+    for (size_t i = 0; s[i]; i++) {
+        if (s[i] == '\n') { cx = x; y += 18; continue; }
+        if (cx + 8 > w) break;
+        draw_char(fb, w, h, cx, y, s[i], fg);
+        cx += 8;
+    }
+}
+
+static void draw_text_wrapped(uint32_t* fb, int w, int h, int x, int y, int max_cols, int max_rows, const char* s, uint32_t fg) {
+    if (!s || max_cols <= 0 || max_rows <= 0) return;
+    size_t len = strlen(s);
+    int total_lines = 1, col = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] == '\r') continue;
+        if (s[i] == '\n' || col >= max_cols) { total_lines++; col = (s[i] == '\n') ? 0 : 1; }
+        else col++;
+    }
+    int skip_lines = (total_lines > max_rows) ? (total_lines - max_rows) : 0;
+    int cur_line = 0;
+    col = 0;
+    for (size_t i = 0; i < len; i++) {
+        char ch = s[i];
+        if (ch == '\r') continue;
+        if (ch == '\n') { cur_line++; col = 0; continue; }
+        if (col >= max_cols) { cur_line++; col = 0; }
+        if (cur_line >= skip_lines && (cur_line - skip_lines) < max_rows) {
+            draw_char(fb, w, h, x + col * 8, y + (cur_line - skip_lines) * 18, ch, fg);
+        }
+        col++;
+    }
+}
+
+/* Windows 11 Task Manager Graph Renderer */
+static void draw_tm_graph(uint32_t* fb, int w, int h, int x, int y, int gw, int gh,
+                          const float* samples, int head, int count, float max_val,
+                          uint32_t line_col, uint32_t fill_col, const char* title, const char* subtitle) {
+    fill_rect(fb, w, h, x, y, gw, gh, COL_CHART_BG);
+
+    /* Subtle scrolling 10x4 gridlines */
+    int gx_step = gw / 10;
+    int gy_step = gh / 4;
+    int shift_px = (gx_step > 0) ? ((head * 3) % gx_step) : 0;
+    for (int gx = gw - shift_px; gx > 0; gx -= (gx_step > 0 ? gx_step : 1)) {
+        fill_rect(fb, w, h, x + gx, y, 1, gh, COL_GRID);
+    }
+    for (int r = 1; r < 4; r++) {
+        fill_rect(fb, w, h, x, y + r * gy_step, gw, 1, COL_GRID);
+    }
+
+    if (samples && count > 1 && max_val > 0.0f) {
+        int n = XBOX_PERF_SAMPLES;
+        int prev_px = -1, prev_py = -1;
+        for (int i = 0; i < n; i++) {
+            int s_idx = (head + i) % n;
+            float val = (i >= n - count) ? samples[s_idx] : 0.0f;
+            if (val < 0.0f) val = 0.0f;
+            if (val > max_val) val = max_val;
+
+            int px = x + (i * (gw - 2)) / (n - 1);
+            int py = y + gh - 2 - (int)((val / max_val) * (float)(gh - 22));
+            if (py < y + 18) py = y + 18;
+            if (py > y + gh - 2) py = y + gh - 2;
+
+            if (prev_px >= 0) {
+                /* Tinted area fill */
+                int seg_w = px - prev_px;
+                if (seg_w < 1) seg_w = 1;
+                for (int fx = prev_px; fx <= px; fx++) {
+                    float t = (px > prev_px) ? (float)(fx - prev_px) / (float)(px - prev_px) : 0.0f;
+                    int fy = (int)((float)prev_py + t * (float)(py - prev_py));
+                    if (fy < y + gh - 1) fill_rect(fb, w, h, fx, fy, 1, (y + gh - 1) - fy, fill_col);
+                }
+                draw_line_2px(fb, w, h, prev_px, prev_py, px, py, line_col);
+            }
+            prev_px = px;
+            prev_py = py;
+        }
+    }
+
+    draw_border(fb, w, h, x, y, gw, gh, line_col);
+    if (title && title[0]) draw_text(fb, w, h, x + 8, y + 4, title, COL_TEXT);
+    if (subtitle && subtitle[0]) {
+        int slen = (int)strlen(subtitle) * 8;
+        draw_text(fb, w, h, x + gw - slen - 8, y + 4, subtitle, line_col);
+    }
+}
+
+static float latest_sample(const float* arr, int head, int count) {
+    if (!arr || count <= 0) return 0.0f;
+    int idx = (head + XBOX_PERF_SAMPLES - 1) % XBOX_PERF_SAMPLES;
+    return arr[idx];
+}
+
+void xbox_ui_init(void) {
+    g_tab = 0;
+    g_dash_row = 0;
+    g_perf_sel = 0;
+    g_chat_focus = 0;
+    g_train_focus = 0;
+    g_osk_open = 0;
+}
+
+void xbox_ui_handle_pad(const XboxPadEvents* pad) {
+    if (!pad) return;
+    XboxRunnerSnapshot snap;
+    xbox_runner_get_snapshot(&snap);
+
+    if (pad->lb) { g_tab = (g_tab + 4) % 5; g_osk_open = 0; }
+    if (pad->rb) { g_tab = (g_tab + 1) % 5; g_osk_open = 0; }
+
+    if (g_tab == 2 && pad->x) {
+        g_osk_open = !g_osk_open;
+        return;
+    }
+
+    if (g_osk_open && g_tab == 2) {
+        if (pad->up)    g_osk_row = (g_osk_row + 3) % 4;
+        if (pad->down)  g_osk_row = (g_osk_row + 1) % 4;
+        if (pad->left)  g_osk_col = (g_osk_col + 9) % 10;
+        if (pad->right) g_osk_col = (g_osk_col + 1) % 10;
+        if (pad->a) {
+            const char* key = g_osk_shift ? g_osk_upper[g_osk_row][g_osk_col] : g_osk_lower[g_osk_row][g_osk_col];
+            xbox_runner_prompt_append_char(key[0]);
+        }
+        if (pad->y)     xbox_runner_prompt_append_char(' ');
+        if (pad->b)     xbox_runner_prompt_backspace();
+        if (pad->view)  g_osk_shift = !g_osk_shift;
+        if (pad->start) {
+            g_osk_open = 0;
+            xbox_runner_start_job(XBOX_JOB_GENERATE, NULL, NULL, NULL, NULL, NULL, 0, 0);
+        }
+        return;
+    }
+
+    if (pad->b && snap.busy) {
+        xbox_runner_request_stop();
+        return;
+    }
+
+    if (g_tab == 0) {
+        if (pad->up)   g_dash_row = (g_dash_row + 4) % 5;
+        if (pad->down) g_dash_row = (g_dash_row + 1) % 5;
+        if (pad->a) {
+            if (g_dash_row == 0) xbox_runner_start_job(XBOX_JOB_SELF_TEST, NULL, NULL, NULL, NULL, NULL, 0, 0);
+            else if (g_dash_row == 1) xbox_runner_start_job(XBOX_JOB_BENCH_SHAPES, NULL, NULL, NULL, NULL, NULL, 0, 0);
+            else if (g_dash_row == 2) xbox_runner_start_job(XBOX_JOB_BENCH, NULL, NULL, NULL, NULL, NULL, 0, 0);
+            else if (g_dash_row == 3) xbox_runner_start_job(XBOX_JOB_VERIFY, NULL, NULL, NULL, NULL, NULL, 0, 0);
+            else if (g_dash_row == 4) xbox_runner_rescan_files();
+        }
+        if (pad->start) xbox_runner_start_job(XBOX_JOB_SELF_TEST, NULL, NULL, NULL, NULL, NULL, 0, 0);
+    } else if (g_tab == 1) {
+        if (pad->up)   g_perf_sel = (g_perf_sel + 3) % 4;
+        if (pad->down) g_perf_sel = (g_perf_sel + 1) % 4;
+    } else if (g_tab == 2) {
+        if (pad->up)   g_chat_focus = (g_chat_focus + 5) % 6;
+        if (pad->down) g_chat_focus = (g_chat_focus + 1) % 6;
+        if (pad->left || pad->right) {
+            int d = pad->right ? 1 : -1;
+            if (g_chat_focus == 0)      xbox_runner_select_model(snap.sel_model + d);
+            else if (g_chat_focus == 1) xbox_runner_select_bpe(snap.sel_bpe + d);
+            else if (g_chat_focus == 2) xbox_runner_cycle_backend(d);
+            else if (g_chat_focus == 3) xbox_runner_adjust_threads(d);
+            else if (g_chat_focus == 5) {
+                g_preset_idx = (g_preset_idx + d + 4) % 4;
+                xbox_runner_set_prompt(g_presets[g_preset_idx]);
+            }
+        }
+        if (pad->a) {
+            if (g_chat_focus == 4) xbox_runner_start_job(XBOX_JOB_GENERATE, NULL, NULL, NULL, NULL, NULL, 0, 0);
+            else if (g_chat_focus == 5) xbox_runner_set_prompt(g_presets[g_preset_idx]);
+        }
+        if (pad->y)     xbox_runner_clear_transcript();
+        if (pad->start) xbox_runner_start_job(XBOX_JOB_GENERATE, NULL, NULL, NULL, NULL, NULL, 0, 0);
+    } else if (g_tab == 3) {
+        if (pad->up)   g_train_focus = (g_train_focus + 6) % 7;
+        if (pad->down) g_train_focus = (g_train_focus + 1) % 7;
+        if (pad->left || pad->right) {
+            int d = pad->right ? 1 : -1;
+            if (g_train_focus == 0)      xbox_runner_select_corpus(snap.sel_corpus + d);
+            else if (g_train_focus == 1) xbox_runner_select_bpe(snap.sel_bpe + d);
+            else if (g_train_focus == 2) xbox_runner_cycle_train_size();
+            else if (g_train_focus == 3) xbox_runner_cycle_train_steps(d * 50);
+            else if (g_train_focus == 4) xbox_runner_toggle_train_qat();
+        }
+        if (pad->a) {
+            if (g_train_focus == 2) xbox_runner_cycle_train_size();
+            else if (g_train_focus == 4) xbox_runner_toggle_train_qat();
+            else if (g_train_focus == 5) xbox_runner_start_job(XBOX_JOB_TRAIN_CHECK, NULL, NULL, NULL, NULL, NULL, 0, 0);
+            else if (g_train_focus == 6) xbox_runner_start_train(NULL, NULL, snap.train_size, snap.train_steps, snap.train_qat);
+        }
+        if (pad->start) xbox_runner_start_train(NULL, NULL, snap.train_size, snap.train_steps, snap.train_qat);
+    } else if (g_tab == 4) {
+        if (pad->up)   g_log_scroll += 5;
+        if (pad->down) { g_log_scroll -= 5; if (g_log_scroll < 0) g_log_scroll = 0; }
+        if (pad->a)    g_log_scroll = 0;
+    }
+}
+
+void xbox_ui_handle_char(uint32_t ch) {
+    if (g_tab == 2) {
+        if (ch == 8) xbox_runner_prompt_backspace();
+        else if (ch == 13) xbox_runner_start_job(XBOX_JOB_GENERATE, NULL, NULL, NULL, NULL, NULL, 0, 0);
+        else if (ch >= 32 && ch <= 126) xbox_runner_prompt_append_char((char)ch);
+    }
+}
+
+void xbox_ui_handle_key(int vk_code) {
+    if (vk_code >= '1' && vk_code <= '5' && g_tab != 2) g_tab = vk_code - '1';
+    else if (vk_code == 0x74 /* VK_F5 */) xbox_runner_rescan_files();
+    else if (vk_code == 0x09 /* VK_TAB */) { g_tab = (g_tab + 1) % 5; g_osk_open = 0; }
+    else if (vk_code == 0x1B /* VK_ESCAPE */) { g_osk_open = 0; xbox_runner_request_stop(); }
+}
+
+static void render_osk_overlay(uint32_t* fb, int w, int h, const XboxRunnerSnapshot* snap) {
+    int ox = 240, oy = 330, ow = 800, oh = 310;
+    fill_rect(fb, w, h, ox, oy, ow, oh, 0xFF0B0E14u);
+    draw_border(fb, w, h, ox, oy, ow, oh, COL_ACCENT_HI);
+    draw_text(fb, w, h, ox + 16, oy + 12,
+              "ON-SCREEN KEYBOARD (D-Pad: Move | A: Key | Y: Space | B: Back | View: Shift | Start: Run)", COL_CYAN);
+
+    fill_rect(fb, w, h, ox + 16, oy + 36, ow - 32, 30, COL_PANEL_ALT);
+    draw_border(fb, w, h, ox + 16, oy + 36, ow - 32, 30, COL_BORDER);
+    char pview[96];
+    snprintf(pview, sizeof(pview), "> %.86s_", snap->prompt);
+    draw_text(fb, w, h, ox + 24, oy + 43, pview, COL_TEXT);
+
+    for (int r = 0; r < 4; r++) {
+        for (int c = 0; c < 10; c++) {
+            int kx = ox + 30 + c * 74;
+            int ky = oy + 82 + r * 52;
+            int sel = (r == g_osk_row && c == g_osk_col);
+            fill_rect(fb, w, h, kx, ky, 64, 42, sel ? COL_ACCENT : COL_PANEL);
+            draw_border(fb, w, h, kx, ky, 64, 42, sel ? COL_TEXT : COL_BORDER);
+            const char* label = g_osk_shift ? g_osk_upper[r][c] : g_osk_lower[r][c];
+            draw_text(fb, w, h, kx + 28, ky + 13, label, COL_TEXT);
+        }
+    }
+}
+
+static void render_performance_tab(uint32_t* fb, int w, int h, const XboxRunnerSnapshot* snap) {
+    const XboxPerfHistory* ph = &snap->perf;
+    float cur_cpu = latest_sample(ph->cpu_total_pct, ph->hist_head, ph->hist_count);
+    float cur_mem = latest_sample(ph->mem_used_mb, ph->hist_head, ph->hist_count);
+    float cur_gpu = latest_sample(ph->gpu_compute_pct, ph->hist_head, ph->hist_count);
+    float cur_vram = latest_sample(ph->gpu_vram_mb, ph->hist_head, ph->hist_count);
+    float cur_tps = latest_sample(ph->tok_s_hist, ph->hist_head, ph->hist_count);
+    float mem_lim = (ph->mem_limit_mb > 0) ? (float)ph->mem_limit_mb : 5120.0f;
+
+    /* Left Resource List (Win11 Task Manager style) */
+    const char* rnames[4] = { "CPU (Jaguar 6C)", "Memory (DDR3)", "GPU 0 (GCN 1.1)", "Shale Engine" };
+    uint32_t rcols[4]  = { TM_CPU_LINE, TM_MEM_LINE, TM_GPU_LINE, TM_SHALE_LINE };
+    uint32_t rfills[4] = { TM_CPU_FILL, TM_MEM_FILL, TM_GPU_FILL, TM_SHALE_FILL };
+    const float* rarrs[4] = { ph->cpu_total_pct, ph->mem_used_mb, ph->gpu_compute_pct, ph->tok_s_hist };
+    float rmaxs[4] = { 100.0f, mem_lim, 100.0f, 100.0f };
+    for (int i = 0; i < ph->hist_count; i++) {
+        float tv = ph->tok_s_hist[i];
+        if (tv > rmaxs[3]) rmaxs[3] = tv * 1.2f;
+    }
+
+    char rsubs[4][64];
+    snprintf(rsubs[0], 64, "%.1f%% | 1.75 GHz", cur_cpu);
+    snprintf(rsubs[1], 64, "%.0f / %.0f MB", cur_mem, mem_lim);
+    snprintf(rsubs[2], 64, "%.1f%% | %.0f MB", cur_gpu, cur_vram);
+    snprintf(rsubs[3], 64, "%.1f tok/s", cur_tps);
+
+    for (int i = 0; i < 4; i++) {
+        int cy = 128 + i * 124;
+        int sel = (g_perf_sel == i);
+        fill_rect(fb, w, h, 64, cy, 300, 114, sel ? COL_PANEL_ALT : COL_PANEL);
+        draw_border(fb, w, h, 64, cy, 300, 114, sel ? rcols[i] : COL_BORDER);
+        draw_tm_graph(fb, w, h, 72, cy + 36, 92, 68, rarrs[i], ph->hist_head, ph->hist_count,
+                      rmaxs[i], rcols[i], rfills[i], "", "");
+        draw_text(fb, w, h, 174, cy + 38, rnames[i], sel ? COL_TEXT : COL_MUTED);
+        draw_text(fb, w, h, 174, cy + 62, rsubs[i], rcols[i]);
+    }
+
+    /* Right Detail Pane */
+    int dx = 380, dy = 128, dw = 836, dh = 506;
+    fill_rect(fb, w, h, dx, dy, dw, dh, COL_PANEL_ALT);
+    draw_border(fb, w, h, dx, dy, dw, dh, COL_BORDER);
+
+    char info[256];
+    if (g_perf_sel == 0) {
+        draw_text(fb, w, h, dx + 16, dy + 14, "CPU: AMD Jaguar x86-64 (Xbox One S, 2x 4-Core Clusters)", TM_CPU_LINE);
+        int cw = 260, ch = 128;
+        for (int c = 0; c < 6; c++) {
+            int col = c % 3, row = c / 3;
+            int gx = dx + 16 + col * (cw + 12);
+            int gy = dy + 44 + row * (ch + 16);
+            char ct[32], cs[24];
+            snprintf(ct, sizeof(ct), "Core %d (L2:%d)", c, (c < 4) ? 0 : 1);
+            float cv = latest_sample(ph->cpu_core_pct[c], ph->hist_head, ph->hist_count);
+            snprintf(cs, sizeof(cs), "%.0f%%", cv);
+            draw_tm_graph(fb, w, h, gx, gy, cw, ch, ph->cpu_core_pct[c], ph->hist_head, ph->hist_count,
+                          100.0f, TM_CPU_LINE, TM_CPU_FILL, ct, cs);
+        }
+        snprintf(info, sizeof(info), "Utilization: %.1f%% | Threads: %d/6 | ISA: AVX1 + F16C + SSSE3 + BMI1 | L1d: 32KB | L2: 2x2MB",
+                 cur_cpu, snap->num_threads);
+        draw_text(fb, w, h, dx + 16, dy + 350, info, COL_TEXT);
+        draw_text(fb, w, h, dx + 16, dy + 378, "Cluster 0 (Cores 0-3): Exclusive UWP Game Cores (Shared 2MB L2)", COL_MUTED);
+        draw_text(fb, w, h, dx + 16, dy + 400, "Cluster 1 (Cores 4-5): Shared Game Cores (64B L2-padded barrier active)", COL_MUTED);
+    } else if (g_perf_sel == 1) {
+        draw_text(fb, w, h, dx + 16, dy + 14, "Memory: Unified DDR3 (Xbox One S 68.3 GB/s)", TM_MEM_LINE);
+        snprintf(info, sizeof(info), "%.0f / %.0f MB", cur_mem, mem_lim);
+        draw_tm_graph(fb, w, h, dx + 16, dy + 48, dw - 32, 300, ph->mem_used_mb, ph->hist_head, ph->hist_count,
+                      mem_lim, TM_MEM_LINE, TM_MEM_FILL, "AppMemoryUsage (Windows.System.MemoryManager)", info);
+        snprintf(info, sizeof(info), "In Use: %.1f MB | OS Limit: %u MB (%s)",
+                 cur_mem, ph->mem_limit_mb, (ph->mem_limit_mb >= 3000u) ? "Game Mode 5GB" : "App Mode Restricted");
+        draw_text(fb, w, h, dx + 16, dy + 372, info, COL_TEXT);
+    } else if (g_perf_sel == 2) {
+        draw_text(fb, w, h, dx + 16, dy + 14, "GPU 0: AMD GCN 1.1 Durango (12 CUs / 768 Shaders @ 914 MHz)", TM_GPU_LINE);
+        char gsub[32], vsub[32];
+        snprintf(gsub, sizeof(gsub), "%.1f%%", cur_gpu);
+        snprintf(vsub, sizeof(vsub), "%.0f / %u MB", cur_vram, ph->gpu_budget_mb);
+        draw_tm_graph(fb, w, h, dx + 16, dy + 48, dw - 32, 165, ph->gpu_compute_pct, ph->hist_head, ph->hist_count,
+                      100.0f, TM_GPU_LINE, TM_GPU_FILL, "D3D12 Compute Queue Utilization", gsub);
+        draw_tm_graph(fb, w, h, dx + 16, dy + 226, dw - 32, 165, ph->gpu_vram_mb, ph->hist_head, ph->hist_count,
+                      (float)(ph->gpu_budget_mb > 0 ? ph->gpu_budget_mb : 4096u),
+                      TM_GPU_LINE, TM_GPU_FILL, "DXGI Video Memory Usage", vsub);
+        snprintf(info, sizeof(info), "Adapter: %s | D3D12 HW: %s | Compute: SM 5.1 Wave64",
+                 snap->hw.gpu_name, snap->hw.d3d12_hw_ok ? "ACTIVE" : "OFF (App Mode)");
+        draw_text(fb, w, h, dx + 16, dy + 410, info, COL_TEXT);
+    } else {
+        draw_text(fb, w, h, dx + 16, dy + 14, "Shale Runtime Throughput & Sparsity", TM_SHALE_LINE);
+        char ssub[32];
+        snprintf(ssub, sizeof(ssub), "%.2f tok/s", cur_tps);
+        draw_tm_graph(fb, w, h, dx + 16, dy + 48, dw - 32, 300, ph->tok_s_hist, ph->hist_head, ph->hist_count,
+                      rmaxs[3], TM_SHALE_LINE, TM_SHALE_FILL, "Tokens / Second", ssub);
+        snprintf(info, sizeof(info), "Job: %s | Last Speed: %.2f tok/s | FFN Sparsity: %.1f%% | Gen Tokens: %d",
+                 xbox_job_name(snap->active_job), snap->last_tok_s, snap->last_sparsity * 100.0, snap->gen_tokens);
+        draw_text(fb, w, h, dx + 16, dy + 372, info, COL_TEXT);
+    }
+}
+
+void xbox_ui_render(uint32_t* fb, int w, int h, int frame_idx) {
+    XboxRunnerSnapshot snap;
+    xbox_runner_get_snapshot(&snap);
+    fill_rect(fb, w, h, 0, 0, w, h, COL_BG);
+
+    /* Top bar */
+    fill_rect(fb, w, h, 48, 20, 1184, 44, COL_PANEL);
+    draw_border(fb, w, h, 48, 20, 1184, 44, COL_BORDER);
+    draw_text(fb, w, h, 64, 34, "SHALE // XBOX ONE S", COL_ACCENT_HI);
+
+    const char* mode_badge = snap.hw.d3d12_hw_ok ? "D3D12 HW (GAME)" : "APP MODE (NO D3D12)";
+    draw_text(fb, w, h, 244, 34, mode_badge, snap.hw.d3d12_hw_ok ? COL_ACCENT_HI : COL_AMBER);
+
+    float cur_cpu = latest_sample(snap.perf.cpu_total_pct, snap.perf.hist_head, snap.perf.hist_count);
+    float cur_gpu = latest_sample(snap.perf.gpu_compute_pct, snap.perf.hist_head, snap.perf.hist_count);
+    float cur_mem = latest_sample(snap.perf.mem_used_mb, snap.perf.hist_head, snap.perf.hist_count);
+    char top_stats[160];
+    snprintf(top_stats, sizeof(top_stats), "CPU:%3.0f%% GPU:%3.0f%% RAM:%4.0fMB | http://%s:%d",
+             cur_cpu, cur_gpu, cur_mem,
+             snap.hw.lan_ip[0] ? snap.hw.lan_ip : "0.0.0.0",
+             snap.hw.http_port > 0 ? snap.hw.http_port : 8080);
+    draw_text(fb, w, h, 640, 34, top_stats, COL_CYAN);
+
+    /* 5 Tabs */
+    const char* tabs[5] = { "1: Dashboard", "2: Performance", "3: Models & Chat", "4: Train (GPU)", "5: Logs" };
+    for (int i = 0; i < 5; i++) {
+        int tx = 48 + i * 238;
+        int active = (g_tab == i);
+        fill_rect(fb, w, h, tx, 72, 232, 32, active ? COL_SEL_BG : COL_PANEL);
+        draw_border(fb, w, h, tx, 72, 232, 32, active ? COL_ACCENT_HI : COL_BORDER);
+        draw_text(fb, w, h, tx + 12, 80, tabs[i], active ? COL_TEXT : COL_MUTED);
+    }
+
+    /* Main content area */
+    fill_rect(fb, w, h, 48, 114, 1184, 536, COL_PANEL);
+    draw_border(fb, w, h, 48, 114, 1184, 536, COL_BORDER);
+
+    if (g_tab == 0) {
+        draw_text(fb, w, h, 72, 132, "SYSTEM & HARDWARE TELEMETRY", COL_CYAN);
+        char line[256];
+        snprintf(line, sizeof(line), "GPU Adapter : %s (VRAM %u MB / Shared %u MB)",
+                 snap.hw.gpu_name[0] ? snap.hw.gpu_name : "Unknown", snap.hw.gpu_vram_mb, snap.hw.gpu_shared_mb);
+        draw_text(fb, w, h, 72, 158, line, COL_TEXT);
+        draw_text(fb, w, h, 72, 180, "CPU Target  : Xbox One S AMD Jaguar 1.75GHz (2x2MB L2, AVX1/F16C/SSSE3/BMI1)", COL_TEXT);
+        snprintf(line, sizeof(line), "LocalFolder : %.100s", snap.hw.local_dir);
+        draw_text(fb, w, h, 72, 202, line, COL_MUTED);
+        snprintf(line, sizeof(line), "Discovered  : %d .sil models | %d .silbpe tokenizers | %d .txt corpora",
+                 snap.n_models, snap.n_bpes, snap.n_corpora);
+        draw_text(fb, w, h, 72, 224, line, COL_TEXT);
+        snprintf(line, sizeof(line), "Last Speed  : %.2f tok/s | FFN Sparsity: %.1f%% | Gen Tokens: %d",
+                 snap.last_tok_s, snap.last_sparsity * 100.0, snap.gen_tokens);
+        draw_text(fb, w, h, 72, 246, line, COL_ACCENT_HI);
+
+        draw_text(fb, w, h, 72, 286, "QUICK ACTIONS (D-Pad Up/Down + A)", COL_CYAN);
+        const char* actions[5] = {
+            "Run Self-Test (--self-test)",
+            "Run Industry Shape Benchmarks (--bench-shapes)",
+            "Benchmark Selected .sil Model (--bench)",
+            "Verify Selected .sil Model (--verify)",
+            "Rescan LocalFolder for Models & Corpora"
+        };
+        for (int i = 0; i < 5; i++) {
+            int ay = 314 + i * 40;
+            int sel = (g_dash_row == i);
+            fill_rect(fb, w, h, 72, ay, 600, 32, sel ? COL_SEL_BG : COL_PANEL_ALT);
+            draw_border(fb, w, h, 72, ay, 600, 32, sel ? COL_ACCENT_HI : COL_BORDER);
+            draw_text(fb, w, h, 88, ay + 8, actions[i], sel ? COL_TEXT : COL_MUTED);
+        }
+
+        draw_text(fb, w, h, 700, 286, "MAC LAN DEPLOY & UPLOAD", COL_CYAN);
+        draw_text(fb, w, h, 700, 314, "Upload .sil / .silbpe / .txt from your Mac:", COL_TEXT);
+        draw_text(fb, w, h, 700, 340, "python3 scripts/xbox/xbox_deploy.py \\", COL_MUTED);
+        snprintf(line, sizeof(line), "  upload --ip %s model.sil", snap.hw.lan_ip[0] ? snap.hw.lan_ip : "<XBOX_IP>");
+        draw_text(fb, w, h, 700, 360, line, COL_AMBER);
+        draw_text(fb, w, h, 700, 396, "Or open the LAN Web UI in your Mac browser:", COL_TEXT);
+        snprintf(line, sizeof(line), "http://%s:%d/", snap.hw.lan_ip[0] ? snap.hw.lan_ip : "<XBOX_IP>",
+                 snap.hw.http_port > 0 ? snap.hw.http_port : 8080);
+        draw_text(fb, w, h, 700, 418, line, COL_CYAN);
+    } else if (g_tab == 1) {
+        render_performance_tab(fb, w, h, &snap);
+    } else if (g_tab == 2) {
+        const char* bnames[4] = { "d3d12 (GCN 1.1 GPU)", "jaguar_int8 (SSSE3 6C)", "jaguar (AVX1 FP32 6C)", "scalar (ISO C99)" };
+        fill_rect(fb, w, h, 64, 128, 420, 506, COL_PANEL_ALT);
+        draw_border(fb, w, h, 64, 128, 420, 506, COL_BORDER);
+        draw_text(fb, w, h, 80, 142, "MODEL & ENGINE CONFIG", COL_CYAN);
+
+        char row_txt[128];
+        fill_rect(fb, w, h, 76, 174, 396, 54, (g_chat_focus == 0) ? COL_SEL_BG : COL_PANEL);
+        draw_border(fb, w, h, 76, 174, 396, 54, (g_chat_focus == 0) ? COL_ACCENT_HI : COL_BORDER);
+        if (snap.sel_model >= 0 && snap.sel_model < snap.n_models) {
+            const XboxFileEntry* me = &snap.models[snap.sel_model];
+            snprintf(row_txt, sizeof(row_txt), "Model [%d/%d]: %.30s", snap.sel_model + 1, snap.n_models, me->name);
+            draw_text(fb, w, h, 84, 182, row_txt, COL_TEXT);
+            snprintf(row_txt, sizeof(row_txt), "d=%d L=%d %s (%.1f MB)",
+                     me->d_model, me->n_layers, me->quant_name, (double)me->size_bytes / (1024.0 * 1024.0));
+            draw_text(fb, w, h, 84, 204, row_txt, COL_MUTED);
+        } else {
+            draw_text(fb, w, h, 84, 192, "Model: (none in LocalFolder)", COL_AMBER);
+        }
+
+        fill_rect(fb, w, h, 76, 238, 396, 40, (g_chat_focus == 1) ? COL_SEL_BG : COL_PANEL);
+        draw_border(fb, w, h, 76, 238, 396, 40, (g_chat_focus == 1) ? COL_ACCENT_HI : COL_BORDER);
+        if (snap.sel_bpe >= 0 && snap.sel_bpe < snap.n_bpes) {
+            snprintf(row_txt, sizeof(row_txt), "Tokenizer: %.32s", snap.bpes[snap.sel_bpe].name);
+            draw_text(fb, w, h, 84, 250, row_txt, COL_TEXT);
+        } else {
+            draw_text(fb, w, h, 84, 250, "Tokenizer: (none .silbpe)", COL_AMBER);
+        }
+
+        fill_rect(fb, w, h, 76, 288, 396, 40, (g_chat_focus == 2) ? COL_SEL_BG : COL_PANEL);
+        draw_border(fb, w, h, 76, 288, 396, 40, (g_chat_focus == 2) ? COL_ACCENT_HI : COL_BORDER);
+        snprintf(row_txt, sizeof(row_txt), "Backend: < %s >", bnames[snap.backend_idx % 4]);
+        draw_text(fb, w, h, 84, 300, row_txt, COL_TEXT);
+
+        fill_rect(fb, w, h, 76, 338, 396, 40, (g_chat_focus == 3) ? COL_SEL_BG : COL_PANEL);
+        draw_border(fb, w, h, 76, 338, 396, 40, (g_chat_focus == 3) ? COL_ACCENT_HI : COL_BORDER);
+        snprintf(row_txt, sizeof(row_txt), "Jaguar Threads: < %d / 6 >", snap.num_threads);
+        draw_text(fb, w, h, 84, 350, row_txt, COL_TEXT);
+
+        fill_rect(fb, w, h, 76, 388, 396, 40, (g_chat_focus == 4) ? COL_ACCENT : COL_PANEL);
+        draw_border(fb, w, h, 76, 388, 396, 40, (g_chat_focus == 4) ? COL_TEXT : COL_BORDER);
+        draw_text(fb, w, h, 84, 400, snap.busy ? "Generating... (B to Stop)" : "Run Generation (A / Start)", COL_TEXT);
+
+        fill_rect(fb, w, h, 76, 438, 396, 48, (g_chat_focus == 5) ? COL_SEL_BG : COL_PANEL);
+        draw_border(fb, w, h, 76, 438, 396, 48, (g_chat_focus == 5) ? COL_ACCENT_HI : COL_BORDER);
+        snprintf(row_txt, sizeof(row_txt), "Preset [%d/4]: %.32s", g_preset_idx + 1, g_presets[g_preset_idx]);
+        draw_text(fb, w, h, 84, 454, row_txt, COL_MUTED);
+
+        snprintf(row_txt, sizeof(row_txt), "Speed: %.2f tok/s | Sparsity: %.1f%%",
+                 snap.last_tok_s, snap.last_sparsity * 100.0);
+        draw_text(fb, w, h, 80, 504, row_txt, COL_ACCENT_HI);
+        draw_text(fb, w, h, 80, 532, "Press X for Controller Keyboard", COL_CYAN);
+        draw_text(fb, w, h, 80, 554, "Or type directly on USB Keyboard", COL_MUTED);
+
+        fill_rect(fb, w, h, 500, 128, 716, 86, COL_PANEL_ALT);
+        draw_border(fb, w, h, 500, 128, 716, 86, COL_BORDER);
+        draw_text(fb, w, h, 514, 136, "PROMPT:", COL_CYAN);
+        draw_text_wrapped(fb, w, h, 514, 156, 86, 3, snap.prompt, COL_TEXT);
+
+        fill_rect(fb, w, h, 500, 224, 716, 410, COL_PANEL_ALT);
+        draw_border(fb, w, h, 500, 224, 716, 410, COL_BORDER);
+        draw_text(fb, w, h, 514, 232, "STREAMING OUTPUT (Y: Clear):", COL_CYAN);
+        draw_text_wrapped(fb, w, h, 514, 254, 86, 20,
+                          snap.transcript[0] ? snap.transcript : "(Output will stream here token-by-token...)",
+                          snap.transcript[0] ? COL_TEXT : COL_MUTED);
+
+        if (g_osk_open) render_osk_overlay(fb, w, h, &snap);
+    } else if (g_tab == 3) {
+        draw_text(fb, w, h, 72, 132, "ON-CONSOLE GCN 1.1 DIRECT3D 12 TRAINING", COL_CYAN);
+        char tline[128];
+
+        /* Left config list */
+        const char* c_name = (snap.sel_corpus >= 0 && snap.sel_corpus < snap.n_corpora) ? snap.corpora[snap.sel_corpus].name : "(none .txt)";
+        const char* b_name = (snap.sel_bpe >= 0 && snap.sel_bpe < snap.n_bpes) ? snap.bpes[snap.sel_bpe].name : "(none .silbpe)";
+        char labels[7][96];
+        snprintf(labels[0], 96, "Corpus    : < %.34s >", c_name);
+        snprintf(labels[1], 96, "Tokenizer : < %.34s >", b_name);
+        snprintf(labels[2], 96, "Model Size: < Shale-%dM >", snap.train_size);
+        snprintf(labels[3], 96, "Steps     : < %d >", snap.train_steps);
+        snprintf(labels[4], 96, "Quantize  : < %s >", snap.train_qat ? "BitNet T158 STE QAT" : "FP32");
+        snprintf(labels[5], 96, "Run GCN 1.1 Train-Check (SGEMM GFLOP/s)");
+        snprintf(labels[6], 96, "Start On-Console GPU Training");
+
+        for (int i = 0; i < 7; i++) {
+            int ty = 166 + i * 44;
+            int sel = (g_train_focus == i);
+            fill_rect(fb, w, h, 72, ty, 460, 36, (i >= 5 && sel) ? COL_ACCENT : (sel ? COL_SEL_BG : COL_PANEL_ALT));
+            draw_border(fb, w, h, 72, ty, 460, 36, sel ? COL_ACCENT_HI : COL_BORDER);
+            draw_text(fb, w, h, 84, ty + 10, labels[i], sel ? COL_TEXT : COL_MUTED);
+        }
+
+        /* Right training loss chart */
+        float max_l = 10.0f;
+        for (int i = 0; i < snap.train_loss_count; i++) {
+            if (snap.train_loss_hist[i] > max_l) max_l = snap.train_loss_hist[i] * 1.1f;
+        }
+        snprintf(tline, sizeof(tline), "step %d/%d | loss %.4f", snap.train_cur_step, snap.train_steps, snap.train_loss);
+        draw_tm_graph(fb, w, h, 560, 166, 640, 320, snap.train_loss_hist, 0, snap.train_loss_count,
+                      max_l, TM_SHALE_LINE, TM_SHALE_FILL, "Training Cross-Entropy Loss (GCN 1.1 D3D12)", tline);
+        draw_text(fb, w, h, 560, 504, "Exports shale_xbox_{2m,13m}_{fp32,q4,t158}.sil into LocalFolder!", COL_MUTED);
+    } else {
+        draw_text(fb, w, h, 64, 128, "LIVE SHALE CONSOLE (stdout / stderr)", COL_CYAN);
+        static char log_buf[32768];
+        int total_lines = 0;
+        xbox_log_copy_lines(log_buf, sizeof(log_buf), 26 + g_log_scroll, &total_lines);
+        draw_text_wrapped(fb, w, h, 64, 154, 142, 26, log_buf, COL_TEXT);
+    }
+
+    /* Footer */
+    fill_rect(fb, w, h, 48, 658, 1184, 38, COL_PANEL);
+    draw_border(fb, w, h, 48, 658, 1184, 38, COL_BORDER);
+    const char* spin[4] = { "|", "/", "-", "\\" };
+    char st_line[256];
+    snprintf(st_line, sizeof(st_line), "[%s] %s",
+             snap.busy ? spin[(frame_idx / 6) & 3] : "*", snap.status_text);
+    draw_text(fb, w, h, 64, 669, st_line, snap.busy ? COL_AMBER : COL_ACCENT_HI);
+    draw_text(fb, w, h, 740, 669, "LB/RB:Tabs | D-Pad:Nav | A:Run | X:Keys | B:Stop", COL_MUTED);
+}

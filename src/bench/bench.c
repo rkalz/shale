@@ -4,7 +4,9 @@
 #include "core/bpe.h"
 #include "backends/cpu/cpu_scalar.h"
 #include "backends/cpu/cpu_avx1.h"
+#include "backends/cpu/cpu_jaguar.h"
 #include "backends/opencl/gpu_engine.h"
+#include "backends/d3d12/d3d12_engine.h"
 #include "runtime/speculative.h"
 
 #include <math.h>
@@ -31,7 +33,20 @@ int cmd_verify(const char* model_path, const char* draft_path) {
     int32_t ref_toks[16], test_toks[16];
     (void)test_toks;
 
-    /* 1. CPU AVX1 reference */
+    /* 1. CPU AVX1 / Jaguar reference */
+#if SIL_HAVE_JAGUAR
+    SilJaguarState* cpu = jaguar_state_create(m, 6);
+    int32_t cur = prompt[0];
+    for (int i = 0; i < N_TEST; i++) {
+        int32_t next = jaguar_forward_token(cpu, cur, i, (i == N_TEST - 1) ? ref_logits : NULL);
+        ref_toks[i] = next;
+        cur = (i + 1 < 4) ? prompt[i + 1] : next;
+    }
+    jaguar_state_free(cpu);
+    printf("  [%s] %-28s tokens[0..3]: %d %d %d %d\n",
+           "PASS", "Jaguar AVX1 (6T 2-Cluster)",
+           ref_toks[0], ref_toks[1], ref_toks[2], ref_toks[3]);
+#else
     SilCpuState* cpu = cpu_state_create(m, 4);
     int32_t cur = prompt[0];
     for (int i = 0; i < N_TEST; i++) {
@@ -43,6 +58,7 @@ int cmd_verify(const char* model_path, const char* draft_path) {
     printf("  [%s] %-28s tokens[0..3]: %d %d %d %d\n",
            "PASS", SIL_HAVE_X86_AVX1 ? "CPU AVX1 (2T Physical-Pinned)" : "Portable C99 Scalar",
            ref_toks[0], ref_toks[1], ref_toks[2], ref_toks[3]);
+#endif
 
     int failures = 0;
 #if SIL_HAVE_X86_AVX1
@@ -69,6 +85,16 @@ int cmd_verify(const char* model_path, const char* draft_path) {
     }
 
     if (m->cfg.quant_type == SIL_QUANT_T158) {
+#if SIL_HAVE_JAGUAR
+        SilJaguarState* cpu8 = jaguar_state_create_ex(m, 6, 1);
+        cur = prompt[0];
+        for (int i = 0; i < N_TEST; i++) {
+            int32_t next = jaguar_forward_token(cpu8, cur, i, (i == N_TEST - 1) ? test_logits : NULL);
+            test_toks[i] = next;
+            cur = (i + 1 < 4) ? prompt[i + 1] : next;
+        }
+        jaguar_state_free(cpu8);
+#else
         SilCpuState* cpu8 = cpu_state_create_ex(m, 2, 1);
         cur = prompt[0];
         for (int i = 0; i < N_TEST; i++) {
@@ -77,6 +103,7 @@ int cmd_verify(const char* model_path, const char* draft_path) {
             cur = (i + 1 < 4) ? prompt[i + 1] : next;
         }
         cpu_state_free(cpu8);
+#endif
         float max_diff8 = 0.0f;
         for (int v = 0; v < m->cfg.vocab_size; v++) {
             float d = fabsf(test_logits[v] - ref_logits[v]);
@@ -96,6 +123,16 @@ int cmd_verify(const char* model_path, const char* draft_path) {
         const char* kv_labels[2] = { "CPU AVX1 KV-FP16 (F16C)", "CPU AVX1 KV-INT8" };
         float kv_tol[2] = { 0.05f, 0.60f };
         for (int kti = 0; kti < 2; kti++) {
+#if SIL_HAVE_JAGUAR
+            SilJaguarState* ck = jaguar_state_create_opts(m, 6, 0, kv_tests[kti]);
+            cur = prompt[0];
+            for (int i = 0; i < N_TEST; i++) {
+                int32_t next = jaguar_forward_token(ck, cur, i, (i == N_TEST - 1) ? test_logits : NULL);
+                test_toks[i] = next;
+                cur = (i + 1 < 4) ? prompt[i + 1] : next;
+            }
+            jaguar_state_free(ck);
+#else
             SilCpuState* ck = cpu_state_create_opts(m, 2, 0, kv_tests[kti]);
             cur = prompt[0];
             for (int i = 0; i < N_TEST; i++) {
@@ -104,6 +141,7 @@ int cmd_verify(const char* model_path, const char* draft_path) {
                 cur = (i + 1 < 4) ? prompt[i + 1] : next;
             }
             cpu_state_free(ck);
+#endif
             float md = 0.0f;
             for (int v = 0; v < m->cfg.vocab_size; v++) {
                 float d = fabsf(test_logits[v] - ref_logits[v]);
@@ -140,6 +178,39 @@ int cmd_verify(const char* model_path, const char* draft_path) {
                "Portable Scalar KV-FP16", md, kmatch, N_TEST,
                (kmatch == N_TEST) ? "100% EXACT" : "fp16");
         if (md > 0.05f) failures++;
+    }
+#endif
+
+#if SIL_HAVE_D3D12
+    {
+        SilKvType dkv[2] = { SIL_KV_FP32, SIL_KV_FP16 };
+        const char* dnames[2] = { "GCN 1.1 D3D12 (KV-FP32)", "GCN 1.1 D3D12 (KV-FP16)" };
+        float dtols[2] = { 5e-3f, 0.05f };
+        for (int di = 0; di < 2; di++) {
+            SilD3d12State* dg = d3d12_state_create_kv(m, dkv[di], "kernels");
+            if (!dg) {
+                printf("  [SKIP] %s (D3D12 hardware unavailable)\n", dnames[di]);
+                continue;
+            }
+            cur = prompt[0];
+            for (int i = 0; i < N_TEST; i++) {
+                int32_t next = d3d12_forward_token(dg, cur, i, (i == N_TEST - 1) ? test_logits : NULL);
+                test_toks[i] = next;
+                cur = (i + 1 < 4) ? prompt[i + 1] : next;
+            }
+            float max_diff = 0.0f;
+            for (int v = 0; v < m->cfg.vocab_size; v++) {
+                float d = fabsf(test_logits[v] - ref_logits[v]);
+                if (d > max_diff) max_diff = d;
+            }
+            int tok_match = 1;
+            for (int i = 0; i < N_TEST; i++) if (test_toks[i] != ref_toks[i]) tok_match = 0;
+            printf("  [%s] %-26s | max_logit_err=%.6f | greedy_match=%s (%s)\n",
+                   (tok_match && max_diff <= dtols[di]) ? "PASS" : "WARN",
+                   dnames[di], max_diff, tok_match ? "100% EXACT" : "MISMATCH", d3d12_device_name(dg));
+            if (!tok_match || max_diff > dtols[di] * 2.0f) failures++;
+            d3d12_state_free(dg);
+        }
     }
 #endif
 
@@ -333,7 +404,50 @@ static void bench_one_model(const SilModel* m, const char* label, int n_tokens) 
     double active_gb = (double)sil_model_active_bytes(m) / 1e9;
     printf("\n--- %s [%s] (active=%.2f MB/tok) ---\n", label, sil_quant_name(m->cfg.quant_type), active_mb);
 
-    /* CPU 1T, 2T-Physical, 4T-HT */
+    /* CPU 1T / Cluster / Full */
+#if SIL_HAVE_JAGUAR
+    int tmodes[3] = { 1, 4, 6 };
+    const char* tlabels[3] = { "Jaguar AVX1 (1T)", "Jaguar AVX1 (4T 1-Cluster L2)", "Jaguar AVX1 (6T 2-Cluster)" };
+    for (int ti = 0; ti < 3; ti++) {
+        SilJaguarState* cpu = jaguar_state_create(m, tmodes[ti]);
+        for (int w = 0; w < 3; w++) jaguar_forward_token(cpu, w + 1, w, NULL);
+        double t0 = wall_sec();
+        int32_t tok = 1;
+        for (int i = 0; i < n_tokens; i++) tok = jaguar_forward_token(cpu, tok, i % (m->cfg.max_seq_len - 1), NULL);
+        double dt = wall_sec() - t0;
+        double tps = (double)n_tokens / dt;
+        double gbps = tps * active_gb;
+        double sp = jaguar_get_ffn_sparsity(cpu);
+        if (ti == 0) {
+            printf("  %-32s | %7.2f tok/s | %6.2f ms/tok | %5.2f GB/s | FFN_sparsity=%.1f%%\n",
+                   tlabels[ti], tps, 1000.0 / tps, gbps, sp);
+        } else {
+            printf("  %-32s | %7.2f tok/s | %6.2f ms/tok | %5.2f GB/s\n", tlabels[ti], tps, 1000.0 / tps, gbps);
+        }
+        jaguar_state_free(cpu);
+    }
+    if (m->cfg.quant_type == SIL_QUANT_T158) {
+        const char* ilabels[3] = { "Jaguar SSSE3 INT8 (1T)", "Jaguar SSSE3 INT8 (4T 1-Cluster)", "Jaguar SSSE3 INT8 (6T 2-Cluster)" };
+        for (int ti = 0; ti < 3; ti++) {
+            SilJaguarState* cpu8 = jaguar_state_create_ex(m, tmodes[ti], 1);
+            for (int w = 0; w < 3; w++) jaguar_forward_token(cpu8, w + 1, w, NULL);
+            double t0 = wall_sec();
+            int32_t tok = 1;
+            for (int i = 0; i < n_tokens; i++) tok = jaguar_forward_token(cpu8, tok, i % (m->cfg.max_seq_len - 1), NULL);
+            double dt = wall_sec() - t0;
+            double tps = (double)n_tokens / dt;
+            double gbps = tps * active_gb;
+            double sp = jaguar_get_ffn_sparsity(cpu8);
+            if (ti == 0) {
+                printf("  %-32s | %7.2f tok/s | %6.2f ms/tok | %5.2f GB/s | FFN_sparsity=%.1f%%\n",
+                       ilabels[ti], tps, 1000.0 / tps, gbps, sp);
+            } else {
+                printf("  %-32s | %7.2f tok/s | %6.2f ms/tok | %5.2f GB/s\n", ilabels[ti], tps, 1000.0 / tps, gbps);
+            }
+            jaguar_state_free(cpu8);
+        }
+    }
+#else
     int tmodes[3] = { 1, 2, 4 };
     const char* tlabels[3] = { "CPU AVX1 (1T)", "CPU AVX1 (2T Physical-Pinned)", "CPU AVX1 (4T HT)" };
     for (int ti = 0; ti < 3; ti++) {
@@ -375,6 +489,28 @@ static void bench_one_model(const SilModel* m, const char* label, int n_tokens) 
                 printf("  %-32s | %7.2f tok/s | %6.2f ms/tok | %5.2f GB/s\n", ilabels[ti], tps, 1000.0 / tps, gbps);
             }
             cpu_state_free(cpu8);
+        }
+    }
+#endif
+#endif
+
+#if SIL_HAVE_D3D12
+    {
+        SilD3d12State* dg = d3d12_state_create_kv(m, SIL_KV_FP16, "kernels");
+        if (dg) {
+            for (int w = 0; w < 3; w++) d3d12_forward_token(dg, w + 1, w, NULL);
+            double t0 = wall_sec();
+            int32_t tok = 1;
+            for (int i = 0; i < n_tokens; i++) tok = d3d12_forward_token(dg, tok, i % (m->cfg.max_seq_len - 1), NULL);
+            double dt = wall_sec() - t0;
+            double tps = (double)n_tokens / dt;
+            double gbps = tps * active_gb;
+            double pct = (gbps / 68.3) * 100.0;
+            printf("  %-32s | %7.2f tok/s | %6.2f ms/tok | %5.2f GB/s (%4.1f%% DDR3 BW)\n",
+                   "GCN 1.1 D3D12 Compute (12 CU)", tps, 1000.0 / tps, gbps, pct);
+            d3d12_state_free(dg);
+        } else {
+            printf("  %-32s | SKIP (D3D12 HW unavailable)\n", "GCN 1.1 D3D12 Compute (12 CU)");
         }
     }
 #endif
@@ -861,6 +997,25 @@ static double shape_total_mem_mb(const SilModel* m) {
 
 static void shape_bench_cpu(const SilModel* m, int fast_int8, int threads, int n_toks, const char* label) {
     double active_gb = (double)sil_model_active_bytes(m) / 1e9;
+#if SIL_HAVE_JAGUAR
+    SilJaguarState* cpu = jaguar_state_create_ex(m, threads, fast_int8);
+    if (!cpu) { printf("  %-32s | OOM\n", label); fflush(stdout); return; }
+    for (int w = 0; w < 2; w++) jaguar_forward_token(cpu, w + 1, w, NULL);
+    double t0 = wall_sec();
+    int32_t tok = 1;
+    for (int i = 0; i < n_toks; i++) tok = jaguar_forward_token(cpu, tok, i % (m->cfg.max_seq_len - 1), NULL);
+    double dt = wall_sec() - t0;
+    double tps = (double)n_toks / dt;
+    if (threads == 1) {
+        printf("  %-32s | %7.2f tok/s | %7.2f ms/tok | %5.2f GB/s | FFN_sparsity=%.1f%%\n",
+               label, tps, 1000.0 / tps, tps * active_gb, jaguar_get_ffn_sparsity(cpu));
+    } else {
+        printf("  %-32s | %7.2f tok/s | %7.2f ms/tok | %5.2f GB/s\n",
+               label, tps, 1000.0 / tps, tps * active_gb);
+    }
+    fflush(stdout);
+    jaguar_state_free(cpu);
+#else
     SilCpuState* cpu = cpu_state_create_ex(m, threads, fast_int8);
     if (!cpu) { printf("  %-32s | OOM\n", label); fflush(stdout); return; }
     for (int w = 0; w < 2; w++) cpu_forward_token(cpu, w + 1, w, NULL);
@@ -878,6 +1033,7 @@ static void shape_bench_cpu(const SilModel* m, int fast_int8, int threads, int n
     }
     fflush(stdout);
     cpu_state_free(cpu);
+#endif
 }
 
 #if SIL_HAVE_OPENCL
@@ -1022,6 +1178,15 @@ int cmd_bench_shapes(void) {
                 fflush(stdout);
             }
 
+#if SIL_HAVE_JAGUAR
+            shape_bench_cpu(m, 0, 4, sp->n_toks, "Jaguar AVX1 (4T 1-Cluster L2)");
+            shape_bench_cpu(m, 0, 6, sp->n_toks, "Jaguar AVX1 (6T 2-Cluster)");
+            if (cfg.quant_type == SIL_QUANT_T158) {
+                shape_bench_cpu(m, 1, 1, sp->n_toks, "Jaguar SSSE3 INT8 (1T)");
+                shape_bench_cpu(m, 1, 4, sp->n_toks, "Jaguar SSSE3 INT8 (4T 1-Cluster)");
+                shape_bench_cpu(m, 1, 6, sp->n_toks, "Jaguar SSSE3 INT8 (6T 2-Cluster)");
+            }
+#else
             shape_bench_cpu(m, 0, 2, sp->n_toks, "CPU AVX1 (2T Physical-Pinned)");
             shape_bench_cpu(m, 0, 4, sp->n_toks, "CPU AVX1 (4T HT)");
 #if SIL_HAVE_X86_AVX1
@@ -1029,6 +1194,25 @@ int cmd_bench_shapes(void) {
                 shape_bench_cpu(m, 1, 1, sp->n_toks, "CPU SSSE3 INT8 (1T)");
                 shape_bench_cpu(m, 1, 2, sp->n_toks, "CPU SSSE3 INT8 (2T Physical-Pin)");
                 shape_bench_cpu(m, 1, 4, sp->n_toks, "CPU SSSE3 INT8 (4T HT)");
+            }
+#endif
+#endif
+#if SIL_HAVE_D3D12
+            {
+                SilD3d12State* dg = d3d12_state_create_kv(m, SIL_KV_FP16, "kernels");
+                if (dg) {
+                    double active_gb = (double)sil_model_active_bytes(m) / 1e9;
+                    for (int w = 0; w < 2; w++) d3d12_forward_token(dg, w + 1, w, NULL);
+                    double t0 = wall_sec();
+                    int32_t tok = 1;
+                    for (int i = 0; i < sp->n_toks; i++) tok = d3d12_forward_token(dg, tok, i % (m->cfg.max_seq_len - 1), NULL);
+                    double dt = wall_sec() - t0;
+                    double tps = (double)sp->n_toks / dt;
+                    double gbps = tps * active_gb;
+                    printf("  %-32s | %7.2f tok/s | %7.2f ms/tok | %5.2f GB/s (%4.1f%% DDR3 BW)\n",
+                           "GCN 1.1 D3D12 Compute (12 CU)", tps, 1000.0 / tps, gbps, (gbps / 68.3) * 100.0);
+                    d3d12_state_free(dg);
+                }
             }
 #endif
 #if SIL_HAVE_OPENCL

@@ -1,4 +1,5 @@
 #include "backends/cpu/cpu_avx1.h"
+#include "backends/cpu/cpu_jaguar.h"
 #include "core/platform.h"
 #include "backends/cpu/cpu_scalar.h"
 #include "layers/norm.h"
@@ -14,7 +15,7 @@
 #if SIL_HAVE_X86_AVX1
 #include <immintrin.h>
 
-#define MAX_CPU_WORKERS 4
+#define MAX_CPU_WORKERS 8
 
 typedef void (*CpuTaskFn)(void* ctx, int tid, int nthreads);
 
@@ -37,13 +38,15 @@ struct SilCpuState {
     int num_threads;
     int fast_int8;
 
-    /* Spin-barrier worker pool */
+    /* Spin-barrier worker pool (64-byte padded around done_count for multi-cluster L2) */
     CpuWorker    workers[MAX_CPU_WORKERS];
     SilAtomic32  job_seq;
-    SilAtomic32  done_count;
     SilAtomic32  shutdown;
     CpuTaskFn    cur_fn;
     void*        cur_ctx;
+    uint8_t      _pad_barrier_pre[64];
+    SilAtomic32  done_count;
+    uint8_t      _pad_barrier_post[64];
 
     /* Precomputed RoPE cos/sin tables [max_seq_len * (head_dim/2)] */
     float* rope_cos;
@@ -102,14 +105,18 @@ static SilThreadRet SIL_THREAD_CALL cpu_worker_proc(void* param) {
         }
         if (sil_atomic_load(&st->shutdown)) return (SilThreadRet)0;
         last_seq = sil_atomic_load(&st->job_seq);
+        SIL_JAGUAR_TIME_BEGIN();
         st->cur_fn(st->cur_ctx, w->tid, st->num_threads);
+        SIL_JAGUAR_TIME_END(w->tid);
         sil_atomic_inc(&st->done_count);
     }
 }
 
 static void cpu_parallel_for(SilCpuState* st, CpuTaskFn fn, void* ctx) {
     if (st->num_threads <= 1) {
+        SIL_JAGUAR_TIME_BEGIN();
         fn(ctx, 0, 1);
+        SIL_JAGUAR_TIME_END(0);
         return;
     }
     st->cur_fn = fn;
@@ -119,7 +126,9 @@ static void cpu_parallel_for(SilCpuState* st, CpuTaskFn fn, void* ctx) {
     sil_atomic_inc(&st->job_seq);
 
     /* Main thread executes tid=0 */
+    SIL_JAGUAR_TIME_BEGIN();
     fn(ctx, 0, st->num_threads);
+    SIL_JAGUAR_TIME_END(0);
 
     int32_t target = (int32_t)(st->num_threads - 1);
     while (sil_atomic_load(&st->done_count) < target) {
@@ -1073,6 +1082,7 @@ static inline void eval_t158_int8_4blocks(
         __m128i a3_lo = _mm_setzero_si128(), a3_hi = _mm_setzero_si128();
 
         for (int32_t q = 0; q < 20; q += 2) {
+            SIL_JAGUAR_PREFETCH_4(wp0, wp1, wp2, wp3, q);
             __m128i lut0 = _mm_load_si128((const __m128i*)(lp + (q + 0) * 32));
             __m128i lut1 = _mm_load_si128((const __m128i*)(lp + (q + 0) * 32 + 16));
             __m128i lut2 = _mm_load_si128((const __m128i*)(lp + (q + 1) * 32));
@@ -1146,6 +1156,7 @@ static inline void eval_t158_int8_2blocks(
         __m128i a1_lo = _mm_setzero_si128(), a1_hi = _mm_setzero_si128();
 
         for (int32_t q = 0; q < 20; q += 2) {
+            SIL_JAGUAR_PREFETCH_2(wp0, wp1, q);
             __m128i lut0 = _mm_load_si128((const __m128i*)(lp + (q + 0) * 32));
             __m128i lut1 = _mm_load_si128((const __m128i*)(lp + (q + 0) * 32 + 16));
             __m128i lut2 = _mm_load_si128((const __m128i*)(lp + (q + 1) * 32));
