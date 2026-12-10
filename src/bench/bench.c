@@ -261,8 +261,67 @@ int cmd_verify(const char* model_path, const char* draft_path) {
                     if (!bok) failures++;
                     free(b_logits);
                 }
+                if (m->cfg.max_seq_len >= 132) {
+                    int32_t sk_toks[129];
+                    for (int i = 0; i < 129; i++) sk_toks[i] = (i % 64) + 1;
+#if SIL_HAVE_JAGUAR && !defined(SIL_SINGLE_THREAD)
+                    SilJaguarState* sk_cpu = jaguar_state_create_opts(m, 4, 0, SIL_KV_FP16);
+#else
+                    SilScalarState* sk_cpu = cpu_scalar_create_kv(m, 1, 0, SIL_KV_FP16);
+#endif
+                    float* sk_ref = (float*)malloc((size_t)m->cfg.vocab_size * sizeof(float));
+                    float* sk_gpu = (float*)malloc((size_t)m->cfg.vocab_size * sizeof(float));
+                    if (sk_cpu && sk_ref && sk_gpu) {
+                        int32_t r_tok = 0, g_tok = 0;
+#if SIL_HAVE_JAGUAR && !defined(SIL_SINGLE_THREAD)
+                        for (int i = 0; i < 128; i++) jaguar_forward_token(sk_cpu, sk_toks[i], i, NULL);
+                        r_tok = jaguar_forward_token(sk_cpu, sk_toks[128], 128, sk_ref);
+#else
+                        for (int i = 0; i < 128; i++) cpu_scalar_forward_token(sk_cpu, sk_toks[i], i, NULL);
+                        r_tok = cpu_scalar_forward_token(sk_cpu, sk_toks[128], 128, sk_ref);
+#endif
+                        d3d12_state_reset_kv(dg);
+                        d3d12_prefill_tokens(dg, sk_toks, 128, 0);
+                        g_tok = d3d12_forward_token(dg, sk_toks[128], 128, sk_gpu);
+                        float sk_diff = 0.0f;
+                        for (int v = 0; v < m->cfg.vocab_size; v++) {
+                            float d = fabsf(sk_gpu[v] - sk_ref[v]);
+                            if (d > sk_diff) sk_diff = d;
+                        }
+                        int sk_ok = (r_tok == g_tok && sk_diff <= 0.05f);
+                        printf("  [%s] %-26s | max_logit_err=%.6f | greedy=%s (%d vs %d)\n",
+                               sk_ok ? "PASS" : "FAIL",
+                               "GCN 1.1 Split-K (pos=128)", sk_diff,
+                               (r_tok == g_tok) ? "100% EXACT" : "MISMATCH", g_tok, r_tok);
+                        if (!sk_ok) failures++;
+                    }
+                    free(sk_ref); free(sk_gpu);
+#if SIL_HAVE_JAGUAR && !defined(SIL_SINGLE_THREAD)
+                    if (sk_cpu) jaguar_state_free(sk_cpu);
+#else
+                    if (sk_cpu) cpu_scalar_free(sk_cpu);
+#endif
+                }
             }
-            d3d12_state_free(dg);
+            if (m->cfg.max_seq_len >= 540) {
+        int32_t st = 1;
+        d3d12_forward_token(dg, 1, 512, NULL);
+        double st0 = wall_sec();
+        for (int i = 0; i < 16; i++) st = d3d12_forward_token(dg, st, 512 + i, NULL);
+        double stps_f16 = 16.0 / (wall_sec() - st0);
+        double stps_i8 = 0.0;
+        SilD3d12State* dg8 = d3d12_state_create_kv(m, SIL_KV_INT8, "kernels");
+        if (dg8) {
+            d3d12_forward_token(dg8, 1, 512, NULL);
+            double si0 = wall_sec();
+            for (int i = 0; i < 16; i++) st = d3d12_forward_token(dg8, st, 512 + i, NULL);
+            stps_i8 = 16.0 / (wall_sec() - si0);
+            d3d12_state_free(dg8);
+        }
+        printf("  %-32s | FP16=%6.2f tok/s | INT8=%6.2f tok/s\n",
+               "GCN 1.1 Split-K ctx=512", stps_f16, stps_i8);
+    }
+    d3d12_state_free(dg);
         }
     }
 #endif
@@ -549,6 +608,24 @@ static void bench_d3d12_and_hybrid(const SilModel* m, int n_toks, double active_
         }
     }
 #endif
+    if (m->cfg.max_seq_len >= 540) {
+        int32_t st = 1;
+        d3d12_forward_token(dg, 1, 512, NULL);
+        double st0 = wall_sec();
+        for (int i = 0; i < 16; i++) st = d3d12_forward_token(dg, st, 512 + i, NULL);
+        double stps_f16 = 16.0 / (wall_sec() - st0);
+        double stps_i8 = 0.0;
+        SilD3d12State* dg8 = d3d12_state_create_kv(m, SIL_KV_INT8, "kernels");
+        if (dg8) {
+            d3d12_forward_token(dg8, 1, 512, NULL);
+            double si0 = wall_sec();
+            for (int i = 0; i < 16; i++) st = d3d12_forward_token(dg8, st, 512 + i, NULL);
+            stps_i8 = 16.0 / (wall_sec() - si0);
+            d3d12_state_free(dg8);
+        }
+        printf("  %-32s | FP16=%6.2f tok/s | INT8=%6.2f tok/s\n",
+               "GCN 1.1 Split-K ctx=512", stps_f16, stps_i8);
+    }
     d3d12_state_free(dg);
 }
 #endif

@@ -40,6 +40,7 @@
 - [14 — Wave 13: Full 4-Tab Web UI Control Panel & LAN Resource Server Browser](xbox-one-s/14-wave13-full-web-control-panel.md)
 - [15 — Wave 14: Batched `gemm_t158_gcn` / `gemm_q4_0_gcn` & `rmsnorm` / `ffn_act` Dispatch Fusion](xbox-one-s/15-wave14-batched-gemm-prefill-and-spec-decode.md)
 - [16 — Wave 15: `float4` LDS `128x128` SGEMM (`545.99 GFLOP/s`) & 1-Wave Tiled FlashAttention-2 LDS](xbox-one-s/16-wave15-flashattn-lds-and-sgemm-tuning.md)
+- [17 — Wave 16: Split-K FlashDecoding (`7.09x @ ctx=512`) & 4-Token Batched `gqa_attn_gcn`](xbox-one-s/17-wave16-splitk-flashdecoding-and-kv-int8.md)
 
 ---
 
