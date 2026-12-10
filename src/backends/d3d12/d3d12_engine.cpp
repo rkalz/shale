@@ -225,6 +225,7 @@ struct SilD3d12State {
     ID3D12PipelineState* pso_rmsnorm = nullptr;
     ID3D12PipelineState* pso_gemv_fp32 = nullptr;
     ID3D12PipelineState* pso_gemv_q4 = nullptr;
+    ID3D12PipelineState* pso_gemv_q4_w64 = nullptr;
     ID3D12PipelineState* pso_gemv_q4_glu = nullptr;
     ID3D12PipelineState* pso_gemv_t158 = nullptr;
     ID3D12PipelineState* pso_gemv_t158_2r = nullptr;
@@ -821,13 +822,14 @@ static void DispatchGemvEx(SilD3d12State* g, const GpuMatrix* w, const GpuBuf* x
         g->list->SetComputeRootUnorderedAccessView(6, y->va);
         g->list->Dispatch((UINT)w->rows, 1, 1);
     } else if (w->quant_type == SIL_QUANT_Q4_0) {
-        g->list->SetPipelineState(g->pso_gemv_q4);
+        int use_w64 = (w->rows <= 4096 && w->padded_cols <= 2048 && g->pso_gemv_q4_w64);
+        g->list->SetPipelineState(use_w64 ? g->pso_gemv_q4_w64 : g->pso_gemv_q4);
         g->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
         g->list->SetComputeRootShaderResourceView(1, w->qs.va);
         g->list->SetComputeRootShaderResourceView(2, w->scales.va);
         g->list->SetComputeRootShaderResourceView(3, x->va);
         g->list->SetComputeRootUnorderedAccessView(6, y->va);
-        g->list->Dispatch((UINT)((w->rows + 31) / 32), 1, 1);
+        g->list->Dispatch(use_w64 ? (UINT)((w->rows + 3) / 4) : (UINT)((w->rows + 31) / 32), 1, 1);
     } else {
         int use_2r = (w->rows >= 2048 && g->pso_gemv_t158_2r);
         g->list->SetPipelineState(use_2r ? g->pso_gemv_t158_2r : g->pso_gemv_t158);
@@ -1076,26 +1078,26 @@ SilD3d12State* d3d12_state_create_kv(const SilModel* m, SilKvType kv_type, const
         return nullptr;
     }
 
-    static const char* const k_infer_entries[20] = {
-        "embed_lookup", "rmsnorm_gcn", "gemv_fp32_gcn", "gemv_q4_0_gcn",
+    static const char* const k_infer_entries[21] = {
+        "embed_lookup", "rmsnorm_gcn", "gemv_fp32_gcn", "gemv_q4_0_gcn", "gemv_q4_0_w64_gcn",
         "gemv_q4_0_glu_gcn", "gemv_t158_gcn", "gemv_t158_2r_gcn", "gemv_t158_direct_gcn", "gemv_t158_glu_gcn",
         "gemm_fp32_gcn", "gemm_q4_0_gcn", "gemm_t158_gcn",
         "rope_kv_write_gcn", "rope_kv_write_i8_gcn", "gqa_attn_gcn", "gqa_attn_splitk_gcn", "gqa_attn_reduce_gcn",
         "ffn_act_gcn", "softcap_logits_gcn", "argmax_gcn"
     };
-    const uint8_t* bc_ptrs[20] = {};
-    size_t         bc_sizes[20] = {};
-    bool ok = sil_d3d12_compile_batch(src, src_len, "gcn1_infer.hlsl", k_infer_entries, 20, bc_ptrs, bc_sizes) != 0;
+    const uint8_t* bc_ptrs[21] = {};
+    size_t         bc_sizes[21] = {};
+    bool ok = sil_d3d12_compile_batch(src, src_len, "gcn1_infer.hlsl", k_infer_entries, 21, bc_ptrs, bc_sizes) != 0;
     free(src);
     if (ok) {
-        ID3D12PipelineState** psos[20] = {
-            &g->pso_embed, &g->pso_rmsnorm, &g->pso_gemv_fp32, &g->pso_gemv_q4,
+        ID3D12PipelineState** psos[21] = {
+            &g->pso_embed, &g->pso_rmsnorm, &g->pso_gemv_fp32, &g->pso_gemv_q4, &g->pso_gemv_q4_w64,
             &g->pso_gemv_q4_glu, &g->pso_gemv_t158, &g->pso_gemv_t158_2r, &g->pso_gemv_t158_direct, &g->pso_gemv_t158_glu,
             &g->pso_gemm_fp32, &g->pso_gemm_q4, &g->pso_gemm_t158,
             &g->pso_rope_kv, &g->pso_rope_kv_i8, &g->pso_gqa_attn, &g->pso_gqa_splitk, &g->pso_gqa_reduce,
             &g->pso_ffn_act, &g->pso_softcap, &g->pso_argmax
         };
-        for (int i = 0; i < 20; i++) {
+        for (int i = 0; i < 21; i++) {
             if (!CreatePsoFromBytecode(dev, g->rs, bc_ptrs[i], bc_sizes[i], psos[i])) {
                 ok = false;
                 break;
@@ -1279,7 +1281,7 @@ void d3d12_state_free(SilD3d12State* g) {
     SafeRel(g->lm_head.qs.res); SafeRel(g->lm_head.scales.res);
 
     SafeRel(g->pso_embed); SafeRel(g->pso_rmsnorm);
-    SafeRel(g->pso_gemv_fp32); SafeRel(g->pso_gemv_q4); SafeRel(g->pso_gemv_q4_glu);
+    SafeRel(g->pso_gemv_fp32); SafeRel(g->pso_gemv_q4); SafeRel(g->pso_gemv_q4_w64); SafeRel(g->pso_gemv_q4_glu);
     SafeRel(g->pso_gemv_t158); SafeRel(g->pso_gemv_t158_2r); SafeRel(g->pso_gemv_t158_direct); SafeRel(g->pso_gemv_t158_glu);
     SafeRel(g->pso_gemm_fp32); SafeRel(g->pso_gemm_q4); SafeRel(g->pso_gemm_t158);
     SafeRel(g->pso_rope_kv); SafeRel(g->pso_rope_kv_i8); SafeRel(g->pso_gqa_attn);
