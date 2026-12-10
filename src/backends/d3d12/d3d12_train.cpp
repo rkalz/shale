@@ -79,6 +79,9 @@ struct D3d12TrainCtx {
     ID3D12PipelineState* pso_attn_fwd_64 = nullptr;
     ID3D12PipelineState* pso_attn_dq_64 = nullptr;
     ID3D12PipelineState* pso_attn_dkv_64 = nullptr;
+    ID3D12PipelineState* pso_attn_fwd_tile64 = nullptr;
+    ID3D12PipelineState* pso_attn_dq_tile64 = nullptr;
+    ID3D12PipelineState* pso_attn_dkv_tile64 = nullptr;
     ID3D12PipelineState* pso_glu_fwd = nullptr;
     ID3D12PipelineState* pso_glu_bwd = nullptr;
     ID3D12PipelineState* pso_vec_add = nullptr;
@@ -542,41 +545,43 @@ static D3d12TrainCtx* CreateTrainCtx(const char* kernel_dir) {
         FreeTrainCtx(c);
         return nullptr;
     }
-    printf("[D3D12-TRAIN] Read gcn1_train.hlsl (%zu bytes), compiling 31 shaders...\n", slen);
+    printf("[D3D12-TRAIN] Read gcn1_train.hlsl (%zu bytes), compiling 34 shaders...\n", slen);
     fflush(stdout);
-    static const char* const k_train_entries[31] = {
+    static const char* const k_train_entries[34] = {
         "sgemm_nn_gcn", "sgemm_nt_gcn", "sgemm_tn_gcn",
         "sgemm_nn_128_gcn", "sgemm_nt_128_gcn", "sgemm_tn_128_gcn",
         "quantize_ste_t158_gcn",
         "embed_fwd_gcn", "embed_bwd_gcn", "rmsnorm_fwd_gcn", "rmsnorm_bwd_dx_gcn",
         "rmsnorm_bwd_dw_gcn", "rope_fwd_bwd_gcn", "attn_fwd_gcn", "attn_bwd_dq_gcn",
         "attn_bwd_dkv_gcn", "attn_fwd_64_gcn", "attn_bwd_dq_64_gcn", "attn_bwd_dkv_64_gcn",
+        "attn_fwd_tile64_gcn", "attn_bwd_dq_tile64_gcn", "attn_bwd_dkv_tile64_gcn",
         "relu2_glu_fwd_gcn", "relu2_glu_bwd_gcn", "vec_add_gcn",
         "zero_buf_gcn", "cross_entropy_fwd_bwd_gcn", "adamw_step_gcn",
         "muon_nesterov_prep_gcn", "muon_frob_partial_gcn", "muon_frob_inv_gcn",
         "muon_scale_buf_gcn", "muon_axpby_gcn", "muon_apply_gcn"
     };
-    const uint8_t* bc_ptrs[31] = {};
-    size_t         bc_sizes[31] = {};
-    bool ok = sil_d3d12_compile_batch(src, slen, "gcn1_train.hlsl", k_train_entries, 31, bc_ptrs, bc_sizes) != 0;
+    const uint8_t* bc_ptrs[34] = {};
+    size_t         bc_sizes[34] = {};
+    bool ok = sil_d3d12_compile_batch(src, slen, "gcn1_train.hlsl", k_train_entries, 34, bc_ptrs, bc_sizes) != 0;
     free(src);
     if (!ok) {
         printf("[D3D12-TRAIN] sil_d3d12_compile_batch failed\n"); fflush(stdout);
     }
     if (ok) {
-        ID3D12PipelineState** psos[31] = {
+        ID3D12PipelineState** psos[34] = {
             &c->pso_sgemm_nn, &c->pso_sgemm_nt, &c->pso_sgemm_tn,
             &c->pso_sgemm_nn_128, &c->pso_sgemm_nt_128, &c->pso_sgemm_tn_128,
             &c->pso_ste_t158,
             &c->pso_emb_fwd, &c->pso_emb_bwd, &c->pso_rms_fwd, &c->pso_rms_dx,
             &c->pso_rms_dw, &c->pso_rope, &c->pso_attn_fwd, &c->pso_attn_dq,
             &c->pso_attn_dkv, &c->pso_attn_fwd_64, &c->pso_attn_dq_64, &c->pso_attn_dkv_64,
+            &c->pso_attn_fwd_tile64, &c->pso_attn_dq_tile64, &c->pso_attn_dkv_tile64,
             &c->pso_glu_fwd, &c->pso_glu_bwd, &c->pso_vec_add,
             &c->pso_zero, &c->pso_ce, &c->pso_adamw,
             &c->pso_muon_prep, &c->pso_muon_frob_part, &c->pso_muon_frob_inv,
             &c->pso_muon_scale, &c->pso_muon_axpby, &c->pso_muon_apply
         };
-        for (int i = 0; i < 31; i++) {
+        for (int i = 0; i < 34; i++) {
             if (!CreateTrainPSOFromBC(dev, c->rs, bc_ptrs[i], bc_sizes[i], psos[i])) {
                 printf("[D3D12-TRAIN] CreateComputePipelineState failed for %s\n", k_train_entries[i]); fflush(stdout);
                 ok = false;
@@ -609,6 +614,7 @@ static void FreeTrainCtx(D3d12TrainCtx* c) {
     SafeRelT(c->pso_rms_fwd); SafeRelT(c->pso_rms_dx); SafeRelT(c->pso_rms_dw);
     SafeRelT(c->pso_rope); SafeRelT(c->pso_attn_fwd); SafeRelT(c->pso_attn_dq); SafeRelT(c->pso_attn_dkv);
     SafeRelT(c->pso_attn_fwd_64); SafeRelT(c->pso_attn_dq_64); SafeRelT(c->pso_attn_dkv_64);
+    SafeRelT(c->pso_attn_fwd_tile64); SafeRelT(c->pso_attn_dq_tile64); SafeRelT(c->pso_attn_dkv_tile64);
     SafeRelT(c->pso_glu_fwd); SafeRelT(c->pso_glu_bwd); SafeRelT(c->pso_vec_add);
     SafeRelT(c->pso_zero); SafeRelT(c->pso_ce); SafeRelT(c->pso_adamw);
     SafeRelT(c->pso_muon_prep); SafeRelT(c->pso_muon_frob_part); SafeRelT(c->pso_muon_frob_inv);
@@ -814,6 +820,118 @@ int d3d12_train_sanity_check(const char* kernel_dir) {
     }
     printf("  [%s] GCN 1.1 AttnFwd hd=64 64L| max_err=%.6f\n",
            (!c->device_removed && max_err_att64 < 1e-4f) ? "PASS" : "FAIL", max_err_att64);
+
+    /* Verify Tiled FlashAttention-2 LDS (Fwd, Bwd dQ, Bwd dK/dV) at S=128, H=8, KV=4, hd=64 */
+    float max_err_fa_fwd = 0.0f, max_err_fa_dq = 0.0f, max_err_fa_dkv = 0.0f;
+    if (c->pso_attn_fwd_tile64 && c->pso_attn_dq_tile64 && c->pso_attn_dkv_tile64) {
+        const uint32_t BS = 128, HH = 8, HKV = 4, HD = 64;
+        size_t qsz = (size_t)BS * HH * HD, kvsz = (size_t)BS * HKV * HD, lsz = (size_t)BS * HH;
+        float* hQ = (float*)malloc(qsz * 4u); float* hK = (float*)malloc(kvsz * 4u);
+        float* hV = (float*)malloc(kvsz * 4u); float* hDO = (float*)malloc(qsz * 4u);
+        float* hO = (float*)malloc(qsz * 4u); float* hDQ = (float*)malloc(qsz * 4u);
+        float* hDK = (float*)malloc(kvsz * 4u); float* hDV = (float*)malloc(kvsz * 4u);
+        for (size_t i = 0; i < qsz; i++) { hQ[i] = ((float)((i * 19) % 15) - 7.0f) * 0.1f; hDO[i] = ((float)((i * 29) % 13) - 6.0f) * 0.1f; }
+        for (size_t i = 0; i < kvsz; i++) { hK[i] = ((float)((i * 23) % 17) - 8.0f) * 0.1f; hV[i] = ((float)((i * 31) % 13) - 6.0f) * 0.1f; }
+        TrainBuf dQ, dK, dV, dO, dDO, dLse, dD, dDQ, dDK, dDV;
+        AllocTrainBuf(c, qsz * 4u, &dQ); AllocTrainBuf(c, kvsz * 4u, &dK); AllocTrainBuf(c, kvsz * 4u, &dV);
+        AllocTrainBuf(c, qsz * 4u, &dO); AllocTrainBuf(c, qsz * 4u, &dDO); AllocTrainBuf(c, lsz * 4u, &dLse);
+        AllocTrainBuf(c, lsz * 4u, &dD); AllocTrainBuf(c, qsz * 4u, &dDQ); AllocTrainBuf(c, kvsz * 4u, &dDK); AllocTrainBuf(c, kvsz * 4u, &dDV);
+        UploadTrainBytes(c, hQ, qsz * 4u, &dQ); UploadTrainBytes(c, hK, kvsz * 4u, &dK);
+        UploadTrainBytes(c, hV, kvsz * 4u, &dV); UploadTrainBytes(c, hDO, qsz * 4u, &dDO);
+        TrainRC arc = {};
+        arc.p0 = 1; arc.p1 = BS; arc.p2 = HH; arc.p3 = HKV; arc.p4 = HD; arc.f0 = 1.0f / sqrtf((float)HD);
+        uint32_t n_blk = (BS + 7u) / 8u;
+        c->alloc->Reset(); c->list->Reset(c->alloc, nullptr); c->list->SetComputeRootSignature(c->rs);
+        c->list->SetPipelineState(c->pso_attn_fwd_tile64);
+        c->list->SetComputeRoot32BitConstants(0, 8, &arc, 0);
+        c->list->SetComputeRootShaderResourceView(1, dQ.va);
+        c->list->SetComputeRootShaderResourceView(2, dK.va);
+        c->list->SetComputeRootShaderResourceView(3, dV.va);
+        c->list->SetComputeRootUnorderedAccessView(5, dO.va);
+        c->list->SetComputeRootUnorderedAccessView(6, dLse.va);
+        c->list->Dispatch(HH * n_blk, 1, 1);
+        TUavBarrier(c, dO.res); TUavBarrier(c, dLse.res);
+        c->list->SetPipelineState(c->pso_attn_dq_tile64);
+        c->list->SetComputeRoot32BitConstants(0, 8, &arc, 0);
+        c->list->SetComputeRootShaderResourceView(1, dDO.va);
+        c->list->SetComputeRootShaderResourceView(2, dQ.va);
+        c->list->SetComputeRootShaderResourceView(3, dK.va);
+        c->list->SetComputeRootShaderResourceView(4, dV.va);
+        c->list->SetComputeRootUnorderedAccessView(5, dLse.va);
+        c->list->SetComputeRootUnorderedAccessView(6, dDQ.va);
+        c->list->SetComputeRootUnorderedAccessView(7, dD.va);
+        c->list->SetComputeRootUnorderedAccessView(8, dO.va);
+        c->list->Dispatch(HH * n_blk, 1, 1);
+        TUavBarrier(c, dD.res);
+        c->list->SetPipelineState(c->pso_attn_dkv_tile64);
+        c->list->SetComputeRoot32BitConstants(0, 8, &arc, 0);
+        c->list->SetComputeRootShaderResourceView(1, dDO.va);
+        c->list->SetComputeRootShaderResourceView(2, dQ.va);
+        c->list->SetComputeRootShaderResourceView(3, dD.va);
+        c->list->SetComputeRootShaderResourceView(4, dV.va);
+        c->list->SetComputeRootUnorderedAccessView(5, dLse.va);
+        c->list->SetComputeRootUnorderedAccessView(6, dDK.va);
+        c->list->SetComputeRootUnorderedAccessView(7, dDV.va);
+        c->list->SetComputeRootUnorderedAccessView(8, dK.va);
+        c->list->Dispatch(HKV * n_blk, 1, 1);
+        SyncSubmit(c);
+        ReadbackTrainBytes(c, &dO, qsz * 4u, hO);
+        ReadbackTrainBytes(c, &dDQ, qsz * 4u, hDQ);
+        ReadbackTrainBytes(c, &dDK, kvsz * 4u, hDK);
+        ReadbackTrainBytes(c, &dDV, kvsz * 4u, hDV);
+        float* refDK = (float*)calloc(kvsz, 4u);
+        float* refDV = (float*)calloc(kvsz, 4u);
+        uint32_t kv_mul = HH / HKV;
+        for (uint32_t s = 0; s < BS; s++) for (uint32_t h = 0; h < HH; h++) {
+            uint32_t kvh = h / kv_mul;
+            float scores[128], probs[128], mx = -1e30f;
+            for (uint32_t j = 0; j <= s; j++) {
+                float dt = 0.0f;
+                for (uint32_t d = 0; d < HD; d++) dt += hQ[(s * HH + h) * HD + d] * hK[(j * HKV + kvh) * HD + d];
+                scores[j] = dt * arc.f0;
+                if (scores[j] > mx) mx = scores[j];
+            }
+            float lsum = 0.0f;
+            for (uint32_t j = 0; j <= s; j++) { probs[j] = expf(scores[j] - mx); lsum += probs[j]; }
+            for (uint32_t j = 0; j <= s; j++) probs[j] /= lsum;
+            float D_i = 0.0f;
+            for (uint32_t d = 0; d < HD; d++) {
+                float refO = 0.0f;
+                for (uint32_t j = 0; j <= s; j++) refO += probs[j] * hV[(j * HKV + kvh) * HD + d];
+                float errO = fabsf(hO[(s * HH + h) * HD + d] - refO);
+                if (errO > max_err_fa_fwd) max_err_fa_fwd = errO;
+                D_i += hDO[(s * HH + h) * HD + d] * refO;
+            }
+            float dp[128];
+            for (uint32_t j = 0; j <= s; j++) {
+                float dpv = 0.0f;
+                for (uint32_t d = 0; d < HD; d++) dpv += hDO[(s * HH + h) * HD + d] * hV[(j * HKV + kvh) * HD + d];
+                dp[j] = dpv;
+            }
+            for (uint32_t d = 0; d < HD; d++) {
+                float rdq = 0.0f;
+                for (uint32_t j = 0; j <= s; j++) {
+                    float ds = probs[j] * (dp[j] - D_i) * arc.f0;
+                    rdq += ds * hK[(j * HKV + kvh) * HD + d];
+                    refDK[(j * HKV + kvh) * HD + d] += ds * hQ[(s * HH + h) * HD + d];
+                    refDV[(j * HKV + kvh) * HD + d] += probs[j] * hDO[(s * HH + h) * HD + d];
+                }
+                float errDQ = fabsf(hDQ[(s * HH + h) * HD + d] - rdq);
+                if (errDQ > max_err_fa_dq) max_err_fa_dq = errDQ;
+            }
+        }
+        for (size_t i = 0; i < kvsz; i++) {
+            float ek = fabsf(hDK[i] - refDK[i]); if (ek > max_err_fa_dkv) max_err_fa_dkv = ek;
+            float ev = fabsf(hDV[i] - refDV[i]); if (ev > max_err_fa_dkv) max_err_fa_dkv = ev;
+        }
+        free(refDK); free(refDV);
+        FreeTrainBuf(&dQ); FreeTrainBuf(&dK); FreeTrainBuf(&dV); FreeTrainBuf(&dO); FreeTrainBuf(&dDO);
+        FreeTrainBuf(&dLse); FreeTrainBuf(&dD); FreeTrainBuf(&dDQ); FreeTrainBuf(&dDK); FreeTrainBuf(&dDV);
+        free(hQ); free(hK); free(hV); free(hDO); free(hO); free(hDQ); free(hDK); free(hDV);
+    }
+    printf("  [%s] GCN 1.1 FlashAttn LDS S=128| fwd=%.6f dq=%.6f dkv=%.6f\n",
+           (!c->device_removed && max_err_fa_fwd < 1e-4f && max_err_fa_dq < 1e-4f && max_err_fa_dkv < 1e-4f) ? "PASS" : "FAIL",
+           max_err_fa_fwd, max_err_fa_dq, max_err_fa_dkv);
 
     /* Benchmark 1024x1024 SGEMM */
     const uint32_t M2 = 1024;
@@ -2786,15 +2904,17 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
                 memset(&rc, 0, sizeof(rc));
                 rc.p0 = (uint32_t)B; rc.p1 = (uint32_t)S; rc.p2 = (uint32_t)cfg->n_heads; rc.p3 = (uint32_t)cfg->n_kv_heads; rc.p4 = (uint32_t)cfg->head_dim;
                 rc.f0 = 1.0f / sqrtf((float)cfg->head_dim);
+                int use_fa = (cfg->head_dim == 64 && S > 128 && c->pso_attn_fwd_tile64);
                 int use_att64 = ((cfg->head_dim == 64 || cfg->head_dim == 128) && c->pso_attn_fwd_64);
-                c->list->SetPipelineState(use_att64 ? c->pso_attn_fwd_64 : c->pso_attn_fwd);
+                c->list->SetPipelineState(use_fa ? c->pso_attn_fwd_tile64 : (use_att64 ? c->pso_attn_fwd_64 : c->pso_attn_fwd));
                 c->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
                 c->list->SetComputeRootShaderResourceView(1, la[l].q.va);
                 c->list->SetComputeRootShaderResourceView(2, la[l].k.va);
                 c->list->SetComputeRootShaderResourceView(3, la[l].v.va);
                 c->list->SetComputeRootUnorderedAccessView(5, la[l].att_out.va);
                 c->list->SetComputeRootUnorderedAccessView(6, la[l].probs.va);
-                c->list->Dispatch(use_att64 ? (uint32_t)(N_tok * cfg->n_heads) : (uint32_t)((N_tok * cfg->n_heads + 63) / 64), 1, 1);
+                c->list->Dispatch(use_fa ? (uint32_t)(B * cfg->n_heads * ((S + 7) / 8))
+                                         : (use_att64 ? (uint32_t)(N_tok * cfg->n_heads) : (uint32_t)((N_tok * cfg->n_heads + 63) / 64)), 1, 1);
                 TUavBarrier(c, la[l].att_out.res);
                 c->list->CopyBufferRegion(la[l].x_mid.res, 0, x_cur->res, 0, (UINT64)N_tok * d * 4ull);
                 TUavBarrier(c, la[l].x_mid.res);
@@ -3040,15 +3160,17 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
                 memset(&rc, 0, sizeof(rc));
                 rc.p0 = (uint32_t)B; rc.p1 = (uint32_t)S; rc.p2 = (uint32_t)cfg->n_heads; rc.p3 = (uint32_t)cfg->n_kv_heads; rc.p4 = (uint32_t)cfg->head_dim;
                 rc.f0 = 1.0f / sqrtf((float)cfg->head_dim);
+                int use_fa = (cfg->head_dim == 64 && S > 128 && c->pso_attn_fwd_tile64);
                 int use_att64 = ((cfg->head_dim == 64 || cfg->head_dim == 128) && c->pso_attn_fwd_64);
-                c->list->SetPipelineState(use_att64 ? c->pso_attn_fwd_64 : c->pso_attn_fwd);
+                c->list->SetPipelineState(use_fa ? c->pso_attn_fwd_tile64 : (use_att64 ? c->pso_attn_fwd_64 : c->pso_attn_fwd));
                 c->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
                 c->list->SetComputeRootShaderResourceView(1, la[l].q.va);
                 c->list->SetComputeRootShaderResourceView(2, la[l].k.va);
                 c->list->SetComputeRootShaderResourceView(3, la[l].v.va);
                 c->list->SetComputeRootUnorderedAccessView(5, la[l].att_out.va);
                 c->list->SetComputeRootUnorderedAccessView(6, la[l].probs.va);
-                c->list->Dispatch(use_att64 ? (uint32_t)(N_tok * cfg->n_heads) : (uint32_t)((N_tok * cfg->n_heads + 63) / 64), 1, 1);
+                c->list->Dispatch(use_fa ? (uint32_t)(B * cfg->n_heads * ((S + 7) / 8))
+                                         : (use_att64 ? (uint32_t)(N_tok * cfg->n_heads) : (uint32_t)((N_tok * cfg->n_heads + 63) / 64)), 1, 1);
                 TUavBarrier(c, la[l].att_out.res);
                 ProfEnd(c, pa0);
 
@@ -3261,25 +3383,54 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
                 memset(&rc, 0, sizeof(rc));
                 rc.p0 = (uint32_t)B; rc.p1 = (uint32_t)S; rc.p2 = (uint32_t)cfg->n_heads; rc.p3 = (uint32_t)cfg->n_kv_heads; rc.p4 = (uint32_t)cfg->head_dim;
                 rc.f0 = 1.0f / sqrtf((float)cfg->head_dim);
+                int use_fa_bwd = (cfg->head_dim == 64 && S > 128 && c->pso_attn_dq_tile64 && c->pso_attn_dkv_tile64);
                 int use_att64 = ((cfg->head_dim == 64 || cfg->head_dim == 128) && c->pso_attn_dq_64 && c->pso_attn_dkv_64);
-                c->list->SetPipelineState(use_att64 ? c->pso_attn_dq_64 : c->pso_attn_dq);
-                c->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
-                c->list->SetComputeRootShaderResourceView(1, d_h1.va);
-                c->list->SetComputeRootShaderResourceView(2, la[l].q.va);
-                c->list->SetComputeRootShaderResourceView(3, la[l].k.va);
-                c->list->SetComputeRootShaderResourceView(4, la[l].v.va);
-                c->list->SetComputeRootUnorderedAccessView(5, la[l].probs.va);
-                c->list->SetComputeRootUnorderedAccessView(6, dq.va);
-                c->list->SetComputeRootUnorderedAccessView(7, d_attn_dot.va);
-                c->list->Dispatch(use_att64 ? (uint32_t)(N_tok * cfg->n_heads) : (uint32_t)((N_tok * cfg->n_heads + 63) / 64), 1, 1);
-                TUavBarrier(c, d_attn_dot.res);
+                if (use_fa_bwd) {
+                    uint32_t n_blk = (uint32_t)((S + 7) / 8);
+                    c->list->SetPipelineState(c->pso_attn_dq_tile64);
+                    c->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
+                    c->list->SetComputeRootShaderResourceView(1, d_h1.va);
+                    c->list->SetComputeRootShaderResourceView(2, la[l].q.va);
+                    c->list->SetComputeRootShaderResourceView(3, la[l].k.va);
+                    c->list->SetComputeRootShaderResourceView(4, la[l].v.va);
+                    c->list->SetComputeRootUnorderedAccessView(5, la[l].probs.va);
+                    c->list->SetComputeRootUnorderedAccessView(6, dq.va);
+                    c->list->SetComputeRootUnorderedAccessView(7, d_attn_dot.va);
+                    c->list->SetComputeRootUnorderedAccessView(8, la[l].att_out.va);
+                    c->list->Dispatch((uint32_t)(B * cfg->n_heads * n_blk), 1, 1);
+                    TUavBarrier(c, d_attn_dot.res);
 
-                c->list->SetPipelineState(use_att64 ? c->pso_attn_dkv_64 : c->pso_attn_dkv);
-                c->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
-                c->list->SetComputeRootShaderResourceView(3, d_attn_dot.va);
-                c->list->SetComputeRootUnorderedAccessView(6, dk.va);
-                c->list->SetComputeRootUnorderedAccessView(7, dv.va);
-                c->list->Dispatch(use_att64 ? (uint32_t)(N_tok * cfg->n_kv_heads) : (uint32_t)((N_tok * cfg->n_kv_heads + 63) / 64), 1, 1);
+                    c->list->SetPipelineState(c->pso_attn_dkv_tile64);
+                    c->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
+                    c->list->SetComputeRootShaderResourceView(1, d_h1.va);
+                    c->list->SetComputeRootShaderResourceView(2, la[l].q.va);
+                    c->list->SetComputeRootShaderResourceView(3, d_attn_dot.va);
+                    c->list->SetComputeRootShaderResourceView(4, la[l].v.va);
+                    c->list->SetComputeRootUnorderedAccessView(5, la[l].probs.va);
+                    c->list->SetComputeRootUnorderedAccessView(6, dk.va);
+                    c->list->SetComputeRootUnorderedAccessView(7, dv.va);
+                    c->list->SetComputeRootUnorderedAccessView(8, la[l].k.va);
+                    c->list->Dispatch((uint32_t)(B * cfg->n_kv_heads * n_blk), 1, 1);
+                } else {
+                    c->list->SetPipelineState(use_att64 ? c->pso_attn_dq_64 : c->pso_attn_dq);
+                    c->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
+                    c->list->SetComputeRootShaderResourceView(1, d_h1.va);
+                    c->list->SetComputeRootShaderResourceView(2, la[l].q.va);
+                    c->list->SetComputeRootShaderResourceView(3, la[l].k.va);
+                    c->list->SetComputeRootShaderResourceView(4, la[l].v.va);
+                    c->list->SetComputeRootUnorderedAccessView(5, la[l].probs.va);
+                    c->list->SetComputeRootUnorderedAccessView(6, dq.va);
+                    c->list->SetComputeRootUnorderedAccessView(7, d_attn_dot.va);
+                    c->list->Dispatch(use_att64 ? (uint32_t)(N_tok * cfg->n_heads) : (uint32_t)((N_tok * cfg->n_heads + 63) / 64), 1, 1);
+                    TUavBarrier(c, d_attn_dot.res);
+
+                    c->list->SetPipelineState(use_att64 ? c->pso_attn_dkv_64 : c->pso_attn_dkv);
+                    c->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
+                    c->list->SetComputeRootShaderResourceView(3, d_attn_dot.va);
+                    c->list->SetComputeRootUnorderedAccessView(6, dk.va);
+                    c->list->SetComputeRootUnorderedAccessView(7, dv.va);
+                    c->list->Dispatch(use_att64 ? (uint32_t)(N_tok * cfg->n_kv_heads) : (uint32_t)((N_tok * cfg->n_kv_heads + 63) / 64), 1, 1);
+                }
                 {
                     ID3D12Resource* qkv_a[3] = { dq.res, dk.res, dv.res };
                     TUavBarrierBatch(c, qkv_a, 3);
