@@ -1300,13 +1300,41 @@ void d3d12_state_reset_kv(SilD3d12State* g) {
     (void)g; /* pos=0 overwrites KV sequentially */
 }
 
-static void RecordForwardStep(SilD3d12State* g, int32_t token, int use_indirect_tok, int32_t pos) {
+struct D3d12DecodeProf {
+    ID3D12QueryHeap* heap;
+    int              next_slot;
+    int              span_cat[512];
+    int              span_s0[512];
+    int              span_s1[512];
+    int              n_spans;
+};
+
+static int DecProfBegin(ID3D12GraphicsCommandList* list, D3d12DecodeProf* p, int cat) {
+    if (!p || !p->heap || p->next_slot + 2 > 1024 || p->n_spans >= 512) return -1;
+    int id = p->n_spans++;
+    int s0 = p->next_slot++;
+    p->span_cat[id] = cat;
+    p->span_s0[id] = s0;
+    p->span_s1[id] = -1;
+    list->EndQuery(p->heap, D3D12_QUERY_TYPE_TIMESTAMP, (UINT)s0);
+    return id;
+}
+
+static void DecProfEnd(ID3D12GraphicsCommandList* list, D3d12DecodeProf* p, int id) {
+    if (!p || id < 0 || id >= p->n_spans) return;
+    int s1 = p->next_slot++;
+    p->span_s1[id] = s1;
+    list->EndQuery(p->heap, D3D12_QUERY_TYPE_TIMESTAMP, (UINT)s1);
+}
+
+static void RecordForwardStep(SilD3d12State* g, int32_t token, int use_indirect_tok, int32_t pos, D3d12DecodeProf* prof = nullptr) {
     const SilConfig* c = &g->m->cfg;
     int32_t q_dim = c->n_heads * c->head_dim;
     int use_silu = (c->arch_flags & SIL_FLAG_SILU) ? 1 : 0;
 
     /* 1. Embed lookup -> x */
     {
+        int pe = DecProfBegin(g->list, prof, 0);
         RootConsts rc = {};
         D3D12_GPU_VIRTUAL_ADDRESS emb_va = g->token_emb.va;
         if (g->token_emb_cpu_fallback && g->emb_row_up_ptr) {
@@ -1332,6 +1360,7 @@ static void RecordForwardStep(SilD3d12State* g, int32_t token, int use_indirect_
         g->list->SetComputeRootUnorderedAccessView(6, g->x.va);
         g->list->Dispatch((UINT)((c->d_model + 63) / 64), 1, 1);
         UavBarrier(g->list, g->x.res);
+        DecProfEnd(g->list, prof, pe);
     }
 
     for (int32_t l = 0; l < c->n_layers; l++) {
@@ -1339,6 +1368,7 @@ static void RecordForwardStep(SilD3d12State* g, int32_t token, int use_indirect_
         RootConsts rc = {};
 
         /* RMSNorm att: x -> xb */
+        int pr0 = DecProfBegin(g->list, prof, 1);
         rc.p0 = (uint32_t)c->d_model;
         rc.f0 = c->rms_eps;
         g->list->SetPipelineState(g->pso_rmsnorm);
@@ -1348,12 +1378,14 @@ static void RecordForwardStep(SilD3d12State* g, int32_t token, int use_indirect_
         g->list->SetComputeRootUnorderedAccessView(6, g->xb.va);
         g->list->Dispatch(1, 1, 1);
         UavBarrier(g->list, g->xb.res);
+        DecProfEnd(g->list, prof, pr0);
 
         int32_t kv_dim = c->n_kv_heads * c->head_dim;
         D3D12_GPU_VIRTUAL_ADDRESS q_va = g->q.va;
         D3D12_GPU_VIRTUAL_ADDRESS k_va = g->k.va;
         D3D12_GPU_VIRTUAL_ADDRESS v_va = g->v.va;
         ID3D12Resource* q_res = g->q.res;
+        int pq = DecProfBegin(g->list, prof, 2);
         if (gl->has_wqkv) {
             DispatchGemvEx(g, &gl->wqkv, &g->xb, &g->qkv, 0, 1);
             q_va = g->qkv.va;
@@ -1367,8 +1399,10 @@ static void RecordForwardStep(SilD3d12State* g, int32_t token, int use_indirect_
             ID3D12Resource* qkv_res[3] = { g->q.res, g->k.res, g->v.res };
             UavBarrierBatch(g->list, qkv_res, 3);
         }
+        DecProfEnd(g->list, prof, pq);
 
         /* RoPE + KV write */
+        int prp = DecProfBegin(g->list, prof, 3);
         memset(&rc, 0, sizeof(rc));
         rc.p0 = (uint32_t)pos;
         rc.p1 = (uint32_t)c->n_heads;
@@ -1390,14 +1424,20 @@ static void RecordForwardStep(SilD3d12State* g, int32_t token, int use_indirect_
             ID3D12Resource* rope_res[3] = { q_res, g->k_caches[l].res, g->v_caches[l].res };
             UavBarrierBatch(g->list, rope_res, 3);
         }
+        DecProfEnd(g->list, prof, prp);
 
         /* Causal GQA Attention -> xb2 */
+        int pa = DecProfBegin(g->list, prof, 4);
         DispatchGqaAttn(g, q_va, l, g->xb2.va, g->xb2.res, pos, 1);
+        DecProfEnd(g->list, prof, pa);
 
         /* Wo + residual -> x */
+        int pwo = DecProfBegin(g->list, prof, 5);
         DispatchGemv(g, &gl->wo, &g->xb2, &g->x, 1);
+        DecProfEnd(g->list, prof, pwo);
 
         /* RMSNorm ffn: x -> xb */
+        int pr1 = DecProfBegin(g->list, prof, 1);
         memset(&rc, 0, sizeof(rc));
         rc.p0 = (uint32_t)c->d_model;
         rc.f0 = c->rms_eps;
@@ -1408,8 +1448,10 @@ static void RecordForwardStep(SilD3d12State* g, int32_t token, int use_indirect_
         g->list->SetComputeRootUnorderedAccessView(6, g->xb.va);
         g->list->Dispatch(1, 1, 1);
         UavBarrier(g->list, g->xb.res);
+        DecProfEnd(g->list, prof, pr1);
 
         /* Fused W1+W3+Act -> hb (for Q4_0 & T158), else fallback to separate dispatches */
+        int pff = DecProfBegin(g->list, prof, 6);
         if (gl->w1.quant_type == gl->w3.quant_type &&
             (gl->w1.quant_type == SIL_QUANT_T158 || gl->w1.quant_type == SIL_QUANT_Q4_0)) {
             memset(&rc, 0, sizeof(rc));
@@ -1446,12 +1488,16 @@ static void RecordForwardStep(SilD3d12State* g, int32_t token, int use_indirect_
             g->list->Dispatch((UINT)((c->d_ff + 63) / 64), 1, 1);
             UavBarrier(g->list, g->hb.res);
         }
+        DecProfEnd(g->list, prof, pff);
 
+        int pw2 = DecProfBegin(g->list, prof, 7);
         DispatchGemv(g, &gl->w2, &g->hb, &g->x, 1);
+        DecProfEnd(g->list, prof, pw2);
     }
 
     /* Final RMSNorm -> xb */
     {
+        int prf = DecProfBegin(g->list, prof, 1);
         RootConsts rc = {};
         rc.p0 = (uint32_t)c->d_model;
         rc.f0 = c->rms_eps;
@@ -1462,10 +1508,15 @@ static void RecordForwardStep(SilD3d12State* g, int32_t token, int use_indirect_
         g->list->SetComputeRootUnorderedAccessView(6, g->xb.va);
         g->list->Dispatch(1, 1, 1);
         UavBarrier(g->list, g->xb.res);
+        DecProfEnd(g->list, prof, prf);
     }
 
     /* lm_head -> logits */
-    DispatchGemv(g, &g->lm_head, &g->xb, &g->logits, 0);
+    {
+        int plm = DecProfBegin(g->list, prof, 8);
+        DispatchGemv(g, &g->lm_head, &g->xb, &g->logits, 0);
+        DecProfEnd(g->list, prof, plm);
+    }
 
     if (c->arch_flags & SIL_FLAG_SOFTCAP) {
         RootConsts rc = {};
@@ -1480,6 +1531,7 @@ static void RecordForwardStep(SilD3d12State* g, int32_t token, int use_indirect_
 
     /* Argmax -> out_tok */
     {
+        int pam = DecProfBegin(g->list, prof, 9);
         RootConsts rc = {};
         rc.p0 = (uint32_t)c->vocab_size;
         g->list->SetPipelineState(g->pso_argmax);
@@ -1488,7 +1540,75 @@ static void RecordForwardStep(SilD3d12State* g, int32_t token, int use_indirect_
         g->list->SetComputeRootUnorderedAccessView(6, g->out_tok.va);
         g->list->Dispatch(1, 1, 1);
         UavBarrier(g->list, g->out_tok.res);
+        DecProfEnd(g->list, prof, pam);
     }
+}
+
+void d3d12_profile_decode(SilD3d12State* g, int32_t token, int32_t pos) {
+    if (!g || !g->m) return;
+    const SilConfig* c = &g->m->cfg;
+    if (token < 0 || token >= c->vocab_size) token = 0;
+    if (pos < 0) pos = 0;
+    if (pos >= c->max_seq_len) pos = c->max_seq_len - 1;
+
+    UINT64 freq = 0;
+    if (FAILED(g->queue->GetTimestampFrequency(&freq)) || freq == 0) return;
+
+    D3D12_QUERY_HEAP_DESC qhd = {};
+    qhd.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+    qhd.Count = 1024;
+    ID3D12QueryHeap* heap = nullptr;
+    ID3D12Resource* rb = nullptr;
+    if (FAILED(g->dev->CreateQueryHeap(&qhd, __uuidof(ID3D12QueryHeap), (void**)&heap)) ||
+        !CreateReadbackBuf(g->dev, 1024ull * sizeof(UINT64), &rb)) {
+        SafeRel(heap); SafeRel(rb);
+        return;
+    }
+
+    d3d12_forward_token(g, token, pos, nullptr);
+
+    D3d12DecodeProf prof = {};
+    prof.heap = heap;
+
+    g->alloc->Reset();
+    g->list->Reset(g->alloc, nullptr);
+    g->list->SetComputeRootSignature(g->rs);
+    RecordForwardStep(g, token, 0, pos, &prof);
+    if (prof.next_slot > 0) {
+        g->list->ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, (UINT)prof.next_slot, rb, 0);
+    }
+    g->list->Close();
+
+    ID3D12CommandList* lists[] = { g->list };
+    g->queue->ExecuteCommandLists(1, lists);
+    g->fence_val++;
+    g->queue->Signal(g->fence, g->fence_val);
+    if (g->fence->GetCompletedValue() < g->fence_val) {
+        g->fence->SetEventOnCompletion(g->fence_val, g->fence_ev);
+        WaitForSingleObject(g->fence_ev, 5000);
+    }
+
+    void* p = nullptr;
+    if (prof.next_slot > 0 && SUCCEEDED(rb->Map(0, nullptr, &p)) && p) {
+        const UINT64* ts = (const UINT64*)p;
+        double cat_ms[10] = {};
+        for (int i = 0; i < prof.n_spans; i++) {
+            int s0 = prof.span_s0[i], s1 = prof.span_s1[i];
+            if (s0 >= 0 && s1 > s0 && ts[s1] >= ts[s0]) {
+                cat_ms[prof.span_cat[i]] += ((double)(ts[s1] - ts[s0]) / (double)freq) * 1000.0;
+            }
+        }
+        D3D12_RANGE empty = { 0, 0 };
+        rb->Unmap(0, &empty);
+        double tot = 0.0;
+        for (int i = 0; i < 10; i++) tot += cat_ms[i];
+        printf("[D3D12-DECODE-PROF] pos=%d GPU=%.2fms | Emb=%.2f | RMS=%.2f | Wqkv=%.2f | RoPE=%.2f | Attn=%.2f | Wo=%.2f | FFN=%.2f | W2=%.2f | LMH=%.2f | Arg=%.2f\n",
+               pos, tot, cat_ms[0], cat_ms[1], cat_ms[2], cat_ms[3], cat_ms[4],
+               cat_ms[5], cat_ms[6], cat_ms[7], cat_ms[8], cat_ms[9]);
+        fflush(stdout);
+    }
+    SafeRel(rb);
+    SafeRel(heap);
 }
 
 int32_t d3d12_forward_token(SilD3d12State* g, int32_t token, int32_t pos, float* out_logits) {
