@@ -757,6 +757,288 @@ void sgemm_tn_128_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     }
 }
 
+/* 1c. High-Occupancy 128x64 (8x4 register-blocked, single-buffered BK=16 with register prefetch) SGEMM
+ *     Precondition: (M & 3) == 0, (N & 3) == 0, (K & 15) == 0, K >= 16 */
+groupshared float  s_A16[16][130];
+groupshared float  s_B16_nt[16][66];
+groupshared float4 s_A16_4[16][33];
+groupshared float4 s_B16_4[16][17];
+
+#pragma warning(disable : 4714)
+[numthreads(16, 16, 1)]
+void sgemm_nn_128x64_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+    uint lx = gtid.x, ly = gtid.y;
+    uint tid = ly * 16u + lx;
+    uint row0 = gid.y * 128u + ly * 4u;
+    uint row1 = row0 + 64u;
+    uint col0 = gid.x * 64u + lx * 4u;
+
+    float acc[8][4];
+    [unroll] for (uint ai = 0u; ai < 8u; ai++) [unroll] for (uint aj = 0u; aj < 4u; aj++) acc[ai][aj] = 0.0f;
+
+    uint ar = tid >> 2u;
+    uint ak = (tid & 3u) * 4u;
+    uint gr0 = gid.y * 128u + ar;
+    uint gr1 = gr0 + 64u;
+    bool gr0_ok = (gr0 < p0);
+    bool gr1_ok = (gr1 < p0);
+
+    uint bk = tid >> 4u;
+    uint bc4 = tid & 15u;
+    uint gbc = gid.x * 64u + bc4 * 4u;
+    bool gbc_ok = (gbc + 4u <= p1);
+
+    uint4 av0 = gr0_ok ? srv0.Load4((gr0 * p2 + ak) * 4u) : uint4(0u, 0u, 0u, 0u);
+    uint4 av1 = gr1_ok ? srv0.Load4((gr1 * p2 + ak) * 4u) : uint4(0u, 0u, 0u, 0u);
+    uint4 bv0 = gbc_ok ? srv1.Load4((bk * p1 + gbc) * 4u) : uint4(0u, 0u, 0u, 0u);
+    s_A16[ak + 0u][ar] = asfloat(av0.x); s_A16[ak + 1u][ar] = asfloat(av0.y);
+    s_A16[ak + 2u][ar] = asfloat(av0.z); s_A16[ak + 3u][ar] = asfloat(av0.w);
+    s_A16[ak + 0u][ar + 64u] = asfloat(av1.x); s_A16[ak + 1u][ar + 64u] = asfloat(av1.y);
+    s_A16[ak + 2u][ar + 64u] = asfloat(av1.z); s_A16[ak + 3u][ar + 64u] = asfloat(av1.w);
+    s_B16_4[bk][bc4] = asfloat(bv0);
+    GroupMemoryBarrierWithGroupSync();
+
+    for (uint k0 = 0u; k0 < p2; k0 += 16u) {
+        uint k_next = k0 + 16u;
+        bool has_next = (k_next < p2);
+        uint4 av_nxt0 = uint4(0u, 0u, 0u, 0u);
+        uint4 av_nxt1 = uint4(0u, 0u, 0u, 0u);
+        uint4 bv_nxt  = uint4(0u, 0u, 0u, 0u);
+        if (has_next) {
+            if (gr0_ok) av_nxt0 = srv0.Load4((gr0 * p2 + k_next + ak) * 4u);
+            if (gr1_ok) av_nxt1 = srv0.Load4((gr1 * p2 + k_next + ak) * 4u);
+            if (gbc_ok) bv_nxt  = srv1.Load4(((k_next + bk) * p1 + gbc) * 4u);
+        }
+        [unroll]
+        for (uint kk = 0u; kk < 16u; kk++) {
+            float a[8];
+            [unroll] for (uint p = 0u; p < 4u; p++) {
+                a[p]      = s_A16[kk][ly * 4u + p];
+                a[p + 4u] = s_A16[kk][ly * 4u + 64u + p];
+            }
+            float4 b4 = s_B16_4[kk][lx];
+            [unroll] for (uint m0 = 0u; m0 < 8u; m0++) {
+                float am = a[m0];
+                acc[m0][0] += am * b4.x;
+                acc[m0][1] += am * b4.y;
+                acc[m0][2] += am * b4.z;
+                acc[m0][3] += am * b4.w;
+            }
+        }
+        if (has_next) {
+            GroupMemoryBarrierWithGroupSync();
+            s_A16[ak + 0u][ar] = asfloat(av_nxt0.x); s_A16[ak + 1u][ar] = asfloat(av_nxt0.y);
+            s_A16[ak + 2u][ar] = asfloat(av_nxt0.z); s_A16[ak + 3u][ar] = asfloat(av_nxt0.w);
+            s_A16[ak + 0u][ar + 64u] = asfloat(av_nxt1.x); s_A16[ak + 1u][ar + 64u] = asfloat(av_nxt1.y);
+            s_A16[ak + 2u][ar + 64u] = asfloat(av_nxt1.z); s_A16[ak + 3u][ar + 64u] = asfloat(av_nxt1.w);
+            s_B16_4[bk][bc4] = asfloat(bv_nxt);
+            GroupMemoryBarrierWithGroupSync();
+        }
+    }
+
+    if (col0 + 4u <= p1) {
+        for (uint qy = 0u; qy < 2u; qy++) {
+            uint rbase = (qy == 0u) ? row0 : row1;
+            for (uint oi = 0u; oi < 4u; oi++) {
+                uint r = rbase + oi;
+                if (r >= p0) continue;
+                uint ridx = qy * 4u + oi;
+                uint byte_off = (r * p1 + col0) * 4u;
+                if (f1 == 0.0f) {
+                    uav0.Store4(byte_off, uint4(asuint(f0 * acc[ridx][0]), asuint(f0 * acc[ridx][1]),
+                                                asuint(f0 * acc[ridx][2]), asuint(f0 * acc[ridx][3])));
+                } else {
+                    uint4 prev = uav0.Load4(byte_off);
+                    uav0.Store4(byte_off, uint4(asuint(f0 * acc[ridx][0] + f1 * asfloat(prev.x)),
+                                                asuint(f0 * acc[ridx][1] + f1 * asfloat(prev.y)),
+                                                asuint(f0 * acc[ridx][2] + f1 * asfloat(prev.z)),
+                                                asuint(f0 * acc[ridx][3] + f1 * asfloat(prev.w))));
+                }
+            }
+        }
+    }
+}
+
+#pragma warning(disable : 4714)
+[numthreads(16, 16, 1)]
+void sgemm_nt_128x64_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+    uint lx = gtid.x, ly = gtid.y;
+    uint tid = ly * 16u + lx;
+    uint row0 = gid.y * 128u + ly * 4u;
+    uint row1 = row0 + 64u;
+    uint col0 = gid.x * 64u + lx * 4u;
+
+    float acc[8][4];
+    [unroll] for (uint ai = 0u; ai < 8u; ai++) [unroll] for (uint aj = 0u; aj < 4u; aj++) acc[ai][aj] = 0.0f;
+
+    uint ar = tid >> 2u;
+    uint ak = (tid & 3u) * 4u;
+    uint gr0 = gid.y * 128u + ar;
+    uint gr1 = gr0 + 64u;
+    uint gbn = gid.x * 64u + ar;
+    bool gr0_ok = (gr0 < p0);
+    bool gr1_ok = (gr1 < p0);
+    bool gbn_ok = (gbn < p1);
+
+    uint4 av0 = gr0_ok ? srv0.Load4((gr0 * p2 + ak) * 4u) : uint4(0u, 0u, 0u, 0u);
+    uint4 av1 = gr1_ok ? srv0.Load4((gr1 * p2 + ak) * 4u) : uint4(0u, 0u, 0u, 0u);
+    uint4 bv0 = gbn_ok ? srv1.Load4((gbn * p2 + ak) * 4u) : uint4(0u, 0u, 0u, 0u);
+    s_A16[ak + 0u][ar] = asfloat(av0.x); s_A16[ak + 1u][ar] = asfloat(av0.y);
+    s_A16[ak + 2u][ar] = asfloat(av0.z); s_A16[ak + 3u][ar] = asfloat(av0.w);
+    s_A16[ak + 0u][ar + 64u] = asfloat(av1.x); s_A16[ak + 1u][ar + 64u] = asfloat(av1.y);
+    s_A16[ak + 2u][ar + 64u] = asfloat(av1.z); s_A16[ak + 3u][ar + 64u] = asfloat(av1.w);
+    s_B16_nt[ak + 0u][ar] = asfloat(bv0.x); s_B16_nt[ak + 1u][ar] = asfloat(bv0.y);
+    s_B16_nt[ak + 2u][ar] = asfloat(bv0.z); s_B16_nt[ak + 3u][ar] = asfloat(bv0.w);
+    GroupMemoryBarrierWithGroupSync();
+
+    for (uint k0 = 0u; k0 < p2; k0 += 16u) {
+        uint k_next = k0 + 16u;
+        bool has_next = (k_next < p2);
+        uint4 av_nxt0 = uint4(0u, 0u, 0u, 0u);
+        uint4 av_nxt1 = uint4(0u, 0u, 0u, 0u);
+        uint4 bv_nxt  = uint4(0u, 0u, 0u, 0u);
+        if (has_next) {
+            if (gr0_ok) av_nxt0 = srv0.Load4((gr0 * p2 + k_next + ak) * 4u);
+            if (gr1_ok) av_nxt1 = srv0.Load4((gr1 * p2 + k_next + ak) * 4u);
+            if (gbn_ok) bv_nxt  = srv1.Load4((gbn * p2 + k_next + ak) * 4u);
+        }
+        [unroll]
+        for (uint kk = 0u; kk < 16u; kk++) {
+            float a[8], b[4];
+            [unroll] for (uint p = 0u; p < 4u; p++) {
+                a[p]      = s_A16[kk][ly * 4u + p];
+                a[p + 4u] = s_A16[kk][ly * 4u + 64u + p];
+                b[p]      = s_B16_nt[kk][lx * 4u + p];
+            }
+            [unroll] for (uint m0 = 0u; m0 < 8u; m0++) {
+                float am = a[m0];
+                acc[m0][0] += am * b[0];
+                acc[m0][1] += am * b[1];
+                acc[m0][2] += am * b[2];
+                acc[m0][3] += am * b[3];
+            }
+        }
+        if (has_next) {
+            GroupMemoryBarrierWithGroupSync();
+            s_A16[ak + 0u][ar] = asfloat(av_nxt0.x); s_A16[ak + 1u][ar] = asfloat(av_nxt0.y);
+            s_A16[ak + 2u][ar] = asfloat(av_nxt0.z); s_A16[ak + 3u][ar] = asfloat(av_nxt0.w);
+            s_A16[ak + 0u][ar + 64u] = asfloat(av_nxt1.x); s_A16[ak + 1u][ar + 64u] = asfloat(av_nxt1.y);
+            s_A16[ak + 2u][ar + 64u] = asfloat(av_nxt1.z); s_A16[ak + 3u][ar + 64u] = asfloat(av_nxt1.w);
+            s_B16_nt[ak + 0u][ar] = asfloat(bv_nxt.x); s_B16_nt[ak + 1u][ar] = asfloat(bv_nxt.y);
+            s_B16_nt[ak + 2u][ar] = asfloat(bv_nxt.z); s_B16_nt[ak + 3u][ar] = asfloat(bv_nxt.w);
+            GroupMemoryBarrierWithGroupSync();
+        }
+    }
+
+    if (col0 + 4u <= p1) {
+        for (uint qy = 0u; qy < 2u; qy++) {
+            uint rbase = (qy == 0u) ? row0 : row1;
+            for (uint oi = 0u; oi < 4u; oi++) {
+                uint r = rbase + oi;
+                if (r >= p0) continue;
+                uint ridx = qy * 4u + oi;
+                uint byte_off = (r * p1 + col0) * 4u;
+                if (f1 == 0.0f) {
+                    uav0.Store4(byte_off, uint4(asuint(f0 * acc[ridx][0]), asuint(f0 * acc[ridx][1]),
+                                                asuint(f0 * acc[ridx][2]), asuint(f0 * acc[ridx][3])));
+                } else {
+                    uint4 prev = (p4 == 1u) ? srv2.Load4(byte_off) : uav0.Load4(byte_off);
+                    uav0.Store4(byte_off, uint4(asuint(f0 * acc[ridx][0] + f1 * asfloat(prev.x)),
+                                                asuint(f0 * acc[ridx][1] + f1 * asfloat(prev.y)),
+                                                asuint(f0 * acc[ridx][2] + f1 * asfloat(prev.z)),
+                                                asuint(f0 * acc[ridx][3] + f1 * asfloat(prev.w))));
+                }
+            }
+        }
+    }
+}
+
+#pragma warning(disable : 4714)
+[numthreads(16, 16, 1)]
+void sgemm_tn_128x64_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+    uint lx = gtid.x, ly = gtid.y;
+    uint tid = ly * 16u + lx;
+    uint row0 = gid.y * 128u + ly * 4u;
+    uint row1 = row0 + 64u;
+    uint col0 = gid.x * 64u + lx * 4u;
+
+    float acc[8][4];
+    [unroll] for (uint ai = 0u; ai < 8u; ai++) [unroll] for (uint aj = 0u; aj < 4u; aj++) acc[ai][aj] = 0.0f;
+
+    uint ak = tid >> 4u;
+    uint ac4 = tid & 15u;
+    uint gar0 = gid.y * 128u + ac4 * 4u;
+    uint gar1 = gar0 + 64u;
+    uint gbc  = gid.x * 64u  + ac4 * 4u;
+    bool gar0_ok = (gar0 + 4u <= p0);
+    bool gar1_ok = (gar1 + 4u <= p0);
+    bool gbc_ok  = (gbc  + 4u <= p1);
+
+    uint4 av0 = gar0_ok ? srv0.Load4((ak * p0 + gar0) * 4u) : uint4(0u, 0u, 0u, 0u);
+    uint4 av1 = gar1_ok ? srv0.Load4((ak * p0 + gar1) * 4u) : uint4(0u, 0u, 0u, 0u);
+    uint4 bv0 = gbc_ok  ? srv1.Load4((ak * p1 + gbc) * 4u)  : uint4(0u, 0u, 0u, 0u);
+    s_A16_4[ak][ac4]       = asfloat(av0);
+    s_A16_4[ak][ac4 + 16u] = asfloat(av1);
+    s_B16_4[ak][ac4]       = asfloat(bv0);
+    GroupMemoryBarrierWithGroupSync();
+
+    for (uint k0 = 0u; k0 < p2; k0 += 16u) {
+        uint k_next = k0 + 16u;
+        bool has_next = (k_next < p2);
+        uint4 av_nxt0 = uint4(0u, 0u, 0u, 0u);
+        uint4 av_nxt1 = uint4(0u, 0u, 0u, 0u);
+        uint4 bv_nxt  = uint4(0u, 0u, 0u, 0u);
+        if (has_next) {
+            if (gar0_ok) av_nxt0 = srv0.Load4(((k_next + ak) * p0 + gar0) * 4u);
+            if (gar1_ok) av_nxt1 = srv0.Load4(((k_next + ak) * p0 + gar1) * 4u);
+            if (gbc_ok)  bv_nxt  = srv1.Load4(((k_next + ak) * p1 + gbc) * 4u);
+        }
+        [unroll]
+        for (uint kk = 0u; kk < 16u; kk++) {
+            float4 a4_0 = s_A16_4[kk][ly];
+            float4 a4_1 = s_A16_4[kk][ly + 16u];
+            float4 b4   = s_B16_4[kk][lx];
+            acc[0][0] += a4_0.x * b4.x; acc[0][1] += a4_0.x * b4.y; acc[0][2] += a4_0.x * b4.z; acc[0][3] += a4_0.x * b4.w;
+            acc[1][0] += a4_0.y * b4.x; acc[1][1] += a4_0.y * b4.y; acc[1][2] += a4_0.y * b4.z; acc[1][3] += a4_0.y * b4.w;
+            acc[2][0] += a4_0.z * b4.x; acc[2][1] += a4_0.z * b4.y; acc[2][2] += a4_0.z * b4.z; acc[2][3] += a4_0.z * b4.w;
+            acc[3][0] += a4_0.w * b4.x; acc[3][1] += a4_0.w * b4.y; acc[3][2] += a4_0.w * b4.z; acc[3][3] += a4_0.w * b4.w;
+            acc[4][0] += a4_1.x * b4.x; acc[4][1] += a4_1.x * b4.y; acc[4][2] += a4_1.x * b4.z; acc[4][3] += a4_1.x * b4.w;
+            acc[5][0] += a4_1.y * b4.x; acc[5][1] += a4_1.y * b4.y; acc[5][2] += a4_1.y * b4.z; acc[5][3] += a4_1.y * b4.w;
+            acc[6][0] += a4_1.z * b4.x; acc[6][1] += a4_1.z * b4.y; acc[6][2] += a4_1.z * b4.z; acc[6][3] += a4_1.z * b4.w;
+            acc[7][0] += a4_1.w * b4.x; acc[7][1] += a4_1.w * b4.y; acc[7][2] += a4_1.w * b4.z; acc[7][3] += a4_1.w * b4.w;
+        }
+        if (has_next) {
+            GroupMemoryBarrierWithGroupSync();
+            s_A16_4[ak][ac4]       = asfloat(av_nxt0);
+            s_A16_4[ak][ac4 + 16u] = asfloat(av_nxt1);
+            s_B16_4[ak][ac4]       = asfloat(bv_nxt);
+            GroupMemoryBarrierWithGroupSync();
+        }
+    }
+
+    if (col0 + 4u <= p1) {
+        for (uint qy = 0u; qy < 2u; qy++) {
+            uint rbase = (qy == 0u) ? row0 : row1;
+            for (uint oi = 0u; oi < 4u; oi++) {
+                uint r = rbase + oi;
+                if (r >= p0) continue;
+                uint ridx = qy * 4u + oi;
+                uint byte_off = (r * p1 + col0) * 4u;
+                if (f1 == 0.0f) {
+                    uav0.Store4(byte_off, uint4(asuint(f0 * acc[ridx][0]), asuint(f0 * acc[ridx][1]),
+                                                asuint(f0 * acc[ridx][2]), asuint(f0 * acc[ridx][3])));
+                } else {
+                    uint4 prev = uav0.Load4(byte_off);
+                    uav0.Store4(byte_off, uint4(asuint(f0 * acc[ridx][0] + f1 * asfloat(prev.x)),
+                                                asuint(f0 * acc[ridx][1] + f1 * asfloat(prev.y)),
+                                                asuint(f0 * acc[ridx][2] + f1 * asfloat(prev.z)),
+                                                asuint(f0 * acc[ridx][3] + f1 * asfloat(prev.w))));
+                }
+            }
+        }
+    }
+}
+
 /* 2. BitNet b1.58 STE Quantize: p0=rows, p1=cols. srv0=W_master, uav0=W_q */
 groupshared float s_red256[256];
 groupshared float s_red64[64];
