@@ -2187,3 +2187,28 @@ __kernel void vres_mix_bwd(__global float* dv_l, __global float* dv0_acc, int n)
     }
 }
 #endif
+
+/* =========================================================================
+ * Wave 23: FP16 Sync Packing Kernels (Portable OpenCL 1.2 - Both Devices)
+ * ========================================================================= */
+
+__kernel void pack_f32_to_f16(__global const float* src, __global ushort* dst, int n, float scale) {
+    int i = get_global_id(0);
+    if (i < n) {
+        vstore_half(src[i] * scale, (size_t)i, (__global half*)dst);
+    }
+}
+
+__kernel void unpack_f16_to_f32(__global const ushort* src, __global float* dst, int n, float inv_scale) {
+    int i = get_global_id(0);
+    if (i < n) {
+        dst[i] = vload_half((size_t)i, (const __global half*)src) * inv_scale;
+    }
+}
+
+__kernel void vec_add_f16(__global float* dst, __global const ushort* src, int n, float inv_scale) {
+    int i = get_global_id(0);
+    if (i < n) {
+        dst[i] += vload_half((size_t)i, (const __global half*)src) * inv_scale;
+    }
+}

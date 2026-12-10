@@ -21,6 +21,8 @@ typedef struct {
     int     grad_accum;     /* micro-batches per optimizer step (default 1) */
     int     dual_gpu;       /* 1 = split grad_accum microbatches across GT 740M + Intel HD 4000 */
     int     hd4000_ga;      /* microbatches assigned to HD 4000 when dual_gpu=1 (0 = auto) */
+    int     dual_fp16;      /* 1 = compress dual-GPU weight/grad host sync via FP16 */
+    int     grad_ckpt;      /* 1 = layer activation checkpointing (recompute in backward) */
     int     use_muon;       /* 0 = AdamW, 1 = Hybrid Muon (NS5) + AdamW */
     int     lr_sched;       /* 0 = cosine, 1 = WSD (warmup-stable-decay) */
     int     ckpt_every;     /* save .silckpt every N steps (0 = final only if out_prefix != NULL) */

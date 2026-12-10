@@ -2,6 +2,7 @@ build/
 toolchain/
 data/
 models/*.sil
+models/*.siltok
 models/*.silckpt
 models/*.silckpt.tmp
 models/*.silbpe

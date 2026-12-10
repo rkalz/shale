@@ -7,11 +7,11 @@
 
 ---
 
-## 1. Native Shale Ongoing Benchmarks: Initial Baseline -> Latest Peak (Wave 17)
+## 1. Native Shale Ongoing Benchmarks: Initial Baseline -> Latest Peak (Waves 17–23)
 
-Ongoing native **Shale** (`T158` + `ReLU^2`) benchmarks tracked from Wave 1 (or initial introduction) through **Wave 17**, keeping initial baselines visible alongside latest peaks to show end-to-end engineering progress:
+Ongoing native **Shale** (`T158` + `ReLU^2`) benchmarks tracked from Wave 1 (or initial introduction) through **Wave 23**, keeping initial baselines visible alongside latest peaks to show end-to-end engineering progress:
 
-| Benchmark (`Shale-13M` / `25M` / `110M` `T158`) | Initial Baseline | **Latest Measured (`Wave 17`)** | Latency / Memory | Total Gain |
+| Benchmark (`Shale-13M` / `25M` / `50M` / `110M` `T158`) | Initial Baseline | **Latest Measured (`Waves 17–23`)** | Latency / Memory | Total Gain |
 | :--- | :---: | :---: | :---: | :---: |
 | **`13M` GT 740M (`Mega Burst` / `1-Step`)** | `212.92 tok/s` *(W1 Mega)* | **`1,226.83` / `813.96 tok/s`** | **`0.82`** / `1.23 ms/tok` (`25.8%` BW) | **`5.76x` / `3.82x`** |
 | **`13M` CPU (`SSSE3 INT8 2T` / `AVX1 4T`)** | `197.19 tok/s` *(W1 AVX1 4T)* | **`1,224.86` / `717.43 tok/s`** *(W11)* | **`0.82`** / `1.39 ms/tok` | **`6.21x` / `3.64x`** |
@@ -20,6 +20,7 @@ Ongoing native **Shale** (`T158` + `ReLU^2`) benchmarks tracked from Wave 1 (or 
 | **`13M` `ctx=512` (`740M FP16` / `HD4K FP32/FP16/INT8`)** | `316.65` / `86.64` / `26.33` / — *(W16)* | **`687.06` / `172.40` / `133.72` / `109.60 tok/s`** | `1.25` / `2.50` / `1.25` / **`0.70 MB`** | **`2.17x` / `1.99x` / `5.08x`** |
 | **`13M` `ctx=1024` (`740M FP32/FP16` \| `HD4K FP32/INT8`)** | *new ceiling (W17)* | **`381.84 / 377.34`** \| **`93.49 / 54.15 tok/s`** | `2.50 MB` \| **`1.41 MB`** | Verified `1024` ceiling |
 | **`Shale-25M` (`740M Burst` / `Mega` / `HD4K Burst`)** | `609.62` / `478.16` / `209.24` *(W16)* | **`609.62` / `518.62` / `234.16 tok/s`** | `1.64` / `1.93` / `4.27 ms/tok` | **`+8.5%` Mega / `+11.9%` HD4K** |
+| **`Shale-50M` (`CPU INT8 4T` / `740M Burst` / `HD4K Burst`)** | *new in W23 (`d=576, L=14`)* | **`369.87`** / **`354.57`** (`Mega 318.25`) / **`129.26 tok/s`** | `2.70` / `2.82 ms/tok` (`11.17 MB` active) | Dual-GPU `--grad-ckpt`: **`366–370`** (`1-GPU 323`) |
 | **`Stress-110M` CPU (`SSSE3 INT8 4T`)** | `41.39 tok/s` *(W1 AVX1 4T)* | **`447.87 tok/s`** *(W14 peak)* | `2.23 ms/tok` | **`10.82x`** |
 | **`Stress-110M` GT 740M (`Mega Burst` / `1-Step`)** | `61.04 tok/s` *(W1 Fused)* | **`349.17` / `300.80 tok/s`** *(W14 `352.25`)* | **`38.6%` HW BW** (`4.95 GB/s`) | **`5.72x` (`5.77x` peak)** |
 | **`Stress-110M` Intel HD 4000 (`1-WG Burst`)** | `3.08 tok/s` *(W1 SLM)* | **`110.99 tok/s`** | `9.01 ms/tok` | **`36.04x`** |
@@ -37,6 +38,8 @@ xychart-beta
 *Bars (left to right): **Bar 1** = Wave 1 initial baseline, **Bar 2** = Latest measured peak (`Shale T158`).*
 
 > **Wave 22 Dual-GPU + Thermal Auto-Rebalancing Speedup (`docs/27`)**: Runs `GT 740M` PTX + `Intel HD 4000` OpenCL 1.2 (`-DSIL_PORTABLE_CL`, `priv_spill = 0 B`, `60.4–71.0 GFLOP/s`, `max_err = 0.000000` on `--train-check-dual`) concurrently on asymmetric `grad_accum` microbatches with **bit-exact** `loss`/`gnorm` parity, fixed `WaitForSingleObject(INFINITE)` join, and EMA thermal PWM auto-rebalancing (`5+3 <-> 4+4`): **`1,470 tok/s`** FP32 / **`1,721 tok/s`** QAT burst (**`+27.9%`**) and **`1,218–1,351 tok/s`** sustained (`13M`), plus **`709 tok/s`** (`+40.1%`) / **`645–698 tok/s`** sustained (`25M` `S=256`).
+>
+> **Wave 23 Activation Gradient Checkpointing & `Shale-50M` Fit (`docs/28`)**: `--grad-ckpt` recomputes per-layer forward activations (`run_layer_fwd`) during backward (`--train-check 259.5 GFLOP/s`), enabling **`50M`** (`d=576, L=14`, `52.9M` total / `50.6M` non-emb) training inside `2 GB` GT 740M VRAM at `323 tok/s` (1-GPU `ga=2`) and **`366–370 tok/s` (`Dual-GPU` `ga=4, 3+1`)**. Also measured `--dual-fp16` (`1,659` vs `1,693` on `13M`, `894` vs `940` on `25M`); FP32 DMA sync stays default ([`docs/DEAD-ENDS.md`](docs/DEAD-ENDS.md)).
 
 ---
 

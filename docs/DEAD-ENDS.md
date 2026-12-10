@@ -25,6 +25,7 @@
 | **Wave 14 3-Way Whole-Silicon Speculative** | `CPU+HD4000+740M` Decode | `175.39` (`2M-6K`) / `154.48 tok/s` (`2M-8K-Muon`) vs 2-way `280.59` / `259.91 tok/s` | Beats HD4000-only (`133.56`), catches `alt=1`, but HD 4000 sync latency & shared DDR3 stall 2-way CPU+740M speed | **Kept Opt-In** (`--backend spec_3way`; 2-way `spec_cpu` & `INT8` remain faster) |
 | **Wave 14 Cold-Restart `13M-14K-Muon` Polish** | `13M-12K -> 14K` QAT | `ValLoss 2.2881 / PPL 9.86` (`3,731.4s`) vs `13M-12K 2.2729 / PPL 9.71` | Boosted `BLiMP` (`20/24 -> 22/24`) & `2M-8K-Muon` set record (`2.7156`), but fresh optimizer states @ `3e-4` for `2K` lagged `13M-12K` `ValLoss` | **`13M-12K` Kept Flagship** (`2M-8K-Muon` promoted for `2M`) |
 | **Wave 16–17 HD 4000 `KV-FP16` / `KV-INT8`** | HD 4000 Long-Ctx | W16: `ctx=512` burst `86.64 -> 26.33 tok/s`; **W17 Tiled**: **`133.72 tok/s` (`5.08x`)**, `KV-INT8`: `109.60` (`0.70 MB`) vs `FP32` `172.40` | Gen7 OpenCL lowers `vload_half` to scalar ALU, but GQA-shared SLM tiling cut reads `5x`; `KV-INT8` pays scale/`I2F` ALU to hit `3.6x` UMA cut | **Both Opt-In (`--kv fp16\|int8`)** (`fp32` fastest; `int8` smallest) |
+| **Wave 23 `--dual-fp16` Dual-GPU Sync** | Dual-GPU Training | `13M`: `1,659` vs `1,693 tok/s`; `25M`: `894` vs `940 tok/s` (`--dual-fp16` vs FP32 sync) | Bit-exact, but FP16 pack/unpack/add kernel dispatch + buffer overhead outweighs halved PCIe transfer on `13M`/`25M` | **Kept Opt-In (`--dual-fp16`)** (FP32 DMA sync stays default) |
 
 ---
 
@@ -103,6 +104,12 @@
 - **Hardware Root Cause**: Unlike Ivy Bridge CPU (`F16C` `vcvtph2ps` / `vcvtps2ph`) and Kepler (`cvt` PTX), the 2013 Gen7 HD 4000 OpenCL compiler lowers `vload_half` / `vstore_half` inside scalar-like megakernel inner loops to scalar ALU integer bit shifts/masks.
 - **Wave 17 Follow-Up (`hd4k_rope_attn_tiled`, [`22-wave17-flashdecoding-hd4k-kv-int8-and-cpu-batch-prefill.md`](22-wave17-flashdecoding-hd4k-kv-int8-and-cpu-batch-prefill.md))**: GQA-shared SLM tiling (`t_tile = 16`) cut `vload_half` calls `5x` across the `5:1` query heads and recovered HD 4000 `ctx=512` `KV-FP16` by **`5.08x`** (`26.33 -> 133.72 tok/s`), while native `char` `KV-INT8` hit **`109.60 tok/s`** (`0.70 MB` = `3.6x` UMA cut, `54.15 tok/s` at `ctx=1024`).
 - **Disposition**: Both `--kv fp16` (`2.0x` UMA cut, faster on Gen7 once tiled) and `--kv int8` (`3.6x` UMA cut) remain opt-in; `--kv fp32` (`172.40 tok/s` at `ctx=512`) stays default when maximum decode speed on HD 4000 matters.
+
+### 14. Wave 23 `--dual-fp16` Dual-GPU Pack Sync (`kernels/gk208_train.cl`, [`28-wave23-organic-v3-8k-grad-ckpt-and-50m.md`](28-wave23-organic-v3-8k-grad-ckpt-and-50m.md))
+- **Hypothesis**: Packing weight and gradient sync buffers to IEEE FP16 (`pack_f32_to_f16`, `unpack_f16_to_f32`, `vec_add_f16`) would cut PCIe synchronization volume `2x` and accelerate Dual-GPU training.
+- **Measured Result**: Bit-exact (`--train-check-dual` passed), **but end-to-end training slowed down**: `13M` dropped **`1,693 -> 1,659 tok/s`** and `25M` dropped **`940 -> 894 tok/s`**.
+- **Hardware Root Cause**: At `113.8 MB` (`25M`), FP32 host-pinned PCIe sync already took only `~330–360 ms` per step (`~3%` of a `12s` step); launching extra FP16 pack/unpack/add kernels cost more time than halving the sync bytes saved.
+- **Disposition**: **Kept Opt-In (`--dual-fp16`)**; FP32 DMA sync remains the default for all dual-GPU runs.
 
 ---
 
