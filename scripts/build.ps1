@@ -23,6 +23,7 @@ $flags = @(
     "src\backends\backend.c",
     "src\backends\opencl\gpu_engine.c",
     "src\runtime\speculative.c",
+    "src\runtime\rag.c",
     "src\eval\eval.c",
     "src\bench\bench.c",
     "src\train\train.c",

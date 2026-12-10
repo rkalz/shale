@@ -6,6 +6,7 @@
 #include "backends/cpu/cpu_avx1.h"
 #include "backends/opencl/gpu_engine.h"
 #include "runtime/speculative.h"
+#include "runtime/rag.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -1362,6 +1363,23 @@ int cmd_self_test(void) {
         }
         printf("  [%s] %-34s\n", sok ? "PASS" : "FAIL", "BPE2 SentencePiece encode/decode");
         if (!sok) failures++;
+    }
+
+    /* 6. Zero-dependency BM25 RAG retrieval check */
+    {
+        const char* rag_docs =
+            "Jupiter is the largest planet in our solar system and has a Great Red Spot.\n\n"
+            "Photosynthesis is the biological process by which green plants convert sunlight into glucose.\n\n"
+            "An electric current in metallic wires is measured in units called amperes.\n\n";
+        SilRagIndex* idx = sil_rag_load_buffer(rag_docs, strlen(rag_docs));
+        char hit[256] = {0};
+        int n_hits = idx ? sil_rag_query(idx, "how do green plants make food with sunlight photosynthesis", 1, hit, sizeof(hit)) : 0;
+        int rag_ok = (idx && sil_rag_doc_count(idx) == 3 && n_hits == 1 && strstr(hit, "Photosynthesis") != NULL);
+        printf("  [%s] %-34s | docs=%d hits=%d\n",
+               rag_ok ? "PASS" : "FAIL", "BM25 RAG index & top-k query",
+               idx ? sil_rag_doc_count(idx) : 0, n_hits);
+        if (!rag_ok) failures++;
+        sil_rag_free(idx);
     }
     sil_model_free(t158_flags);
     sil_model_free(fp32_flags);

@@ -4,7 +4,8 @@
     [switch]$KeepRaw,
     [switch]$Force,
     [switch]$V2,
-    [switch]$V3
+    [switch]$V3,
+    [switch]$V4
 )
 
 $ErrorActionPreference = "Stop"
@@ -176,6 +177,179 @@ function Fetch-FineWebEduSample {
     Write-Host ("[FETCH] Saved : {0} ({1:N2} MB, {2} docs)" -f (Split-Path -Leaf $DestPath), ((Get-Item $DestPath).Length / 1MB), $docCount)
 }
 
+function Fetch-FineWebEduV4 {
+    param(
+        [string]$AllPath,
+        [string]$HighPath,
+        [int64]$TargetAllBytes,
+        [int64]$TargetHighBytes
+    )
+    $minAll  = [int64]($TargetAllBytes * 0.85)
+    $minHigh = [int64]($TargetHighBytes * 0.75)
+    if (-not $Force -and (Test-Path $AllPath) -and (Test-Path $HighPath) -and
+        ((Get-Item $AllPath).Length -ge $minAll) -and ((Get-Item $HighPath).Length -ge $minHigh)) {
+        Write-Host ("[FETCH] Cached: {0} ({1:N2} MB) & {2} ({3:N2} MB)" -f (Split-Path -Leaf $AllPath), ((Get-Item $AllPath).Length / 1MB), (Split-Path -Leaf $HighPath), ((Get-Item $HighPath).Length / 1MB))
+        return
+    }
+    Write-Host "[FETCH] Streaming HuggingFaceFW/fineweb-edu (sample-10BT) for v4 + high-score cooldown..."
+    $tmpAll  = "$AllPath.tmp"
+    $tmpHigh = "$HighPath.tmp"
+    $utf8 = [System.Text.UTF8Encoding]::new($false)
+    $swAll  = [System.IO.StreamWriter]::new($tmpAll,  $false, $utf8)
+    $swHigh = [System.IO.StreamWriter]::new($tmpHigh, $false, $utf8)
+    $allBytes  = [int64]0
+    $highBytes = [int64]0
+    $docCount  = 0
+    $highCount = 0
+    $sources = @(
+        @{ Name = "fineweb-edu"; UrlBase = "https://datasets-server.huggingface.co/rows?dataset=HuggingFaceFW%2Ffineweb-edu&config=sample-10BT&split=train" },
+        @{ Name = "wikipedia-en"; UrlBase = "https://datasets-server.huggingface.co/rows?dataset=wikimedia%2Fwikipedia&config=20231101.en&split=train" }
+    )
+    try {
+        foreach ($src in $sources) {
+            if ($allBytes -ge $TargetAllBytes -and $highBytes -ge $TargetHighBytes) { break }
+            $offset = 0
+            $failStreak = 0
+            Write-Host "[FETCH] Streaming $($src.Name) rows via datasets-server..."
+            while (($allBytes -lt $TargetAllBytes -or $highBytes -lt $TargetHighBytes) -and $failStreak -lt 5 -and $offset -lt 60000) {
+                $url = "$($src.UrlBase)&offset=$offset&length=100"
+                $jsonStr = $null
+                for ($try = 0; $try -lt 4; $try++) {
+                    $jsonStr = & curl.exe -fL -sS -A $userAgent $url
+                    if ($LASTEXITCODE -eq 0 -and $jsonStr) { break }
+                    Start-Sleep -Seconds (2 * ($try + 1))
+                }
+                if (-not $jsonStr) {
+                    $failStreak++
+                    Write-Host "[FETCH] $($src.Name) failed at offset=$offset (streak=$failStreak)"
+                    Start-Sleep -Seconds 3
+                    continue
+                }
+                $obj = $null
+                try { $obj = $jsonStr | ConvertFrom-Json } catch { $failStreak++; continue }
+                if (-not $obj -or -not $obj.rows -or $obj.rows.Count -eq 0) { break }
+                $failStreak = 0
+                foreach ($r in $obj.rows) {
+                    $txt = [string]$r.row.text
+                    if (-not $txt -or $txt.Length -lt 300) { continue }
+                    $norm = $txt.Replace("`r`n", "`n").Replace("`n`n", "`n").Trim()
+                    $bLen = $utf8.GetByteCount($norm) + 2
+                    $isHigh = $false
+                    if ($src.Name -eq "wikipedia-en") {
+                        $isHigh = ($norm.Length -ge 800)
+                    } else {
+                        $sc = 0.0
+                        $isc = 0
+                        if ($null -ne $r.row.score) { $sc = [double]$r.row.score }
+                        if ($null -ne $r.row.int_score) { $isc = [int]$r.row.int_score }
+                        $thresh = if ($offset -gt 25000 -and $highBytes -lt $minHigh) { 3.0 } else { 3.45 }
+                        if ($sc -ge $thresh -or $isc -ge 4) { $isHigh = $true }
+                    }
+                    if ($isHigh -and $highBytes -lt $TargetHighBytes) {
+                        $swHigh.WriteLine($norm)
+                        $swHigh.WriteLine("")
+                        $highBytes += $bLen
+                        $highCount++
+                    }
+                    if ($allBytes -lt $TargetAllBytes) {
+                        $swAll.WriteLine($norm)
+                        $swAll.WriteLine("")
+                        $allBytes += $bLen
+                        $docCount++
+                    }
+                    if ($allBytes -ge $TargetAllBytes -and $highBytes -ge $TargetHighBytes) { break }
+                }
+                $offset += $obj.rows.Count
+                if (($offset % 3000) -eq 0) {
+                    Write-Host ("[FETCH] {0}: offset={1} all={2:N2} MB high={3:N2} MB" -f $src.Name, $offset, ($allBytes / 1MB), ($highBytes / 1MB))
+                }
+            }
+        }
+    } finally {
+        $swAll.Dispose()
+        $swHigh.Dispose()
+    }
+    if ($allBytes -lt $minAll -or $highBytes -lt $minHigh) {
+        Remove-Item -Force -ErrorAction SilentlyContinue $tmpAll, $tmpHigh
+        throw "FineWeb-Edu v4 fetch too small (all=$allBytes high=$highBytes)."
+    }
+    Move-Item -Force $tmpAll  $AllPath
+    Move-Item -Force $tmpHigh $HighPath
+    Write-Host ("[FETCH] Saved : {0} ({1:N2} MB, {2} docs) & {3} ({4:N2} MB, {5} high docs)" -f (Split-Path -Leaf $AllPath), ((Get-Item $AllPath).Length / 1MB), $docCount, (Split-Path -Leaf $HighPath), ((Get-Item $HighPath).Length / 1MB), $highCount)
+}
+
+function Fetch-HfQaJsonl {
+    param(
+        [string]$Dataset,
+        [string]$Config,
+        [string]$Split,
+        [string]$DestPath,
+        [int]$TargetRows,
+        [string]$Mode
+    )
+    if (-not $Force -and (Test-Path $DestPath) -and ((Get-Item $DestPath).Length -ge 200KB)) {
+        Write-Host ("[FETCH] Cached: {0} ({1:N2} MB)" -f (Split-Path -Leaf $DestPath), ((Get-Item $DestPath).Length / 1MB))
+        return
+    }
+    Write-Host "[FETCH] Streaming $Dataset ($Config/$Split, up to $TargetRows rows)..."
+    $tmp = "$DestPath.tmp"
+    $utf8 = [System.Text.UTF8Encoding]::new($false)
+    $sw = [System.IO.StreamWriter]::new($tmp, $false, $utf8)
+    $offset = 0
+    $saved = 0
+    $failStreak = 0
+    try {
+        while ($offset -lt $TargetRows -and $failStreak -lt 4) {
+            $len = [Math]::Min(100, $TargetRows - $offset)
+            $url = "https://datasets-server.huggingface.co/rows?dataset=$Dataset&config=$Config&split=$Split&offset=$offset&length=$len"
+            $jsonStr = $null
+            for ($try = 0; $try -lt 4; $try++) {
+                $jsonStr = & curl.exe -fL -sS -A $userAgent $url
+                if ($LASTEXITCODE -eq 0 -and $jsonStr) { break }
+                Start-Sleep -Seconds (2 * ($try + 1))
+            }
+            if (-not $jsonStr) { $failStreak++; Start-Sleep -Seconds 3; continue }
+            $obj = $null
+            try { $obj = $jsonStr | ConvertFrom-Json } catch { $failStreak++; continue }
+            if (-not $obj -or -not $obj.rows -or $obj.rows.Count -eq 0) { break }
+            $failStreak = 0
+            foreach ($r in $obj.rows) {
+                if ($Mode -eq "squad") {
+                    $ctx = [string]$r.row.context
+                    $q   = [string]$r.row.question
+                    $ans = ""
+                    if ($r.row.answers -and $r.row.answers.text -and $r.row.answers.text.Count -gt 0) {
+                        $ans = [string]$r.row.answers.text[0]
+                    }
+                    if ($ctx -and $q -and $ans) {
+                        $rec = [pscustomobject]@{ context = $ctx; question = $q; answer = $ans } | ConvertTo-Json -Compress
+                        $sw.WriteLine($rec)
+                        $saved++
+                    }
+                } else {
+                    $sup = [string]$r.row.support
+                    $q   = [string]$r.row.question
+                    $ans = [string]$r.row.correct_answer
+                    if ($sup -and $q -and $ans) {
+                        $rec = [pscustomobject]@{ support = $sup; question = $q; answer = $ans } | ConvertTo-Json -Compress
+                        $sw.WriteLine($rec)
+                        $saved++
+                    }
+                }
+            }
+            $offset += $obj.rows.Count
+        }
+    } finally {
+        $sw.Dispose()
+    }
+    if ($saved -lt 500 -or (Get-Item $tmp).Length -lt 100KB) {
+        Remove-Item -Force -ErrorAction SilentlyContinue $tmp
+        throw "Failed to fetch enough rows from $Dataset ($saved rows)."
+    }
+    Move-Item -Force $tmp $DestPath
+    Write-Host ("[FETCH] Saved : {0} ({1:N2} MB, {2} rows)" -f (Split-Path -Leaf $DestPath), ((Get-Item $DestPath).Length / 1MB), $saved)
+}
+
 $wikiRaw      = Join-Path $rawDir "simple_wiki.txt"
 $gutRaw       = Join-Path $rawDir "gutenberg.txt"
 $bncRaw       = Join-Path $rawDir "babylm_bnc_spoken.txt"
@@ -184,15 +358,19 @@ $subsRaw      = Join-Path $rawDir "babylm_open_subtitles.txt"
 $switchRaw    = Join-Path $rawDir "babylm_switchboard.txt"
 $wt103Raw     = Join-Path $rawDir "wikitext103_valid_raw.txt"
 $wt103TestRaw = Join-Path $rawDir "wikitext103_test_raw.txt"
-$dollyRaw     = Join-Path $rawDir "dolly15k.jsonl"
-$oasst2Raw    = Join-Path $rawDir "oasst2_ready.trees.jsonl.gz"
-$finewebRaw   = Join-Path $rawDir "fineweb_edu_sample.txt"
+$dollyRaw       = Join-Path $rawDir "dolly15k.jsonl"
+$oasst2Raw      = Join-Path $rawDir "oasst2_ready.trees.jsonl.gz"
+$finewebRaw     = Join-Path $rawDir "fineweb_edu_sample.txt"
+$finewebV4Raw   = Join-Path $rawDir "fineweb_edu_v4.txt"
+$finewebHighRaw = Join-Path $rawDir "fineweb_edu_high_v4.txt"
+$squadRaw       = Join-Path $rawDir "squad_train.jsonl"
+$sciqRaw        = Join-Path $rawDir "sciq_train.jsonl"
 
 if (-not $BuildOnly) {
     # 1. Pretraining organic corpora (BabyLM 2026 human-written datasets)
     Fetch-File "https://huggingface.co/datasets/BabyLM-community/BabyLM-2026-Strict/resolve/main/simple_wiki.train.txt" $wikiRaw 50MB
     Fetch-File "https://huggingface.co/datasets/BabyLM-community/BabyLM-2026-Strict/resolve/main/gutenberg.train.txt"   $gutRaw  100MB
-    if ($V2 -or $V3) {
+    if ($V2 -or $V3 -or $V4) {
         Fetch-FileWithFallback @("https://huggingface.co/datasets/BabyLM-community/BabyLM-2026-Strict/resolve/main/bnc_spoken.train.txt", "https://huggingface.co/datasets/BabyLM-community/BabyLM-2026-Strict-Small/resolve/main/bnc_spoken.train.txt") $bncRaw 1MB
         Fetch-FileWithFallback @("https://huggingface.co/datasets/BabyLM-community/BabyLM-2026-Strict/resolve/main/childes.train.txt", "https://huggingface.co/datasets/BabyLM-community/BabyLM-2026-Strict-Small/resolve/main/childes.train.txt") $childesRaw 5MB
         Fetch-FileWithFallback @("https://huggingface.co/datasets/BabyLM-community/BabyLM-2026-Strict/resolve/main/open_subtitles.train.txt", "https://huggingface.co/datasets/BabyLM-community/BabyLM-2026-Strict-Small/resolve/main/open_subtitles.train.txt") $subsRaw 5MB
@@ -202,6 +380,11 @@ if (-not $BuildOnly) {
         }
         if ($V3) {
             Fetch-FineWebEduSample $finewebRaw 50MB
+        }
+        if ($V4) {
+            Fetch-FineWebEduV4 $finewebV4Raw $finewebHighRaw 90MB 20MB
+            Fetch-HfQaJsonl "rajpurkar%2Fsquad" "plain_text" "train" $squadRaw 6000 "squad"
+            Fetch-HfQaJsonl "allenai%2Fsciq" "default" "train" $sciqRaw 5000 "sciq"
         }
     } else {
         Fetch-File "https://huggingface.co/datasets/BabyLM-community/BabyLM-2026-Strict-Small/resolve/main/bnc_spoken.train.txt" $bncRaw 1MB
@@ -220,7 +403,9 @@ if (-not $BuildOnly) {
     }
 }
 
-$reqList = if ($V3) {
+$reqList = if ($V4) {
+    @($finewebV4Raw, $finewebHighRaw, $squadRaw, $sciqRaw, $wikiRaw, $gutRaw, $bncRaw, $childesRaw, $subsRaw, $switchRaw, $dollyRaw, $oasst2Raw)
+} elseif ($V3) {
     @($finewebRaw, $wikiRaw, $gutRaw, $bncRaw, $childesRaw, $subsRaw, $switchRaw, $dollyRaw, $oasst2Raw)
 } elseif ($V2) {
     @($wikiRaw, $gutRaw, $bncRaw, $childesRaw, $subsRaw, $switchRaw, $wt103TestRaw, $dollyRaw, $oasst2Raw)
@@ -966,6 +1151,372 @@ public static class OrganicSuiteBuilder {
             "[CORPUS-V3] organic_sft_v3.txt -> {0:F2} MB ({1} pairs: {2} Dolly + {3} OASST2 + {4} clean organic replay)",
             new FileInfo(sftV3Out).Length / (1024.0 * 1024.0), sftBlocks.Count, dollyCount, oasstCount, replayCount));
     }
+
+    private static bool TryGetIntExact(Dictionary<string, object> d, string key, out int val) {
+        val = 0;
+        object v;
+        if (d != null && d.TryGetValue(key, out v) && v != null) {
+            return int.TryParse(v.ToString(), out val);
+        }
+        return false;
+    }
+
+    private static string SanitizeOrpoText(string s) {
+        string n = SanitizeSingleBlock(s);
+        if (string.IsNullOrEmpty(n)) return "";
+        n = n.Replace("Chosen:", "Chosen -").Replace("Rejected:", "Rejected -");
+        return n.Trim();
+    }
+
+    private static bool HasCleanSftLengthV4(string p, string r) {
+        if (p.Length < 8 || p.Length > 1450 || r.Length < 1 || r.Length > 650) return false;
+        if (p.Contains("http://") || p.Contains("https://") || p.Contains("```")) return false;
+        if (r.Contains("http://") || r.Contains("https://") || r.Contains("```")) return false;
+        if (IsRefusalOrAiMeta(r)) return false;
+        return true;
+    }
+
+    private static void CollectOasst2OrpoPairs(Dictionary<string, object> prompter, List<string> outPairs) {
+        if (prompter == null || GetBool(prompter, "deleted") || GetBool(prompter, "synthetic")) return;
+        string pLang = GetStr(prompter, "lang");
+        if (!string.IsNullOrEmpty(pLang) && !string.Equals(pLang, "en", StringComparison.OrdinalIgnoreCase)) return;
+
+        string pText = SanitizeOrpoText(GetStr(prompter, "text"));
+        object repObj;
+        if (!prompter.TryGetValue("replies", out repObj) || repObj == null) return;
+        IList arr = repObj as IList;
+        if (arr == null || arr.Count == 0) return;
+
+        List<KeyValuePair<int, string>> cands = new List<KeyValuePair<int, string>>();
+        for (int i = 0; i < arr.Count; i++) {
+            Dictionary<string, object> ch = arr[i] as Dictionary<string, object>;
+            if (ch == null || GetBool(ch, "deleted") || GetBool(ch, "synthetic")) continue;
+            if (!string.Equals(GetStr(ch, "role"), "assistant", StringComparison.OrdinalIgnoreCase)) continue;
+            string rLang = GetStr(ch, "lang");
+            if (!string.IsNullOrEmpty(rLang) && !string.Equals(rLang, "en", StringComparison.OrdinalIgnoreCase)) continue;
+
+            int rk;
+            if (TryGetIntExact(ch, "rank", out rk)) {
+                string rText = SanitizeOrpoText(GetStr(ch, "text"));
+                if (pText.Length >= 6 && pText.Length <= 400 &&
+                    rText.Length >= 20 && rText.Length <= 550 &&
+                    !pText.Contains("http://") && !pText.Contains("https://") && !pText.Contains("```") &&
+                    !rText.Contains("http://") && !rText.Contains("https://") && !rText.Contains("```") &&
+                    !IsRefusalOrAiMeta(rText)) {
+                    cands.Add(new KeyValuePair<int, string>(rk, rText));
+                }
+            }
+
+            object subRepObj;
+            if (ch.TryGetValue("replies", out subRepObj) && subRepObj is IList) {
+                IList subArr = (IList)subRepObj;
+                for (int j = 0; j < subArr.Count; j++) {
+                    Dictionary<string, object> uNext = subArr[j] as Dictionary<string, object>;
+                    if (uNext != null && string.Equals(GetStr(uNext, "role"), "prompter", StringComparison.OrdinalIgnoreCase)) {
+                        CollectOasst2OrpoPairs(uNext, outPairs);
+                    }
+                }
+            }
+        }
+
+        if (cands.Count >= 2) {
+            int bestIdx = 0, worstIdx = 0;
+            for (int i = 1; i < cands.Count; i++) {
+                if (cands[i].Key < cands[bestIdx].Key) bestIdx = i;
+                if (cands[i].Key > cands[worstIdx].Key) worstIdx = i;
+            }
+            if (cands[bestIdx].Key < cands[worstIdx].Key &&
+                !string.Equals(cands[bestIdx].Value, cands[worstIdx].Value, StringComparison.Ordinal)) {
+                outPairs.Add("User: " + pText + "\nChosen: " + cands[bestIdx].Value + "\nRejected: " + cands[worstIdx].Value);
+            }
+        }
+    }
+
+    public static void BuildV4(
+        string fwAllPath, string fwHighPath, string squadPath, string sciqPath,
+        string wikiPath, string gutPath, string[] babylmPaths,
+        string dollyPath, string oasst2GzPath,
+        string trainV4Out, string cooldownV4Out, string sftV4Out, string orpoV4Out, string ragV4Out)
+    {
+        string fwRaw   = File.ReadAllText(fwAllPath,  Encoding.UTF8).Replace("\r\n", "\n").Replace("\r", "\n");
+        string fwHiRaw = File.ReadAllText(fwHighPath, Encoding.UTF8).Replace("\r\n", "\n").Replace("\r", "\n");
+        string wt, wv, gt, gv;
+        SplitTrainValidText(wikiPath, out wt, out wv);
+        SplitTrainValidText(gutPath,  out gt, out gv);
+
+        int unused = 0, wikiGeoStripped = 0;
+        List<string> fwChunks     = ChunkTextCleanEx(fwRaw,   3500, true, false, out unused);
+        List<string> fwHighChunks = ChunkTextCleanEx(fwHiRaw, 3500, true, false, out unused);
+        List<string> wikiChunks   = ChunkTextCleanEx(wt,      3500, true, true,  out wikiGeoStripped);
+        List<string> gutChunks    = ChunkTextCleanEx(gt,      3500, true, false, out unused);
+        List<string> babyChunks   = new List<string>();
+        foreach (string bp in babylmPaths) {
+            string bt, bv;
+            SplitTrainValidText(bp, out bt, out bv);
+            babyChunks.AddRange(ChunkTextClean(bt, 3500, false));
+        }
+
+        JavaScriptSerializer js = new JavaScriptSerializer();
+        js.MaxJsonLength = int.MaxValue;
+
+        List<string> qaContexts = new List<string>();
+        HashSet<string> seenCtx = new HashSet<string>(StringComparer.Ordinal);
+        List<string> squadSft = new List<string>();
+        List<string> sciqSft  = new List<string>();
+        List<string> ragCandidates = new List<string>();
+        HashSet<string> seenRag = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (string line in File.ReadLines(squadPath, Encoding.UTF8)) {
+            if (string.IsNullOrWhiteSpace(line)) continue;
+            Dictionary<string, object> row = js.DeserializeObject(line) as Dictionary<string, object>;
+            if (row == null) continue;
+            string ctx = SanitizeSingleBlock(GetStr(row, "context"));
+            string q   = SanitizeSingleBlock(GetStr(row, "question"));
+            string a   = SanitizeSingleBlock(GetStr(row, "answer"));
+            if (ctx.Length >= 120 && ctx.Length <= 1200 && q.Length >= 12 && q.Length <= 200 && a.Length >= 1 && a.Length <= 160 &&
+                !IsBoilerplateGeoStub(ctx) && !IsRefusalOrAiMeta(ctx)) {
+                squadSft.Add("User: Context: " + ctx + "\nQuestion: " + q + "\nAssistant: " + a);
+                if (seenCtx.Add(ctx) && ctx.Length >= 200) qaContexts.Add(ctx);
+            }
+        }
+        foreach (string line in File.ReadLines(sciqPath, Encoding.UTF8)) {
+            if (string.IsNullOrWhiteSpace(line)) continue;
+            Dictionary<string, object> row = js.DeserializeObject(line) as Dictionary<string, object>;
+            if (row == null) continue;
+            string sup = SanitizeSingleBlock(GetStr(row, "support"));
+            string q   = SanitizeSingleBlock(GetStr(row, "question"));
+            string a   = SanitizeSingleBlock(GetStr(row, "answer"));
+            if (sup.Length >= 80 && sup.Length <= 1200 && q.Length >= 10 && q.Length <= 240 && a.Length >= 1 && a.Length <= 160 &&
+                !IsBoilerplateGeoStub(sup) && !IsRefusalOrAiMeta(sup)) {
+                sciqSft.Add("User: Context: " + sup + "\nQuestion: " + q + "\nAssistant: " + a);
+                if (seenCtx.Add(sup) && sup.Length >= 200) qaContexts.Add(sup);
+                if (sup.Length >= 200 && sup.Length <= 550 && seenRag.Add(sup)) ragCandidates.Add(sup);
+            }
+        }
+
+        // Group QA contexts into ~3500B chunks for pretraining + cooldown
+        List<string> qaChunks = new List<string>();
+        StringBuilder qsb = new StringBuilder();
+        foreach (string c in qaContexts) {
+            if (qsb.Length > 0 && qsb.Length + c.Length + 2 > 3500) {
+                qaChunks.Add(qsb.ToString().Trim());
+                qsb.Length = 0;
+            }
+            if (qsb.Length > 0) qsb.Append("\n\n");
+            qsb.Append(c);
+        }
+        if (qsb.Length >= 400) qaChunks.Add(qsb.ToString().Trim());
+
+        Shuffle(fwChunks,     new Random(202640));
+        Shuffle(fwHighChunks, new Random(202641));
+        Shuffle(wikiChunks,   new Random(202642));
+        Shuffle(gutChunks,    new Random(202643));
+        Shuffle(babyChunks,   new Random(202644));
+        Shuffle(qaChunks,     new Random(202645));
+
+        // 1. organic_train_v4.txt (~128 MB: ~75 MB FW + ~28 MB Wiki + ~10 MB Gut + ~10 MB BabyLM + ~5 MB QA ctx)
+        long mb = 1024L * 1024L;
+        long bFw = 0, bWiki = 0, bGut = 0, bBaby = 0, bQa = 0;
+        List<string> selWiki = TakeUpToBytes(wikiChunks, 28L * mb, out bWiki);
+        List<string> selGut  = TakeUpToBytes(gutChunks,  10L * mb, out bGut);
+        List<string> selBaby = TakeUpToBytes(babyChunks, 10L * mb, out bBaby);
+        List<string> selQa   = TakeUpToBytes(qaChunks,    5L * mb, out bQa);
+        long fwTarget = Math.Max(75L * mb, (128L * mb) - bWiki - bGut - bBaby - bQa);
+        List<string> selFw   = TakeUpToBytes(fwChunks,   fwTarget, out bFw);
+
+        List<string> allTrain = new List<string>(selFw.Count + selWiki.Count + selGut.Count + selBaby.Count + selQa.Count);
+        allTrain.AddRange(selFw);
+        allTrain.AddRange(selWiki);
+        allTrain.AddRange(selGut);
+        allTrain.AddRange(selBaby);
+        allTrain.AddRange(selQa);
+        Shuffle(allTrain, new Random(202646));
+
+        using (StreamWriter sw = new StreamWriter(trainV4Out, false, Utf8NoBom)) {
+            for (int i = 0; i < allTrain.Count; i++) {
+                if (i > 0) sw.Write("\n<|endoftext|>\n");
+                sw.Write(allTrain[i]);
+            }
+            sw.Write('\n');
+        }
+
+        // 2. organic_cooldown_v4.txt (~27 MB: ~15 MB High-Score FW + ~8 MB Longest SimpleWiki + ~4 MB QA ctx)
+        List<string> longWiki = new List<string>();
+        foreach (string wc in wikiChunks) {
+            if (wc.Length >= 1500) longWiki.Add(wc);
+        }
+        Shuffle(longWiki, new Random(202647));
+        long bCdFw = 0, bCdWiki = 0, bCdQa = 0;
+        List<string> cdWiki = TakeUpToBytes(longWiki,      8L * mb, out bCdWiki);
+        List<string> cdQa   = TakeUpToBytes(qaChunks,      4L * mb, out bCdQa);
+        long cdFwCap = Math.Max(15L * mb, (27L * mb) - bCdWiki - bCdQa);
+        List<string> cdFw   = TakeUpToBytes(fwHighChunks, cdFwCap, out bCdFw);
+
+        List<string> allCooldown = new List<string>(cdFw.Count + cdWiki.Count + cdQa.Count);
+        allCooldown.AddRange(cdFw);
+        allCooldown.AddRange(cdWiki);
+        allCooldown.AddRange(cdQa);
+        Shuffle(allCooldown, new Random(202648));
+
+        using (StreamWriter sw = new StreamWriter(cooldownV4Out, false, Utf8NoBom)) {
+            for (int i = 0; i < allCooldown.Count; i++) {
+                if (i > 0) sw.Write("\n<|endoftext|>\n");
+                sw.Write(allCooldown[i]);
+            }
+            sw.Write('\n');
+        }
+
+        // 3. organic_sft_v4.txt (SQuAD + SciQ + Dolly + OASST2 + factual replay)
+        Shuffle(squadSft, new Random(202649));
+        Shuffle(sciqSft,  new Random(202650));
+        List<string> sftBlocks = new List<string>();
+        int nSquad = Math.Min(4500, squadSft.Count);
+        int nSciq  = Math.Min(3500, sciqSft.Count);
+        for (int i = 0; i < nSquad; i++) sftBlocks.Add(squadSft[i]);
+        for (int i = 0; i < nSciq;  i++) sftBlocks.Add(sciqSft[i]);
+
+        int dollyCount = 0, oasstSftCount = 0, replayCount = 0;
+        foreach (string line in File.ReadLines(dollyPath, Encoding.UTF8)) {
+            if (string.IsNullOrWhiteSpace(line)) continue;
+            Dictionary<string, object> row = js.DeserializeObject(line) as Dictionary<string, object>;
+            if (row == null) continue;
+            string instr = SanitizeSingleBlock(GetStr(row, "instruction"));
+            string ctx   = SanitizeSingleBlock(GetStr(row, "context"));
+            string resp  = SanitizeSingleBlock(GetStr(row, "response"));
+            if (ctx.Length > 1200) continue;
+            if (IsBoilerplateGeoStub(ctx) || IsBoilerplateGeoStub(resp)) continue;
+            string prompt = (ctx.Length > 0) ? ("Context: " + ctx + "\nQuestion: " + instr) : instr;
+            if (!HasCleanSftLengthV4(prompt, resp)) continue;
+            sftBlocks.Add("User: " + prompt + "\nAssistant: " + resp);
+            dollyCount++;
+        }
+
+        // 4. organic_orpo_v4.txt + OASST2 SFT pairs in one pass over oasst2
+        List<string> orpoPairs = new List<string>();
+        using (FileStream fs = File.OpenRead(oasst2GzPath))
+        using (GZipStream gz = new GZipStream(fs, CompressionMode.Decompress))
+        using (StreamReader sr = new StreamReader(gz, Encoding.UTF8)) {
+            string line;
+            while ((line = sr.ReadLine()) != null) {
+                if (string.IsNullOrWhiteSpace(line)) continue;
+                Dictionary<string, object> tree = js.DeserializeObject(line) as Dictionary<string, object>;
+                if (tree == null || !tree.ContainsKey("prompt")) continue;
+                Dictionary<string, object> u1 = tree["prompt"] as Dictionary<string, object>;
+                if (u1 == null || GetBool(u1, "deleted") || GetBool(u1, "synthetic")) continue;
+                string lang1 = GetStr(u1, "lang");
+                if (!string.IsNullOrEmpty(lang1) && !string.Equals(lang1, "en", StringComparison.OrdinalIgnoreCase)) continue;
+
+                CollectOasst2OrpoPairs(u1, orpoPairs);
+
+                Dictionary<string, object> a1 = PickBestReply(u1, "assistant");
+                if (a1 == null) continue;
+                string su1 = SanitizeSingleBlock(GetStr(u1, "text"));
+                string sa1 = SanitizeSingleBlock(GetStr(a1, "text"));
+                if (su1.Length <= 400 && sa1.Length >= 25 && HasCleanSftLengthV4(su1, sa1)) {
+                    sftBlocks.Add("User: " + su1 + "\nAssistant: " + sa1);
+                    oasstSftCount++;
+                }
+
+                Dictionary<string, object> u2 = PickBestReply(a1, "prompter");
+                if (u2 != null) {
+                    Dictionary<string, object> a2 = PickBestReply(u2, "assistant");
+                    if (a2 != null) {
+                        string su2 = SanitizeSingleBlock(GetStr(u2, "text"));
+                        string sa2 = SanitizeSingleBlock(GetStr(a2, "text"));
+                        if (su2.Length <= 400 && sa2.Length >= 25 && HasCleanSftLengthV4(su2, sa2) &&
+                            (su1.Length + sa1.Length + su2.Length + sa2.Length) <= 1024) {
+                            sftBlocks.Add("User: " + su1 + "\nAssistant: " + sa1 + "\nUser: " + su2 + "\nAssistant: " + sa2);
+                            oasstSftCount++;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Factual organic replay from FineWeb-Edu + SimpleWiki-Pure
+        List<string> replayPool = new List<string>(selFw.Count + selWiki.Count);
+        replayPool.AddRange(selFw);
+        replayPool.AddRange(selWiki);
+        Shuffle(replayPool, new Random(202651));
+        for (int ci = 0; ci < replayPool.Count && replayCount < 3000; ci++) {
+            string blk = SanitizeSingleBlock(replayPool[ci]);
+            int dot1 = blk.IndexOf(". ");
+            if (dot1 < 40 || dot1 > 180) continue;
+            string s1 = blk.Substring(0, dot1 + 1).Trim();
+            string rest = blk.Substring(dot1 + 2).Trim();
+            if (rest.Length < 120) continue;
+            int cut = Math.Min(420, rest.Length);
+            int dot2 = rest.LastIndexOf('.', cut - 1);
+            if (dot2 < 100) continue;
+            string cont = rest.Substring(0, dot2 + 1).Trim();
+            sftBlocks.Add("User: Continue this passage:\n" + s1 + "\nAssistant: " + cont);
+            replayCount++;
+        }
+
+        Shuffle(sftBlocks, new Random(202652));
+        using (StreamWriter sw = new StreamWriter(sftV4Out, false, Utf8NoBom)) {
+            for (int i = 0; i < sftBlocks.Count; i++) {
+                sw.Write(sftBlocks[i]);
+                sw.Write("\n\n");
+            }
+        }
+
+        Shuffle(orpoPairs, new Random(202653));
+        using (StreamWriter sw = new StreamWriter(orpoV4Out, false, Utf8NoBom)) {
+            for (int i = 0; i < orpoPairs.Count; i++) {
+                sw.Write(orpoPairs[i]);
+                sw.Write("\n\n");
+            }
+        }
+
+        // 5. organic_rag_v4.txt (~2.5 MB clean factual paragraphs 200-550 chars)
+        foreach (string srcBlk in cdWiki) {
+            foreach (string para in srcBlk.Split('\n')) {
+                string p = para.Trim();
+                if (p.Length >= 200 && p.Length <= 550 && !IsBoilerplateGeoStub(p) && !p.Contains("=") && seenRag.Add(p)) {
+                    ragCandidates.Add(p);
+                }
+            }
+        }
+        foreach (string srcBlk in cdFw) {
+            foreach (string para in srcBlk.Split('\n')) {
+                string p = para.Trim();
+                if (p.Length >= 200 && p.Length <= 550 && !IsRefusalOrAiMeta(p) && !p.Contains("http") && seenRag.Add(p)) {
+                    ragCandidates.Add(p);
+                }
+            }
+        }
+        Shuffle(ragCandidates, new Random(202654));
+        long bRag = 0;
+        List<string> selRag = TakeUpToBytes(ragCandidates, (long)(2.5 * mb), out bRag);
+        using (StreamWriter sw = new StreamWriter(ragV4Out, false, Utf8NoBom)) {
+            for (int i = 0; i < selRag.Count; i++) {
+                sw.Write(selRag[i]);
+                sw.Write("\n\n");
+            }
+        }
+
+        Console.WriteLine(string.Format(
+            "[CORPUS-V4] Stripped {0} SimpleWiki geo-stubs; collected {1} QA contexts",
+            wikiGeoStripped, qaContexts.Count));
+        Console.WriteLine(string.Format(
+            "[CORPUS-V4] organic_train_v4.txt    -> {0:F2} MB (FW {1:F2} + Wiki {2:F2} + Gut {3:F2} + BabyLM {4:F2} + QA {5:F2} MB | {6} chunks)",
+            new FileInfo(trainV4Out).Length / (double)mb,
+            bFw / (double)mb, bWiki / (double)mb, bGut / (double)mb, bBaby / (double)mb, bQa / (double)mb, allTrain.Count));
+        Console.WriteLine(string.Format(
+            "[CORPUS-V4] organic_cooldown_v4.txt -> {0:F2} MB (Hi-FW {1:F2} + LongWiki {2:F2} + QA {3:F2} MB | {4} chunks)",
+            new FileInfo(cooldownV4Out).Length / (double)mb,
+            bCdFw / (double)mb, bCdWiki / (double)mb, bCdQa / (double)mb, allCooldown.Count));
+        Console.WriteLine(string.Format(
+            "[CORPUS-V4] organic_sft_v4.txt      -> {0:F2} MB ({1} pairs: {2} SQuAD + {3} SciQ + {4} Dolly + {5} OASST2 + {6} replay)",
+            new FileInfo(sftV4Out).Length / (double)mb, sftBlocks.Count, nSquad, nSciq, dollyCount, oasstSftCount, replayCount));
+        Console.WriteLine(string.Format(
+            "[CORPUS-V4] organic_orpo_v4.txt     -> {0:F2} MB ({1} human-ranked chosen/rejected pairs)",
+            new FileInfo(orpoV4Out).Length / (double)mb, orpoPairs.Count));
+        Console.WriteLine(string.Format(
+            "[CORPUS-V4] organic_rag_v4.txt      -> {0:F2} MB ({1} clean factual passages)",
+            new FileInfo(ragV4Out).Length / (double)mb, selRag.Count));
+    }
 }
 '@
 
@@ -978,11 +1529,23 @@ $sftOut       = Join-Path $root "data\organic_sft.txt"
 $trainV2Out   = Join-Path $root "data\organic_train_v2.txt"
 $wt103TestOut = Join-Path $root "data\wikitext103_test.txt"
 $sftV2Out     = Join-Path $root "data\organic_sft_v2.txt"
-$trainV3Out   = Join-Path $root "data\organic_train_v3.txt"
-$sftV3Out     = Join-Path $root "data\organic_sft_v3.txt"
-$babyArr      = @($bncRaw, $childesRaw, $subsRaw, $switchRaw)
+$trainV3Out    = Join-Path $root "data\organic_train_v3.txt"
+$sftV3Out      = Join-Path $root "data\organic_sft_v3.txt"
+$trainV4Out    = Join-Path $root "data\organic_train_v4.txt"
+$cooldownV4Out = Join-Path $root "data\organic_cooldown_v4.txt"
+$sftV4Out      = Join-Path $root "data\organic_sft_v4.txt"
+$orpoV4Out     = Join-Path $root "data\organic_orpo_v4.txt"
+$ragV4Out      = Join-Path $root "data\organic_rag_v4.txt"
+$babyArr       = @($bncRaw, $childesRaw, $subsRaw, $switchRaw)
 
-if ($V3) {
+if ($V4) {
+    Write-Host "[BUILD-V4] Building Organic v4 pretrain + factual cooldown + RC SFT v4 + OASST2 ORPO + BM25 RAG pack..."
+    [OrganicSuiteBuilder]::BuildV4($finewebV4Raw, $finewebHighRaw, $squadRaw, $sciqRaw, $wikiRaw, $gutRaw, $babyArr, $dollyRaw, $oasst2Raw, $trainV4Out, $cooldownV4Out, $sftV4Out, $orpoV4Out, $ragV4Out)
+    if (-not $KeepRaw -and (Test-Path $trainV4Out) -and (Test-Path $cooldownV4Out) -and (Test-Path $sftV4Out) -and (Test-Path $orpoV4Out) -and (Test-Path $ragV4Out)) {
+        Write-Host "[CLEAN] Removing raw organic download cache $rawDir (pass -KeepRaw to preserve)..."
+        Remove-Item -LiteralPath $rawDir -Recurse -Force
+    }
+} elseif ($V3) {
     Write-Host "[BUILD-V3] Building purified ~110 MB organic_train_v3 (FineWeb-Edu + Geo-Purified SimpleWiki + Gutenberg + BabyLM) & SFT v3..."
     [OrganicSuiteBuilder]::BuildV3($finewebRaw, $wikiRaw, $gutRaw, $babyArr, $dollyRaw, $oasst2Raw, $trainV3Out, $sftV3Out)
     if (-not $KeepRaw -and (Test-Path $trainV3Out) -and (Test-Path $sftV3Out)) {

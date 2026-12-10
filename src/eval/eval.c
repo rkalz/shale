@@ -1,5 +1,6 @@
 #include "eval/eval.h"
 #include "core/platform.h"
+#include "runtime/rag.h"
 #include "backends/opencl/gpu_engine.h"
 #include "backends/cpu/cpu_avx1.h"
 #include <math.h>
@@ -600,20 +601,20 @@ static int eval_split_bpb_ece(SilGpuState* gpu, SilCpuState* cpu, const SilBpe* 
 static double score_completion_bpb(SilGpuState* gpu, SilCpuState* cpu, const SilBpe* bpe,
                                    const char* ctx, const char* ans,
                                    float* logits, int32_t V, int max_seq) {
-    char full[1024];
+    char full[1408];
     snprintf(full, sizeof(full), "%s%s", ctx, ans);
-    int32_t ctx_t[448], full_t[480];
-    int32_t n_ctx  = bpe_encode(bpe, ctx,  strlen(ctx),  ctx_t,  440);
-    int32_t n_full = bpe_encode(bpe, full, strlen(full), full_t, 476);
+    int32_t ctx_t[464], full_t[496];
+    int32_t n_ctx  = bpe_encode(bpe, ctx,  strlen(ctx),  ctx_t,  460);
+    int32_t n_full = bpe_encode(bpe, full, strlen(full), full_t, 492);
     int32_t pref = 0;
     while (pref < n_ctx && pref < n_full && ctx_t[pref] == full_t[pref]) pref++;
     if (n_full <= pref) return 1e9;
     int32_t lim = max_seq - 1;
-    if (lim > 476) lim = 476;
+    if (lim > 492) lim = 492;
     if (n_full > lim) n_full = lim;
     if (n_full <= pref) return 1e9;
 
-    int32_t seq[484];
+    int32_t seq[500];
     seq[0] = eval_bos_id(bpe);
     for (int32_t i = 0; i < n_full; i++) seq[1 + i] = full_t[i];
 
@@ -655,14 +656,35 @@ static int count_unique_u64(const uint64_t* arr, int n) {
     return uniq;
 }
 
-int eval_run_useful(const char* model_path, const char* bpe_path,
-                    const char* in_valid_path, const char* ood_valid_path, int chat_fmt) {
+static void extract_chat_question(const char* src, char* dst, size_t dst_cap) {
+    if (!dst || dst_cap == 0) return;
+    dst[0] = '\0';
+    if (!src) return;
+    const char* s = src;
+    if (strncmp(s, "User: ", 6) == 0) s += 6;
+    const char* end = strstr(s, "\nAssistant:");
+    size_t len = end ? (size_t)(end - s) : strlen(s);
+    if (len >= dst_cap) len = dst_cap - 1u;
+    memcpy(dst, s, len);
+    dst[len] = '\0';
+}
+
+int eval_run_useful_ex(const char* model_path, const char* bpe_path,
+                       const char* in_valid_path, const char* ood_valid_path, int chat_fmt,
+                       const char* rag_path) {
     SilModel* m = sil_model_load(model_path);
     SilBpe* bpe = bpe_load(bpe_path);
     if (!m || !bpe) {
         fprintf(stderr, "[USEFUL] Failed to load model or BPE!\n");
         if (m) sil_model_free(m);
         if (bpe) bpe_free(bpe);
+        return 1;
+    }
+    SilRagIndex* rag = rag_path ? sil_rag_load(rag_path) : NULL;
+    if (rag_path && !rag) {
+        fprintf(stderr, "[USEFUL] Failed to load RAG corpus %s\n", rag_path);
+        bpe_free(bpe);
+        sil_model_free(m);
         return 1;
     }
 
@@ -672,7 +694,7 @@ int eval_run_useful(const char* model_path, const char* bpe_path,
         gpu_warmup(gpu);
     } else {
         cpu = cpu_state_create_ex(m, 4, 0);
-        if (!cpu) { bpe_free(bpe); sil_model_free(m); return 1; }
+        if (!cpu) { if (rag) sil_rag_free(rag); bpe_free(bpe); sil_model_free(m); return 1; }
     }
 
     int32_t V = m->cfg.vocab_size;
@@ -691,8 +713,18 @@ int eval_run_useful(const char* model_path, const char* bpe_path,
         if (bg < bb) rc_ok++;
     }
     for (int i = 0; i < 16; i++) {
-        double bg = score_completion_bpb(gpu, cpu, bpe, REALUSE_HELP[i].ctx, REALUSE_HELP[i].good, logits, V, max_seq);
-        double bb = score_completion_bpb(gpu, cpu, bpe, REALUSE_HELP[i].ctx, REALUSE_HELP[i].bad,  logits, V, max_seq);
+        const char* use_ctx = REALUSE_HELP[i].ctx;
+        char rag_ctx[1024];
+        if (rag) {
+            char qbuf[384], rdoc[384];
+            extract_chat_question(REALUSE_HELP[i].ctx, qbuf, sizeof(qbuf));
+            if (sil_rag_query(rag, qbuf, 1, rdoc, sizeof(rdoc)) > 0) {
+                snprintf(rag_ctx, sizeof(rag_ctx), "User: Context: %s\nQuestion: %s\nAssistant:", rdoc, qbuf);
+                use_ctx = rag_ctx;
+            }
+        }
+        double bg = score_completion_bpb(gpu, cpu, bpe, use_ctx, REALUSE_HELP[i].good, logits, V, max_seq);
+        double bb = score_completion_bpb(gpu, cpu, bpe, use_ctx, REALUSE_HELP[i].bad,  logits, V, max_seq);
         if (bg < bb) help_ok++;
     }
     int real_ok = rc_ok + help_ok;
@@ -706,8 +738,17 @@ int eval_run_useful(const char* model_path, const char* bpe_path,
 
     for (int pi = 0; pi < 12; pi++) {
         const char* pstr = (chat_fmt && pi >= 6) ? USEFUL_CHAT_PROMPTS[pi - 6] : USEFUL_BASE_PROMPTS[pi];
-        int32_t ptoks[256];
-        int32_t n_pt = bpe_encode(bpe, pstr, strlen(pstr), ptoks, 240);
+        char rag_prompt[1024];
+        if (rag && chat_fmt && pi >= 6) {
+            char qbuf[384], rdoc[384];
+            extract_chat_question(pstr, qbuf, sizeof(qbuf));
+            if (sil_rag_query(rag, qbuf, 1, rdoc, sizeof(rdoc)) > 0) {
+                snprintf(rag_prompt, sizeof(rag_prompt), "User: Context: %s\nQuestion: %s\nAssistant:", rdoc, qbuf);
+                pstr = rag_prompt;
+            }
+        }
+        int32_t ptoks[448];
+        int32_t n_pt = bpe_encode(bpe, pstr, strlen(pstr), ptoks, 440);
         if (gpu) gpu_state_reset_kv(gpu); else cpu_state_reset_kv(cpu);
         int32_t tok = eval_bos_id(bpe);
         int pos = 0;
@@ -775,7 +816,8 @@ int eval_run_useful(const char* model_path, const char* bpe_path,
     double d3_pct = (n_tg > 0) ? (100.0 * (double)u3 / (double)n_tg) : 0.0;
     double r4_pct = (total_fg > 0) ? (100.0 * (double)rep_fg / (double)total_fg) : 0.0;
 
-    printf("[USEFUL] %-30s | InBPB=%.3f OodBPB=%.3f Gap=%+.3f ECE=%.4f | RC=%2d/16 Help=%2d/16 RealUse=%2d/32 (%4.1f%%) | D2=%4.1f%% D3=%4.1f%% Rep4=%4.1f%% Noise=%d/12\n",
+    printf("[%s] %-30s | InBPB=%.3f OodBPB=%.3f Gap=%+.3f ECE=%.4f | RC=%2d/16 Help=%2d/16 RealUse=%2d/32 (%4.1f%%) | D2=%4.1f%% D3=%4.1f%% Rep4=%4.1f%% Noise=%d/12\n",
+           rag ? "USEFUL+RAG" : "USEFUL",
            model_path, in_bpb, ood_bpb, ood_bpb - in_bpb, in_ece,
            rc_ok, help_ok, real_ok, 100.0 * (double)real_ok / 32.0,
            d2_pct, d3_pct, r4_pct, noise_cnt);
@@ -785,9 +827,15 @@ int eval_run_useful(const char* model_path, const char* bpe_path,
     fflush(stdout);
 
     free(all_bg); free(all_tg); free(logits);
+    if (rag) sil_rag_free(rag);
     if (gpu) gpu_state_free(gpu);
     if (cpu) cpu_state_free(cpu);
     bpe_free(bpe);
     sil_model_free(m);
     return 0;
+}
+
+int eval_run_useful(const char* model_path, const char* bpe_path,
+                    const char* in_valid_path, const char* ood_valid_path, int chat_fmt) {
+    return eval_run_useful_ex(model_path, bpe_path, in_valid_path, ood_valid_path, chat_fmt, NULL);
 }

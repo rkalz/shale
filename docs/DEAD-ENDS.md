@@ -26,6 +26,7 @@
 | **Wave 14 Cold-Restart `13M-14K-Muon` Polish** | `13M-12K -> 14K` QAT | `ValLoss 2.2881 / PPL 9.86` (`3,731.4s`) vs `13M-12K 2.2729 / PPL 9.71` | Boosted `BLiMP` (`20/24 -> 22/24`) & `2M-8K-Muon` set record (`2.7156`), but fresh optimizer states @ `3e-4` for `2K` lagged `13M-12K` `ValLoss` | **`13M-12K` Kept Flagship** (`2M-8K-Muon` promoted for `2M`) |
 | **Wave 16–17 HD 4000 `KV-FP16` / `KV-INT8`** | HD 4000 Long-Ctx | W16: `ctx=512` burst `86.64 -> 26.33 tok/s`; **W17 Tiled**: **`133.72 tok/s` (`5.08x`)**, `KV-INT8`: `109.60` (`0.70 MB`) vs `FP32` `172.40` | Gen7 OpenCL lowers `vload_half` to scalar ALU, but GQA-shared SLM tiling cut reads `5x`; `KV-INT8` pays scale/`I2F` ALU to hit `3.6x` UMA cut | **Both Opt-In (`--kv fp16\|int8`)** (`fp32` fastest; `int8` smallest) |
 | **Wave 23 `--dual-fp16` Dual-GPU Sync** | Dual-GPU Training | `13M`: `1,659` vs `1,693 tok/s`; `25M`: `894` vs `940 tok/s` (`--dual-fp16` vs FP32 sync) | Bit-exact, but FP16 pack/unpack/add kernel dispatch + buffer overhead outweighs halved PCIe transfer on `13M`/`25M` | **Kept Opt-In (`--dual-fp16`)** (FP32 DMA sync stays default) |
+| **Wave 24 `--size 85m` On-Device Training** | GT 740M `2 GB` VRAM | `err=-4` (`CL_MEM_OBJECT_ALLOCATION_FAILURE`) even at `B=1, S=256, --grad-ckpt` | `85M` FP32 weights + AdamW states + workspace exceed WDDM `2 GB` Kepler allocation limit; `85M T158` inference runs at `262.87` / `249.93 tok/s` | **`50M` (`d=576, L=14`) Confirmed True `2 GB` Training Ceiling** |
 
 ---
 

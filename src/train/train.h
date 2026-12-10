@@ -39,6 +39,13 @@ typedef struct {
     const int32_t* sft_in;
     const int32_t* sft_tgt;
     size_t        sft_n_seqs;
+    int           orpo_mode;
+    float         orpo_lambda;
+    const int32_t* orpo_w_in;
+    const int32_t* orpo_w_tgt;
+    const int32_t* orpo_l_in;
+    const int32_t* orpo_l_tgt;
+    size_t        orpo_n_pairs;
 } SilTrainOpts;
 
 /* Benchmarks Kepler 64x64 SGEMM and runs a 1-batch overfit gradient check. Returns 0 on pass. */

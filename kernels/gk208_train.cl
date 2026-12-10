@@ -2073,6 +2073,16 @@ __kernel void zero_buf(__global float* buf, int n) {
     if (i < n) buf[i] = 0.0f;
 }
 
+__kernel void scale_rows_by_seq(__global float* dlogits, __global const float* seq_scales,
+                                int B, int S, int V) {
+    size_t idx = (size_t)get_global_id(0);
+    size_t total = (size_t)B * (size_t)S * (size_t)V;
+    if (idx < total) {
+        int b = (int)(idx / ((size_t)S * (size_t)V));
+        dlogits[idx] *= seq_scales[b];
+    }
+}
+
 /* =========================================================================
  * Wave 10: Hybrid Muon (NS5 Orthogonalized Momentum) Optimizer Kernels
  * ========================================================================= */

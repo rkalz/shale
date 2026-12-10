@@ -1,0 +1,33 @@
+#ifndef SIL_RAG_H
+#define SIL_RAG_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct SilRagIndex SilRagIndex;
+
+/* Loads \n\n-separated passages from disk and builds an in-memory BM25 inverted index. */
+SilRagIndex* sil_rag_load(const char* path);
+
+/* Builds an in-memory BM25 inverted index from a UTF-8 buffer of \n\n-separated passages. */
+SilRagIndex* sil_rag_load_buffer(const char* buf, size_t len);
+
+/* Frees all memory associated with a BM25 index. */
+void sil_rag_free(SilRagIndex* idx);
+
+/* Retrieves top_k matching passages for query and writes them cleanly into out_buf (<= out_cap).
+ * Returns the number of passages written (0 if no query terms matched). */
+int sil_rag_query(const SilRagIndex* idx, const char* query, int top_k, char* out_buf, size_t out_cap);
+
+/* Returns the number of indexed passages. */
+int sil_rag_doc_count(const SilRagIndex* idx);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

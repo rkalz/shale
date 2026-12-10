@@ -8,8 +8,8 @@
 
 - [`../AGENTS.md`](../AGENTS.md) — Guide for humans and coding agents on repo structure, reading order, intrinsic deferral, Shale-first priority, benchmark archival rules, and contribution workflow
 - [`../EXTERNAL-MODELS.md`](../EXTERNAL-MODELS.md) — Copy-pasteable fetch, `--import-gguf`, `--verify`, `--generate`, & `--chat` workflow for pretrained Hugging Face GGUF models, observed speed/quality comparison, code/kernel split, and secondary external optimization notes
-- [`../HARDWARE-BENCHMARKS.md`](../HARDWARE-BENCHMARKS.md) — **Latest active-wave (`Waves 17–23`)** speed, Wave 1 -> latest peak progressions, `--verify` parity, and `--bench-shapes` / external GGUF / `50M` results
-- [`../MODEL-QUALITY.md`](../MODEL-QUALITY.md) — **Latest active (`Waves 14–23`)** multi-domain `ValLoss` / `PPL` / `BPB` (`Organic`, `WikiText-103`, `TinyStories`), INT8 fidelity, `--eval-useful` anti-overfitting suite, `BLiMP`, `StoryCloze`, `GenBench (64)`, & cross-model comparison
+- [`../HARDWARE-BENCHMARKS.md`](../HARDWARE-BENCHMARKS.md) — **Latest active-wave (`Waves 17–24`)** speed, Wave 1 -> latest peak progressions, `--verify` parity, and `--bench-shapes` / external GGUF / `50M` & `85M` results
+- [`../MODEL-QUALITY.md`](../MODEL-QUALITY.md) — **Latest active (`Waves 14–24`)** multi-domain `ValLoss` / `PPL` / `BPB` (`Organic`, `WikiText-103`, `TinyStories`), INT8 fidelity, `--eval-useful` (`--rag`) anti-overfitting suite, `BLiMP`, `StoryCloze`, `GenBench (64)`, & cross-model comparison
 - [`BENCHMARKS-ARCHIVE.md`](BENCHMARKS-ARCHIVE.md) — Historical training throughput, `--profile`, speculative decoding, `--bench-power`, & Waves 1–16 benchmark archive
 - [`QUALITY-ARCHIVE.md`](QUALITY-ARCHIVE.md) — Superseded quality checkpoints (`Waves 1–13`) & controlled `2M` ablations archive
 - [`MODEL-ARCHITECTURE.md`](MODEL-ARCHITECTURE.md) — Human-readable layer definitions, presets (`2M`, `13M`, `25M`, `110M`), math, and code map
@@ -20,7 +20,7 @@
 
 ---
 
-## 2. Chronological Design & Optimization Waves (`docs/01` .. `docs/28`)
+## 2. Chronological Design & Optimization Waves (`docs/01` .. `docs/29`)
 
 - [01 — Hardware Profile](01-hardware-profile.md) — Platform characterization & OpenCL + inline PTX rationale
 - [02 — Format & Tokenizer](02-format-and-tokenizer.md) — Split-SoA `.sil` overview (`Q4_0`, `T158`) & 4096-vocab byte-level BPE
@@ -50,3 +50,4 @@
 - [26 — Wave-21 Fast Kepler (`GK208`) On-Silicon Trainer, Document-Masked Attention & `.siltok` Cache](26-wave21-fast-kepler-trainer.md) — `LDS.128`/`STS.128`/`STG.128` `sgemm128` (**`257.2 GFLOP/s`** `0 B` spill), zero-copy `D` residual fusion, `dw_beta=0` on `ga=0`, split `S<=128` (`15 KB` SLM) / `S<=256` `<|endoftext|>` doc-masked attention (`66.24 ms`), `--grad-accum K` (**`954 tok/s`** `13M Muon`, **`1,276 tok/s`** `13M AdamW`, **`531 tok/s`** `25M S=256`), `--qat-after N`, `.siltok` cache (**`0.006s`**, `45x–80x`), & honest `--profile` timer fix
 - [27 — Wave-22 Dual-GPU Thermal Auto-Rebalancing, `Organic v2` Scaling, Replay SFT, & `--eval-useful`](27-wave22-dual-gpu-and-organic-v2.md) — Bit-exact **`GT 740M + HD 4000`** dual-GPU training (`--train-check-dual` **`71.0 GFLOP/s`** `0 B` spill, `WaitForSingleObject(INFINITE)` fix, EMA thermal PWM rebalancing: **`1,721 tok/s`** QAT / **`1,218–1,351 tok/s`** sustained `13M`, **`709 tok/s`** **`+40.1%`** / **`645–698 tok/s`** `25M`), **`Shale-13M-Organic-v2`** (**`71.18` Org PPL, `1.865` BPB** beats `MiniCPM5-1B`, **`72.06` WT-103**, `22/24` BLiMP), **`13M-SFT-v2`** (`23/24` BLiMP), **`25M-Organic-v2`** (**`78.01` PPL**, `-35.9%`), & `--eval-useful` (`Noise 0/12`, `ECE 0.0199`)
 - [28 — Wave-23 `Organic v3`, `8K` Vocab, `--grad-ckpt`, `Shale-50M`, & `25M-v3` (`64.35 PPL / 1.820 BPB`)](28-wave23-organic-v3-8k-grad-ckpt-and-50m.md) — Activation gradient checkpointing (`--grad-ckpt`, `50M` inside `2 GB` VRAM, `370 tok/s` dual-GPU fit, `369.87` INT8 / `354.57` 740M decode), `FineWeb-Edu` + geo-stub-purged `Organic v3` + `8K` BPE (`+11.57%`), **`Shale-13M-Organic-v3-8K`** (**`24/24` BLiMP, `48/64` GenBench**, `1.828 BPB`), **`Shale-25M-Organic-v3`** (**`64.35` Org PPL / `1.820` BPB**, **`58.16` WT-103 Valid**, **`83.45` Test**), & `--dual-fp16` postmortem
+- [29 — Wave-24 BM25 `--rag`, Zero-Reference `--orpo`, `85M` Ceiling & `v1.0.0` Release](29-wave24-shale-50m-organic-v4-rag-orpo.md) — Zero-dependency ISO C99 BM25 retriever (`--rag` / `--rag-k`, `IDF^2` + stopword filter), zero-reference `--orpo` preference trainer, `--no-repeat-ngram`, empirical `85M` `2 GB` VRAM training wall (`262.87` INT8 / `249.93` 740M / `85.14 tok/s` HD4K decode), `50M` Phase A (`290 tok/s` sustained Dual-GPU), & `v1.0.0` flagship release
