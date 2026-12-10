@@ -44,8 +44,8 @@ void atomic_add_f32(RWByteAddressBuffer b, uint idx, float val) {
 /* 1. Tiled 64x64 SGEMM: C[M,N] = alpha * op(A) * op(B) + beta * C[M,N]
  *    p0=M, p1=N, p2=K, f0=alpha, f1=beta
  *    srv0=A, srv1=B, uav0=C */
-groupshared float s_A[2][16][65];
-groupshared float s_B[2][16][65];
+groupshared float s_A[2][16][66];
+groupshared float s_B[2][16][66];
 
 [numthreads(16, 16, 1)]
 void sgemm_nn_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
@@ -1049,22 +1049,45 @@ void quantize_ste_t158_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID
     if (row >= p0) return;
 
     uint base = row * p1;
-    float sum_abs = 0.0f;
-    for (uint c = lid; c < p1; c += 256u) {
-        sum_abs += abs(r_f32(srv0, base + c));
-    }
-    s_red256[lid] = sum_abs;
-    GroupMemoryBarrierWithGroupSync();
-    for (uint s = 128u; s > 0u; s >>= 1u) {
-        if (lid < s) s_red256[lid] += s_red256[lid + s];
+    if ((p1 & 3u) == 0u && (p1 >> 2u) <= 512u) {
+        uint n4 = p1 >> 2u;
+        float4 w0 = (lid < n4) ? asfloat(srv0.Load4((base + lid * 4u) * 4u)) : float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 w1 = (lid + 256u < n4) ? asfloat(srv0.Load4((base + (lid + 256u) * 4u) * 4u)) : float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 a0 = abs(w0), a1 = abs(w1);
+        s_red256[lid] = (a0.x + a0.y + a0.z + a0.w) + (a1.x + a1.y + a1.z + a1.w);
         GroupMemoryBarrierWithGroupSync();
-    }
-    float mean_abs = s_red256[0] / (float)p1;
-    float inv = (mean_abs > 1e-8f) ? (1.0f / mean_abs) : 0.0f;
-    for (uint c2 = lid; c2 < p1; c2 += 256u) {
-        float w = r_f32(srv0, base + c2);
-        float q = clamp(round(w * inv), -1.0f, 1.0f) * mean_abs;
-        w_f32(uav0, base + c2, q);
+        for (uint s = 128u; s > 0u; s >>= 1u) {
+            if (lid < s) s_red256[lid] += s_red256[lid + s];
+            GroupMemoryBarrierWithGroupSync();
+        }
+        float mean_abs = s_red256[0] / (float)p1;
+        float inv = (mean_abs > 1e-8f) ? (1.0f / mean_abs) : 0.0f;
+        if (lid < n4) {
+            float4 q0 = clamp(round(w0 * inv), -1.0f, 1.0f) * mean_abs;
+            uav0.Store4((base + lid * 4u) * 4u, asuint(q0));
+        }
+        if (lid + 256u < n4) {
+            float4 q1 = clamp(round(w1 * inv), -1.0f, 1.0f) * mean_abs;
+            uav0.Store4((base + (lid + 256u) * 4u) * 4u, asuint(q1));
+        }
+    } else {
+        float sum_abs = 0.0f;
+        for (uint c = lid; c < p1; c += 256u) {
+            sum_abs += abs(r_f32(srv0, base + c));
+        }
+        s_red256[lid] = sum_abs;
+        GroupMemoryBarrierWithGroupSync();
+        for (uint s2 = 128u; s2 > 0u; s2 >>= 1u) {
+            if (lid < s2) s_red256[lid] += s_red256[lid + s2];
+            GroupMemoryBarrierWithGroupSync();
+        }
+        float mean_abs2 = s_red256[0] / (float)p1;
+        float inv2 = (mean_abs2 > 1e-8f) ? (1.0f / mean_abs2) : 0.0f;
+        for (uint c2 = lid; c2 < p1; c2 += 256u) {
+            float w = r_f32(srv0, base + c2);
+            float q = clamp(round(w * inv2), -1.0f, 1.0f) * mean_abs2;
+            w_f32(uav0, base + c2, q);
+        }
     }
 }
 
@@ -2715,14 +2738,14 @@ void cross_entropy_fwd_bwd_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThre
 
 /* 10. AdamW Step: p0=n, f0=lr, f1=wd; srv0=lr_scale_buf[0] (or unused), uav0=W, uav1=dW, uav2=M, uav3=V
  *     Wait: pack beta1, beta2, eps, bc1, bc2 via srv0 params buffer! */
-[numthreads(64, 1, 1)]
+[numthreads(256, 1, 1)]
 void adamw_step_gcn(uint3 tid : SV_DispatchThreadID) {
     uint i0 = tid.x * 4u;
     if (i0 >= p0) return;
     float4 ap0 = asfloat(srv0.Load4(0u));
     float4 ap1 = asfloat(srv0.Load4(16u));
     float lr = ap0.x, wd = ap0.y, b1 = ap0.z, b2 = ap0.w;
-    float ep = ap1.x, inv_bc1 = 1.0f / ap1.y, inv_bc2 = 1.0f / ap1.z, gs = ap1.w;
+    float ep = ap1.x, inv_bc1 = ap1.y, inv_bc2 = ap1.z, gs = ap1.w;
     float wd_mul = 1.0f - lr * wd;
     float om_b1 = 1.0f - b1;
     float om_b2 = 1.0f - b2;

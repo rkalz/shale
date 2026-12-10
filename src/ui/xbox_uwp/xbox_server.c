@@ -1092,26 +1092,32 @@ static void handle_client(SOCKET cs) {
         snprintf(pat, sizeof(pat), "%s\\*.cso", cso_dir);
         WIN32_FIND_DATAA fd;
         HANDLE hf = FindFirstFileA(pat, &fd);
-        char* resp = (char*)malloc(16384);
-        size_t pos = 0;
-        pos += (size_t)snprintf(resp + pos, 16384 - pos, "{\"files\":[");
-        int first = 1;
-        if (hf != INVALID_HANDLE_VALUE) {
-            do {
-                if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-                    char en[256];
-                    json_escape(fd.cFileName, en, sizeof(en));
-                    if (pos + 260 < 16384) {
-                        pos += (size_t)snprintf(resp + pos, 16384 - pos, "%s\"%s\"", first ? "" : ",", en);
-                        first = 0;
+        const size_t resp_cap = 262144;
+        char* resp = (char*)malloc(resp_cap);
+        if (!resp) {
+            if (hf != INVALID_HANDLE_VALUE) FindClose(hf);
+            send_http(cs, 500, "application/json", "{\"error\":\"oom\"}", 15);
+        } else {
+            size_t pos = 0;
+            pos += (size_t)snprintf(resp + pos, resp_cap - pos, "{\"files\":[");
+            int first = 1;
+            if (hf != INVALID_HANDLE_VALUE) {
+                do {
+                    if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                        char en[256];
+                        json_escape(fd.cFileName, en, sizeof(en));
+                        if (pos + 260 < resp_cap) {
+                            pos += (size_t)snprintf(resp + pos, resp_cap - pos, "%s\"%s\"", first ? "" : ",", en);
+                            first = 0;
+                        }
                     }
-                }
-            } while (FindNextFileA(hf, &fd));
-            FindClose(hf);
+                } while (FindNextFileA(hf, &fd));
+                FindClose(hf);
+            }
+            pos += (size_t)snprintf(resp + pos, resp_cap - pos, "]}");
+            send_http(cs, 200, "application/json", resp, pos);
+            free(resp);
         }
-        pos += (size_t)snprintf(resp + pos, 16384 - pos, "]}");
-        send_http(cs, 200, "application/json", resp, pos);
-        free(resp);
     } else {
         send_http(cs, 500, "application/json", "{\"error\":\"no local_dir\"}", 24);
     }

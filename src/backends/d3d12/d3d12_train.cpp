@@ -660,10 +660,8 @@ static void DispatchSgemmEx(D3d12TrainCtx* c, int trans_a, int trans_b,
         /* TN: 128x128 wins large exact-128 shapes (532 GF); 64x64 BK=16 wins N/M-tail shapes (498 GF) */
         if (can128 && tiles128 >= 32u && (M & 127u) == 0u && (N & 127u) == 0u) use128 = 1;
     } else {
-        /* NN: 128x64 wins N-half-tail (407 GF); 128x128 wins exact-128 >=24 tiles (523 GF) */
-        bool n_half_tail = ((N & 127u) != 0u && (N & 127u) <= 64u);
-        if (can128x64 && n_half_tail && tiles128x64 >= 12u) use128x64 = 1;
-        else if (can128 && tiles128 >= 24u && (M & 127u) == 0u && (N & 127u) == 0u) use128 = 1;
+        /* NN: 64x64 float4 LDS wins N-tail (470 GF vs 350 GF); 128x128 wins exact-128 >=24 tiles (523 GF) */
+        if (can128 && tiles128 >= 24u && (M & 127u) == 0u && (N & 127u) == 0u) use128 = 1;
     }
     ID3D12PipelineState* pso = use128x64 ? c->pso_sgemm_nn_128x64 : (use128 ? c->pso_sgemm_nn_128 : c->pso_sgemm_nn);
     if (trans_a && !trans_b) pso = use128x64 ? c->pso_sgemm_tn_128x64 : (use128 ? c->pso_sgemm_tn_128 : c->pso_sgemm_tn);
@@ -1577,7 +1575,7 @@ static void DispatchAdamW(D3d12TrainCtx* c, GpuParam* p, const TrainBuf* adam_pa
     c->list->SetComputeRootUnorderedAccessView(6, p->dw.va);
     c->list->SetComputeRootUnorderedAccessView(7, p->m.va);
     c->list->SetComputeRootUnorderedAccessView(8, p->v.va);
-    c->list->Dispatch((uint32_t)((p->elems + 255) / 256), 1, 1);
+    c->list->Dispatch((uint32_t)((p->elems + 1023) / 1024), 1, 1);
 }
 
 static void DispatchMuonNS5(D3d12TrainCtx* c, GpuParam* p, uint32_t M, uint32_t N, float lr, float wd,
@@ -3462,7 +3460,9 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
         float t_frac = (float)step / (float)(end_step > 0 ? end_step : 1);
         float lr = opts->min_lr + 0.5f * (opts->lr - opts->min_lr) * (1.0f + cosf(3.14159265f * t_frac));
         float b1 = 0.9f, b2 = 0.95f;
-        float ap[8] = { lr, opts->weight_decay, b1, b2, 1e-8f, 1.0f - powf(b1, (float)step), 1.0f - powf(b2, (float)step), 1.0f };
+        float inv_bc1 = 1.0f / (1.0f - powf(b1, (float)step));
+        float inv_bc2 = 1.0f / (1.0f - powf(b2, (float)step));
+        float ap[8] = { lr, opts->weight_decay, b1, b2, 1e-8f, inv_bc1, inv_bc2, 1.0f };
         UploadStageSync(c, stage_up, ap, sizeof(ap), &d_adam);
 
         /* Wake persistent CPU microbatch coordinator in parallel on [ga_gpu .. grad_accum - 1] */
@@ -3476,8 +3476,14 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
             SetEvent(ct->coord_start_ev);
         }
 
-        /* Zero non-linear GPU gradients & quantize STE active weights once per step (linear .dw uses dw_beta=0 on ga==0) */
+        /* Pre-upload ga=0 tokens so Zero + STE + ga=0 Forward coalesce into 1 GPU submit */
         double tg0 = sil_now_sec();
+        if (ga_gpu > 0) {
+            UploadStageSync(c, stage_up, h_in_all, (size_t)N_tok * sizeof(int32_t), &d_toks);
+            UploadStageSync(c, stage_up, h_tgt_all, (size_t)N_tok * sizeof(int32_t), &d_tgts);
+        }
+
+        /* Zero non-linear GPU gradients & quantize STE active weights once per step (linear .dw uses dw_beta=0 on ga==0) */
         c->alloc->Reset();
         c->list->Reset(c->alloc, nullptr);
         c->list->SetComputeRootSignature(c->rs);
@@ -3519,17 +3525,24 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
             }
             ProfEnd(c, ps);
         }
-        SyncSubmit(c);
+        if (ga_gpu > 0) {
+            TUavBarrier(c, nullptr);
+        } else {
+            SyncSubmit(c);
+        }
 
         double gpu_loss_sum = 0.0;
+        bool coalesced_bwd_opt = (!dual_active && !use_muon && ga_gpu > 0);
         for (int ga = 0; ga < ga_gpu; ga++) {
             const float dw_beta = (ga == 0) ? 0.0f : 1.0f;
-            UploadStageSync(c, stage_up, h_in_all + (size_t)ga * N_tok, (size_t)N_tok * sizeof(int32_t), &d_toks);
-            UploadStageSync(c, stage_up, h_tgt_all + (size_t)ga * N_tok, (size_t)N_tok * sizeof(int32_t), &d_tgts);
+            if (ga > 0) {
+                UploadStageSync(c, stage_up, h_in_all + (size_t)ga * N_tok, (size_t)N_tok * sizeof(int32_t), &d_toks);
+                UploadStageSync(c, stage_up, h_tgt_all + (size_t)ga * N_tok, (size_t)N_tok * sizeof(int32_t), &d_tgts);
 
-            c->alloc->Reset();
-            c->list->Reset(c->alloc, nullptr);
-            c->list->SetComputeRootSignature(c->rs);
+                c->alloc->Reset();
+                c->list->Reset(c->alloc, nullptr);
+                c->list->SetComputeRootSignature(c->rs);
+            }
 
             /* Embed forward -> la[0].x_in */
             {
@@ -3960,12 +3973,14 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
                 TUavBarrier(c, p_emb.dw.res);
                 ProfEnd(c, peb);
             }
-            SyncSubmit(c);
+            if (!coalesced_bwd_opt || ga < ga_gpu - 1) {
+                SyncSubmit(c);
 
-            ReadbackStageSync(c, stage_rb, &losses, (size_t)N_tok * sizeof(float), h_loss);
-            double lsum = 0.0;
-            for (int i = 0; i < N_tok; i++) lsum += h_loss[i];
-            gpu_loss_sum += lsum / (double)N_tok;
+                ReadbackStageSync(c, stage_rb, &losses, (size_t)N_tok * sizeof(float), h_loss);
+                double lsum = 0.0;
+                for (int i = 0; i < N_tok; i++) lsum += h_loss[i];
+                gpu_loss_sum += lsum / (double)N_tok;
+            }
         }
         double gpu_ms = (sil_now_sec() - tg0) * 1000.0;
 
@@ -4003,7 +4018,7 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
                 merge_dw(lp[l].w2, po.L[l].w2);
             }
             merge_ms = (sil_now_sec() - tm0) * 1000.0;
-        } else {
+        } else if (!coalesced_bwd_opt) {
             c->alloc->Reset();
             c->list->Reset(c->alloc, nullptr);
             c->list->SetComputeRootSignature(c->rs);
@@ -4072,6 +4087,12 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
         }
         SyncSubmit(c);
         merge_ms += (sil_now_sec() - tm1) * 1000.0;
+        if (coalesced_bwd_opt) {
+            ReadbackStageSync(c, stage_rb, &losses, (size_t)N_tok * sizeof(float), h_loss);
+            double lsum = 0.0;
+            for (int i = 0; i < N_tok; i++) lsum += h_loss[i];
+            gpu_loss_sum += lsum / (double)N_tok;
+        }
 
         if (need_rb) {
             double tr0 = sil_now_sec();
