@@ -261,47 +261,47 @@ int cmd_verify(const char* model_path, const char* draft_path) {
                     if (!bok) failures++;
                     free(b_logits);
                 }
-                if (m->cfg.max_seq_len >= 132) {
-                    int32_t sk_toks[129];
-                    for (int i = 0; i < 129; i++) sk_toks[i] = (i % 64) + 1;
+            }
+            if (di >= 1 && m->cfg.max_seq_len >= 132) {
+                int32_t sk_toks[129];
+                for (int i = 0; i < 129; i++) sk_toks[i] = (i % 64) + 1;
 #if SIL_HAVE_JAGUAR && !defined(SIL_SINGLE_THREAD)
-                    SilJaguarState* sk_cpu = jaguar_state_create_opts(m, 4, 0, SIL_KV_FP16);
+                SilJaguarState* sk_cpu = jaguar_state_create_opts(m, 4, 0, dkv[di]);
 #else
-                    SilScalarState* sk_cpu = cpu_scalar_create_kv(m, 1, 0, SIL_KV_FP16);
+                SilScalarState* sk_cpu = cpu_scalar_create_kv(m, 1, 0, dkv[di]);
 #endif
-                    float* sk_ref = (float*)malloc((size_t)m->cfg.vocab_size * sizeof(float));
-                    float* sk_gpu = (float*)malloc((size_t)m->cfg.vocab_size * sizeof(float));
-                    if (sk_cpu && sk_ref && sk_gpu) {
-                        int32_t r_tok = 0, g_tok = 0;
+                float* sk_ref = (float*)malloc((size_t)m->cfg.vocab_size * sizeof(float));
+                float* sk_gpu = (float*)malloc((size_t)m->cfg.vocab_size * sizeof(float));
+                if (sk_cpu && sk_ref && sk_gpu) {
+                    int32_t r_tok = 0, g_tok = 0;
 #if SIL_HAVE_JAGUAR && !defined(SIL_SINGLE_THREAD)
-                        for (int i = 0; i < 128; i++) jaguar_forward_token(sk_cpu, sk_toks[i], i, NULL);
-                        r_tok = jaguar_forward_token(sk_cpu, sk_toks[128], 128, sk_ref);
+                    for (int i = 0; i < 128; i++) jaguar_forward_token(sk_cpu, sk_toks[i], i, NULL);
+                    r_tok = jaguar_forward_token(sk_cpu, sk_toks[128], 128, sk_ref);
 #else
-                        for (int i = 0; i < 128; i++) cpu_scalar_forward_token(sk_cpu, sk_toks[i], i, NULL);
-                        r_tok = cpu_scalar_forward_token(sk_cpu, sk_toks[128], 128, sk_ref);
+                    for (int i = 0; i < 128; i++) cpu_scalar_forward_token(sk_cpu, sk_toks[i], i, NULL);
+                    r_tok = cpu_scalar_forward_token(sk_cpu, sk_toks[128], 128, sk_ref);
 #endif
-                        d3d12_state_reset_kv(dg);
-                        d3d12_prefill_tokens(dg, sk_toks, 128, 0);
-                        g_tok = d3d12_forward_token(dg, sk_toks[128], 128, sk_gpu);
-                        float sk_diff = 0.0f;
-                        for (int v = 0; v < m->cfg.vocab_size; v++) {
-                            float d = fabsf(sk_gpu[v] - sk_ref[v]);
-                            if (d > sk_diff) sk_diff = d;
-                        }
-                        int sk_ok = (r_tok == g_tok && sk_diff <= 0.05f);
-                        printf("  [%s] %-26s | max_logit_err=%.6f | greedy=%s (%d vs %d)\n",
-                               sk_ok ? "PASS" : "FAIL",
-                               "GCN 1.1 Split-K (pos=128)", sk_diff,
-                               (r_tok == g_tok) ? "100% EXACT" : "MISMATCH", g_tok, r_tok);
-                        if (!sk_ok) failures++;
+                    d3d12_state_reset_kv(dg);
+                    d3d12_prefill_tokens(dg, sk_toks, 128, 0);
+                    g_tok = d3d12_forward_token(dg, sk_toks[128], 128, sk_gpu);
+                    float sk_diff = 0.0f;
+                    for (int v = 0; v < m->cfg.vocab_size; v++) {
+                        float d = fabsf(sk_gpu[v] - sk_ref[v]);
+                        if (d > sk_diff) sk_diff = d;
                     }
-                    free(sk_ref); free(sk_gpu);
-#if SIL_HAVE_JAGUAR && !defined(SIL_SINGLE_THREAD)
-                    if (sk_cpu) jaguar_state_free(sk_cpu);
-#else
-                    if (sk_cpu) cpu_scalar_free(sk_cpu);
-#endif
+                    int sk_ok = (r_tok == g_tok && sk_diff <= dtols[di]);
+                    printf("  [%s] %-26s | max_logit_err=%.6f | greedy=%s (%d vs %d)\n",
+                           sk_ok ? "PASS" : "FAIL",
+                           (di == 1) ? "GCN 1.1 Split-K FP16 (pos=128)" : "GCN 1.1 Split-K INT8 (pos=128)",
+                           sk_diff, (r_tok == g_tok) ? "100% EXACT" : "MISMATCH", g_tok, r_tok);
+                    if (!sk_ok) failures++;
                 }
+                free(sk_ref); free(sk_gpu);
+#if SIL_HAVE_JAGUAR && !defined(SIL_SINGLE_THREAD)
+                if (sk_cpu) jaguar_state_free(sk_cpu);
+#else
+                if (sk_cpu) cpu_scalar_free(sk_cpu);
+#endif
             }
             if (m->cfg.max_seq_len >= 540) {
         int32_t st = 1;
@@ -1817,6 +1817,62 @@ int cmd_self_test(void) {
     sil_model_free(t158);
     sil_model_free(q4);
     sil_model_free(fp32);
+
+#if SIL_HAVE_D3D12
+    {
+        SilConfig c128 = {0};
+        c128.vocab_size = 256; c128.d_model = 256; c128.n_layers = 2;
+        c128.n_heads = 2; c128.n_kv_heads = 2; c128.head_dim = 128;
+        c128.d_ff = 512; c128.max_seq_len = 140;
+        c128.rope_theta = 10000.0f; c128.rms_eps = 1e-5f;
+        c128.quant_type = SIL_QUANT_Q4_0; c128.tied_embeddings = 1;
+        SilModel* m128 = sil_model_create_synthetic_direct(&c128, 4242u);
+        if (m128) {
+            SilKvType kts[2] = { SIL_KV_FP16, SIL_KV_INT8 };
+            float tols[2] = { 0.05f, 0.25f };
+            int32_t toks128[129];
+            for (int i = 0; i < 129; i++) toks128[i] = (i % 64) + 1;
+            float* l_ref = (float*)malloc((size_t)c128.vocab_size * sizeof(float));
+            float* l_gpu = (float*)malloc((size_t)c128.vocab_size * sizeof(float));
+            for (int ki = 0; ki < 2 && l_ref && l_gpu; ki++) {
+                SilD3d12State* dg = d3d12_state_create_kv(m128, kts[ki], "kernels");
+                if (!dg) continue;
+                SilScalarState* sc = cpu_scalar_create_kv(m128, 1, 0, kts[ki]);
+                if (!sc) { d3d12_state_free(dg); continue; }
+                int32_t r7 = 0, g7 = 0, r128 = 0, g128 = 0;
+                for (int p = 0; p < 8; p++) {
+                    r7 = cpu_scalar_forward_token(sc, toks128[p], p, (p == 7) ? l_ref : NULL);
+                    g7 = d3d12_forward_token(dg, toks128[p], p, (p == 7) ? l_gpu : NULL);
+                }
+                float err7 = 0.0f;
+                for (int v = 0; v < c128.vocab_size; v++) {
+                    float d = fabsf(l_gpu[v] - l_ref[v]);
+                    if (d > err7) err7 = d;
+                }
+                for (int p = 8; p < 129; p++) {
+                    r128 = cpu_scalar_forward_token(sc, toks128[p], p, (p == 128) ? l_ref : NULL);
+                }
+                d3d12_state_reset_kv(dg);
+                d3d12_prefill_tokens(dg, toks128, 128, 0);
+                g128 = d3d12_forward_token(dg, toks128[128], 128, l_gpu);
+                float err128 = 0.0f;
+                for (int v = 0; v < c128.vocab_size; v++) {
+                    float d = fabsf(l_gpu[v] - l_ref[v]);
+                    if (d > err128) err128 = d;
+                }
+                int ok = (r7 == g7 && r128 == g128 && err7 <= tols[ki] && err128 <= tols[ki]);
+                printf("  [%s] D3D12 hd=128 %-7s | err7=%.6f err128=%.6f | %s\n",
+                       ok ? "PASS" : "FAIL", (ki == 0) ? "KV-FP16" : "KV-INT8",
+                       err7, err128, (r7 == g7 && r128 == g128) ? "100% EXACT" : "MISMATCH");
+                if (!ok) failures++;
+                cpu_scalar_free(sc);
+                d3d12_state_free(dg);
+            }
+            free(l_ref); free(l_gpu);
+            sil_model_free(m128);
+        }
+    }
+#endif
 
     if (failures == 0) {
         printf("[SELF-TEST] ALL CHECKS PASSED\n");
