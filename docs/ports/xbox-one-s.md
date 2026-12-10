@@ -2,7 +2,7 @@
 
 > **Target**: Retail **Xbox One S** (`Durango` / `Edmonton` SoC) in Developer Mode (`UWP` AppContainer, `5120 MB` Game Mode)  
 > **Build Host**: Apple Silicon MacBook Pro (`arm64` macOS) — 100% cross-compiled, packed, and signed on macOS with **zero Windows host**  
-> **Peak Observed Performance**: **`807.22 tok/s`** (`Shale-13M` `T158` `generate`, Jaguar `6T SSSE3 INT8`), **`727.65 tok/s`** (`Shale-13M` `T158` `generate`, GCN 1.1 `d3d12_burst`), **`1,159.1 tok/s`** (`Shale-25M` `T158` prefill), **`573.52 tok/s`** (`Shale-2M -> Shale-25M` Async SSD `k=4`), **`336.46 tok/s`** (`SmolLM2-135M` `T158` `2-Stream Aggr`), **`142.86 tok/s @ pos=512`** (`SmolLM2-135M` `Q4_0` Split-K), **`115.53 tok/s`** (`SmolLM2-360M` `Q4_0` burst), **`49.14 tok/s`** (`TinyLlama-1.1B` `Q4_0` burst, `41.9%` DDR3 BW), **`31.95 GB/s` (`46.8%` DDR3 BW)** (`Qwen2.5-1.5B` `Q4_0`), **`29.07 tok/s`** (`Llama-3.2-3B` `T158`), **`14.61–14.98 tok/s`** (`Mistral-7B` `T158`), **`545.99 GFLOP/s`** (`1024x1024` `SGEMM` on GCN 1.1 `D3D12`), **`12.31x`** (`hd=32` `S=256` FlashAttention-2 LDS), **`17,577.2 tok/s`** (`2M QAT` `11G+1C`), and **`2,562.2 tok/s` (`S=128`) / `2,411.7 tok/s` (`S=256`)** on-console `Shale-25M QAT` training.
+> **Peak Observed Performance**: **`807.22 tok/s`** (`Shale-13M` `T158` `generate`, Jaguar `6T SSSE3 INT8`), **`727.65 tok/s`** (`Shale-13M` `T158` `generate`, GCN 1.1 `d3d12_burst`), **`1,290.4 tok/s`** (`Shale-25M` `T158` prefill), **`158.4 tok/s`** (`SmolLM2-360M` `Q4_0` `16`-tok prefill), **`69.9 tok/s`** (`TinyLlama-1.1B` `Q4_0` `16`-tok prefill), **`573.52 tok/s`** (`Shale-2M -> Shale-25M` Async SSD `k=4`), **`336.46 tok/s`** (`SmolLM2-135M` `T158` `2-Stream Aggr`), **`142.86 tok/s @ pos=512`** (`SmolLM2-135M` `Q4_0` Split-K), **`115.53 tok/s`** (`SmolLM2-360M` `Q4_0` burst), **`49.14 tok/s`** (`TinyLlama-1.1B` `Q4_0` burst, `41.9%` DDR3 BW), **`31.95 GB/s` (`46.8%` DDR3 BW)** (`Qwen2.5-1.5B` `Q4_0`), **`29.07 tok/s`** (`Llama-3.2-3B` `T158`), **`14.61–14.98 tok/s`** (`Mistral-7B` `T158`), **`545.99 GFLOP/s`** (`1024x1024` `SGEMM` on GCN 1.1 `D3D12`), **`12.31x`** (`hd=32` `S=256` FlashAttention-2 LDS), **`17,577.2 tok/s`** (`2M QAT` `11G+1C`), and **`2,562.2 tok/s` (`S=128`) / `2,411.7 tok/s` (`S=256`)** on-console `Shale-25M QAT` training.
 
 ---
 
@@ -55,6 +55,7 @@
 - [30 — Wave 30: Speculative Decoding & Batched Prefill (`Q4_0` GLU + `ctx<=512` 2D Attention)](xbox-one-s/30-wave30-spec-decode-and-batched-prefill.md)
 - [31 — Wave 31: Training Push (`64x64` Stride `66`, `float4` `STE`, `256T` `AdamW`, Submit Coalescing & `62`-CSO Pull)](xbox-one-s/31-wave31-64x64-stride66-ste-adamw-and-submit-coalescing.md)
 - [32 — Wave 32: `hd=128` + `KV-INT8` Multi-Token Attention & Full `bench-shapes` Sweep](xbox-one-s/32-wave32-hd128-kv-int8-attn-and-bench-shapes.md)
+- [33 — Wave 33: `16`-Token Batched Prefill (`chunk=16`) for `Q4_0` Models](xbox-one-s/33-wave33-16tok-q4-batched-prefill.md)
 
 ---
 

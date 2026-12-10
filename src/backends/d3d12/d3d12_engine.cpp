@@ -873,7 +873,7 @@ static void DispatchGemmPrefill(SilD3d12State* g, const GpuMatrix* w, const GpuB
         g->list->SetComputeRootShaderResourceView(2, w->scales.va);
         g->list->SetComputeRootShaderResourceView(3, x->va);
         g->list->SetComputeRootUnorderedAccessView(6, y->va);
-        g->list->Dispatch((UINT)((w->rows + 31) / 32), 1, 1);
+        g->list->Dispatch((UINT)((w->rows + 63) / 64), 1, 1);
     } else {
         g->list->SetPipelineState(g->pso_gemm_t158);
         g->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
@@ -903,7 +903,7 @@ static void DispatchGemmPrefillGlu(SilD3d12State* g, const GpuMatrix* w1, const 
     g->list->SetComputeRootShaderResourceView(4, w3->scales.va);
     g->list->SetComputeRootShaderResourceView(5, x->va);
     g->list->SetComputeRootUnorderedAccessView(6, y->va);
-    g->list->Dispatch((UINT)((w1->rows + 31) / 32), 1, 1);
+    g->list->Dispatch((UINT)((w1->rows + 63) / 64), 1, 1);
     UavBarrier(g->list, y->res);
 }
 
@@ -917,15 +917,15 @@ static bool EnsurePrefillScratch(SilD3d12State* g) {
     g->pk_stride   = (kv_dim + 63u) & ~63u;
     g->pqkv_stride = (q_dim + 2u * kv_dim + 63u) & ~63u;
     g->phb_stride  = ((uint32_t)c->d_ff + 63u) & ~63u;
-    bool ok = CreateDefaultBuf(g->dev, (uint64_t)8u * g->px_stride * 4ull,   D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->px)
-           && CreateDefaultBuf(g->dev, (uint64_t)8u * g->px_stride * 4ull,   D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->pxb)
-           && CreateDefaultBuf(g->dev, (uint64_t)8u * g->pq_stride * 4ull,   D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->pxb2)
-           && CreateDefaultBuf(g->dev, (uint64_t)8u * g->phb_stride * 4ull,  D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->phb)
-           && CreateDefaultBuf(g->dev, (uint64_t)8u * g->phb_stride * 4ull,  D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->phb2)
-           && CreateDefaultBuf(g->dev, (uint64_t)8u * g->pq_stride * 4ull,   D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->pq)
-           && CreateDefaultBuf(g->dev, (uint64_t)8u * g->pk_stride * 4ull,   D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->pk)
-           && CreateDefaultBuf(g->dev, (uint64_t)8u * g->pk_stride * 4ull,   D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->pv)
-           && CreateDefaultBuf(g->dev, (uint64_t)8u * g->pqkv_stride * 4ull, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->pqkv);
+    bool ok = CreateDefaultBuf(g->dev, (uint64_t)16u * g->px_stride * 4ull,   D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->px)
+           && CreateDefaultBuf(g->dev, (uint64_t)16u * g->px_stride * 4ull,   D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->pxb)
+           && CreateDefaultBuf(g->dev, (uint64_t)16u * g->pq_stride * 4ull,   D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->pxb2)
+           && CreateDefaultBuf(g->dev, (uint64_t)16u * g->phb_stride * 4ull,  D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->phb)
+           && CreateDefaultBuf(g->dev, (uint64_t)16u * g->phb_stride * 4ull,  D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->phb2)
+           && CreateDefaultBuf(g->dev, (uint64_t)16u * g->pq_stride * 4ull,   D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->pq)
+           && CreateDefaultBuf(g->dev, (uint64_t)16u * g->pk_stride * 4ull,   D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->pk)
+           && CreateDefaultBuf(g->dev, (uint64_t)16u * g->pk_stride * 4ull,   D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->pv)
+           && CreateDefaultBuf(g->dev, (uint64_t)16u * g->pqkv_stride * 4ull, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->pqkv);
     if (ok) g->prefill_inited = 1;
     return ok;
 }
@@ -1200,7 +1200,7 @@ SilD3d12State* d3d12_state_create_kv(const SilModel* m, SilKvType kv_type, const
             g->token_emb = {};
             g->token_emb_fp16 = 0;
             g->token_emb_cpu_fallback = 1;
-            uint64_t row_bytes = ((uint64_t)8u * (uint64_t)c->d_model * sizeof(float) + 255ull) & ~255ull;
+            uint64_t row_bytes = ((uint64_t)16u * (uint64_t)c->d_model * sizeof(float) + 255ull) & ~255ull;
             if (CreateUploadBuf(dev, row_bytes, &g->emb_row_up, &g->emb_row_up_ptr)) {
                 g->emb_row_up_cap = row_bytes;
             } else {
@@ -2106,8 +2106,9 @@ int d3d12_prefill_tokens(SilD3d12State* g, const int32_t* tokens, int n_tokens, 
 
     int done = 0;
     while (done < n_tokens) {
+        int max_chunk = (g->m->cfg.quant_type == SIL_QUANT_Q4_0) ? 16 : 8;
         int chunk = n_tokens - done;
-        if (chunk > 8) chunk = 8;
+        if (chunk > max_chunk) chunk = max_chunk;
 
         g->alloc->Reset();
         g->list->Reset(g->alloc, nullptr);
@@ -2577,8 +2578,9 @@ int d3d12_forward_batch_tokens_argmax(SilD3d12State* g, const int32_t* tokens, i
     if (!g || !g->m || !tokens || n_tokens <= 0) return (n_tokens == 0) ? 0 : -1;
     int done = 0;
     while (done < n_tokens) {
+        int max_chunk = (g->m->cfg.quant_type == SIL_QUANT_Q4_0) ? 16 : 8;
         int chunk = n_tokens - done;
-        if (chunk > 8) chunk = 8;
+        if (chunk > max_chunk) chunk = max_chunk;
         if (d3d12_forward_batch_tokens_argmax_submit(g, tokens + done, chunk, start_pos + done) != 0) {
             for (int t = 0; t < chunk; t++) {
                 int32_t tok = d3d12_forward_token(g, tokens[done + t], start_pos + done + t, nullptr);
@@ -2624,8 +2626,9 @@ int d3d12_forward_batch_tokens(SilD3d12State* g, const int32_t* tokens, int n_to
     int32_t V = g->m->cfg.vocab_size;
     int done = 0;
     while (done < n_tokens) {
+        int max_chunk = (g->m->cfg.quant_type == SIL_QUANT_Q4_0) ? 16 : 8;
         int chunk = n_tokens - done;
-        if (chunk > 8) chunk = 8;
+        if (chunk > max_chunk) chunk = max_chunk;
         if (d3d12_forward_batch_tokens_submit(g, tokens + done, chunk, start_pos + done) != 0) {
             for (int t = 0; t < chunk; t++) {
                 d3d12_forward_token(g, tokens[done + t], start_pos + done + t,
