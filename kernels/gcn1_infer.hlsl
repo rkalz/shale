@@ -1642,6 +1642,7 @@ void gemm_fp32_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
 }
 
 groupshared float4 s_qx_b4[8 * 64];
+groupshared float  s_qx_sub8[8][8];
 [numthreads(256, 1, 1)]
 void gemm_q4_0_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint lid = gtid.x;
@@ -1665,33 +1666,56 @@ void gemm_q4_0_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
             }
         }
         GroupMemoryBarrierWithGroupSync();
+        if (lid < 64u) {
+            uint bt_s = lid >> 3u;
+            uint bl_s = lid & 7u;
+            if (bt_s < p3 && bl_s < b_tile) {
+                uint xb4 = bt_s * 64u + bl_s * 8u;
+                float4 sx4 = s_qx_b4[xb4 + 0u] + s_qx_b4[xb4 + 1u] + s_qx_b4[xb4 + 2u] + s_qx_b4[xb4 + 3u]
+                           + s_qx_b4[xb4 + 4u] + s_qx_b4[xb4 + 5u] + s_qx_b4[xb4 + 6u] + s_qx_b4[xb4 + 7u];
+                s_qx_sub8[bt_s][bl_s] = 8.0f * (sx4.x + sx4.y + sx4.z + sx4.w);
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
 
         if (row < p0) {
             for (uint bl = lane8; bl < b_tile; bl += 8u) {
                 uint4 q4 = srv0.Load4(base_b + (b0 + bl) * 16u);
                 float sc = read_f16(srv1, row * n_blocks + b0 + bl);
                 uint xbase4 = bl * 8u;
+                float k0 = 0.0f, k1 = 0.0f, k2 = 0.0f, k3 = 0.0f;
+                float k4 = 0.0f, k5 = 0.0f, k6 = 0.0f, k7 = 0.0f;
                 [unroll]
                 for (uint w = 0u; w < 4u; w++) {
                     uint word = (w == 0u) ? q4.x : ((w == 1u) ? q4.y : ((w == 2u) ? q4.z : q4.w));
-                    [unroll]
-                    for (uint j2 = 0u; j2 < 2u; j2++) {
-                        uint b_lo = (word >> (j2 * 16u)) & 0xFFu;
-                        uint b_hi = (word >> (j2 * 16u + 8u)) & 0xFFu;
-                        float4 w4 = float4((float)((int)(b_lo & 0xFu) - 8), (float)((int)(b_lo >> 4u) - 8),
-                                           (float)((int)(b_hi & 0xFu) - 8), (float)((int)(b_hi >> 4u) - 8)) * sc;
-                        uint vidx = xbase4 + w * 2u + j2;
-                        a0 += dot(w4, s_qx_b4[0u * 64u + vidx]);
-                        if (p3 > 1u) a1 += dot(w4, s_qx_b4[1u * 64u + vidx]);
-                        if (p3 > 2u) a2 += dot(w4, s_qx_b4[2u * 64u + vidx]);
-                        if (p3 > 3u) a3 += dot(w4, s_qx_b4[3u * 64u + vidx]);
-                        if (b4) {
-                            a4 += dot(w4, s_qx_b4[4u * 64u + vidx]);
-                            if (p3 > 5u) a5 += dot(w4, s_qx_b4[5u * 64u + vidx]);
-                            if (p3 > 6u) a6 += dot(w4, s_qx_b4[6u * 64u + vidx]);
-                            if (p3 > 7u) a7 += dot(w4, s_qx_b4[7u * 64u + vidx]);
-                        }
+                    float4 xa = s_qx_b4[0u * 64u + xbase4 + w * 2u];
+                    float4 xb = s_qx_b4[0u * 64u + xbase4 + w * 2u + 1u];
+                    k0 += q4_word_dot(word, xa, xb);
+                    if (p3 > 1u) {
+                        k1 += q4_word_dot(word, s_qx_b4[1u * 64u + xbase4 + w * 2u], s_qx_b4[1u * 64u + xbase4 + w * 2u + 1u]);
                     }
+                    if (p3 > 2u) {
+                        k2 += q4_word_dot(word, s_qx_b4[2u * 64u + xbase4 + w * 2u], s_qx_b4[2u * 64u + xbase4 + w * 2u + 1u]);
+                    }
+                    if (p3 > 3u) {
+                        k3 += q4_word_dot(word, s_qx_b4[3u * 64u + xbase4 + w * 2u], s_qx_b4[3u * 64u + xbase4 + w * 2u + 1u]);
+                    }
+                    if (b4) {
+                        k4 += q4_word_dot(word, s_qx_b4[4u * 64u + xbase4 + w * 2u], s_qx_b4[4u * 64u + xbase4 + w * 2u + 1u]);
+                        if (p3 > 5u) k5 += q4_word_dot(word, s_qx_b4[5u * 64u + xbase4 + w * 2u], s_qx_b4[5u * 64u + xbase4 + w * 2u + 1u]);
+                        if (p3 > 6u) k6 += q4_word_dot(word, s_qx_b4[6u * 64u + xbase4 + w * 2u], s_qx_b4[6u * 64u + xbase4 + w * 2u + 1u]);
+                        if (p3 > 7u) k7 += q4_word_dot(word, s_qx_b4[7u * 64u + xbase4 + w * 2u], s_qx_b4[7u * 64u + xbase4 + w * 2u + 1u]);
+                    }
+                }
+                a0 += (k0 - s_qx_sub8[0][bl]) * sc;
+                if (p3 > 1u) a1 += (k1 - s_qx_sub8[1][bl]) * sc;
+                if (p3 > 2u) a2 += (k2 - s_qx_sub8[2][bl]) * sc;
+                if (p3 > 3u) a3 += (k3 - s_qx_sub8[3][bl]) * sc;
+                if (b4) {
+                    a4 += (k4 - s_qx_sub8[4][bl]) * sc;
+                    if (p3 > 5u) a5 += (k5 - s_qx_sub8[5][bl]) * sc;
+                    if (p3 > 6u) a6 += (k6 - s_qx_sub8[6][bl]) * sc;
+                    if (p3 > 7u) a7 += (k7 - s_qx_sub8[7][bl]) * sc;
                 }
             }
         }
@@ -1711,19 +1735,202 @@ void gemm_q4_0_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         if (p3 > 2u) { float v2 = tot.z; if (p2 & 1u) v2 += rw_read_f32(uav0, 2u * p5 + row); rw_write_f32(uav0, 2u * p5 + row, v2); }
         if (p3 > 3u) { float v3 = tot.w; if (p2 & 1u) v3 += rw_read_f32(uav0, 3u * p5 + row); rw_write_f32(uav0, 3u * p5 + row, v3); }
     }
-    GroupMemoryBarrierWithGroupSync();
-    s_q4_red4[lid] = float4(a4, a5, a6, a7);
+    if (b4) {
+        GroupMemoryBarrierWithGroupSync();
+        s_q4_red4[lid] = float4(a4, a5, a6, a7);
+        GroupMemoryBarrierWithGroupSync();
+        if (lane8 < 4u) s_q4_red4[lid] += s_q4_red4[lid + 4u];
+        GroupMemoryBarrierWithGroupSync();
+        if (lane8 < 2u) s_q4_red4[lid] += s_q4_red4[lid + 2u];
+        GroupMemoryBarrierWithGroupSync();
+        if (lane8 == 0u && row < p0) {
+            float4 tot2 = s_q4_red4[lid] + s_q4_red4[lid + 1u];
+            float v4 = tot2.x; if (p2 & 1u) v4 += rw_read_f32(uav0, 4u * p5 + row); rw_write_f32(uav0, 4u * p5 + row, v4);
+            if (p3 > 5u) { float v5 = tot2.y; if (p2 & 1u) v5 += rw_read_f32(uav0, 5u * p5 + row); rw_write_f32(uav0, 5u * p5 + row, v5); }
+            if (p3 > 6u) { float v6 = tot2.z; if (p2 & 1u) v6 += rw_read_f32(uav0, 6u * p5 + row); rw_write_f32(uav0, 6u * p5 + row, v6); }
+            if (p3 > 7u) { float v7 = tot2.w; if (p2 & 1u) v7 += rw_read_f32(uav0, 7u * p5 + row); rw_write_f32(uav0, 7u * p5 + row, v7); }
+        }
+    }
+}
+
+/* Fused Batched Q4_0 W1+W3+Act GLU (32 rows/WG x 8 lanes, batch=1..8)
+ * p0=d_ff, p1=padded_cols, p2=use_silu, p3=batch, p4=x_stride_f32, p5=y_stride_f32
+ * srv0=w1.qs, srv1=w1.scales, srv2=w3.qs, srv3=w3.scales, srv4=x, uav0=y */
+#pragma warning(disable : 4714)
+[numthreads(256, 1, 1)]
+void gemm_q4_0_glu_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+    uint lid     = gtid.x;
+    uint r_local = lid >> 3u;
+    uint lane8   = lid & 7u;
+    uint row     = gid.x * 32u + r_local;
+
+    uint n_blocks = p1 / 32u;
+    uint base_b   = row * (n_blocks * 16u);
+
+    float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
+    float g4 = 0.0f, g5 = 0.0f, g6 = 0.0f, g7 = 0.0f;
+    float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
+    float u4 = 0.0f, u5 = 0.0f, u6 = 0.0f, u7 = 0.0f;
+    bool b4 = (p3 > 4u);
+
+    for (uint b0 = 0u; b0 < n_blocks; b0 += 8u) {
+        uint b_tile = min(8u, n_blocks - b0);
+        uint n_vec4 = b_tile * 8u;
+        for (uint bt = 0u; bt < p3; bt++) {
+            for (uint v = lid; v < n_vec4; v += 256u) {
+                s_qx_b4[bt * 64u + v] = asfloat(srv4.Load4((bt * p4 + b0 * 32u + v * 4u) * 4u));
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (lid < 64u) {
+            uint bt_s = lid >> 3u;
+            uint bl_s = lid & 7u;
+            if (bt_s < p3 && bl_s < b_tile) {
+                uint xb4 = bt_s * 64u + bl_s * 8u;
+                float4 sx4 = s_qx_b4[xb4 + 0u] + s_qx_b4[xb4 + 1u] + s_qx_b4[xb4 + 2u] + s_qx_b4[xb4 + 3u]
+                           + s_qx_b4[xb4 + 4u] + s_qx_b4[xb4 + 5u] + s_qx_b4[xb4 + 6u] + s_qx_b4[xb4 + 7u];
+                s_qx_sub8[bt_s][bl_s] = 8.0f * (sx4.x + sx4.y + sx4.z + sx4.w);
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+
+        if (row < p0) {
+            for (uint bl = lane8; bl < b_tile; bl += 8u) {
+                uint off = base_b + (b0 + bl) * 16u;
+                uint4 qg = srv0.Load4(off);
+                uint4 qu = srv2.Load4(off);
+                float sg = read_f16(srv1, row * n_blocks + b0 + bl);
+                float su = read_f16(srv3, row * n_blocks + b0 + bl);
+                uint xbase4 = bl * 8u;
+                float kg0 = 0.0f, kg1 = 0.0f, kg2 = 0.0f, kg3 = 0.0f;
+                float kg4 = 0.0f, kg5 = 0.0f, kg6 = 0.0f, kg7 = 0.0f;
+                float ku0 = 0.0f, ku1 = 0.0f, ku2 = 0.0f, ku3 = 0.0f;
+                float ku4 = 0.0f, ku5 = 0.0f, ku6 = 0.0f, ku7 = 0.0f;
+                [unroll]
+                for (uint w = 0u; w < 4u; w++) {
+                    uint wg = (w == 0u) ? qg.x : ((w == 1u) ? qg.y : ((w == 2u) ? qg.z : qg.w));
+                    uint wu = (w == 0u) ? qu.x : ((w == 1u) ? qu.y : ((w == 2u) ? qu.z : qu.w));
+                    float4 xa = s_qx_b4[0u * 64u + xbase4 + w * 2u];
+                    float4 xb = s_qx_b4[0u * 64u + xbase4 + w * 2u + 1u];
+                    kg0 += q4_word_dot(wg, xa, xb); ku0 += q4_word_dot(wu, xa, xb);
+                    if (p3 > 1u) {
+                        float4 x1a = s_qx_b4[1u * 64u + xbase4 + w * 2u];
+                        float4 x1b = s_qx_b4[1u * 64u + xbase4 + w * 2u + 1u];
+                        kg1 += q4_word_dot(wg, x1a, x1b); ku1 += q4_word_dot(wu, x1a, x1b);
+                    }
+                    if (p3 > 2u) {
+                        float4 x2a = s_qx_b4[2u * 64u + xbase4 + w * 2u];
+                        float4 x2b = s_qx_b4[2u * 64u + xbase4 + w * 2u + 1u];
+                        kg2 += q4_word_dot(wg, x2a, x2b); ku2 += q4_word_dot(wu, x2a, x2b);
+                    }
+                    if (p3 > 3u) {
+                        float4 x3a = s_qx_b4[3u * 64u + xbase4 + w * 2u];
+                        float4 x3b = s_qx_b4[3u * 64u + xbase4 + w * 2u + 1u];
+                        kg3 += q4_word_dot(wg, x3a, x3b); ku3 += q4_word_dot(wu, x3a, x3b);
+                    }
+                    if (b4) {
+                        float4 x4a = s_qx_b4[4u * 64u + xbase4 + w * 2u];
+                        float4 x4b = s_qx_b4[4u * 64u + xbase4 + w * 2u + 1u];
+                        kg4 += q4_word_dot(wg, x4a, x4b); ku4 += q4_word_dot(wu, x4a, x4b);
+                        if (p3 > 5u) {
+                            float4 x5a = s_qx_b4[5u * 64u + xbase4 + w * 2u];
+                            float4 x5b = s_qx_b4[5u * 64u + xbase4 + w * 2u + 1u];
+                            kg5 += q4_word_dot(wg, x5a, x5b); ku5 += q4_word_dot(wu, x5a, x5b);
+                        }
+                        if (p3 > 6u) {
+                            float4 x6a = s_qx_b4[6u * 64u + xbase4 + w * 2u];
+                            float4 x6b = s_qx_b4[6u * 64u + xbase4 + w * 2u + 1u];
+                            kg6 += q4_word_dot(wg, x6a, x6b); ku6 += q4_word_dot(wu, x6a, x6b);
+                        }
+                        if (p3 > 7u) {
+                            float4 x7a = s_qx_b4[7u * 64u + xbase4 + w * 2u];
+                            float4 x7b = s_qx_b4[7u * 64u + xbase4 + w * 2u + 1u];
+                            kg7 += q4_word_dot(wg, x7a, x7b); ku7 += q4_word_dot(wu, x7a, x7b);
+                        }
+                    }
+                }
+                g0 += (kg0 - s_qx_sub8[0][bl]) * sg; u0 += (ku0 - s_qx_sub8[0][bl]) * su;
+                if (p3 > 1u) { g1 += (kg1 - s_qx_sub8[1][bl]) * sg; u1 += (ku1 - s_qx_sub8[1][bl]) * su; }
+                if (p3 > 2u) { g2 += (kg2 - s_qx_sub8[2][bl]) * sg; u2 += (ku2 - s_qx_sub8[2][bl]) * su; }
+                if (p3 > 3u) { g3 += (kg3 - s_qx_sub8[3][bl]) * sg; u3 += (ku3 - s_qx_sub8[3][bl]) * su; }
+                if (b4) {
+                    g4 += (kg4 - s_qx_sub8[4][bl]) * sg; u4 += (ku4 - s_qx_sub8[4][bl]) * su;
+                    if (p3 > 5u) { g5 += (kg5 - s_qx_sub8[5][bl]) * sg; u5 += (ku5 - s_qx_sub8[5][bl]) * su; }
+                    if (p3 > 6u) { g6 += (kg6 - s_qx_sub8[6][bl]) * sg; u6 += (ku6 - s_qx_sub8[6][bl]) * su; }
+                    if (p3 > 7u) { g7 += (kg7 - s_qx_sub8[7][bl]) * sg; u7 += (ku7 - s_qx_sub8[7][bl]) * su; }
+                }
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    s_q4_red4[lid] = float4(g0, g1, g2, g3);
     GroupMemoryBarrierWithGroupSync();
     if (lane8 < 4u) s_q4_red4[lid] += s_q4_red4[lid + 4u];
     GroupMemoryBarrierWithGroupSync();
     if (lane8 < 2u) s_q4_red4[lid] += s_q4_red4[lid + 2u];
     GroupMemoryBarrierWithGroupSync();
-    if (lane8 == 0u && row < p0 && b4) {
-        float4 tot2 = s_q4_red4[lid] + s_q4_red4[lid + 1u];
-        float v4 = tot2.x; if (p2 & 1u) v4 += rw_read_f32(uav0, 4u * p5 + row); rw_write_f32(uav0, 4u * p5 + row, v4);
-        if (p3 > 5u) { float v5 = tot2.y; if (p2 & 1u) v5 += rw_read_f32(uav0, 5u * p5 + row); rw_write_f32(uav0, 5u * p5 + row, v5); }
-        if (p3 > 6u) { float v6 = tot2.z; if (p2 & 1u) v6 += rw_read_f32(uav0, 6u * p5 + row); rw_write_f32(uav0, 6u * p5 + row, v6); }
-        if (p3 > 7u) { float v7 = tot2.w; if (p2 & 1u) v7 += rw_read_f32(uav0, 7u * p5 + row); rw_write_f32(uav0, 7u * p5 + row, v7); }
+    float4 gt0 = (lane8 == 0u) ? (s_q4_red4[lid] + s_q4_red4[lid + 1u]) : float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    GroupMemoryBarrierWithGroupSync();
+    s_q4_red4[lid] = float4(u0, u1, u2, u3);
+    GroupMemoryBarrierWithGroupSync();
+    if (lane8 < 4u) s_q4_red4[lid] += s_q4_red4[lid + 4u];
+    GroupMemoryBarrierWithGroupSync();
+    if (lane8 < 2u) s_q4_red4[lid] += s_q4_red4[lid + 2u];
+    GroupMemoryBarrierWithGroupSync();
+    if (lane8 == 0u && row < p0) {
+        float4 ut0 = s_q4_red4[lid] + s_q4_red4[lid + 1u];
+        float a0v = (p2 != 0u) ? ((gt0.x / (1.0f + exp(-gt0.x))) * ut0.x) : ((max(gt0.x, 0.0f) * max(gt0.x, 0.0f)) * ut0.x);
+        rw_write_f32(uav0, 0u * p5 + row, a0v);
+        if (p3 > 1u) {
+            float a1v = (p2 != 0u) ? ((gt0.y / (1.0f + exp(-gt0.y))) * ut0.y) : ((max(gt0.y, 0.0f) * max(gt0.y, 0.0f)) * ut0.y);
+            rw_write_f32(uav0, 1u * p5 + row, a1v);
+        }
+        if (p3 > 2u) {
+            float a2v = (p2 != 0u) ? ((gt0.z / (1.0f + exp(-gt0.z))) * ut0.z) : ((max(gt0.z, 0.0f) * max(gt0.z, 0.0f)) * ut0.z);
+            rw_write_f32(uav0, 2u * p5 + row, a2v);
+        }
+        if (p3 > 3u) {
+            float a3v = (p2 != 0u) ? ((gt0.w / (1.0f + exp(-gt0.w))) * ut0.w) : ((max(gt0.w, 0.0f) * max(gt0.w, 0.0f)) * ut0.w);
+            rw_write_f32(uav0, 3u * p5 + row, a3v);
+        }
+    }
+
+    if (b4) {
+        GroupMemoryBarrierWithGroupSync();
+        s_q4_red4[lid] = float4(g4, g5, g6, g7);
+        GroupMemoryBarrierWithGroupSync();
+        if (lane8 < 4u) s_q4_red4[lid] += s_q4_red4[lid + 4u];
+        GroupMemoryBarrierWithGroupSync();
+        if (lane8 < 2u) s_q4_red4[lid] += s_q4_red4[lid + 2u];
+        GroupMemoryBarrierWithGroupSync();
+        float4 gt1 = (lane8 == 0u) ? (s_q4_red4[lid] + s_q4_red4[lid + 1u]) : float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+        GroupMemoryBarrierWithGroupSync();
+        s_q4_red4[lid] = float4(u4, u5, u6, u7);
+        GroupMemoryBarrierWithGroupSync();
+        if (lane8 < 4u) s_q4_red4[lid] += s_q4_red4[lid + 4u];
+        GroupMemoryBarrierWithGroupSync();
+        if (lane8 < 2u) s_q4_red4[lid] += s_q4_red4[lid + 2u];
+        GroupMemoryBarrierWithGroupSync();
+        if (lane8 == 0u && row < p0) {
+            float4 ut1 = s_q4_red4[lid] + s_q4_red4[lid + 1u];
+            float a4v = (p2 != 0u) ? ((gt1.x / (1.0f + exp(-gt1.x))) * ut1.x) : ((max(gt1.x, 0.0f) * max(gt1.x, 0.0f)) * ut1.x);
+            rw_write_f32(uav0, 4u * p5 + row, a4v);
+            if (p3 > 5u) {
+                float a5v = (p2 != 0u) ? ((gt1.y / (1.0f + exp(-gt1.y))) * ut1.y) : ((max(gt1.y, 0.0f) * max(gt1.y, 0.0f)) * ut1.y);
+                rw_write_f32(uav0, 5u * p5 + row, a5v);
+            }
+            if (p3 > 6u) {
+                float a6v = (p2 != 0u) ? ((gt1.z / (1.0f + exp(-gt1.z))) * ut1.z) : ((max(gt1.z, 0.0f) * max(gt1.z, 0.0f)) * ut1.z);
+                rw_write_f32(uav0, 6u * p5 + row, a6v);
+            }
+            if (p3 > 7u) {
+                float a7v = (p2 != 0u) ? ((gt1.w / (1.0f + exp(-gt1.w))) * ut1.w) : ((max(gt1.w, 0.0f) * max(gt1.w, 0.0f)) * ut1.w);
+                rw_write_f32(uav0, 7u * p5 + row, a7v);
+            }
+        }
     }
 }
 
@@ -1807,16 +2014,18 @@ void gemm_t158_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         if (p3 > 2u) { float v2 = tot.z; if (p2 & 1u) v2 += rw_read_f32(uav0, 2u * p5 + row); rw_write_f32(uav0, 2u * p5 + row, v2); }
         if (p3 > 3u) { float v3 = tot.w; if (p2 & 1u) v3 += rw_read_f32(uav0, 3u * p5 + row); rw_write_f32(uav0, 3u * p5 + row, v3); }
     }
-    GroupMemoryBarrierWithGroupSync();
-    s_q4_red4[lid] = float4(a4, a5, a6, a7);
-    GroupMemoryBarrierWithGroupSync();
-    if (lane4 < 2u) s_q4_red4[lid] += s_q4_red4[lid + 2u];
-    GroupMemoryBarrierWithGroupSync();
-    if (lane4 == 0u && row < p0 && b4) {
-        float4 tot2 = (s_q4_red4[lid] + s_q4_red4[lid + 1u]) * sc;
-        float v4 = tot2.x; if (p2 & 1u) v4 += rw_read_f32(uav0, 4u * p5 + row); rw_write_f32(uav0, 4u * p5 + row, v4);
-        if (p3 > 5u) { float v5 = tot2.y; if (p2 & 1u) v5 += rw_read_f32(uav0, 5u * p5 + row); rw_write_f32(uav0, 5u * p5 + row, v5); }
-        if (p3 > 6u) { float v6 = tot2.z; if (p2 & 1u) v6 += rw_read_f32(uav0, 6u * p5 + row); rw_write_f32(uav0, 6u * p5 + row, v6); }
-        if (p3 > 7u) { float v7 = tot2.w; if (p2 & 1u) v7 += rw_read_f32(uav0, 7u * p5 + row); rw_write_f32(uav0, 7u * p5 + row, v7); }
+    if (b4) {
+        GroupMemoryBarrierWithGroupSync();
+        s_q4_red4[lid] = float4(a4, a5, a6, a7);
+        GroupMemoryBarrierWithGroupSync();
+        if (lane4 < 2u) s_q4_red4[lid] += s_q4_red4[lid + 2u];
+        GroupMemoryBarrierWithGroupSync();
+        if (lane4 == 0u && row < p0) {
+            float4 tot2 = (s_q4_red4[lid] + s_q4_red4[lid + 1u]) * sc;
+            float v4 = tot2.x; if (p2 & 1u) v4 += rw_read_f32(uav0, 4u * p5 + row); rw_write_f32(uav0, 4u * p5 + row, v4);
+            if (p3 > 5u) { float v5 = tot2.y; if (p2 & 1u) v5 += rw_read_f32(uav0, 5u * p5 + row); rw_write_f32(uav0, 5u * p5 + row, v5); }
+            if (p3 > 6u) { float v6 = tot2.z; if (p2 & 1u) v6 += rw_read_f32(uav0, 6u * p5 + row); rw_write_f32(uav0, 6u * p5 + row, v6); }
+            if (p3 > 7u) { float v7 = tot2.w; if (p2 & 1u) v7 += rw_read_f32(uav0, 7u * p5 + row); rw_write_f32(uav0, 7u * p5 + row, v7); }
+        }
     }
 }

@@ -56,11 +56,11 @@ Write-Host "[1/5] Generating UWP tile assets..."
 python (Join-Path $RootDir "scripts\xbox_uwp\gen_assets.py")
 if ($LASTEXITCODE -ne 0) { throw "gen_assets.py failed" }
 
-Write-Host "[2/5] Validating all 57 GCN 1.1 HLSL cs_5_1 shaders with fxc.exe..."
+Write-Host "[2/5] Validating all 62 GCN 1.1 HLSL cs_5_1 shaders with fxc.exe..."
 $InferEntries = @(
-    "embed_lookup", "rmsnorm_gcn", "gemv_fp32_gcn", "gemv_q4_0_gcn", "gemv_q4_0_glu_gcn",
+    "embed_lookup", "rmsnorm_gcn", "gemv_fp32_gcn", "gemv_q4_0_gcn", "gemv_q4_0_w64_gcn", "gemv_q4_0_glu_gcn",
     "gemv_t158_gcn", "gemv_t158_2r_gcn", "gemv_t158_direct_gcn", "gemv_t158_glu_gcn",
-    "gemm_fp32_gcn", "gemm_q4_0_gcn", "gemm_t158_gcn",
+    "gemm_fp32_gcn", "gemm_q4_0_gcn", "gemm_q4_0_glu_gcn", "gemm_t158_gcn",
     "rope_kv_write_gcn", "rope_kv_write_i8_gcn", "gqa_attn_gcn", "gqa_attn_splitk_gcn", "gqa_attn_reduce_gcn", "ffn_act_gcn", "softcap_logits_gcn", "argmax_gcn"
 )
 $TrainEntries = @(
