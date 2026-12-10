@@ -2735,7 +2735,45 @@ void gemm_q4_0_glu_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     }
 }
 
-groupshared float s_tx_b[8 * 320];
+/* Batched T158 Prefill GEMM & Fused GLU (64 rows/WG x 4 lanes, g_tile=32 [160 cols], batch=1..16, 10 KB LDS -> 3 WGs/CU) */
+groupshared float s_tx_b[16 * 160];
+
+void load_t158_batch_tx32(ByteAddressBuffer xbuf, uint tg, uint g_tile, uint batch, uint x_stride, uint lid) {
+    uint x_cnt = g_tile * 5u;
+    if (g_tile == 32u && (x_stride & 3u) == 0u) {
+        uint total_v4 = batch * 40u;
+        for (uint iv = lid; iv < total_v4; iv += 256u) {
+            uint bt = iv / 40u;
+            uint v  = iv - bt * 40u;
+            uint4 xv = xbuf.Load4((bt * x_stride + tg * 5u + v * 4u) * 4u);
+            uint sb = bt * 160u + v * 4u;
+            s_tx_b[sb + 0u] = asfloat(xv.x);
+            s_tx_b[sb + 1u] = asfloat(xv.y);
+            s_tx_b[sb + 2u] = asfloat(xv.z);
+            s_tx_b[sb + 3u] = asfloat(xv.w);
+        }
+    } else if (((x_cnt & 3u) == 0u) && ((x_stride & 3u) == 0u)) {
+        uint n_vec4 = x_cnt >> 2u;
+        uint total_v4 = batch * n_vec4;
+        for (uint iv = lid; iv < total_v4; iv += 256u) {
+            uint bt = iv / n_vec4;
+            uint v  = iv - bt * n_vec4;
+            uint4 xv = xbuf.Load4((bt * x_stride + tg * 5u + v * 4u) * 4u);
+            uint sb = bt * 160u + v * 4u;
+            s_tx_b[sb + 0u] = asfloat(xv.x);
+            s_tx_b[sb + 1u] = asfloat(xv.y);
+            s_tx_b[sb + 2u] = asfloat(xv.z);
+            s_tx_b[sb + 3u] = asfloat(xv.w);
+        }
+    } else {
+        for (uint bt2 = 0u; bt2 < batch; bt2++) {
+            for (uint i = lid; i < x_cnt; i += 256u) {
+                s_tx_b[bt2 * 160u + i] = read_f32(xbuf, bt2 * x_stride + tg * 5u + i);
+            }
+        }
+    }
+}
+
 #pragma warning(disable : 4714)
 [numthreads(256, 1, 1)]
 void gemm_t158_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
@@ -2744,42 +2782,28 @@ void gemm_t158_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint lane4   = lid & 3u;
     uint row     = gid.x * 64u + r_local;
     uint ng      = p1 / 5u;
+    uint g_base  = lane4 * 8u;
 
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
-    bool b4 = (p3 > 4u);
+    float a8 = 0.0f, a9 = 0.0f, a10 = 0.0f, a11 = 0.0f;
+    float a12 = 0.0f, a13 = 0.0f, a14 = 0.0f, a15 = 0.0f;
+    bool b4  = (p3 > 4u);
+    bool b8  = (p3 > 8u);
+    bool b12 = (p3 > 12u);
 
-    for (uint tg = 0u; tg < ng; tg += 64u) {
-        uint g_tile = min(64u, ng - tg);
-        uint x_cnt  = g_tile * 5u;
-        if (((x_cnt & 3u) == 0u) && ((p4 & 3u) == 0u)) {
-            uint n_vec4 = x_cnt >> 2u;
-            for (uint bt = 0u; bt < p3; bt++) {
-                for (uint v = lid; v < n_vec4; v += 256u) {
-                    uint4 xv = srv2.Load4((bt * p4 + tg * 5u + v * 4u) * 4u);
-                    uint sb = bt * 320u + v * 4u;
-                    s_tx_b[sb + 0u] = asfloat(xv.x);
-                    s_tx_b[sb + 1u] = asfloat(xv.y);
-                    s_tx_b[sb + 2u] = asfloat(xv.z);
-                    s_tx_b[sb + 3u] = asfloat(xv.w);
-                }
-            }
-        } else {
-            for (uint bt2 = 0u; bt2 < p3; bt2++) {
-                for (uint i = lid; i < x_cnt; i += 256u) {
-                    s_tx_b[bt2 * 320u + i] = read_f32(srv2, bt2 * p4 + tg * 5u + i);
-                }
-            }
-        }
+    for (uint tg = 0u; tg < ng; tg += 32u) {
+        uint g_tile = min(32u, ng - tg);
+        load_t158_batch_tx32(srv2, tg, g_tile, p3, p4, lid);
         GroupMemoryBarrierWithGroupSync();
 
-        if (row < p0 && (lane4 * 16u) < g_tile) {
-            uint4 qw = srv0.Load4(row * ng + tg + lane4 * 16u);
+        if (row < p0 && g_base + 8u <= g_tile) {
+            uint2 qw = srv0.Load2(row * ng + tg + g_base);
             [unroll]
-            for (uint w = 0u; w < 4u; w++) {
-                uint word = (w == 0u) ? qw.x : ((w == 1u) ? qw.y : ((w == 2u) ? qw.z : qw.w));
+            for (uint w = 0u; w < 2u; w++) {
+                uint word = (w == 0u) ? qw.x : qw.y;
                 for (uint j = 0u; j < 4u; j++) {
-                    uint g_idx = lane4 * 16u + w * 4u + j;
+                    uint g_idx = g_base + w * 4u + j;
                     uint b = (word >> (j * 8u)) & 0xFFu;
                     uint q0 = (b * 171u) >> 9u;  float t0 = (float)((int)(b  - q0 * 3u) - 1);
                     uint q1 = (q0 * 171u) >> 9u; float t1 = (float)((int)(q0 - q1 * 3u) - 1);
@@ -2787,15 +2811,27 @@ void gemm_t158_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
                     uint q3 = (q2 * 171u) >> 9u; float t3 = (float)((int)(q2 - q3 * 3u) - 1);
                     float t4 = (float)((int)q3 - 1);
                     uint xb = g_idx * 5u;
-                    a0 += t0 * s_tx_b[0u * 320u + xb + 0u] + t1 * s_tx_b[0u * 320u + xb + 1u] + t2 * s_tx_b[0u * 320u + xb + 2u] + t3 * s_tx_b[0u * 320u + xb + 3u] + t4 * s_tx_b[0u * 320u + xb + 4u];
-                    if (p3 > 1u) a1 += t0 * s_tx_b[1u * 320u + xb + 0u] + t1 * s_tx_b[1u * 320u + xb + 1u] + t2 * s_tx_b[1u * 320u + xb + 2u] + t3 * s_tx_b[1u * 320u + xb + 3u] + t4 * s_tx_b[1u * 320u + xb + 4u];
-                    if (p3 > 2u) a2 += t0 * s_tx_b[2u * 320u + xb + 0u] + t1 * s_tx_b[2u * 320u + xb + 1u] + t2 * s_tx_b[2u * 320u + xb + 2u] + t3 * s_tx_b[2u * 320u + xb + 3u] + t4 * s_tx_b[2u * 320u + xb + 4u];
-                    if (p3 > 3u) a3 += t0 * s_tx_b[3u * 320u + xb + 0u] + t1 * s_tx_b[3u * 320u + xb + 1u] + t2 * s_tx_b[3u * 320u + xb + 2u] + t3 * s_tx_b[3u * 320u + xb + 3u] + t4 * s_tx_b[3u * 320u + xb + 4u];
+                    a0 += t0 * s_tx_b[0u * 160u + xb + 0u] + t1 * s_tx_b[0u * 160u + xb + 1u] + t2 * s_tx_b[0u * 160u + xb + 2u] + t3 * s_tx_b[0u * 160u + xb + 3u] + t4 * s_tx_b[0u * 160u + xb + 4u];
+                    if (p3 > 1u) a1 += t0 * s_tx_b[1u * 160u + xb + 0u] + t1 * s_tx_b[1u * 160u + xb + 1u] + t2 * s_tx_b[1u * 160u + xb + 2u] + t3 * s_tx_b[1u * 160u + xb + 3u] + t4 * s_tx_b[1u * 160u + xb + 4u];
+                    if (p3 > 2u) a2 += t0 * s_tx_b[2u * 160u + xb + 0u] + t1 * s_tx_b[2u * 160u + xb + 1u] + t2 * s_tx_b[2u * 160u + xb + 2u] + t3 * s_tx_b[2u * 160u + xb + 3u] + t4 * s_tx_b[2u * 160u + xb + 4u];
+                    if (p3 > 3u) a3 += t0 * s_tx_b[3u * 160u + xb + 0u] + t1 * s_tx_b[3u * 160u + xb + 1u] + t2 * s_tx_b[3u * 160u + xb + 2u] + t3 * s_tx_b[3u * 160u + xb + 3u] + t4 * s_tx_b[3u * 160u + xb + 4u];
                     if (b4) {
-                        a4 += t0 * s_tx_b[4u * 320u + xb + 0u] + t1 * s_tx_b[4u * 320u + xb + 1u] + t2 * s_tx_b[4u * 320u + xb + 2u] + t3 * s_tx_b[4u * 320u + xb + 3u] + t4 * s_tx_b[4u * 320u + xb + 4u];
-                        if (p3 > 5u) a5 += t0 * s_tx_b[5u * 320u + xb + 0u] + t1 * s_tx_b[5u * 320u + xb + 1u] + t2 * s_tx_b[5u * 320u + xb + 2u] + t3 * s_tx_b[5u * 320u + xb + 3u] + t4 * s_tx_b[5u * 320u + xb + 4u];
-                        if (p3 > 6u) a6 += t0 * s_tx_b[6u * 320u + xb + 0u] + t1 * s_tx_b[6u * 320u + xb + 1u] + t2 * s_tx_b[6u * 320u + xb + 2u] + t3 * s_tx_b[6u * 320u + xb + 3u] + t4 * s_tx_b[6u * 320u + xb + 4u];
-                        if (p3 > 7u) a7 += t0 * s_tx_b[7u * 320u + xb + 0u] + t1 * s_tx_b[7u * 320u + xb + 1u] + t2 * s_tx_b[7u * 320u + xb + 2u] + t3 * s_tx_b[7u * 320u + xb + 3u] + t4 * s_tx_b[7u * 320u + xb + 4u];
+                        a4 += t0 * s_tx_b[4u * 160u + xb + 0u] + t1 * s_tx_b[4u * 160u + xb + 1u] + t2 * s_tx_b[4u * 160u + xb + 2u] + t3 * s_tx_b[4u * 160u + xb + 3u] + t4 * s_tx_b[4u * 160u + xb + 4u];
+                        if (p3 > 5u) a5 += t0 * s_tx_b[5u * 160u + xb + 0u] + t1 * s_tx_b[5u * 160u + xb + 1u] + t2 * s_tx_b[5u * 160u + xb + 2u] + t3 * s_tx_b[5u * 160u + xb + 3u] + t4 * s_tx_b[5u * 160u + xb + 4u];
+                        if (p3 > 6u) a6 += t0 * s_tx_b[6u * 160u + xb + 0u] + t1 * s_tx_b[6u * 160u + xb + 1u] + t2 * s_tx_b[6u * 160u + xb + 2u] + t3 * s_tx_b[6u * 160u + xb + 3u] + t4 * s_tx_b[6u * 160u + xb + 4u];
+                        if (p3 > 7u) a7 += t0 * s_tx_b[7u * 160u + xb + 0u] + t1 * s_tx_b[7u * 160u + xb + 1u] + t2 * s_tx_b[7u * 160u + xb + 2u] + t3 * s_tx_b[7u * 160u + xb + 3u] + t4 * s_tx_b[7u * 160u + xb + 4u];
+                    }
+                    if (b8) {
+                        a8 += t0 * s_tx_b[8u * 160u + xb + 0u] + t1 * s_tx_b[8u * 160u + xb + 1u] + t2 * s_tx_b[8u * 160u + xb + 2u] + t3 * s_tx_b[8u * 160u + xb + 3u] + t4 * s_tx_b[8u * 160u + xb + 4u];
+                        if (p3 > 9u)  a9  += t0 * s_tx_b[9u  * 160u + xb + 0u] + t1 * s_tx_b[9u  * 160u + xb + 1u] + t2 * s_tx_b[9u  * 160u + xb + 2u] + t3 * s_tx_b[9u  * 160u + xb + 3u] + t4 * s_tx_b[9u  * 160u + xb + 4u];
+                        if (p3 > 10u) a10 += t0 * s_tx_b[10u * 160u + xb + 0u] + t1 * s_tx_b[10u * 160u + xb + 1u] + t2 * s_tx_b[10u * 160u + xb + 2u] + t3 * s_tx_b[10u * 160u + xb + 3u] + t4 * s_tx_b[10u * 160u + xb + 4u];
+                        if (p3 > 11u) a11 += t0 * s_tx_b[11u * 160u + xb + 0u] + t1 * s_tx_b[11u * 160u + xb + 1u] + t2 * s_tx_b[11u * 160u + xb + 2u] + t3 * s_tx_b[11u * 160u + xb + 3u] + t4 * s_tx_b[11u * 160u + xb + 4u];
+                    }
+                    if (b12) {
+                        a12 += t0 * s_tx_b[12u * 160u + xb + 0u] + t1 * s_tx_b[12u * 160u + xb + 1u] + t2 * s_tx_b[12u * 160u + xb + 2u] + t3 * s_tx_b[12u * 160u + xb + 3u] + t4 * s_tx_b[12u * 160u + xb + 4u];
+                        if (p3 > 13u) a13 += t0 * s_tx_b[13u * 160u + xb + 0u] + t1 * s_tx_b[13u * 160u + xb + 1u] + t2 * s_tx_b[13u * 160u + xb + 2u] + t3 * s_tx_b[13u * 160u + xb + 3u] + t4 * s_tx_b[13u * 160u + xb + 4u];
+                        if (p3 > 14u) a14 += t0 * s_tx_b[14u * 160u + xb + 0u] + t1 * s_tx_b[14u * 160u + xb + 1u] + t2 * s_tx_b[14u * 160u + xb + 2u] + t3 * s_tx_b[14u * 160u + xb + 3u] + t4 * s_tx_b[14u * 160u + xb + 4u];
+                        if (p3 > 15u) a15 += t0 * s_tx_b[15u * 160u + xb + 0u] + t1 * s_tx_b[15u * 160u + xb + 1u] + t2 * s_tx_b[15u * 160u + xb + 2u] + t3 * s_tx_b[15u * 160u + xb + 3u] + t4 * s_tx_b[15u * 160u + xb + 4u];
                     }
                 }
             }
@@ -2803,30 +2839,340 @@ void gemm_t158_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         GroupMemoryBarrierWithGroupSync();
     }
 
+    /* Reuse s_tx_b[0..1023] for reduction so total LDS stays 10.0 KB (3 WGs/CU) */
     float sc = (row < p0) ? read_f16(srv1, row) : 0.0f;
-    s_q4_red4[lid] = float4(a0, a1, a2, a3);
+    s_tx_b[0u * 256u + lid] = a0; s_tx_b[1u * 256u + lid] = a1; s_tx_b[2u * 256u + lid] = a2; s_tx_b[3u * 256u + lid] = a3;
     GroupMemoryBarrierWithGroupSync();
-    if (lane4 < 2u) s_q4_red4[lid] += s_q4_red4[lid + 2u];
+    if (lane4 < 2u) {
+        s_tx_b[0u * 256u + lid] += s_tx_b[0u * 256u + lid + 2u];
+        s_tx_b[1u * 256u + lid] += s_tx_b[1u * 256u + lid + 2u];
+        s_tx_b[2u * 256u + lid] += s_tx_b[2u * 256u + lid + 2u];
+        s_tx_b[3u * 256u + lid] += s_tx_b[3u * 256u + lid + 2u];
+    }
     GroupMemoryBarrierWithGroupSync();
     if (lane4 == 0u && row < p0) {
-        float4 tot = (s_q4_red4[lid] + s_q4_red4[lid + 1u]) * sc;
-        float v0 = tot.x; if (p2 & 1u) v0 += rw_read_f32(uav0, 0u * p5 + row); rw_write_f32(uav0, 0u * p5 + row, v0);
-        if (p3 > 1u) { float v1 = tot.y; if (p2 & 1u) v1 += rw_read_f32(uav0, 1u * p5 + row); rw_write_f32(uav0, 1u * p5 + row, v1); }
-        if (p3 > 2u) { float v2 = tot.z; if (p2 & 1u) v2 += rw_read_f32(uav0, 2u * p5 + row); rw_write_f32(uav0, 2u * p5 + row, v2); }
-        if (p3 > 3u) { float v3 = tot.w; if (p2 & 1u) v3 += rw_read_f32(uav0, 3u * p5 + row); rw_write_f32(uav0, 3u * p5 + row, v3); }
+        float v0 = (s_tx_b[0u * 256u + lid] + s_tx_b[0u * 256u + lid + 1u]) * sc; if (p2 & 1u) v0 += rw_read_f32(uav0, 0u * p5 + row); rw_write_f32(uav0, 0u * p5 + row, v0);
+        if (p3 > 1u) { float v1 = (s_tx_b[1u * 256u + lid] + s_tx_b[1u * 256u + lid + 1u]) * sc; if (p2 & 1u) v1 += rw_read_f32(uav0, 1u * p5 + row); rw_write_f32(uav0, 1u * p5 + row, v1); }
+        if (p3 > 2u) { float v2 = (s_tx_b[2u * 256u + lid] + s_tx_b[2u * 256u + lid + 1u]) * sc; if (p2 & 1u) v2 += rw_read_f32(uav0, 2u * p5 + row); rw_write_f32(uav0, 2u * p5 + row, v2); }
+        if (p3 > 3u) { float v3 = (s_tx_b[3u * 256u + lid] + s_tx_b[3u * 256u + lid + 1u]) * sc; if (p2 & 1u) v3 += rw_read_f32(uav0, 3u * p5 + row); rw_write_f32(uav0, 3u * p5 + row, v3); }
     }
     if (b4) {
         GroupMemoryBarrierWithGroupSync();
-        s_q4_red4[lid] = float4(a4, a5, a6, a7);
+        s_tx_b[0u * 256u + lid] = a4; s_tx_b[1u * 256u + lid] = a5; s_tx_b[2u * 256u + lid] = a6; s_tx_b[3u * 256u + lid] = a7;
         GroupMemoryBarrierWithGroupSync();
-        if (lane4 < 2u) s_q4_red4[lid] += s_q4_red4[lid + 2u];
+        if (lane4 < 2u) {
+            s_tx_b[0u * 256u + lid] += s_tx_b[0u * 256u + lid + 2u];
+            s_tx_b[1u * 256u + lid] += s_tx_b[1u * 256u + lid + 2u];
+            s_tx_b[2u * 256u + lid] += s_tx_b[2u * 256u + lid + 2u];
+            s_tx_b[3u * 256u + lid] += s_tx_b[3u * 256u + lid + 2u];
+        }
         GroupMemoryBarrierWithGroupSync();
         if (lane4 == 0u && row < p0) {
-            float4 tot2 = (s_q4_red4[lid] + s_q4_red4[lid + 1u]) * sc;
-            float v4 = tot2.x; if (p2 & 1u) v4 += rw_read_f32(uav0, 4u * p5 + row); rw_write_f32(uav0, 4u * p5 + row, v4);
-            if (p3 > 5u) { float v5 = tot2.y; if (p2 & 1u) v5 += rw_read_f32(uav0, 5u * p5 + row); rw_write_f32(uav0, 5u * p5 + row, v5); }
-            if (p3 > 6u) { float v6 = tot2.z; if (p2 & 1u) v6 += rw_read_f32(uav0, 6u * p5 + row); rw_write_f32(uav0, 6u * p5 + row, v6); }
-            if (p3 > 7u) { float v7 = tot2.w; if (p2 & 1u) v7 += rw_read_f32(uav0, 7u * p5 + row); rw_write_f32(uav0, 7u * p5 + row, v7); }
+            float v4 = (s_tx_b[0u * 256u + lid] + s_tx_b[0u * 256u + lid + 1u]) * sc; if (p2 & 1u) v4 += rw_read_f32(uav0, 4u * p5 + row); rw_write_f32(uav0, 4u * p5 + row, v4);
+            if (p3 > 5u) { float v5 = (s_tx_b[1u * 256u + lid] + s_tx_b[1u * 256u + lid + 1u]) * sc; if (p2 & 1u) v5 += rw_read_f32(uav0, 5u * p5 + row); rw_write_f32(uav0, 5u * p5 + row, v5); }
+            if (p3 > 6u) { float v6 = (s_tx_b[2u * 256u + lid] + s_tx_b[2u * 256u + lid + 1u]) * sc; if (p2 & 1u) v6 += rw_read_f32(uav0, 6u * p5 + row); rw_write_f32(uav0, 6u * p5 + row, v6); }
+            if (p3 > 7u) { float v7 = (s_tx_b[3u * 256u + lid] + s_tx_b[3u * 256u + lid + 1u]) * sc; if (p2 & 1u) v7 += rw_read_f32(uav0, 7u * p5 + row); rw_write_f32(uav0, 7u * p5 + row, v7); }
+        }
+    }
+    if (b8) {
+        GroupMemoryBarrierWithGroupSync();
+        s_tx_b[0u * 256u + lid] = a8; s_tx_b[1u * 256u + lid] = a9; s_tx_b[2u * 256u + lid] = a10; s_tx_b[3u * 256u + lid] = a11;
+        GroupMemoryBarrierWithGroupSync();
+        if (lane4 < 2u) {
+            s_tx_b[0u * 256u + lid] += s_tx_b[0u * 256u + lid + 2u];
+            s_tx_b[1u * 256u + lid] += s_tx_b[1u * 256u + lid + 2u];
+            s_tx_b[2u * 256u + lid] += s_tx_b[2u * 256u + lid + 2u];
+            s_tx_b[3u * 256u + lid] += s_tx_b[3u * 256u + lid + 2u];
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (lane4 == 0u && row < p0) {
+            float v8 = (s_tx_b[0u * 256u + lid] + s_tx_b[0u * 256u + lid + 1u]) * sc; if (p2 & 1u) v8 += rw_read_f32(uav0, 8u * p5 + row); rw_write_f32(uav0, 8u * p5 + row, v8);
+            if (p3 > 9u)  { float v9  = (s_tx_b[1u * 256u + lid] + s_tx_b[1u * 256u + lid + 1u]) * sc; if (p2 & 1u) v9  += rw_read_f32(uav0, 9u  * p5 + row); rw_write_f32(uav0, 9u  * p5 + row, v9); }
+            if (p3 > 10u) { float v10 = (s_tx_b[2u * 256u + lid] + s_tx_b[2u * 256u + lid + 1u]) * sc; if (p2 & 1u) v10 += rw_read_f32(uav0, 10u * p5 + row); rw_write_f32(uav0, 10u * p5 + row, v10); }
+            if (p3 > 11u) { float v11 = (s_tx_b[3u * 256u + lid] + s_tx_b[3u * 256u + lid + 1u]) * sc; if (p2 & 1u) v11 += rw_read_f32(uav0, 11u * p5 + row); rw_write_f32(uav0, 11u * p5 + row, v11); }
+        }
+    }
+    if (b12) {
+        GroupMemoryBarrierWithGroupSync();
+        s_tx_b[0u * 256u + lid] = a12; s_tx_b[1u * 256u + lid] = a13; s_tx_b[2u * 256u + lid] = a14; s_tx_b[3u * 256u + lid] = a15;
+        GroupMemoryBarrierWithGroupSync();
+        if (lane4 < 2u) {
+            s_tx_b[0u * 256u + lid] += s_tx_b[0u * 256u + lid + 2u];
+            s_tx_b[1u * 256u + lid] += s_tx_b[1u * 256u + lid + 2u];
+            s_tx_b[2u * 256u + lid] += s_tx_b[2u * 256u + lid + 2u];
+            s_tx_b[3u * 256u + lid] += s_tx_b[3u * 256u + lid + 2u];
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (lane4 == 0u && row < p0) {
+            float v12 = (s_tx_b[0u * 256u + lid] + s_tx_b[0u * 256u + lid + 1u]) * sc; if (p2 & 1u) v12 += rw_read_f32(uav0, 12u * p5 + row); rw_write_f32(uav0, 12u * p5 + row, v12);
+            if (p3 > 13u) { float v13 = (s_tx_b[1u * 256u + lid] + s_tx_b[1u * 256u + lid + 1u]) * sc; if (p2 & 1u) v13 += rw_read_f32(uav0, 13u * p5 + row); rw_write_f32(uav0, 13u * p5 + row, v13); }
+            if (p3 > 14u) { float v14 = (s_tx_b[2u * 256u + lid] + s_tx_b[2u * 256u + lid + 1u]) * sc; if (p2 & 1u) v14 += rw_read_f32(uav0, 14u * p5 + row); rw_write_f32(uav0, 14u * p5 + row, v14); }
+            if (p3 > 15u) { float v15 = (s_tx_b[3u * 256u + lid] + s_tx_b[3u * 256u + lid + 1u]) * sc; if (p2 & 1u) v15 += rw_read_f32(uav0, 15u * p5 + row); rw_write_f32(uav0, 15u * p5 + row, v15); }
+        }
+    }
+}
+
+/* Fused Batched T158 W1+W3+Act GLU (64 rows/WG x 4 lanes, g_tile=32 [160 cols], batch=1..16, 10 KB LDS -> 3 WGs/CU)
+ * p0=d_ff, p1=padded_cols, p2=use_silu, p3=batch, p4=x_stride_f32, p5=y_stride_f32
+ * srv0=w1.qs, srv1=w1.scales, srv2=w3.qs, srv3=w3.scales, srv4=x, uav0=y */
+#pragma warning(disable : 4714)
+[numthreads(256, 1, 1)]
+void gemm_t158_glu_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+    uint lid     = gtid.x;
+    uint r_local = lid >> 2u;
+    uint lane4   = lid & 3u;
+    uint row     = gid.x * 64u + r_local;
+    uint ng      = p1 / 5u;
+    uint g_base  = lane4 * 8u;
+
+    float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
+    float g4 = 0.0f, g5 = 0.0f, g6 = 0.0f, g7 = 0.0f;
+    float g8 = 0.0f, g9 = 0.0f, g10 = 0.0f, g11 = 0.0f;
+    float g12 = 0.0f, g13 = 0.0f, g14 = 0.0f, g15 = 0.0f;
+    float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
+    float u4 = 0.0f, u5 = 0.0f, u6 = 0.0f, u7 = 0.0f;
+    float u8 = 0.0f, u9 = 0.0f, u10 = 0.0f, u11 = 0.0f;
+    float u12 = 0.0f, u13 = 0.0f, u14 = 0.0f, u15 = 0.0f;
+    bool b4  = (p3 > 4u);
+    bool b8  = (p3 > 8u);
+    bool b12 = (p3 > 12u);
+
+    for (uint tg = 0u; tg < ng; tg += 32u) {
+        uint g_tile = min(32u, ng - tg);
+        load_t158_batch_tx32(srv4, tg, g_tile, p3, p4, lid);
+        GroupMemoryBarrierWithGroupSync();
+
+        if (row < p0 && g_base + 8u <= g_tile) {
+            uint off = row * ng + tg + g_base;
+            uint2 qwg = srv0.Load2(off);
+            uint2 qwu = srv2.Load2(off);
+            [unroll]
+            for (uint w = 0u; w < 2u; w++) {
+                uint wg = (w == 0u) ? qwg.x : qwg.y;
+                uint wu = (w == 0u) ? qwu.x : qwu.y;
+                for (uint j = 0u; j < 4u; j++) {
+                    uint g_idx = g_base + w * 4u + j;
+                    uint bg = (wg >> (j * 8u)) & 0xFFu;
+                    uint bu = (wu >> (j * 8u)) & 0xFFu;
+                    uint qg0 = (bg * 171u) >> 9u;  float tg0 = (float)((int)(bg  - qg0 * 3u) - 1);
+                    uint qg1 = (qg0 * 171u) >> 9u; float tg1 = (float)((int)(qg0 - qg1 * 3u) - 1);
+                    uint qg2 = (qg1 * 171u) >> 9u; float tg2 = (float)((int)(qg1 - qg2 * 3u) - 1);
+                    uint qg3 = (qg2 * 171u) >> 9u; float tg3 = (float)((int)(qg2 - qg3 * 3u) - 1);
+                    float tg4 = (float)((int)qg3 - 1);
+
+                    uint qu0 = (bu * 171u) >> 9u;  float tu0 = (float)((int)(bu  - qu0 * 3u) - 1);
+                    uint qu1 = (qu0 * 171u) >> 9u; float tu1 = (float)((int)(qu0 - qu1 * 3u) - 1);
+                    uint qu2 = (qu1 * 171u) >> 9u; float tu2 = (float)((int)(qu1 - qu2 * 3u) - 1);
+                    uint qu3 = (qu2 * 171u) >> 9u; float tu3 = (float)((int)(qu2 - qu3 * 3u) - 1);
+                    float tu4 = (float)((int)qu3 - 1);
+
+                    uint xb = g_idx * 5u;
+                    float x0 = s_tx_b[0u * 160u + xb + 0u], x1 = s_tx_b[0u * 160u + xb + 1u], x2 = s_tx_b[0u * 160u + xb + 2u], x3 = s_tx_b[0u * 160u + xb + 3u], x4 = s_tx_b[0u * 160u + xb + 4u];
+                    g0 += tg0 * x0 + tg1 * x1 + tg2 * x2 + tg3 * x3 + tg4 * x4;
+                    u0 += tu0 * x0 + tu1 * x1 + tu2 * x2 + tu3 * x3 + tu4 * x4;
+                    if (p3 > 1u) {
+                        x0 = s_tx_b[1u * 160u + xb + 0u]; x1 = s_tx_b[1u * 160u + xb + 1u]; x2 = s_tx_b[1u * 160u + xb + 2u]; x3 = s_tx_b[1u * 160u + xb + 3u]; x4 = s_tx_b[1u * 160u + xb + 4u];
+                        g1 += tg0 * x0 + tg1 * x1 + tg2 * x2 + tg3 * x3 + tg4 * x4;
+                        u1 += tu0 * x0 + tu1 * x1 + tu2 * x2 + tu3 * x3 + tu4 * x4;
+                    }
+                    if (p3 > 2u) {
+                        x0 = s_tx_b[2u * 160u + xb + 0u]; x1 = s_tx_b[2u * 160u + xb + 1u]; x2 = s_tx_b[2u * 160u + xb + 2u]; x3 = s_tx_b[2u * 160u + xb + 3u]; x4 = s_tx_b[2u * 160u + xb + 4u];
+                        g2 += tg0 * x0 + tg1 * x1 + tg2 * x2 + tg3 * x3 + tg4 * x4;
+                        u2 += tu0 * x0 + tu1 * x1 + tu2 * x2 + tu3 * x3 + tu4 * x4;
+                    }
+                    if (p3 > 3u) {
+                        x0 = s_tx_b[3u * 160u + xb + 0u]; x1 = s_tx_b[3u * 160u + xb + 1u]; x2 = s_tx_b[3u * 160u + xb + 2u]; x3 = s_tx_b[3u * 160u + xb + 3u]; x4 = s_tx_b[3u * 160u + xb + 4u];
+                        g3 += tg0 * x0 + tg1 * x1 + tg2 * x2 + tg3 * x3 + tg4 * x4;
+                        u3 += tu0 * x0 + tu1 * x1 + tu2 * x2 + tu3 * x3 + tu4 * x4;
+                    }
+                    if (b4) {
+                        x0 = s_tx_b[4u * 160u + xb + 0u]; x1 = s_tx_b[4u * 160u + xb + 1u]; x2 = s_tx_b[4u * 160u + xb + 2u]; x3 = s_tx_b[4u * 160u + xb + 3u]; x4 = s_tx_b[4u * 160u + xb + 4u];
+                        g4 += tg0 * x0 + tg1 * x1 + tg2 * x2 + tg3 * x3 + tg4 * x4;
+                        u4 += tu0 * x0 + tu1 * x1 + tu2 * x2 + tu3 * x3 + tu4 * x4;
+                        if (p3 > 5u) {
+                            x0 = s_tx_b[5u * 160u + xb + 0u]; x1 = s_tx_b[5u * 160u + xb + 1u]; x2 = s_tx_b[5u * 160u + xb + 2u]; x3 = s_tx_b[5u * 160u + xb + 3u]; x4 = s_tx_b[5u * 160u + xb + 4u];
+                            g5 += tg0 * x0 + tg1 * x1 + tg2 * x2 + tg3 * x3 + tg4 * x4;
+                            u5 += tu0 * x0 + tu1 * x1 + tu2 * x2 + tu3 * x3 + tu4 * x4;
+                        }
+                        if (p3 > 6u) {
+                            x0 = s_tx_b[6u * 160u + xb + 0u]; x1 = s_tx_b[6u * 160u + xb + 1u]; x2 = s_tx_b[6u * 160u + xb + 2u]; x3 = s_tx_b[6u * 160u + xb + 3u]; x4 = s_tx_b[6u * 160u + xb + 4u];
+                            g6 += tg0 * x0 + tg1 * x1 + tg2 * x2 + tg3 * x3 + tg4 * x4;
+                            u6 += tu0 * x0 + tu1 * x1 + tu2 * x2 + tu3 * x3 + tu4 * x4;
+                        }
+                        if (p3 > 7u) {
+                            x0 = s_tx_b[7u * 160u + xb + 0u]; x1 = s_tx_b[7u * 160u + xb + 1u]; x2 = s_tx_b[7u * 160u + xb + 2u]; x3 = s_tx_b[7u * 160u + xb + 3u]; x4 = s_tx_b[7u * 160u + xb + 4u];
+                            g7 += tg0 * x0 + tg1 * x1 + tg2 * x2 + tg3 * x3 + tg4 * x4;
+                            u7 += tu0 * x0 + tu1 * x1 + tu2 * x2 + tu3 * x3 + tu4 * x4;
+                        }
+                    }
+                    if (b8) {
+                        x0 = s_tx_b[8u * 160u + xb + 0u]; x1 = s_tx_b[8u * 160u + xb + 1u]; x2 = s_tx_b[8u * 160u + xb + 2u]; x3 = s_tx_b[8u * 160u + xb + 3u]; x4 = s_tx_b[8u * 160u + xb + 4u];
+                        g8 += tg0 * x0 + tg1 * x1 + tg2 * x2 + tg3 * x3 + tg4 * x4;
+                        u8 += tu0 * x0 + tu1 * x1 + tu2 * x2 + tu3 * x3 + tu4 * x4;
+                        if (p3 > 9u) {
+                            x0 = s_tx_b[9u * 160u + xb + 0u]; x1 = s_tx_b[9u * 160u + xb + 1u]; x2 = s_tx_b[9u * 160u + xb + 2u]; x3 = s_tx_b[9u * 160u + xb + 3u]; x4 = s_tx_b[9u * 160u + xb + 4u];
+                            g9 += tg0 * x0 + tg1 * x1 + tg2 * x2 + tg3 * x3 + tg4 * x4;
+                            u9 += tu0 * x0 + tu1 * x1 + tu2 * x2 + tu3 * x3 + tu4 * x4;
+                        }
+                        if (p3 > 10u) {
+                            x0 = s_tx_b[10u * 160u + xb + 0u]; x1 = s_tx_b[10u * 160u + xb + 1u]; x2 = s_tx_b[10u * 160u + xb + 2u]; x3 = s_tx_b[10u * 160u + xb + 3u]; x4 = s_tx_b[10u * 160u + xb + 4u];
+                            g10 += tg0 * x0 + tg1 * x1 + tg2 * x2 + tg3 * x3 + tg4 * x4;
+                            u10 += tu0 * x0 + tu1 * x1 + tu2 * x2 + tu3 * x3 + tu4 * x4;
+                        }
+                        if (p3 > 11u) {
+                            x0 = s_tx_b[11u * 160u + xb + 0u]; x1 = s_tx_b[11u * 160u + xb + 1u]; x2 = s_tx_b[11u * 160u + xb + 2u]; x3 = s_tx_b[11u * 160u + xb + 3u]; x4 = s_tx_b[11u * 160u + xb + 4u];
+                            g11 += tg0 * x0 + tg1 * x1 + tg2 * x2 + tg3 * x3 + tg4 * x4;
+                            u11 += tu0 * x0 + tu1 * x1 + tu2 * x2 + tu3 * x3 + tu4 * x4;
+                        }
+                    }
+                    if (b12) {
+                        x0 = s_tx_b[12u * 160u + xb + 0u]; x1 = s_tx_b[12u * 160u + xb + 1u]; x2 = s_tx_b[12u * 160u + xb + 2u]; x3 = s_tx_b[12u * 160u + xb + 3u]; x4 = s_tx_b[12u * 160u + xb + 4u];
+                        g12 += tg0 * x0 + tg1 * x1 + tg2 * x2 + tg3 * x3 + tg4 * x4;
+                        u12 += tu0 * x0 + tu1 * x1 + tu2 * x2 + tu3 * x3 + tu4 * x4;
+                        if (p3 > 13u) {
+                            x0 = s_tx_b[13u * 160u + xb + 0u]; x1 = s_tx_b[13u * 160u + xb + 1u]; x2 = s_tx_b[13u * 160u + xb + 2u]; x3 = s_tx_b[13u * 160u + xb + 3u]; x4 = s_tx_b[13u * 160u + xb + 4u];
+                            g13 += tg0 * x0 + tg1 * x1 + tg2 * x2 + tg3 * x3 + tg4 * x4;
+                            u13 += tu0 * x0 + tu1 * x1 + tu2 * x2 + tu3 * x3 + tu4 * x4;
+                        }
+                        if (p3 > 14u) {
+                            x0 = s_tx_b[14u * 160u + xb + 0u]; x1 = s_tx_b[14u * 160u + xb + 1u]; x2 = s_tx_b[14u * 160u + xb + 2u]; x3 = s_tx_b[14u * 160u + xb + 3u]; x4 = s_tx_b[14u * 160u + xb + 4u];
+                            g14 += tg0 * x0 + tg1 * x1 + tg2 * x2 + tg3 * x3 + tg4 * x4;
+                            u14 += tu0 * x0 + tu1 * x1 + tu2 * x2 + tu3 * x3 + tu4 * x4;
+                        }
+                        if (p3 > 15u) {
+                            x0 = s_tx_b[15u * 160u + xb + 0u]; x1 = s_tx_b[15u * 160u + xb + 1u]; x2 = s_tx_b[15u * 160u + xb + 2u]; x3 = s_tx_b[15u * 160u + xb + 3u]; x4 = s_tx_b[15u * 160u + xb + 4u];
+                            g15 += tg0 * x0 + tg1 * x1 + tg2 * x2 + tg3 * x3 + tg4 * x4;
+                            u15 += tu0 * x0 + tu1 * x1 + tu2 * x2 + tu3 * x3 + tu4 * x4;
+                        }
+                    }
+                }
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    float sg = (row < p0) ? read_f16(srv1, row) : 0.0f;
+    float su = (row < p0) ? read_f16(srv3, row) : 0.0f;
+
+    /* Simultaneous gate+up 2-barrier reduction in s_tx_b[0..2047] (10.0 KB total LDS -> 3 WGs/CU) */
+    s_tx_b[0u * 256u + lid] = g0; s_tx_b[1u * 256u + lid] = g1; s_tx_b[2u * 256u + lid] = g2; s_tx_b[3u * 256u + lid] = g3;
+    s_tx_b[4u * 256u + lid] = u0; s_tx_b[5u * 256u + lid] = u1; s_tx_b[6u * 256u + lid] = u2; s_tx_b[7u * 256u + lid] = u3;
+    GroupMemoryBarrierWithGroupSync();
+    if (lane4 < 2u) {
+        [unroll] for (uint k = 0u; k < 8u; k++) s_tx_b[k * 256u + lid] += s_tx_b[k * 256u + lid + 2u];
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (lane4 == 0u && row < p0) {
+        float gv0 = (s_tx_b[0u * 256u + lid] + s_tx_b[0u * 256u + lid + 1u]) * sg;
+        float uv0 = (s_tx_b[4u * 256u + lid] + s_tx_b[4u * 256u + lid + 1u]) * su;
+        rw_write_f32(uav0, 0u * p5 + row, ((p2 != 0u) ? (gv0 / (1.0f + exp(-gv0))) : (max(gv0, 0.0f) * max(gv0, 0.0f))) * uv0);
+        if (p3 > 1u) {
+            float gv1 = (s_tx_b[1u * 256u + lid] + s_tx_b[1u * 256u + lid + 1u]) * sg;
+            float uv1 = (s_tx_b[5u * 256u + lid] + s_tx_b[5u * 256u + lid + 1u]) * su;
+            rw_write_f32(uav0, 1u * p5 + row, ((p2 != 0u) ? (gv1 / (1.0f + exp(-gv1))) : (max(gv1, 0.0f) * max(gv1, 0.0f))) * uv1);
+        }
+        if (p3 > 2u) {
+            float gv2 = (s_tx_b[2u * 256u + lid] + s_tx_b[2u * 256u + lid + 1u]) * sg;
+            float uv2 = (s_tx_b[6u * 256u + lid] + s_tx_b[6u * 256u + lid + 1u]) * su;
+            rw_write_f32(uav0, 2u * p5 + row, ((p2 != 0u) ? (gv2 / (1.0f + exp(-gv2))) : (max(gv2, 0.0f) * max(gv2, 0.0f))) * uv2);
+        }
+        if (p3 > 3u) {
+            float gv3 = (s_tx_b[3u * 256u + lid] + s_tx_b[3u * 256u + lid + 1u]) * sg;
+            float uv3 = (s_tx_b[7u * 256u + lid] + s_tx_b[7u * 256u + lid + 1u]) * su;
+            rw_write_f32(uav0, 3u * p5 + row, ((p2 != 0u) ? (gv3 / (1.0f + exp(-gv3))) : (max(gv3, 0.0f) * max(gv3, 0.0f))) * uv3);
+        }
+    }
+
+    if (b4) {
+        GroupMemoryBarrierWithGroupSync();
+        s_tx_b[0u * 256u + lid] = g4; s_tx_b[1u * 256u + lid] = g5; s_tx_b[2u * 256u + lid] = g6; s_tx_b[3u * 256u + lid] = g7;
+        s_tx_b[4u * 256u + lid] = u4; s_tx_b[5u * 256u + lid] = u5; s_tx_b[6u * 256u + lid] = u6; s_tx_b[7u * 256u + lid] = u7;
+        GroupMemoryBarrierWithGroupSync();
+        if (lane4 < 2u) {
+            [unroll] for (uint k1 = 0u; k1 < 8u; k1++) s_tx_b[k1 * 256u + lid] += s_tx_b[k1 * 256u + lid + 2u];
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (lane4 == 0u && row < p0) {
+            float gv4 = (s_tx_b[0u * 256u + lid] + s_tx_b[0u * 256u + lid + 1u]) * sg;
+            float uv4 = (s_tx_b[4u * 256u + lid] + s_tx_b[4u * 256u + lid + 1u]) * su;
+            rw_write_f32(uav0, 4u * p5 + row, ((p2 != 0u) ? (gv4 / (1.0f + exp(-gv4))) : (max(gv4, 0.0f) * max(gv4, 0.0f))) * uv4);
+            if (p3 > 5u) {
+                float gv5 = (s_tx_b[1u * 256u + lid] + s_tx_b[1u * 256u + lid + 1u]) * sg;
+                float uv5 = (s_tx_b[5u * 256u + lid] + s_tx_b[5u * 256u + lid + 1u]) * su;
+                rw_write_f32(uav0, 5u * p5 + row, ((p2 != 0u) ? (gv5 / (1.0f + exp(-gv5))) : (max(gv5, 0.0f) * max(gv5, 0.0f))) * uv5);
+            }
+            if (p3 > 6u) {
+                float gv6 = (s_tx_b[2u * 256u + lid] + s_tx_b[2u * 256u + lid + 1u]) * sg;
+                float uv6 = (s_tx_b[6u * 256u + lid] + s_tx_b[6u * 256u + lid + 1u]) * su;
+                rw_write_f32(uav0, 6u * p5 + row, ((p2 != 0u) ? (gv6 / (1.0f + exp(-gv6))) : (max(gv6, 0.0f) * max(gv6, 0.0f))) * uv6);
+            }
+            if (p3 > 7u) {
+                float gv7 = (s_tx_b[3u * 256u + lid] + s_tx_b[3u * 256u + lid + 1u]) * sg;
+                float uv7 = (s_tx_b[7u * 256u + lid] + s_tx_b[7u * 256u + lid + 1u]) * su;
+                rw_write_f32(uav0, 7u * p5 + row, ((p2 != 0u) ? (gv7 / (1.0f + exp(-gv7))) : (max(gv7, 0.0f) * max(gv7, 0.0f))) * uv7);
+            }
+        }
+    }
+
+    if (b8) {
+        GroupMemoryBarrierWithGroupSync();
+        s_tx_b[0u * 256u + lid] = g8;  s_tx_b[1u * 256u + lid] = g9;  s_tx_b[2u * 256u + lid] = g10; s_tx_b[3u * 256u + lid] = g11;
+        s_tx_b[4u * 256u + lid] = u8;  s_tx_b[5u * 256u + lid] = u9;  s_tx_b[6u * 256u + lid] = u10; s_tx_b[7u * 256u + lid] = u11;
+        GroupMemoryBarrierWithGroupSync();
+        if (lane4 < 2u) {
+            [unroll] for (uint k2 = 0u; k2 < 8u; k2++) s_tx_b[k2 * 256u + lid] += s_tx_b[k2 * 256u + lid + 2u];
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (lane4 == 0u && row < p0) {
+            float gv8 = (s_tx_b[0u * 256u + lid] + s_tx_b[0u * 256u + lid + 1u]) * sg;
+            float uv8 = (s_tx_b[4u * 256u + lid] + s_tx_b[4u * 256u + lid + 1u]) * su;
+            rw_write_f32(uav0, 8u * p5 + row, ((p2 != 0u) ? (gv8 / (1.0f + exp(-gv8))) : (max(gv8, 0.0f) * max(gv8, 0.0f))) * uv8);
+            if (p3 > 9u) {
+                float gv9 = (s_tx_b[1u * 256u + lid] + s_tx_b[1u * 256u + lid + 1u]) * sg;
+                float uv9 = (s_tx_b[5u * 256u + lid] + s_tx_b[5u * 256u + lid + 1u]) * su;
+                rw_write_f32(uav0, 9u * p5 + row, ((p2 != 0u) ? (gv9 / (1.0f + exp(-gv9))) : (max(gv9, 0.0f) * max(gv9, 0.0f))) * uv9);
+            }
+            if (p3 > 10u) {
+                float gv10 = (s_tx_b[2u * 256u + lid] + s_tx_b[2u * 256u + lid + 1u]) * sg;
+                float uv10 = (s_tx_b[6u * 256u + lid] + s_tx_b[6u * 256u + lid + 1u]) * su;
+                rw_write_f32(uav0, 10u * p5 + row, ((p2 != 0u) ? (gv10 / (1.0f + exp(-gv10))) : (max(gv10, 0.0f) * max(gv10, 0.0f))) * uv10);
+            }
+            if (p3 > 11u) {
+                float gv11 = (s_tx_b[3u * 256u + lid] + s_tx_b[3u * 256u + lid + 1u]) * sg;
+                float uv11 = (s_tx_b[7u * 256u + lid] + s_tx_b[7u * 256u + lid + 1u]) * su;
+                rw_write_f32(uav0, 11u * p5 + row, ((p2 != 0u) ? (gv11 / (1.0f + exp(-gv11))) : (max(gv11, 0.0f) * max(gv11, 0.0f))) * uv11);
+            }
+        }
+    }
+
+    if (b12) {
+        GroupMemoryBarrierWithGroupSync();
+        s_tx_b[0u * 256u + lid] = g12; s_tx_b[1u * 256u + lid] = g13; s_tx_b[2u * 256u + lid] = g14; s_tx_b[3u * 256u + lid] = g15;
+        s_tx_b[4u * 256u + lid] = u12; s_tx_b[5u * 256u + lid] = u13; s_tx_b[6u * 256u + lid] = u14; s_tx_b[7u * 256u + lid] = u15;
+        GroupMemoryBarrierWithGroupSync();
+        if (lane4 < 2u) {
+            [unroll] for (uint k3 = 0u; k3 < 8u; k3++) s_tx_b[k3 * 256u + lid] += s_tx_b[k3 * 256u + lid + 2u];
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (lane4 == 0u && row < p0) {
+            float gv12 = (s_tx_b[0u * 256u + lid] + s_tx_b[0u * 256u + lid + 1u]) * sg;
+            float uv12 = (s_tx_b[4u * 256u + lid] + s_tx_b[4u * 256u + lid + 1u]) * su;
+            rw_write_f32(uav0, 12u * p5 + row, ((p2 != 0u) ? (gv12 / (1.0f + exp(-gv12))) : (max(gv12, 0.0f) * max(gv12, 0.0f))) * uv12);
+            if (p3 > 13u) {
+                float gv13 = (s_tx_b[1u * 256u + lid] + s_tx_b[1u * 256u + lid + 1u]) * sg;
+                float uv13 = (s_tx_b[5u * 256u + lid] + s_tx_b[5u * 256u + lid + 1u]) * su;
+                rw_write_f32(uav0, 13u * p5 + row, ((p2 != 0u) ? (gv13 / (1.0f + exp(-gv13))) : (max(gv13, 0.0f) * max(gv13, 0.0f))) * uv13);
+            }
+            if (p3 > 14u) {
+                float gv14 = (s_tx_b[2u * 256u + lid] + s_tx_b[2u * 256u + lid + 1u]) * sg;
+                float uv14 = (s_tx_b[6u * 256u + lid] + s_tx_b[6u * 256u + lid + 1u]) * su;
+                rw_write_f32(uav0, 14u * p5 + row, ((p2 != 0u) ? (gv14 / (1.0f + exp(-gv14))) : (max(gv14, 0.0f) * max(gv14, 0.0f))) * uv14);
+            }
+            if (p3 > 15u) {
+                float gv15 = (s_tx_b[3u * 256u + lid] + s_tx_b[3u * 256u + lid + 1u]) * sg;
+                float uv15 = (s_tx_b[7u * 256u + lid] + s_tx_b[7u * 256u + lid + 1u]) * su;
+                rw_write_f32(uav0, 15u * p5 + row, ((p2 != 0u) ? (gv15 / (1.0f + exp(-gv15))) : (max(gv15, 0.0f) * max(gv15, 0.0f))) * uv15);
+            }
         }
     }
 }

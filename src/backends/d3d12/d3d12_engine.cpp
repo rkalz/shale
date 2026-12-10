@@ -236,6 +236,7 @@ struct SilD3d12State {
     ID3D12PipelineState* pso_gemm_q4 = nullptr;
     ID3D12PipelineState* pso_gemm_q4_glu = nullptr;
     ID3D12PipelineState* pso_gemm_t158 = nullptr;
+    ID3D12PipelineState* pso_gemm_t158_glu = nullptr;
     ID3D12PipelineState* pso_rope_kv = nullptr;
     ID3D12PipelineState* pso_rope_kv_i8 = nullptr;
     ID3D12PipelineState* pso_gqa_attn = nullptr;
@@ -896,7 +897,7 @@ static void DispatchGemmPrefillGlu(SilD3d12State* g, const GpuMatrix* w1, const 
     rc.p3 = batch;
     rc.p4 = x_stride_f32;
     rc.p5 = y_stride_f32;
-    g->list->SetPipelineState(g->pso_gemm_q4_glu);
+    g->list->SetPipelineState((w1->quant_type == SIL_QUANT_Q4_0) ? g->pso_gemm_q4_glu : g->pso_gemm_t158_glu);
     g->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
     g->list->SetComputeRootShaderResourceView(1, w1->qs.va);
     g->list->SetComputeRootShaderResourceView(2, w1->scales.va);
@@ -913,11 +914,15 @@ static bool EnsurePrefillScratch(SilD3d12State* g) {
     const SilConfig* c = &g->m->cfg;
     uint32_t q_dim  = (uint32_t)(c->n_heads * c->head_dim);
     uint32_t kv_dim = (uint32_t)(c->n_kv_heads * c->head_dim);
-    g->px_stride   = ((uint32_t)c->d_model + 63u) & ~63u;
-    g->pq_stride   = (q_dim + 63u) & ~63u;
-    g->pk_stride   = (kv_dim + 63u) & ~63u;
-    g->pqkv_stride = (q_dim + 2u * kv_dim + 63u) & ~63u;
-    g->phb_stride  = ((uint32_t)c->d_ff + 63u) & ~63u;
+    auto pad_prefill_stride = [](uint32_t dim) -> uint32_t {
+        uint32_t p80 = ((dim + 79u) / 80u) * 80u;
+        return (p80 + 63u) & ~63u;
+    };
+    g->px_stride   = pad_prefill_stride((uint32_t)c->d_model);
+    g->pq_stride   = pad_prefill_stride(q_dim);
+    g->pk_stride   = pad_prefill_stride(kv_dim);
+    g->pqkv_stride = pad_prefill_stride(q_dim + 2u * kv_dim);
+    g->phb_stride  = pad_prefill_stride((uint32_t)c->d_ff);
     bool ok = CreateDefaultBuf(g->dev, (uint64_t)16u * g->px_stride * 4ull,   D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->px)
            && CreateDefaultBuf(g->dev, (uint64_t)16u * g->px_stride * 4ull,   D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->pxb)
            && CreateDefaultBuf(g->dev, (uint64_t)16u * g->pq_stride * 4ull,   D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->pxb2)
@@ -1102,26 +1107,26 @@ SilD3d12State* d3d12_state_create_kv(const SilModel* m, SilKvType kv_type, const
         return nullptr;
     }
 
-    static const char* const k_infer_entries[23] = {
+    static const char* const k_infer_entries[24] = {
         "embed_lookup", "rmsnorm_gcn", "gemv_fp32_gcn", "gemv_q4_0_gcn", "gemv_q4_0_w64_gcn",
         "gemv_q4_0_glu_gcn", "gemv_q4_0_glu_w64_gcn", "gemv_t158_gcn", "gemv_t158_2r_gcn", "gemv_t158_direct_gcn", "gemv_t158_glu_gcn",
-        "gemm_fp32_gcn", "gemm_q4_0_gcn", "gemm_q4_0_glu_gcn", "gemm_t158_gcn",
+        "gemm_fp32_gcn", "gemm_q4_0_gcn", "gemm_q4_0_glu_gcn", "gemm_t158_gcn", "gemm_t158_glu_gcn",
         "rope_kv_write_gcn", "rope_kv_write_i8_gcn", "gqa_attn_gcn", "gqa_attn_splitk_gcn", "gqa_attn_reduce_gcn",
         "ffn_act_gcn", "softcap_logits_gcn", "argmax_gcn"
     };
-    const uint8_t* bc_ptrs[23] = {};
-    size_t         bc_sizes[23] = {};
-    bool ok = sil_d3d12_compile_batch(src, src_len, "gcn1_infer.hlsl", k_infer_entries, 23, bc_ptrs, bc_sizes) != 0;
+    const uint8_t* bc_ptrs[24] = {};
+    size_t         bc_sizes[24] = {};
+    bool ok = sil_d3d12_compile_batch(src, src_len, "gcn1_infer.hlsl", k_infer_entries, 24, bc_ptrs, bc_sizes) != 0;
     free(src);
     if (ok) {
-        ID3D12PipelineState** psos[23] = {
+        ID3D12PipelineState** psos[24] = {
             &g->pso_embed, &g->pso_rmsnorm, &g->pso_gemv_fp32, &g->pso_gemv_q4, &g->pso_gemv_q4_w64,
             &g->pso_gemv_q4_glu, &g->pso_gemv_q4_glu_w64, &g->pso_gemv_t158, &g->pso_gemv_t158_2r, &g->pso_gemv_t158_direct, &g->pso_gemv_t158_glu,
-            &g->pso_gemm_fp32, &g->pso_gemm_q4, &g->pso_gemm_q4_glu, &g->pso_gemm_t158,
+            &g->pso_gemm_fp32, &g->pso_gemm_q4, &g->pso_gemm_q4_glu, &g->pso_gemm_t158, &g->pso_gemm_t158_glu,
             &g->pso_rope_kv, &g->pso_rope_kv_i8, &g->pso_gqa_attn, &g->pso_gqa_splitk, &g->pso_gqa_reduce,
             &g->pso_ffn_act, &g->pso_softcap, &g->pso_argmax
         };
-        for (int i = 0; i < 23; i++) {
+        for (int i = 0; i < 24; i++) {
             if (!CreatePsoFromBytecode(dev, g->rs, bc_ptrs[i], bc_sizes[i], psos[i])) {
                 ok = false;
                 break;
@@ -1307,7 +1312,7 @@ void d3d12_state_free(SilD3d12State* g) {
     SafeRel(g->pso_embed); SafeRel(g->pso_rmsnorm);
     SafeRel(g->pso_gemv_fp32); SafeRel(g->pso_gemv_q4); SafeRel(g->pso_gemv_q4_w64); SafeRel(g->pso_gemv_q4_glu); SafeRel(g->pso_gemv_q4_glu_w64);
     SafeRel(g->pso_gemv_t158); SafeRel(g->pso_gemv_t158_2r); SafeRel(g->pso_gemv_t158_direct); SafeRel(g->pso_gemv_t158_glu);
-    SafeRel(g->pso_gemm_fp32); SafeRel(g->pso_gemm_q4); SafeRel(g->pso_gemm_q4_glu); SafeRel(g->pso_gemm_t158);
+    SafeRel(g->pso_gemm_fp32); SafeRel(g->pso_gemm_q4); SafeRel(g->pso_gemm_q4_glu); SafeRel(g->pso_gemm_t158); SafeRel(g->pso_gemm_t158_glu);
     SafeRel(g->pso_rope_kv); SafeRel(g->pso_rope_kv_i8); SafeRel(g->pso_gqa_attn);
     SafeRel(g->pso_gqa_splitk); SafeRel(g->pso_gqa_reduce); SafeRel(g->pso_ffn_act);
     SafeRel(g->pso_softcap); SafeRel(g->pso_argmax);
@@ -2117,7 +2122,7 @@ int d3d12_prefill_tokens(SilD3d12State* g, const int32_t* tokens, int n_tokens, 
 
     int done = 0;
     while (done < n_tokens) {
-        int max_chunk = (g->m->cfg.quant_type == SIL_QUANT_Q4_0) ? 16 : 8;
+        int max_chunk = (g->m->cfg.quant_type == SIL_QUANT_FP32) ? 8 : 16;
         int chunk = n_tokens - done;
         if (chunk > max_chunk) chunk = max_chunk;
 
@@ -2271,7 +2276,9 @@ int d3d12_prefill_tokens(SilD3d12State* g, const int32_t* tokens, int n_tokens, 
             g->list->Dispatch((UINT)chunk, 1, 1);
             UavBarrier(g->list, g->pxb.res);
 
-            if (gl->w1.quant_type == gl->w3.quant_type && gl->w1.quant_type == SIL_QUANT_Q4_0 && g->pso_gemm_q4_glu) {
+            if (gl->w1.quant_type == gl->w3.quant_type &&
+                ((gl->w1.quant_type == SIL_QUANT_Q4_0 && g->pso_gemm_q4_glu) ||
+                 (gl->w1.quant_type == SIL_QUANT_T158 && g->pso_gemm_t158_glu))) {
                 DispatchGemmPrefillGlu(g, &gl->w1, &gl->w3, &g->pxb, &g->phb, use_silu, (uint32_t)chunk, g->px_stride, g->phb_stride);
             } else {
                 DispatchGemmPrefill(g, &gl->w1, &g->pxb, &g->phb,  0, (uint32_t)chunk, g->px_stride, g->phb_stride, 0);
@@ -2474,7 +2481,9 @@ static int RecordBatchForward(SilD3d12State* g, const int32_t* tokens, int n_tok
         g->list->Dispatch((UINT)n_tokens, 1, 1);
         UavBarrier(g->list, g->pxb.res);
 
-        if (gl->w1.quant_type == gl->w3.quant_type && gl->w1.quant_type == SIL_QUANT_Q4_0 && g->pso_gemm_q4_glu) {
+        if (gl->w1.quant_type == gl->w3.quant_type &&
+            ((gl->w1.quant_type == SIL_QUANT_Q4_0 && g->pso_gemm_q4_glu) ||
+             (gl->w1.quant_type == SIL_QUANT_T158 && g->pso_gemm_t158_glu))) {
             DispatchGemmPrefillGlu(g, &gl->w1, &gl->w3, &g->pxb, &g->phb, use_silu, (uint32_t)n_tokens, g->px_stride, g->phb_stride);
         } else {
             DispatchGemmPrefill(g, &gl->w1, &g->pxb, &g->phb,  0, (uint32_t)n_tokens, g->px_stride, g->phb_stride, 0);
@@ -2589,7 +2598,7 @@ int d3d12_forward_batch_tokens_argmax(SilD3d12State* g, const int32_t* tokens, i
     if (!g || !g->m || !tokens || n_tokens <= 0) return (n_tokens == 0) ? 0 : -1;
     int done = 0;
     while (done < n_tokens) {
-        int max_chunk = (g->m->cfg.quant_type == SIL_QUANT_Q4_0) ? 16 : 8;
+        int max_chunk = 8;
         int chunk = n_tokens - done;
         if (chunk > max_chunk) chunk = max_chunk;
         if (d3d12_forward_batch_tokens_argmax_submit(g, tokens + done, chunk, start_pos + done) != 0) {
@@ -2637,7 +2646,7 @@ int d3d12_forward_batch_tokens(SilD3d12State* g, const int32_t* tokens, int n_to
     int32_t V = g->m->cfg.vocab_size;
     int done = 0;
     while (done < n_tokens) {
-        int max_chunk = (g->m->cfg.quant_type == SIL_QUANT_Q4_0) ? 16 : 8;
+        int max_chunk = 8;
         int chunk = n_tokens - done;
         if (chunk > max_chunk) chunk = max_chunk;
         if (d3d12_forward_batch_tokens_submit(g, tokens + done, chunk, start_pos + done) != 0) {
