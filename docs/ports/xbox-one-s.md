@@ -43,6 +43,7 @@
 - [16 — Wave 15: `float4` LDS `128x128` SGEMM (`545.99 GFLOP/s`) & 1-Wave Tiled FlashAttention-2 LDS](xbox-one-s/16-wave15-flashattn-lds-and-sgemm-tuning.md)
 - [17 — Wave 16: Split-K FlashDecoding (`7.09x @ ctx=512`) & 4-Token Batched `gqa_attn_gcn`](xbox-one-s/17-wave16-splitk-flashdecoding-and-kv-int8.md)
 - [18 — Wave 17: Fused `Wqkv` Dispatch, `gemv_q4_0_gcn` LDS A/B Study & Final Polish](xbox-one-s/18-wave17-ddr3-bw-wqkv-fusion-and-polish.md)
+- [19 — Wave 18: Chunked `32 MB` Upload Staging, FP16 `token_emb` & `Llama-3.2-3B` GPU (`29.07 tok/s`)](xbox-one-s/19-wave18-chunked-upload-fp16-emb-and-3b-gpu.md)
 
 ---
 

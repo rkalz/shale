@@ -55,14 +55,15 @@ void rw_write_f16_pair(RWByteAddressBuffer buf, uint pair_idx, float v0, float v
     buf.Store(pair_idx * 4u, p);
 }
 
-/* 1. Token Embedding Lookup: p0=tok, p1=d_model, p2=use_indirect_tok (from srv1[0]), p3=vocab_size */
+/* 1. Token Embedding Lookup: p0=tok, p1=d_model, p2=use_indirect_tok (from srv1[0]), p3=vocab_size, p4=is_fp16 */
 [numthreads(64, 1, 1)]
 void embed_lookup(uint3 tid : SV_DispatchThreadID) {
     uint i = tid.x;
     if (i < p1) {
         uint tok = (p2 != 0u) ? srv1.Load(0u) : p0;
         if (p3 > 0u && tok >= p3) tok = 0u;
-        rw_write_f32(uav0, i, read_f32(srv0, tok * p1 + i));
+        float val = (p4 != 0u) ? read_f16(srv0, tok * p1 + i) : read_f32(srv0, tok * p1 + i);
+        rw_write_f32(uav0, i, val);
     }
 }
 

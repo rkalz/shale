@@ -243,6 +243,11 @@ struct SilD3d12State {
     ID3D12PipelineState* pso_argmax = nullptr;
 
     GpuBuf     token_emb;
+    int        token_emb_fp16 = 0;
+    int        token_emb_cpu_fallback = 0;
+    ID3D12Resource* emb_row_up = nullptr;
+    void*           emb_row_up_ptr = nullptr;
+    uint64_t        emb_row_up_cap = 0;
     GpuBuf     rms_final;
     GpuBuf     rope_cos;
     GpuBuf     rope_sin;
@@ -652,15 +657,21 @@ static void FreeUploadStage(SilD3d12State* g) {
 }
 
 static bool EnsureUploadStage(SilD3d12State* g, uint64_t bytes) {
+    const uint64_t max_stage = 32ull * 1024ull * 1024ull;
     if (bytes < 64) bytes = 64;
+    if (bytes > max_stage) bytes = max_stage;
     bytes = (bytes + 255ull) & ~255ull;
     if (g->up_stage && g->up_stage_cap >= bytes && g->up_stage_ptr) return true;
     FreeUploadStage(g);
-    uint64_t alloc_sz = (bytes < 32ull * 1024ull * 1024ull) ? (32ull * 1024ull * 1024ull) : bytes;
+    uint64_t alloc_sz = max_stage;
     if (!CreateUploadBuf(g->dev, alloc_sz, &g->up_stage, &g->up_stage_ptr)) {
-        if (alloc_sz > bytes && CreateUploadBuf(g->dev, bytes, &g->up_stage, &g->up_stage_ptr)) {
-            g->up_stage_cap = bytes;
-            return true;
+        uint64_t fallbacks[3] = { bytes, 4ull * 1024ull * 1024ull, 1024ull * 1024ull };
+        for (int i = 0; i < 3; i++) {
+            uint64_t fb = (fallbacks[i] + 255ull) & ~255ull;
+            if (fb >= 256 && CreateUploadBuf(g->dev, fb, &g->up_stage, &g->up_stage_ptr)) {
+                g->up_stage_cap = fb;
+                return true;
+            }
         }
         return false;
     }
@@ -668,23 +679,64 @@ static bool EnsureUploadStage(SilD3d12State* g, uint64_t bytes) {
     return true;
 }
 
-static bool UploadToBuf(SilD3d12State* g, const void* data, size_t bytes, GpuBuf* dst, D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE) {
-    if (!CreateDefaultBuf(g->dev, (uint64_t)bytes, flags, dst)) return false;
+static bool UploadToBufRegion(SilD3d12State* g, GpuBuf* dst, uint64_t dst_off, const void* data, size_t bytes) {
     if (!data || bytes == 0) return true;
     if (!EnsureUploadStage(g, (uint64_t)bytes)) return false;
 
-    memcpy(g->up_stage_ptr, data, bytes);
-    g->alloc->Reset();
-    g->list->Reset(g->alloc, nullptr);
-    g->list->CopyBufferRegion(dst->res, 0, g->up_stage, 0, (UINT64)bytes);
-    g->list->Close();
-    ID3D12CommandList* lists[] = { g->list };
-    g->queue->ExecuteCommandLists(1, lists);
-    g->fence_val++;
-    g->queue->Signal(g->fence, g->fence_val);
-    if (g->fence->GetCompletedValue() < g->fence_val) {
-        g->fence->SetEventOnCompletion(g->fence_val, g->fence_ev);
-        WaitForSingleObject(g->fence_ev, 5000);
+    const uint8_t* src = (const uint8_t*)data;
+    size_t off = 0;
+    while (off < bytes) {
+        size_t chunk = bytes - off;
+        if ((uint64_t)chunk > g->up_stage_cap) chunk = (size_t)g->up_stage_cap;
+        memcpy(g->up_stage_ptr, src + off, chunk);
+        g->alloc->Reset();
+        g->list->Reset(g->alloc, nullptr);
+        g->list->CopyBufferRegion(dst->res, dst_off + (UINT64)off, g->up_stage, 0, (UINT64)chunk);
+        g->list->Close();
+        ID3D12CommandList* lists[] = { g->list };
+        g->queue->ExecuteCommandLists(1, lists);
+        g->fence_val++;
+        g->queue->Signal(g->fence, g->fence_val);
+        if (g->fence->GetCompletedValue() < g->fence_val) {
+            g->fence->SetEventOnCompletion(g->fence_val, g->fence_ev);
+            WaitForSingleObject(g->fence_ev, 5000);
+        }
+        off += chunk;
+    }
+    return true;
+}
+
+static bool UploadToBuf(SilD3d12State* g, const void* data, size_t bytes, GpuBuf* dst, D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE) {
+    if (!CreateDefaultBuf(g->dev, (uint64_t)bytes, flags, dst)) return false;
+    return UploadToBufRegion(g, dst, 0, data, bytes);
+}
+
+static bool UploadToBufFp16(SilD3d12State* g, const float* src, size_t n_elems, GpuBuf* dst) {
+    size_t bytes = n_elems * sizeof(uint16_t);
+    if (!CreateDefaultBuf(g->dev, (uint64_t)bytes, D3D12_RESOURCE_FLAG_NONE, dst)) return false;
+    if (!src || n_elems == 0) return true;
+    if (!EnsureUploadStage(g, (uint64_t)bytes)) return false;
+
+    size_t max_elems = (size_t)(g->up_stage_cap / sizeof(uint16_t));
+    size_t off = 0;
+    while (off < n_elems) {
+        size_t chunk_elems = n_elems - off;
+        if (chunk_elems > max_elems) chunk_elems = max_elems;
+        uint16_t* dst16 = (uint16_t*)g->up_stage_ptr;
+        for (size_t i = 0; i < chunk_elems; i++) dst16[i] = sil_fp32_to_fp16(src[off + i]);
+        g->alloc->Reset();
+        g->list->Reset(g->alloc, nullptr);
+        g->list->CopyBufferRegion(dst->res, (UINT64)(off * sizeof(uint16_t)), g->up_stage, 0, (UINT64)(chunk_elems * sizeof(uint16_t)));
+        g->list->Close();
+        ID3D12CommandList* lists[] = { g->list };
+        g->queue->ExecuteCommandLists(1, lists);
+        g->fence_val++;
+        g->queue->Signal(g->fence, g->fence_val);
+        if (g->fence->GetCompletedValue() < g->fence_val) {
+            g->fence->SetEventOnCompletion(g->fence_val, g->fence_ev);
+            WaitForSingleObject(g->fence_ev, 5000);
+        }
+        off += chunk_elems;
     }
     return true;
 }
@@ -714,40 +766,28 @@ static bool UploadWqkvMatrix(SilD3d12State* g, const SilMatrix* wq, const SilMat
         size_t bq = (size_t)wq->rows * (size_t)wq->padded_cols * sizeof(float);
         size_t bk = (size_t)wk->rows * (size_t)wk->padded_cols * sizeof(float);
         size_t bv = (size_t)wv->rows * (size_t)wv->padded_cols * sizeof(float);
-        uint8_t* tmp = (uint8_t*)malloc(bq + bk + bv);
-        if (!tmp) return false;
-        memcpy(tmp, wq->f32, bq);
-        memcpy(tmp + bq, wk->f32, bk);
-        memcpy(tmp + bq + bk, wv->f32, bv);
-        bool ok = UploadToBuf(g, tmp, bq + bk + bv, &dst->qs);
-        free(tmp);
-        return ok;
+        if (!CreateDefaultBuf(g->dev, (uint64_t)(bq + bk + bv), D3D12_RESOURCE_FLAG_NONE, &dst->qs)) return false;
+        return UploadToBufRegion(g, &dst->qs, 0, wq->f32, bq)
+            && UploadToBufRegion(g, &dst->qs, bq, wk->f32, bk)
+            && UploadToBufRegion(g, &dst->qs, bq + bk, wv->f32, bv);
     } else {
         size_t row_qb = (wq->quant_type == SIL_QUANT_Q4_0) ? (size_t)(wq->padded_cols / 2) : (size_t)(wq->padded_cols / 5);
         size_t row_sb = (wq->quant_type == SIL_QUANT_Q4_0) ? (size_t)(wq->padded_cols / 32) * sizeof(uint16_t) : sizeof(uint16_t);
         size_t q_off1 = (size_t)wq->rows * row_qb;
         size_t q_off2 = q_off1 + (size_t)wk->rows * row_qb;
         size_t q_tot  = q_off2 + (size_t)wv->rows * row_qb;
-        uint8_t* qtmp = (uint8_t*)malloc(q_tot);
-        if (!qtmp) return false;
-        memcpy(qtmp, wq->qs, q_off1);
-        memcpy(qtmp + q_off1, wk->qs, (size_t)wk->rows * row_qb);
-        memcpy(qtmp + q_off2, wv->qs, (size_t)wv->rows * row_qb);
-        bool ok = UploadToBuf(g, qtmp, q_tot, &dst->qs);
-        free(qtmp);
-        if (!ok) return false;
+        if (!CreateDefaultBuf(g->dev, (uint64_t)q_tot, D3D12_RESOURCE_FLAG_NONE, &dst->qs)) return false;
+        if (!UploadToBufRegion(g, &dst->qs, 0, wq->qs, q_off1)
+         || !UploadToBufRegion(g, &dst->qs, q_off1, wk->qs, (size_t)wk->rows * row_qb)
+         || !UploadToBufRegion(g, &dst->qs, q_off2, wv->qs, (size_t)wv->rows * row_qb)) return false;
 
         size_t s_off1 = (size_t)wq->rows * row_sb;
         size_t s_off2 = s_off1 + (size_t)wk->rows * row_sb;
         size_t s_tot  = s_off2 + (size_t)wv->rows * row_sb;
-        uint8_t* stmp = (uint8_t*)malloc(s_tot);
-        if (!stmp) return false;
-        memcpy(stmp, wq->scales, s_off1);
-        memcpy(stmp + s_off1, wk->scales, (size_t)wk->rows * row_sb);
-        memcpy(stmp + s_off2, wv->scales, (size_t)wv->rows * row_sb);
-        ok = UploadToBuf(g, stmp, s_tot, &dst->scales);
-        free(stmp);
-        return ok;
+        if (!CreateDefaultBuf(g->dev, (uint64_t)s_tot, D3D12_RESOURCE_FLAG_NONE, &dst->scales)) return false;
+        return UploadToBufRegion(g, &dst->scales, 0, wq->scales, s_off1)
+            && UploadToBufRegion(g, &dst->scales, s_off1, wk->scales, (size_t)wk->rows * row_sb)
+            && UploadToBufRegion(g, &dst->scales, s_off2, wv->scales, (size_t)wv->rows * row_sb);
     }
 }
 
@@ -1090,7 +1130,6 @@ SilD3d12State* d3d12_state_create_kv(const SilModel* m, SilKvType kv_type, const
     }
 
     bool uok = true;
-    uok = uok && UploadToBuf(g, m->token_emb, (size_t)c->vocab_size * c->d_model * sizeof(float), &g->token_emb);
     uok = uok && UploadToBuf(g, m->rms_final, (size_t)c->d_model * sizeof(float), &g->rms_final);
     uok = uok && UploadToBuf(g, rcos, (size_t)c->max_seq_len * half_hd * sizeof(float), &g->rope_cos);
     uok = uok && UploadToBuf(g, rsin, (size_t)c->max_seq_len * half_hd * sizeof(float), &g->rope_sin);
@@ -1121,6 +1160,28 @@ SilD3d12State* d3d12_state_create_kv(const SilModel* m, SilKvType kv_type, const
         uok = uok && UploadMatrix(g, &L->w1, &gl->w1);
         uok = uok && UploadMatrix(g, &L->w3, &gl->w3);
         uok = uok && UploadMatrix(g, &L->w2, &gl->w2);
+    }
+    if (uok) {
+        bool emb_ok = false;
+        if (kv_type != SIL_KV_FP32) {
+            emb_ok = UploadToBufFp16(g, m->token_emb, (size_t)c->vocab_size * c->d_model, &g->token_emb);
+            if (emb_ok) g->token_emb_fp16 = 1;
+        } else {
+            emb_ok = UploadToBuf(g, m->token_emb, (size_t)c->vocab_size * c->d_model * sizeof(float), &g->token_emb);
+            if (emb_ok) g->token_emb_fp16 = 0;
+        }
+        if (!emb_ok) {
+            SafeRel(g->token_emb.res);
+            g->token_emb = {};
+            g->token_emb_fp16 = 0;
+            g->token_emb_cpu_fallback = 1;
+            uint64_t row_bytes = ((uint64_t)8u * (uint64_t)c->d_model * sizeof(float) + 255ull) & ~255ull;
+            if (CreateUploadBuf(dev, row_bytes, &g->emb_row_up, &g->emb_row_up_ptr)) {
+                g->emb_row_up_cap = row_bytes;
+            } else {
+                uok = false;
+            }
+        }
     }
     FreeUploadStage(g);
 
@@ -1206,6 +1267,13 @@ void d3d12_state_free(SilD3d12State* g) {
     }
     free(g->layers);
 
+    if (g->emb_row_up) {
+        if (g->emb_row_up_ptr) g->emb_row_up->Unmap(0, nullptr);
+        g->emb_row_up->Release();
+        g->emb_row_up = nullptr;
+        g->emb_row_up_ptr = nullptr;
+        g->emb_row_up_cap = 0;
+    }
     SafeRel(g->token_emb.res); SafeRel(g->rms_final.res);
     SafeRel(g->rope_cos.res); SafeRel(g->rope_sin.res);
     SafeRel(g->lm_head.qs.res); SafeRel(g->lm_head.scales.res);
@@ -1240,14 +1308,25 @@ static void RecordForwardStep(SilD3d12State* g, int32_t token, int use_indirect_
     /* 1. Embed lookup -> x */
     {
         RootConsts rc = {};
-        rc.p0 = (uint32_t)token;
+        D3D12_GPU_VIRTUAL_ADDRESS emb_va = g->token_emb.va;
+        if (g->token_emb_cpu_fallback && g->emb_row_up_ptr) {
+            int32_t tk = (token >= 0 && token < c->vocab_size) ? token : 0;
+            memcpy(g->emb_row_up_ptr, g->m->token_emb + (size_t)tk * (size_t)c->d_model, (size_t)c->d_model * sizeof(float));
+            emb_va = g->emb_row_up->GetGPUVirtualAddress();
+            rc.p0 = 0u;
+            rc.p2 = 0u;
+            rc.p4 = 0u;
+        } else {
+            rc.p0 = (uint32_t)token;
+            rc.p2 = use_indirect_tok ? 1u : 0u;
+            rc.p4 = (uint32_t)g->token_emb_fp16;
+        }
         rc.p1 = (uint32_t)c->d_model;
-        rc.p2 = use_indirect_tok ? 1u : 0u;
         rc.p3 = (uint32_t)c->vocab_size;
         g->list->SetPipelineState(g->pso_embed);
         g->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
-        g->list->SetComputeRootShaderResourceView(1, g->token_emb.va);
-        if (use_indirect_tok) {
+        g->list->SetComputeRootShaderResourceView(1, emb_va);
+        if (use_indirect_tok && !g->token_emb_cpu_fallback) {
             g->list->SetComputeRootShaderResourceView(2, g->out_tok.va);
         }
         g->list->SetComputeRootUnorderedAccessView(6, g->x.va);
@@ -1571,10 +1650,19 @@ int32_t d3d12_forward_token_hybrid(SilD3d12State* g, int32_t token, int32_t pos,
     g->list->SetComputeRootSignature(g->rs);
     {
         RootConsts rc = {};
-        rc.p0 = (uint32_t)token; rc.p1 = (uint32_t)c->d_model; rc.p2 = 0u; rc.p3 = (uint32_t)c->vocab_size;
+        D3D12_GPU_VIRTUAL_ADDRESS emb_va = g->token_emb.va;
+        if (g->token_emb_cpu_fallback && g->emb_row_up_ptr) {
+            int32_t tk = (token >= 0 && token < c->vocab_size) ? token : 0;
+            memcpy(g->emb_row_up_ptr, g->m->token_emb + (size_t)tk * (size_t)c->d_model, (size_t)c->d_model * sizeof(float));
+            emb_va = g->emb_row_up->GetGPUVirtualAddress();
+            rc.p0 = 0u; rc.p4 = 0u;
+        } else {
+            rc.p0 = (uint32_t)token; rc.p4 = (uint32_t)g->token_emb_fp16;
+        }
+        rc.p1 = (uint32_t)c->d_model; rc.p2 = 0u; rc.p3 = (uint32_t)c->vocab_size;
         g->list->SetPipelineState(g->pso_embed);
         g->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
-        g->list->SetComputeRootShaderResourceView(1, g->token_emb.va);
+        g->list->SetComputeRootShaderResourceView(1, emb_va);
         g->list->SetComputeRootUnorderedAccessView(6, g->x.va);
         g->list->Dispatch((UINT)((c->d_model + 63) / 64), 1, 1);
         UavBarrier(g->list, g->x.res);
@@ -1792,6 +1880,17 @@ int d3d12_decode_burst(SilD3d12State* g, int32_t start_tok, int32_t start_pos, i
     const SilConfig* c = &g->m->cfg;
     if (start_tok < 0 || start_tok >= c->vocab_size) start_tok = 0;
 
+    if (g->token_emb_cpu_fallback) {
+        int32_t cur = start_tok;
+        for (int s = 0; s < n_steps; s++) {
+            int32_t pos = (start_pos + s) % (c->max_seq_len > 1 ? (c->max_seq_len - 1) : 1);
+            cur = d3d12_forward_token(g, cur, pos, nullptr);
+            if (cur < 0) return s;
+            out_toks[s] = cur;
+        }
+        return n_steps;
+    }
+
     int done = 0;
     int32_t cur_tok = start_tok;
     while (done < n_steps) {
@@ -1865,13 +1964,25 @@ int d3d12_prefill_tokens(SilD3d12State* g, const int32_t* tokens, int n_tokens, 
 
         /* 1. Embed lookup for chunk tokens */
         g->list->SetPipelineState(g->pso_embed);
+        D3D12_GPU_VIRTUAL_ADDRESS emb_va = g->token_emb.va;
+        if (g->token_emb_cpu_fallback && g->emb_row_up_ptr) {
+            float* ep = (float*)g->emb_row_up_ptr;
+            for (int t = 0; t < chunk; t++) {
+                int32_t tok = tokens[done + t];
+                if (tok < 0 || tok >= c->vocab_size) tok = 0;
+                memcpy(ep + (size_t)t * (size_t)c->d_model, g->m->token_emb + (size_t)tok * (size_t)c->d_model, (size_t)c->d_model * sizeof(float));
+            }
+            emb_va = g->emb_row_up->GetGPUVirtualAddress();
+        }
         for (int t = 0; t < chunk; t++) {
             int32_t tok = tokens[done + t];
             if (tok < 0 || tok >= c->vocab_size) tok = 0;
             RootConsts rc = {};
-            rc.p0 = (uint32_t)tok; rc.p1 = (uint32_t)c->d_model; rc.p2 = 0u; rc.p3 = (uint32_t)c->vocab_size;
+            rc.p0 = g->token_emb_cpu_fallback ? (uint32_t)t : (uint32_t)tok;
+            rc.p1 = (uint32_t)c->d_model; rc.p2 = 0u; rc.p3 = (uint32_t)c->vocab_size;
+            rc.p4 = g->token_emb_cpu_fallback ? 0u : (uint32_t)g->token_emb_fp16;
             g->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
-            g->list->SetComputeRootShaderResourceView(1, g->token_emb.va);
+            g->list->SetComputeRootShaderResourceView(1, emb_va);
             g->list->SetComputeRootUnorderedAccessView(6, g->px.va + (UINT64)t * xs_b);
             g->list->Dispatch((UINT)((c->d_model + 63) / 64), 1, 1);
         }
@@ -2012,15 +2123,29 @@ static int RecordBatchForward(SilD3d12State* g, const int32_t* tokens, int n_tok
     g->list->SetComputeRootSignature(g->rs);
 
     g->list->SetPipelineState(g->pso_embed);
-    for (int t = 0; t < n_tokens; t++) {
-        int32_t tok = tokens[t];
-        if (tok < 0 || tok >= c->vocab_size) tok = 0;
-        RootConsts rc = {};
-        rc.p0 = (uint32_t)tok; rc.p1 = (uint32_t)c->d_model; rc.p2 = 0u; rc.p3 = (uint32_t)c->vocab_size;
-        g->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
-        g->list->SetComputeRootShaderResourceView(1, g->token_emb.va);
-        g->list->SetComputeRootUnorderedAccessView(6, g->px.va + (UINT64)t * xs_b);
-        g->list->Dispatch((UINT)((c->d_model + 63) / 64), 1, 1);
+    {
+        D3D12_GPU_VIRTUAL_ADDRESS emb_va = g->token_emb.va;
+        if (g->token_emb_cpu_fallback && g->emb_row_up_ptr) {
+            float* ep = (float*)g->emb_row_up_ptr;
+            for (int t = 0; t < n_tokens; t++) {
+                int32_t tok = tokens[t];
+                if (tok < 0 || tok >= c->vocab_size) tok = 0;
+                memcpy(ep + (size_t)t * (size_t)c->d_model, g->m->token_emb + (size_t)tok * (size_t)c->d_model, (size_t)c->d_model * sizeof(float));
+            }
+            emb_va = g->emb_row_up->GetGPUVirtualAddress();
+        }
+        for (int t = 0; t < n_tokens; t++) {
+            int32_t tok = tokens[t];
+            if (tok < 0 || tok >= c->vocab_size) tok = 0;
+            RootConsts rc = {};
+            rc.p0 = g->token_emb_cpu_fallback ? (uint32_t)t : (uint32_t)tok;
+            rc.p1 = (uint32_t)c->d_model; rc.p2 = 0u; rc.p3 = (uint32_t)c->vocab_size;
+            rc.p4 = g->token_emb_cpu_fallback ? 0u : (uint32_t)g->token_emb_fp16;
+            g->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
+            g->list->SetComputeRootShaderResourceView(1, emb_va);
+            g->list->SetComputeRootUnorderedAccessView(6, g->px.va + (UINT64)t * xs_b);
+            g->list->Dispatch((UINT)((c->d_model + 63) / 64), 1, 1);
+        }
     }
     UavBarrier(g->list, g->px.res);
 
