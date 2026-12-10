@@ -46,6 +46,7 @@
 - [19 — Wave 18: Chunked `32 MB` Upload Staging, FP16 `token_emb` & `Llama-3.2-3B` GPU (`29.07 tok/s`)](xbox-one-s/19-wave18-chunked-upload-fp16-emb-and-3b-gpu.md)
 - [20 — Wave 20: UI/HTTP Hangup Fix & 2D Batched `rope_kv` / `gqa_attn` Fusion (`573.52 tok/s` Async SSD)](xbox-one-s/20-wave20-2d-batched-rope-attn-and-ui-responsiveness.md)
 - [21 — Wave 21: SGEMM Micro-Arch Study & `S=256` FlashAttention-2 Training (`3.61x`, `256x` Less `probs` VRAM)](xbox-one-s/21-wave21-sgemm-microarch-and-flashattn-training.md)
+- [23 — Wave 23: `hd=32` FlashAttention-2 LDS (`11.11x` Speedup, `2,183.4 tok/s` `25M` QAT)](xbox-one-s/23-wave23-hd32-flashattn-training.md)
 
 ---
 
