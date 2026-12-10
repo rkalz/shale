@@ -2,22 +2,23 @@
 
 > **Target**: Retail **Xbox One S** (`Durango` / `Edmonton` SoC) in Developer Mode (`UWP` AppContainer, `5120 MB` Game Mode)  
 > **Build Host**: Apple Silicon MacBook Pro (`arm64` macOS) — 100% cross-compiled, packed, and signed on macOS with **zero Windows host**  
-> **Peak Observed Performance**: **`807.22 tok/s`** (`Shale-13M` `T158` `generate`, Jaguar `6T SSSE3 INT8`), **`727.65 tok/s`** (`Shale-13M` `T158` `generate`, GCN 1.1 `d3d12_burst`), **`311.53 tok/s`** (`SmolLM2-135M` `T158` `2-Stream Aggr`), **`138.1 tok/s` prefill / `131.62 tok/s` decode** (`SmolLM2-135M` `Q4_0`), **`30.55 GB/s` (`44.7%` DDR3 BW)** (`Qwen2.5-1.5B` `Q4_0`), **`14.80–14.98 tok/s`** (`Mistral-7B` `T158`), **`532.07–541.20 GFLOP/s`** (`1024x1024` `SGEMM` on GCN 1.1 `D3D12`), and **`17,577.2 tok/s`** (`Hybrid 11G+1C` `ga=12`) / **`15,407.9 tok/s`** (`GPU-only ga=4`) on-console `2M QAT` training (**`3,096.1 tok/s`** `13M QAT` / **`1,504.5 tok/s`** `25M QAT`).
+> **Peak Observed Performance**: **`807.22 tok/s`** (`Shale-13M` `T158` `generate`, Jaguar `6T SSSE3 INT8`), **`727.65 tok/s`** (`Shale-13M` `T158` `generate`, GCN 1.1 `d3d12_burst`), **`1,141.6 tok/s`** (`Shale-13M` `B=8` prefill), **`469.83 tok/s`** (`Shale-2M -> Shale-25M` Async SSD `k=4`), **`311.53 tok/s`** (`SmolLM2-135M` `T158` `2-Stream Aggr`), **`115.61–116.25 tok/s @ pos=512`** (`SmolLM2-135M` `Q4_0` Split-K, `7.09x`), **`31.95 GB/s` (`46.8%` DDR3 BW)** (`Qwen2.5-1.5B` `Q4_0`), **`14.61–14.98 tok/s`** (`Mistral-7B` `T158`), **`545.99 GFLOP/s`** (`1024x1024` `SGEMM` on GCN 1.1 `D3D12`), and **`17,577.2 tok/s`** (`Hybrid 11G+1C` `ga=12`) / **`15,407.9 tok/s`** (`GPU-only ga=4`) on-console `2M QAT` training (**`3,091.5–3,096.1 tok/s`** `13M QAT` / **`1,501.8–1,504.5 tok/s`** `25M QAT`).
 
 ---
 
-## 1. Wave 0 -> Wave 6 Snapshot (`SraKmd` GCN 1.1 + Jaguar `6C`)
+## 1. Wave 0 -> Wave 17 Snapshot (`SraKmd` GCN 1.1 + Jaguar `6C`)
 
-| Workload / Model | Wave 0 (Bring-Up) | Wave 2 | **Wave 5–6 Peak** | Total Speedup |
+| Workload / Model | Wave 0 (Bring-Up) | Wave 2 | **Wave 14–17 Peak** | Total Speedup |
 |---|---:|---:|---:|---:|
-| **`train-check` `512x512` / `1024x1024` `SGEMM`** | `292.62 GFLOP/s` | `352.40–372.90 GFLOP/s` | **`532.07 GFLOP/s`** (`1024^2`) | `1.82x` |
-| **`Shale-13M` (`T158`) `bench` / `generate`** | `160.99` / `170.93` | **`597.13`** / **`727.65 tok/s`** | **`597.13`** / **`727.65 tok/s`** | **`3.71x` / `4.26x`** |
+| **`train-check` `1024x1024` `SGEMM`** | `292.62 GFLOP/s` | `352.40–372.90 GFLOP/s` | **`545.99 GFLOP/s`** (`3.93 ms`) | `1.87x` |
+| **`Shale-13M` (`T158`) `bench` / `generate` / `prefill`** | `160.99` / `170.93` / `—` | **`597.13`** / **`727.65`** / `507.4` | **`597.13`** / **`727.65`** / **`1,141.6 tok/s`** | **`3.71x` / `4.26x`** |
 | **`SmolLM2-135M` (`T158` / `Q4_0`) `bench-shapes`** | `21.33` / `55.12` | `201.14` / `157.89` | **`311.53`** (`2-Stream`) / **`205.04 tok/s`** | **`14.61x` / `3.72x`** |
+| **`SmolLM2-135M` (`Q4_0`) Long-Ctx `@ pos=512`** | `16.18 tok/s` | `—` | **`115.61–116.25 tok/s`** (`Split-K`) | **`7.09x–7.18x`** |
 | **`SmolLM2-360M` (`T158` / `Q4_0`) `bench-shapes`** | `9.21` / `25.90` | `132.49` / `76.86` | **`176.83`** (`2-Stream`) / **`103.69 tok/s`** (`Burst`) | **`19.20x` / `4.00x`** |
 | **`Qwen2.5-0.5B` (`T158` / `Q4_0`) `bench-shapes`** | `6.03` / `19.54` | `115.19` / `66.68` | **`148.61`** (`2-Stream`) / **`97.46 tok/s`** (`2-Stream`) | **`24.65x` / `4.99x`** |
 | **`TinyLlama-1.1B` (`T158` / `Q4_0`) `bench-shapes`** | `3.17` / `10.30` | `67.04` / `26.06` | **`86.13`** (`2-Stream`) / **`44.56 tok/s`** (`Burst`) | **`27.17x` / `4.33x`** |
-| **`Qwen2.5-1.5B` (`T158` / `Q4_0`) `bench-shapes`** | `—` | `—` | **`61.61`** (`2-Stream`) / **`35.18 tok/s`** (`30.55 GB/s`) | `44.7% DDR3 BW` |
-| **`Mistral-7B` (`T158`) `bench-shapes`** | `—` | `—` | **`14.80–14.98 tok/s`** (`21.63 GB/s`) | `31.7% DDR3 BW` |
+| **`Qwen2.5-1.5B` (`T158` / `Q4_0`) `bench-shapes`** | `—` | `—` | **`61.61`** (`2-Stream`) / **`36.79 tok/s`** (`31.95 GB/s`) | **`46.8% DDR3 BW`** |
+| **`Mistral-7B` (`T158`) `bench-shapes`** | `—` | `—` | **`14.61–14.98 tok/s`** (`21.63 GB/s`) | `31.7% DDR3 BW` |
 | **`2M` `QAT` GPU Training (`B=4, S=128`)** | `156.6 tok/s` | `2,275.0 tok/s` | **`16,653.4`** (GPU) / **`17,577.2 tok/s`** (`11G+1C`) | **`106.3x` / `112.2x`** |
 
 ---
@@ -41,6 +42,7 @@
 - [15 — Wave 14: Batched `gemm_t158_gcn` / `gemm_q4_0_gcn` & `rmsnorm` / `ffn_act` Dispatch Fusion](xbox-one-s/15-wave14-batched-gemm-prefill-and-spec-decode.md)
 - [16 — Wave 15: `float4` LDS `128x128` SGEMM (`545.99 GFLOP/s`) & 1-Wave Tiled FlashAttention-2 LDS](xbox-one-s/16-wave15-flashattn-lds-and-sgemm-tuning.md)
 - [17 — Wave 16: Split-K FlashDecoding (`7.09x @ ctx=512`) & 4-Token Batched `gqa_attn_gcn`](xbox-one-s/17-wave16-splitk-flashdecoding-and-kv-int8.md)
+- [18 — Wave 17: Fused `Wqkv` Dispatch, `gemv_q4_0_gcn` LDS A/B Study & Final Polish](xbox-one-s/18-wave17-ddr3-bw-wqkv-fusion-and-polish.md)
 
 ---
 

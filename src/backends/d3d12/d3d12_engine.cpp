@@ -202,7 +202,8 @@ struct GpuMatrix {
 struct GpuLayer {
     GpuBuf    rms_att;
     GpuBuf    rms_ffn;
-    GpuMatrix wq, wk, wv, wo, w1, w3, w2;
+    GpuMatrix wq, wk, wv, wqkv, wo, w1, w3, w2;
+    int       has_wqkv = 0;
 };
 
 struct SilD3d12State {
@@ -249,13 +250,13 @@ struct SilD3d12State {
     GpuLayer*  layers = nullptr;
 
     /* Scratch & KV */
-    GpuBuf     x, xb, xb2, hb, hb2, q, k, v, logits, out_tok;
-    GpuBuf     px, pxb, pxb2, phb, phb2, pq, pk, pv, plogits;
+    GpuBuf     x, xb, xb2, hb, hb2, q, k, v, qkv, logits, out_tok;
+    GpuBuf     px, pxb, pxb2, phb, phb2, pq, pk, pv, pqkv, plogits;
     GpuBuf     splitk_out, splitk_ml;
     int        prefill_inited = 0;
     int        spec_inited = 0;
     int        splitk_inited = 0;
-    uint32_t   px_stride = 0, pq_stride = 0, pk_stride = 0, phb_stride = 0, plogits_stride = 0;
+    uint32_t   px_stride = 0, pq_stride = 0, pk_stride = 0, pqkv_stride = 0, phb_stride = 0, plogits_stride = 0;
     GpuBuf*    k_caches = nullptr;
     GpuBuf*    v_caches = nullptr;
 
@@ -705,6 +706,51 @@ static bool UploadMatrix(SilD3d12State* g, const SilMatrix* wm, GpuMatrix* dst) 
     }
 }
 
+static bool UploadWqkvMatrix(SilD3d12State* g, const SilMatrix* wq, const SilMatrix* wk, const SilMatrix* wv, GpuMatrix* dst) {
+    dst->quant_type = wq->quant_type;
+    dst->rows = wq->rows + wk->rows + wv->rows;
+    dst->padded_cols = wq->padded_cols;
+    if (wq->quant_type == SIL_QUANT_FP32) {
+        size_t bq = (size_t)wq->rows * (size_t)wq->padded_cols * sizeof(float);
+        size_t bk = (size_t)wk->rows * (size_t)wk->padded_cols * sizeof(float);
+        size_t bv = (size_t)wv->rows * (size_t)wv->padded_cols * sizeof(float);
+        uint8_t* tmp = (uint8_t*)malloc(bq + bk + bv);
+        if (!tmp) return false;
+        memcpy(tmp, wq->f32, bq);
+        memcpy(tmp + bq, wk->f32, bk);
+        memcpy(tmp + bq + bk, wv->f32, bv);
+        bool ok = UploadToBuf(g, tmp, bq + bk + bv, &dst->qs);
+        free(tmp);
+        return ok;
+    } else {
+        size_t row_qb = (wq->quant_type == SIL_QUANT_Q4_0) ? (size_t)(wq->padded_cols / 2) : (size_t)(wq->padded_cols / 5);
+        size_t row_sb = (wq->quant_type == SIL_QUANT_Q4_0) ? (size_t)(wq->padded_cols / 32) * sizeof(uint16_t) : sizeof(uint16_t);
+        size_t q_off1 = (size_t)wq->rows * row_qb;
+        size_t q_off2 = q_off1 + (size_t)wk->rows * row_qb;
+        size_t q_tot  = q_off2 + (size_t)wv->rows * row_qb;
+        uint8_t* qtmp = (uint8_t*)malloc(q_tot);
+        if (!qtmp) return false;
+        memcpy(qtmp, wq->qs, q_off1);
+        memcpy(qtmp + q_off1, wk->qs, (size_t)wk->rows * row_qb);
+        memcpy(qtmp + q_off2, wv->qs, (size_t)wv->rows * row_qb);
+        bool ok = UploadToBuf(g, qtmp, q_tot, &dst->qs);
+        free(qtmp);
+        if (!ok) return false;
+
+        size_t s_off1 = (size_t)wq->rows * row_sb;
+        size_t s_off2 = s_off1 + (size_t)wk->rows * row_sb;
+        size_t s_tot  = s_off2 + (size_t)wv->rows * row_sb;
+        uint8_t* stmp = (uint8_t*)malloc(s_tot);
+        if (!stmp) return false;
+        memcpy(stmp, wq->scales, s_off1);
+        memcpy(stmp + s_off1, wk->scales, (size_t)wk->rows * row_sb);
+        memcpy(stmp + s_off2, wv->scales, (size_t)wv->rows * row_sb);
+        ok = UploadToBuf(g, stmp, s_tot, &dst->scales);
+        free(stmp);
+        return ok;
+    }
+}
+
 static void UavBarrier(ID3D12GraphicsCommandList* cl, ID3D12Resource* res) {
     D3D12_RESOURCE_BARRIER b = {};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -801,18 +847,20 @@ static bool EnsurePrefillScratch(SilD3d12State* g) {
     const SilConfig* c = &g->m->cfg;
     uint32_t q_dim  = (uint32_t)(c->n_heads * c->head_dim);
     uint32_t kv_dim = (uint32_t)(c->n_kv_heads * c->head_dim);
-    g->px_stride  = ((uint32_t)c->d_model + 63u) & ~63u;
-    g->pq_stride  = (q_dim + 63u) & ~63u;
-    g->pk_stride  = (kv_dim + 63u) & ~63u;
-    g->phb_stride = ((uint32_t)c->d_ff + 63u) & ~63u;
-    bool ok = CreateDefaultBuf(g->dev, (uint64_t)8u * g->px_stride * 4ull,  D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->px)
-           && CreateDefaultBuf(g->dev, (uint64_t)8u * g->px_stride * 4ull,  D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->pxb)
-           && CreateDefaultBuf(g->dev, (uint64_t)8u * g->pq_stride * 4ull,  D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->pxb2)
-           && CreateDefaultBuf(g->dev, (uint64_t)8u * g->phb_stride * 4ull, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->phb)
-           && CreateDefaultBuf(g->dev, (uint64_t)8u * g->phb_stride * 4ull, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->phb2)
-           && CreateDefaultBuf(g->dev, (uint64_t)8u * g->pq_stride * 4ull,  D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->pq)
-           && CreateDefaultBuf(g->dev, (uint64_t)8u * g->pk_stride * 4ull,  D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->pk)
-           && CreateDefaultBuf(g->dev, (uint64_t)8u * g->pk_stride * 4ull,  D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->pv);
+    g->px_stride   = ((uint32_t)c->d_model + 63u) & ~63u;
+    g->pq_stride   = (q_dim + 63u) & ~63u;
+    g->pk_stride   = (kv_dim + 63u) & ~63u;
+    g->pqkv_stride = (q_dim + 2u * kv_dim + 63u) & ~63u;
+    g->phb_stride  = ((uint32_t)c->d_ff + 63u) & ~63u;
+    bool ok = CreateDefaultBuf(g->dev, (uint64_t)8u * g->px_stride * 4ull,   D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->px)
+           && CreateDefaultBuf(g->dev, (uint64_t)8u * g->px_stride * 4ull,   D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->pxb)
+           && CreateDefaultBuf(g->dev, (uint64_t)8u * g->pq_stride * 4ull,   D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->pxb2)
+           && CreateDefaultBuf(g->dev, (uint64_t)8u * g->phb_stride * 4ull,  D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->phb)
+           && CreateDefaultBuf(g->dev, (uint64_t)8u * g->phb_stride * 4ull,  D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->phb2)
+           && CreateDefaultBuf(g->dev, (uint64_t)8u * g->pq_stride * 4ull,   D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->pq)
+           && CreateDefaultBuf(g->dev, (uint64_t)8u * g->pk_stride * 4ull,   D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->pk)
+           && CreateDefaultBuf(g->dev, (uint64_t)8u * g->pk_stride * 4ull,   D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->pv)
+           && CreateDefaultBuf(g->dev, (uint64_t)8u * g->pqkv_stride * 4ull, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->pqkv);
     if (ok) g->prefill_inited = 1;
     return ok;
 }
@@ -1057,9 +1105,18 @@ SilD3d12State* d3d12_state_create_kv(const SilModel* m, SilKvType kv_type, const
         GpuLayer* gl = &g->layers[l];
         uok = uok && UploadToBuf(g, L->rms_att, (size_t)c->d_model * sizeof(float), &gl->rms_att);
         uok = uok && UploadToBuf(g, L->rms_ffn, (size_t)c->d_model * sizeof(float), &gl->rms_ffn);
-        uok = uok && UploadMatrix(g, &L->wq, &gl->wq);
-        uok = uok && UploadMatrix(g, &L->wk, &gl->wk);
-        uok = uok && UploadMatrix(g, &L->wv, &gl->wv);
+        if (L->wq.quant_type == L->wk.quant_type && L->wq.quant_type == L->wv.quant_type &&
+            L->wq.padded_cols == L->wk.padded_cols && L->wq.padded_cols == L->wv.padded_cols &&
+            (q_dim % 4) == 0 && (kv_dim % 4) == 0 &&
+            L->wq.rows == q_dim && L->wk.rows == kv_dim && L->wv.rows == kv_dim) {
+            gl->has_wqkv = 1;
+            uok = uok && UploadWqkvMatrix(g, &L->wq, &L->wk, &L->wv, &gl->wqkv);
+        } else {
+            gl->has_wqkv = 0;
+            uok = uok && UploadMatrix(g, &L->wq, &gl->wq);
+            uok = uok && UploadMatrix(g, &L->wk, &gl->wk);
+            uok = uok && UploadMatrix(g, &L->wv, &gl->wv);
+        }
         uok = uok && UploadMatrix(g, &L->wo, &gl->wo);
         uok = uok && UploadMatrix(g, &L->w1, &gl->w1);
         uok = uok && UploadMatrix(g, &L->w3, &gl->w3);
@@ -1075,6 +1132,7 @@ SilD3d12State* d3d12_state_create_kv(const SilModel* m, SilKvType kv_type, const
     uok = uok && CreateDefaultBuf(dev, (uint64_t)q_dim * 4u,      D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->q);
     uok = uok && CreateDefaultBuf(dev, (uint64_t)kv_dim * 4u,     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->k);
     uok = uok && CreateDefaultBuf(dev, (uint64_t)kv_dim * 4u,     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->v);
+    uok = uok && CreateDefaultBuf(dev, (uint64_t)(q_dim + 2 * kv_dim) * 4u, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->qkv);
     uok = uok && CreateDefaultBuf(dev, (uint64_t)c->vocab_size * 4u, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->logits);
     uok = uok && CreateDefaultBuf(dev, 64u, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->out_tok);
 
@@ -1125,11 +1183,11 @@ void d3d12_state_free(SilD3d12State* g) {
 
     SafeRel(g->x.res); SafeRel(g->xb.res); SafeRel(g->xb2.res);
     SafeRel(g->hb.res); SafeRel(g->hb2.res);
-    SafeRel(g->q.res); SafeRel(g->k.res); SafeRel(g->v.res);
+    SafeRel(g->q.res); SafeRel(g->k.res); SafeRel(g->v.res); SafeRel(g->qkv.res);
     SafeRel(g->logits.res); SafeRel(g->out_tok.res);
     SafeRel(g->px.res); SafeRel(g->pxb.res); SafeRel(g->pxb2.res);
     SafeRel(g->phb.res); SafeRel(g->phb2.res);
-    SafeRel(g->pq.res); SafeRel(g->pk.res); SafeRel(g->pv.res);
+    SafeRel(g->pq.res); SafeRel(g->pk.res); SafeRel(g->pv.res); SafeRel(g->pqkv.res);
     SafeRel(g->plogits.res); SafeRel(g->splitk_out.res); SafeRel(g->splitk_ml.res);
 
     if (g->layers && g->m) {
@@ -1139,6 +1197,7 @@ void d3d12_state_free(SilD3d12State* g) {
             SafeRel(gl->wq.qs.res); SafeRel(gl->wq.scales.res);
             SafeRel(gl->wk.qs.res); SafeRel(gl->wk.scales.res);
             SafeRel(gl->wv.qs.res); SafeRel(gl->wv.scales.res);
+            SafeRel(gl->wqkv.qs.res); SafeRel(gl->wqkv.scales.res);
             SafeRel(gl->wo.qs.res); SafeRel(gl->wo.scales.res);
             SafeRel(gl->w1.qs.res); SafeRel(gl->w1.scales.res);
             SafeRel(gl->w3.qs.res); SafeRel(gl->w3.scales.res);
@@ -1211,10 +1270,21 @@ static void RecordForwardStep(SilD3d12State* g, int32_t token, int use_indirect_
         g->list->Dispatch(1, 1, 1);
         UavBarrier(g->list, g->xb.res);
 
-        DispatchGemvEx(g, &gl->wq, &g->xb, &g->q, 0, 0);
-        DispatchGemvEx(g, &gl->wk, &g->xb, &g->k, 0, 0);
-        DispatchGemvEx(g, &gl->wv, &g->xb, &g->v, 0, 0);
-        {
+        int32_t kv_dim = c->n_kv_heads * c->head_dim;
+        D3D12_GPU_VIRTUAL_ADDRESS q_va = g->q.va;
+        D3D12_GPU_VIRTUAL_ADDRESS k_va = g->k.va;
+        D3D12_GPU_VIRTUAL_ADDRESS v_va = g->v.va;
+        ID3D12Resource* q_res = g->q.res;
+        if (gl->has_wqkv) {
+            DispatchGemvEx(g, &gl->wqkv, &g->xb, &g->qkv, 0, 1);
+            q_va = g->qkv.va;
+            k_va = q_va + (UINT64)q_dim * 4ull;
+            v_va = k_va + (UINT64)kv_dim * 4ull;
+            q_res = g->qkv.res;
+        } else {
+            DispatchGemvEx(g, &gl->wq, &g->xb, &g->q, 0, 0);
+            DispatchGemvEx(g, &gl->wk, &g->xb, &g->k, 0, 0);
+            DispatchGemvEx(g, &gl->wv, &g->xb, &g->v, 0, 0);
             ID3D12Resource* qkv_res[3] = { g->q.res, g->k.res, g->v.res };
             UavBarrierBatch(g->list, qkv_res, 3);
         }
@@ -1231,19 +1301,19 @@ static void RecordForwardStep(SilD3d12State* g, int32_t token, int use_indirect_
         g->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
         g->list->SetComputeRootShaderResourceView(1, g->rope_cos.va);
         g->list->SetComputeRootShaderResourceView(2, g->rope_sin.va);
-        g->list->SetComputeRootShaderResourceView(3, g->k.va);
-        g->list->SetComputeRootShaderResourceView(4, g->v.va);
-        g->list->SetComputeRootUnorderedAccessView(6, g->q.va);
+        g->list->SetComputeRootShaderResourceView(3, k_va);
+        g->list->SetComputeRootShaderResourceView(4, v_va);
+        g->list->SetComputeRootUnorderedAccessView(6, q_va);
         g->list->SetComputeRootUnorderedAccessView(7, g->k_caches[l].va);
         g->list->SetComputeRootUnorderedAccessView(8, g->v_caches[l].va);
         g->list->Dispatch((g->kv_type == SIL_KV_INT8) ? (UINT)c->n_heads : (UINT)((q_dim + 63) / 64), 1, 1);
         {
-            ID3D12Resource* rope_res[3] = { g->q.res, g->k_caches[l].res, g->v_caches[l].res };
+            ID3D12Resource* rope_res[3] = { q_res, g->k_caches[l].res, g->v_caches[l].res };
             UavBarrierBatch(g->list, rope_res, 3);
         }
 
         /* Causal GQA Attention -> xb2 */
-        DispatchGqaAttn(g, g->q.va, l, g->xb2.va, g->xb2.res, pos, 1);
+        DispatchGqaAttn(g, q_va, l, g->xb2.va, g->xb2.res, pos, 1);
 
         /* Wo + residual -> x */
         DispatchGemv(g, &gl->wo, &g->xb2, &g->x, 1);
@@ -1522,11 +1592,24 @@ int32_t d3d12_forward_token_hybrid(SilD3d12State* g, int32_t token, int32_t pos,
         g->list->SetComputeRootUnorderedAccessView(6, g->xb.va);
         g->list->Dispatch(1, 1, 1);
         UavBarrier(g->list, g->xb.res);
-        DispatchGemvEx(g, &gl->wq, &g->xb, &g->q, 0, 0);
-        DispatchGemvEx(g, &gl->wk, &g->xb, &g->k, 0, 0);
-        DispatchGemvEx(g, &gl->wv, &g->xb, &g->v, 0, 0);
-        ID3D12Resource* qkv_res[3] = { g->q.res, g->k.res, g->v.res };
-        UavBarrierBatch(g->list, qkv_res, 3);
+        int32_t kv_dim = c->n_kv_heads * c->head_dim;
+        D3D12_GPU_VIRTUAL_ADDRESS q_va = g->q.va;
+        D3D12_GPU_VIRTUAL_ADDRESS k_va = g->k.va;
+        D3D12_GPU_VIRTUAL_ADDRESS v_va = g->v.va;
+        ID3D12Resource* q_res = g->q.res;
+        if (gl->has_wqkv) {
+            DispatchGemvEx(g, &gl->wqkv, &g->xb, &g->qkv, 0, 1);
+            q_va = g->qkv.va;
+            k_va = q_va + (UINT64)q_dim * 4ull;
+            v_va = k_va + (UINT64)kv_dim * 4ull;
+            q_res = g->qkv.res;
+        } else {
+            DispatchGemvEx(g, &gl->wq, &g->xb, &g->q, 0, 0);
+            DispatchGemvEx(g, &gl->wk, &g->xb, &g->k, 0, 0);
+            DispatchGemvEx(g, &gl->wv, &g->xb, &g->v, 0, 0);
+            ID3D12Resource* qkv_res[3] = { g->q.res, g->k.res, g->v.res };
+            UavBarrierBatch(g->list, qkv_res, 3);
+        }
         memset(&rc, 0, sizeof(rc));
         rc.p0 = (uint32_t)pos; rc.p1 = (uint32_t)c->n_heads; rc.p2 = (uint32_t)c->n_kv_heads;
         rc.p3 = (uint32_t)c->head_dim;
@@ -1536,15 +1619,15 @@ int32_t d3d12_forward_token_hybrid(SilD3d12State* g, int32_t token, int32_t pos,
         g->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
         g->list->SetComputeRootShaderResourceView(1, g->rope_cos.va);
         g->list->SetComputeRootShaderResourceView(2, g->rope_sin.va);
-        g->list->SetComputeRootShaderResourceView(3, g->k.va);
-        g->list->SetComputeRootShaderResourceView(4, g->v.va);
-        g->list->SetComputeRootUnorderedAccessView(6, g->q.va);
+        g->list->SetComputeRootShaderResourceView(3, k_va);
+        g->list->SetComputeRootShaderResourceView(4, v_va);
+        g->list->SetComputeRootUnorderedAccessView(6, q_va);
         g->list->SetComputeRootUnorderedAccessView(7, g->k_caches[l].va);
         g->list->SetComputeRootUnorderedAccessView(8, g->v_caches[l].va);
         g->list->Dispatch((g->kv_type == SIL_KV_INT8) ? (UINT)c->n_heads : (UINT)((q_dim + 63) / 64), 1, 1);
-        ID3D12Resource* rope_res[3] = { g->q.res, g->k_caches[l].res, g->v_caches[l].res };
+        ID3D12Resource* rope_res[3] = { q_res, g->k_caches[l].res, g->v_caches[l].res };
         UavBarrierBatch(g->list, rope_res, 3);
-        DispatchGqaAttn(g, g->q.va, l, g->xb2.va, g->xb2.res, pos, 1);
+        DispatchGqaAttn(g, q_va, l, g->xb2.va, g->xb2.res, pos, 1);
         DispatchGemv(g, &gl->wo, &g->xb2, &g->x, 1);
         memset(&rc, 0, sizeof(rc));
         rc.p0 = (uint32_t)c->d_model; rc.f0 = c->rms_eps;
@@ -1764,10 +1847,12 @@ int d3d12_prefill_tokens(SilD3d12State* g, const int32_t* tokens, int n_tokens, 
 
     const SilConfig* c = &g->m->cfg;
     int32_t q_dim = c->n_heads * c->head_dim;
+    int32_t kv_dim = c->n_kv_heads * c->head_dim;
     int use_silu = (c->arch_flags & SIL_FLAG_SILU) ? 1 : 0;
     UINT64 xs_b = (UINT64)g->px_stride * 4ull;
     UINT64 qs_b = (UINT64)g->pq_stride * 4ull;
     UINT64 ks_b = (UINT64)g->pk_stride * 4ull;
+    UINT64 pqkv_b = (UINT64)g->pqkv_stride * 4ull;
 
     int done = 0;
     while (done < n_tokens) {
@@ -1807,10 +1892,12 @@ int d3d12_prefill_tokens(SilD3d12State* g, const int32_t* tokens, int n_tokens, 
             g->list->Dispatch((UINT)chunk, 1, 1);
             UavBarrier(g->list, g->pxb.res);
 
-            DispatchGemmPrefill(g, &gl->wq, &g->pxb, &g->pq, 0, (uint32_t)chunk, g->px_stride, g->pq_stride, 0);
-            DispatchGemmPrefill(g, &gl->wk, &g->pxb, &g->pk, 0, (uint32_t)chunk, g->px_stride, g->pk_stride, 0);
-            DispatchGemmPrefill(g, &gl->wv, &g->pxb, &g->pv, 0, (uint32_t)chunk, g->px_stride, g->pk_stride, 0);
-            {
+            if (gl->has_wqkv) {
+                DispatchGemmPrefill(g, &gl->wqkv, &g->pxb, &g->pqkv, 0, (uint32_t)chunk, g->px_stride, g->pqkv_stride, 1);
+            } else {
+                DispatchGemmPrefill(g, &gl->wq, &g->pxb, &g->pq, 0, (uint32_t)chunk, g->px_stride, g->pq_stride, 0);
+                DispatchGemmPrefill(g, &gl->wk, &g->pxb, &g->pk, 0, (uint32_t)chunk, g->px_stride, g->pk_stride, 0);
+                DispatchGemmPrefill(g, &gl->wv, &g->pxb, &g->pv, 0, (uint32_t)chunk, g->px_stride, g->pk_stride, 0);
                 ID3D12Resource* qkv_res[3] = { g->pq.res, g->pk.res, g->pv.res };
                 UavBarrierBatch(g->list, qkv_res, 3);
             }
@@ -1821,6 +1908,9 @@ int d3d12_prefill_tokens(SilD3d12State* g, const int32_t* tokens, int n_tokens, 
                 int32_t pos = start_pos + done + t;
                 if (pos < 0) pos = 0;
                 if (pos >= c->max_seq_len) pos = c->max_seq_len - 1;
+                UINT64 q_va = gl->has_wqkv ? (g->pqkv.va + (UINT64)t * pqkv_b) : (g->pq.va + (UINT64)t * qs_b);
+                UINT64 k_va = gl->has_wqkv ? (q_va + (UINT64)q_dim * 4ull) : (g->pk.va + (UINT64)t * ks_b);
+                UINT64 v_va = gl->has_wqkv ? (k_va + (UINT64)kv_dim * 4ull) : (g->pv.va + (UINT64)t * ks_b);
                 memset(&rc, 0, sizeof(rc));
                 rc.p0 = (uint32_t)pos; rc.p1 = (uint32_t)c->n_heads; rc.p2 = (uint32_t)c->n_kv_heads;
                 rc.p3 = (uint32_t)c->head_dim;
@@ -1829,15 +1919,15 @@ int d3d12_prefill_tokens(SilD3d12State* g, const int32_t* tokens, int n_tokens, 
                 g->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
                 g->list->SetComputeRootShaderResourceView(1, g->rope_cos.va);
                 g->list->SetComputeRootShaderResourceView(2, g->rope_sin.va);
-                g->list->SetComputeRootShaderResourceView(3, g->pk.va + (UINT64)t * ks_b);
-                g->list->SetComputeRootShaderResourceView(4, g->pv.va + (UINT64)t * ks_b);
-                g->list->SetComputeRootUnorderedAccessView(6, g->pq.va + (UINT64)t * qs_b);
+                g->list->SetComputeRootShaderResourceView(3, k_va);
+                g->list->SetComputeRootShaderResourceView(4, v_va);
+                g->list->SetComputeRootUnorderedAccessView(6, q_va);
                 g->list->SetComputeRootUnorderedAccessView(7, g->k_caches[l].va);
                 g->list->SetComputeRootUnorderedAccessView(8, g->v_caches[l].va);
                 g->list->Dispatch((g->kv_type == SIL_KV_INT8) ? (UINT)c->n_heads : (UINT)((q_dim + 63) / 64), 1, 1);
             }
             {
-                ID3D12Resource* rope_res[3] = { g->pq.res, g->k_caches[l].res, g->v_caches[l].res };
+                ID3D12Resource* rope_res[3] = { gl->has_wqkv ? g->pqkv.res : g->pq.res, g->k_caches[l].res, g->v_caches[l].res };
                 UavBarrierBatch(g->list, rope_res, 3);
             }
 
@@ -1846,7 +1936,8 @@ int d3d12_prefill_tokens(SilD3d12State* g, const int32_t* tokens, int n_tokens, 
                 int32_t pos = start_pos + done + t;
                 if (pos < 0) pos = 0;
                 if (pos >= c->max_seq_len) pos = c->max_seq_len - 1;
-                DispatchGqaAttn(g, g->pq.va + (UINT64)t * qs_b, l, g->pxb2.va + (UINT64)t * qs_b, g->pxb2.res, pos, 0);
+                UINT64 q_va = gl->has_wqkv ? (g->pqkv.va + (UINT64)t * pqkv_b) : (g->pq.va + (UINT64)t * qs_b);
+                DispatchGqaAttn(g, q_va, l, g->pxb2.va + (UINT64)t * qs_b, g->pxb2.res, pos, 0);
             }
             UavBarrier(g->list, g->pxb2.res);
 
@@ -1908,10 +1999,12 @@ static int RecordBatchForward(SilD3d12State* g, const int32_t* tokens, int n_tok
 
     const SilConfig* c = &g->m->cfg;
     int32_t q_dim = c->n_heads * c->head_dim;
+    int32_t kv_dim = c->n_kv_heads * c->head_dim;
     int use_silu = (c->arch_flags & SIL_FLAG_SILU) ? 1 : 0;
     UINT64 xs_b = (UINT64)g->px_stride * 4ull;
     UINT64 qs_b = (UINT64)g->pq_stride * 4ull;
     UINT64 ks_b = (UINT64)g->pk_stride * 4ull;
+    UINT64 pqkv_b = (UINT64)g->pqkv_stride * 4ull;
     UINT64 ls_b = (UINT64)g->plogits_stride * 4ull;
 
     g->alloc->Reset();
@@ -1944,10 +2037,12 @@ static int RecordBatchForward(SilD3d12State* g, const int32_t* tokens, int n_tok
         g->list->Dispatch((UINT)n_tokens, 1, 1);
         UavBarrier(g->list, g->pxb.res);
 
-        DispatchGemmPrefill(g, &gl->wq, &g->pxb, &g->pq, 0, (uint32_t)n_tokens, g->px_stride, g->pq_stride, 0);
-        DispatchGemmPrefill(g, &gl->wk, &g->pxb, &g->pk, 0, (uint32_t)n_tokens, g->px_stride, g->pk_stride, 0);
-        DispatchGemmPrefill(g, &gl->wv, &g->pxb, &g->pv, 0, (uint32_t)n_tokens, g->px_stride, g->pk_stride, 0);
-        {
+        if (gl->has_wqkv) {
+            DispatchGemmPrefill(g, &gl->wqkv, &g->pxb, &g->pqkv, 0, (uint32_t)n_tokens, g->px_stride, g->pqkv_stride, 1);
+        } else {
+            DispatchGemmPrefill(g, &gl->wq, &g->pxb, &g->pq, 0, (uint32_t)n_tokens, g->px_stride, g->pq_stride, 0);
+            DispatchGemmPrefill(g, &gl->wk, &g->pxb, &g->pk, 0, (uint32_t)n_tokens, g->px_stride, g->pk_stride, 0);
+            DispatchGemmPrefill(g, &gl->wv, &g->pxb, &g->pv, 0, (uint32_t)n_tokens, g->px_stride, g->pk_stride, 0);
             ID3D12Resource* qkv_res[3] = { g->pq.res, g->pk.res, g->pv.res };
             UavBarrierBatch(g->list, qkv_res, 3);
         }
@@ -1957,6 +2052,9 @@ static int RecordBatchForward(SilD3d12State* g, const int32_t* tokens, int n_tok
             int32_t pos = start_pos + t;
             if (pos < 0) pos = 0;
             if (pos >= c->max_seq_len) pos = c->max_seq_len - 1;
+            UINT64 q_va = gl->has_wqkv ? (g->pqkv.va + (UINT64)t * pqkv_b) : (g->pq.va + (UINT64)t * qs_b);
+            UINT64 k_va = gl->has_wqkv ? (q_va + (UINT64)q_dim * 4ull) : (g->pk.va + (UINT64)t * ks_b);
+            UINT64 v_va = gl->has_wqkv ? (k_va + (UINT64)kv_dim * 4ull) : (g->pv.va + (UINT64)t * ks_b);
             memset(&rc, 0, sizeof(rc));
             rc.p0 = (uint32_t)pos; rc.p1 = (uint32_t)c->n_heads; rc.p2 = (uint32_t)c->n_kv_heads;
             rc.p3 = (uint32_t)c->head_dim;
@@ -1965,15 +2063,15 @@ static int RecordBatchForward(SilD3d12State* g, const int32_t* tokens, int n_tok
             g->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
             g->list->SetComputeRootShaderResourceView(1, g->rope_cos.va);
             g->list->SetComputeRootShaderResourceView(2, g->rope_sin.va);
-            g->list->SetComputeRootShaderResourceView(3, g->pk.va + (UINT64)t * ks_b);
-            g->list->SetComputeRootShaderResourceView(4, g->pv.va + (UINT64)t * ks_b);
-            g->list->SetComputeRootUnorderedAccessView(6, g->pq.va + (UINT64)t * qs_b);
+            g->list->SetComputeRootShaderResourceView(3, k_va);
+            g->list->SetComputeRootShaderResourceView(4, v_va);
+            g->list->SetComputeRootUnorderedAccessView(6, q_va);
             g->list->SetComputeRootUnorderedAccessView(7, g->k_caches[l].va);
             g->list->SetComputeRootUnorderedAccessView(8, g->v_caches[l].va);
             g->list->Dispatch((g->kv_type == SIL_KV_INT8) ? (UINT)c->n_heads : (UINT)((q_dim + 63) / 64), 1, 1);
         }
         {
-            ID3D12Resource* rope_res[3] = { g->pq.res, g->k_caches[l].res, g->v_caches[l].res };
+            ID3D12Resource* rope_res[3] = { gl->has_wqkv ? g->pqkv.res : g->pq.res, g->k_caches[l].res, g->v_caches[l].res };
             UavBarrierBatch(g->list, rope_res, 3);
         }
 
@@ -1981,7 +2079,8 @@ static int RecordBatchForward(SilD3d12State* g, const int32_t* tokens, int n_tok
             int32_t pos = start_pos + t;
             if (pos < 0) pos = 0;
             if (pos >= c->max_seq_len) pos = c->max_seq_len - 1;
-            DispatchGqaAttn(g, g->pq.va + (UINT64)t * qs_b, l, g->pxb2.va + (UINT64)t * qs_b, g->pxb2.res, pos, 0);
+            UINT64 q_va = gl->has_wqkv ? (g->pqkv.va + (UINT64)t * pqkv_b) : (g->pq.va + (UINT64)t * qs_b);
+            DispatchGqaAttn(g, q_va, l, g->pxb2.va + (UINT64)t * qs_b, g->pxb2.res, pos, 0);
         }
         UavBarrier(g->list, g->pxb2.res);
 
