@@ -2,8 +2,12 @@ name: Shale CI
 
 on:
   push:
-    branches: [ main ]
+    branches: [ main, xbox-one ]
   pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   linux-portable-c99:
@@ -13,7 +17,7 @@ jobs:
       matrix:
         cc: [ gcc, clang ]
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Install Clang
         if: matrix.cc == 'clang'
         run: sudo apt-get update && sudo apt-get install -y clang
@@ -31,7 +35,7 @@ jobs:
       matrix:
         cc: [ gcc, clang ]
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Install Clang
         if: matrix.cc == 'clang'
         run: sudo apt-get update && sudo apt-get install -y clang
@@ -49,7 +53,7 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Build portable & AVX1 binaries (-Werror)
         run: |
           New-Item -ItemType Directory -Force -Path build | Out-Null
@@ -73,14 +77,60 @@ jobs:
           .\build\shale.exe --self-test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+  xbox-uwp:
+    name: Xbox One S UWP (HLSL + Jaguar AVX1 + MSIX)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build Xbox One S UWP (FXC /WX + clang-cl + Import Audit + MSIX)
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vsPath) { throw "Visual Studio x64 tools not found" }
+          Import-Module (Join-Path $vsPath "Common7\Tools\Microsoft.VisualStudio.DevShell.dll")
+          Enter-VsDevShell -VsInstallPath $vsPath -SkipAutomaticLocation -DevCmdArguments "-arch=x64 -host_arch=x64"
+          & "$PWD\scripts\xbox_uwp\build_xbox.ps1"
+      - name: Upload unsigned Xbox UWP MSIX artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: shale-xbox-uwp-msix
+          path: build/xbox/shale_xbox_unsigned.msix
+          retention-days: 14
+
+  macos-arm64-xbox-cross:
+    name: macOS ARM64 (Portable + Xbox UWP Cross-Compile)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build & test native macOS ARM64 portable C99 (-Werror)
+        run: |
+          make PORTABLE=1 WERROR=1
+          ./build/shale_portable --backends
+          ./build/shale_portable --self-test
+      - name: Install Xbox UWP cross-compile toolchain (llvm, lld, xwin, osslsigncode)
+        run: brew install llvm lld xwin osslsigncode
+      - name: Splat xwin Windows SDK + CRT
+        run: xwin --accept-license --arch x86_64 splat --disable-symlinks --output "$HOME/.xwin"
+      - name: Cross-compile & sign Xbox UWP MSIX from macOS ARM64
+        run: ./scripts/xbox_uwp/build_xbox.sh
+      - name: Upload macOS-built Xbox UWP MSIX artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: shale-xbox-uwp-msix-macos-arm64
+          path: build/xbox/shale_xbox.msix
+          retention-days: 14
+
   docs-lint:
     name: Mermaid Chart Syntax Lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
       - name: Check xychart-beta series arrays have no quoted labels
         run: |
-          if grep -rnE '^    (bar|line) "' *.md docs/*.md; then
+          if grep -rnE '^    (bar|line) "' *.md docs/*.md docs/ports/*.md docs/ports/*/*.md; then
             echo "Found quoted bar/line series labels in Mermaid xychart-beta!"
             exit 1
           fi

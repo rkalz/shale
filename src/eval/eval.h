@@ -26,6 +26,10 @@ typedef struct {
  * 24-pair BLiMP Grammar, 24-item StoryCloze, and 64-item GenBench) on GT 740M. */
 int eval_run_suite(const char* model_path, const char* bpe_path, const char* corpus_path);
 int eval_run_suite_cpu(const char* model_path, const char* bpe_path, const char* corpus_path, int fast_int8);
+#if SIL_HAVE_D3D12
+int eval_model_d3d12_ex(const SilModel* m, const SilBpe* bpe, const char* corpus_path, const char* kernel_dir, SilEvalResult* out);
+int eval_run_suite_d3d12(const char* model_path, const char* bpe_path, const char* corpus_path, const char* kernel_dir);
+#endif
 
 /* In-memory CPU AVX1 version for intermediate validation during GPU training (zero VRAM impact). */
 int eval_model_cpu(const SilModel* m, const SilBpe* bpe, const char* corpus_path, SilEvalResult* out);

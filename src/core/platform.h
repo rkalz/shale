@@ -29,6 +29,18 @@
   #endif
 #endif
 
+#ifndef SIL_HAVE_D3D12
+  #define SIL_HAVE_D3D12 0
+#endif
+
+#ifndef SIL_HAVE_JAGUAR
+  #define SIL_HAVE_JAGUAR 0
+#endif
+
+#if SIL_HAVE_JAGUAR && !SIL_HAVE_X86_AVX1
+  #error "SIL_HAVE_JAGUAR requires x86-64 AVX1"
+#endif
+
 #if defined(_WIN32)
   #ifndef WIN32_LEAN_AND_MEAN
     #define WIN32_LEAN_AND_MEAN
@@ -89,19 +101,42 @@ static inline double sil_now_sec(void) {
 
 static inline uint32_t sil_seed_from_clock(void) {
 #if defined(_WIN32)
-    return (uint32_t)GetTickCount() | 1u;
+    return (uint32_t)GetTickCount64() | 1u;
 #else
     return ((uint32_t)time(NULL) ^ (uint32_t)clock()) | 1u;
 #endif
 }
 
 /* -------------------------------------------------------------------------
- * Page-Aligned Memory Allocation & Atomic File Replace
+ * Page-Aligned Memory Allocation, Runtime OOM Guard & Atomic File Replace
  * ------------------------------------------------------------------------- */
+#if defined(SIL_XBOX_UWP)
+#ifdef __cplusplus
+extern "C" {
+#endif
+int sil_xbox_mem_query(uint64_t* out_used, uint64_t* out_limit);
+int sil_xbox_mem_can_alloc(size_t need_bytes, const char* tag);
+#ifdef __cplusplus
+}
+#endif
+static inline int sil_os_mem_can_alloc(size_t need_bytes, const char* tag) {
+    return sil_xbox_mem_can_alloc(need_bytes, tag);
+}
+#else
+static inline int sil_os_mem_can_alloc(size_t need_bytes, const char* tag) {
+    (void)need_bytes;
+    (void)tag;
+    return 1;
+}
+#endif
+
 static inline void* sil_os_alloc_aligned(size_t size, size_t align) {
     if (size == 0) size = 64;
     if (align < 64) align = 64;
     size_t sz = (size + 63u) & ~(size_t)63u;
+#if defined(SIL_XBOX_UWP)
+    if (sz >= (1024u * 1024u) && !sil_xbox_mem_can_alloc(sz, "aligned_alloc")) return NULL;
+#endif
 #if defined(_WIN32)
     void* p = _aligned_malloc(sz, align);
     if (p) memset(p, 0, sz);
@@ -133,7 +168,10 @@ static inline void sil_os_free_aligned(void* ptr) {
 }
 
 static inline int sil_atomic_replace_file(const char* tmp_path, const char* dst_path) {
-#if defined(_WIN32)
+#if defined(SIL_XBOX_UWP)
+    remove(dst_path);
+    return rename(tmp_path, dst_path);
+#elif defined(_WIN32)
     return MoveFileExA(tmp_path, dst_path, MOVEFILE_REPLACE_EXISTING) ? 0 : -1;
 #else
     return rename(tmp_path, dst_path);
@@ -151,7 +189,10 @@ typedef void*   SilDynLib;
 
 static inline SilDynLib sil_dlopen_first(const char* const* names) {
     if (!names) return NULL;
-#if defined(_WIN32)
+#if defined(SIL_XBOX_UWP)
+    (void)names;
+    return NULL;
+#elif defined(_WIN32)
     for (int i = 0; names[i]; i++) {
         HMODULE m = LoadLibraryA(names[i]);
         if (m) return m;
@@ -235,15 +276,34 @@ static inline void sil_thread_join(SilThread t) {
         CloseHandle(t);
     }
 }
+#if defined(SIL_XBOX_UWP)
+#ifdef __cplusplus
+extern "C" {
+#endif
+void sil_xbox_pin_compute_thread(void* hthread, int worker_idx);
+void sil_xbox_pin_server_thread(void);
+#ifdef __cplusplus
+}
+#endif
+#endif
+
 static inline void sil_thread_pin_and_boost(SilThread t, int core_id) {
     if (t) {
+#if !defined(SIL_XBOX_UWP)
         if (core_id >= 0 && core_id < 64) {
             SetThreadAffinityMask(t, (DWORD_PTR)1ULL << core_id);
         }
         SetThreadPriority(t, THREAD_PRIORITY_HIGHEST);
+#else
+        /* Reserve Core 0 exclusively for the UI presenter; compute workers share Cores 1..N-1 */
+        sil_xbox_pin_compute_thread((void*)t, core_id);
+#endif
     }
 }
 static inline void sil_os_tune_process(int num_threads) {
+#if defined(SIL_XBOX_UWP)
+    (void)num_threads;
+#else
     SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
     {
         HMODULE winmm = LoadLibraryA("winmm.dll");
@@ -256,6 +316,7 @@ static inline void sil_os_tune_process(int num_threads) {
     if (num_threads == 2 || num_threads == 1) {
         SetThreadAffinityMask(GetCurrentThread(), (DWORD_PTR)1ULL << 0);
     }
+#endif
 }
 
 #elif !defined(_WIN32) && !defined(SIL_SINGLE_THREAD)
@@ -310,7 +371,9 @@ typedef struct {
 } SilPowerInfo;
 
 static inline double sil_process_cpu_sec(void) {
-#if defined(_WIN32)
+#if defined(SIL_XBOX_UWP)
+    return sil_now_sec();
+#elif defined(_WIN32)
     FILETIME ct, et, kt, ut;
     if (GetProcessTimes(GetCurrentProcess(), &ct, &et, &kt, &ut)) {
         ULARGE_INTEGER k, u;
@@ -337,7 +400,11 @@ static inline void sil_query_power_info(SilPowerInfo* out) {
     out->discharging = 0;
     out->discharge_mw = 0;
     out->remaining_mwh = 0;
-#if defined(_WIN32)
+#if defined(SIL_XBOX_UWP)
+    out->ac_online = 1;
+    out->battery_pct = -1;
+    out->discharging = 0;
+#elif defined(_WIN32)
     SYSTEM_POWER_STATUS sps;
     if (GetSystemPowerStatus(&sps)) {
         if (sps.ACLineStatus == 0 || sps.ACLineStatus == 1) out->ac_online = (int)sps.ACLineStatus;
