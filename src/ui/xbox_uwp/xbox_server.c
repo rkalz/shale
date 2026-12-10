@@ -1301,6 +1301,7 @@ static void handle_client(SOCKET cs) {
             int tdual = body ? json_int_field(body, "dual", 0) : 0;
             int tcpuga = body ? json_int_field(body, "cpu_ga", 0) : 0;
             int tbatch = body ? json_int_field(body, "batch", 4) : 4;
+            int tseq = body ? json_int_field(body, "seq_len", 128) : 128;
             int tresume = body ? json_int_field(body, "resume", 0) : 0;
             int tprof = body ? json_int_field(body, "profile", 0) : 0;
             int tckpt = body ? json_int_field(body, "ckpt_every", 50) : 50;
@@ -1309,6 +1310,7 @@ static void handle_client(SOCKET cs) {
             if (body) json_str_field(body, "opt", opt_s, sizeof(opt_s));
             int topt = (strcmp(opt_s, "muon") == 0) ? 1 : 0;
             xbox_runner_set_train_batch(tbatch);
+            xbox_runner_set_train_seq_len(tseq);
             xbox_runner_set_train_adv(topt, tresume, tprof, tckpt, teval);
             if (xbox_runner_start_train_ex(corpus, bpe, tsz, tsteps, tqat, tga, tdual, tcpuga) == 0) {
                 send_http(cs, 200, "application/json", "{\"ok\":true}", 11);

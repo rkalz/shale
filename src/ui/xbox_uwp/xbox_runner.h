@@ -123,6 +123,7 @@ typedef struct {
     /* On-console GCN 1.1 GPU training state */
     int              train_size;  /* 2, 13, or 25 */
     int              train_batch; /* e.g. 4 or 8 */
+    int              train_seq_len; /* e.g. 128 or 256 */
     int              train_steps; /* e.g. 200 */
     int              train_qat;   /* 1=T158 QAT, 0=FP32 */
     int              train_grad_accum;
@@ -182,6 +183,7 @@ void xbox_runner_cycle_chat_temp(int delta);
 void xbox_runner_set_chat_temp(float temp);
 void xbox_runner_cycle_train_size(void);
 void xbox_runner_set_train_batch(int batch);
+void xbox_runner_set_train_seq_len(int seq_len);
 void xbox_runner_cycle_train_steps(int delta);
 void xbox_runner_cycle_train_ga(int delta);
 void xbox_runner_toggle_train_qat(void);

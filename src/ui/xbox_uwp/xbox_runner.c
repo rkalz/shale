@@ -32,6 +32,7 @@ typedef struct {
     float       chat_temp;
     int         train_size;
     int         train_batch;
+    int         train_seq_len;
     int         train_steps;
     int         train_qat;
     int         train_grad_accum;
@@ -658,7 +659,8 @@ static int run_gpu_train(const PendingJob* pj, const char* kdir) {
 
     SilTrainOpts opts = {0};
     opts.batch_size = (pj->train_batch >= 1 && pj->train_batch <= 16) ? pj->train_batch : 4;
-    opts.seq_len = 128;
+    opts.seq_len = (pj->train_seq_len >= 64 && pj->train_seq_len <= 256) ? pj->train_seq_len : 128;
+    if (cfg.max_seq_len < opts.seq_len) cfg.max_seq_len = opts.seq_len;
     opts.steps = pj->train_steps > 0 ? pj->train_steps : 200;
     opts.lr = (pj->train_size == 25) ? 6e-4f : ((pj->train_size == 13) ? 8e-4f : 1.5e-3f);
     opts.min_lr = 1e-4f;
@@ -951,6 +953,7 @@ void xbox_runner_init(const char* local_dir, const char* install_dir) {
     g_state.max_new_tokens = 100;
     g_state.train_size = 2;
     g_state.train_batch = 4;
+    g_state.train_seq_len = 128;
     g_state.train_steps = 200;
     g_state.train_qat = 1;
     g_state.train_grad_accum = 1;
@@ -1147,6 +1150,12 @@ void xbox_runner_cycle_train_size(void) {
 void xbox_runner_set_train_batch(int batch) {
     EnterCriticalSection(&g_run_cs);
     g_state.train_batch = (batch >= 1 && batch <= 16) ? batch : 4;
+    LeaveCriticalSection(&g_run_cs);
+}
+
+void xbox_runner_set_train_seq_len(int seq_len) {
+    EnterCriticalSection(&g_run_cs);
+    g_state.train_seq_len = (seq_len >= 64 && seq_len <= 256) ? seq_len : 128;
     LeaveCriticalSection(&g_run_cs);
 }
 
@@ -1363,6 +1372,7 @@ int xbox_runner_start_job(XboxJobType job, const char* custom_model, const char*
     pj.chat_temp = g_state.chat_temp;
     pj.train_size = g_state.train_size;
     pj.train_batch = g_state.train_batch;
+    pj.train_seq_len = g_state.train_seq_len;
     pj.train_steps = g_state.train_steps;
     pj.train_qat = g_state.train_qat;
     pj.train_grad_accum = g_state.train_grad_accum;
