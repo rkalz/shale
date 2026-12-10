@@ -15,7 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define XBOX_MAX_HTTP_CLIENTS 16
+#define XBOX_MAX_HTTP_CLIENTS 32
 
 static SOCKET           g_listen_sock = INVALID_SOCKET;
 static HANDLE           g_srv_thread = NULL;
@@ -575,7 +575,7 @@ static const char* const g_index_parts[] = {
 "if(s.transcript){cb.classList.remove('hide');cb.textContent=s.transcript;cb.scrollTop=cb.scrollHeight;}"
 "const ts=document.getElementById('trSt');if(ts&&perf&&perf.train_steps>0)ts.textContent=`Step ${perf.train_step}/${perf.train_steps} loss=${perf.train_loss_cur.toFixed(3)}`;"
 "}catch(e){}}"
-"async function perfLoop(){for(;;){if(!document.hidden){await pollPerf();if(!isDisc&&!reloading)await pollChat();}await new Promise(r=>setTimeout(r,isDisc?1500:900));}}"
+"async function perfLoop(){for(;;){if(!document.hidden){await pollPerf();if(!isDisc&&!reloading&&perf&&perf.job==='GENERATE')await pollChat();}await new Promise(r=>setTimeout(r,isDisc?1500:900));}}"
 "async function logsLoop(){for(;;){if(!document.hidden&&!isDisc&&!reloading)await pollLogs();await new Promise(r=>setTimeout(r,1000));}}"
 "document.addEventListener('visibilitychange',()=>{if(!document.hidden&&isDisc)retryNow();});"
 "loadCatalog();perfLoop();logsLoop();"
@@ -597,10 +597,10 @@ static size_t append_json_float_arr(char* dst, size_t pos, size_t cap, const cha
 static void handle_client(SOCKET cs) {
     {
         int nodelay = 1;
-        DWORD tv = 15000;
+        DWORD rtv = 4000, stv = 8000;
         setsockopt(cs, IPPROTO_TCP, TCP_NODELAY, (const char*)&nodelay, sizeof(nodelay));
-        setsockopt(cs, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
-        setsockopt(cs, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv, sizeof(tv));
+        setsockopt(cs, SOL_SOCKET, SO_RCVTIMEO, (const char*)&rtv, sizeof(rtv));
+        setsockopt(cs, SOL_SOCKET, SO_SNDTIMEO, (const char*)&stv, sizeof(stv));
     }
     char hdr[8192];
     int total = 0;
@@ -654,6 +654,10 @@ static void handle_client(SOCKET cs) {
         snprintf(dst_path, sizeof(dst_path), "%s\\%s", snap->hw.local_dir, safe_name);
         snprintf(tmp_path, sizeof(tmp_path), "%s\\.%s.part.%lu", snap->hw.local_dir, safe_name, (unsigned long)GetCurrentThreadId());
         free(snap);
+        {
+            DWORD up_rtv = 30000;
+            setsockopt(cs, SOL_SOCKET, SO_RCVTIMEO, (const char*)&up_rtv, sizeof(up_rtv));
+        }
         char* buf = (char*)malloc(65536);
         FILE* f = buf ? fopen(tmp_path, "wb") : NULL;
         if (!f) {
@@ -1352,6 +1356,7 @@ static void handle_client(SOCKET cs) {
 }
 
 static DWORD WINAPI client_thread_proc(LPVOID param) {
+    sil_xbox_pin_server_thread();
     SOCKET cs = (SOCKET)(uintptr_t)param;
     handle_client(cs);
     InterlockedDecrement(&g_active_clients);
@@ -1360,6 +1365,7 @@ static DWORD WINAPI client_thread_proc(LPVOID param) {
 
 static DWORD WINAPI server_proc(LPVOID param) {
     (void)param;
+    sil_xbox_pin_server_thread();
     WSADATA wsa;
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
         xbox_log_printf("[LAN] WSAStartup failed.\n");
@@ -1387,7 +1393,7 @@ static DWORD WINAPI server_proc(LPVOID param) {
     addr.sin_port = htons((u_short)g_srv_port);
 
     if (bind(g_listen_sock, (struct sockaddr*)&addr, sizeof(addr)) == SOCKET_ERROR ||
-        listen(g_listen_sock, 16) == SOCKET_ERROR) {
+        listen(g_listen_sock, 64) == SOCKET_ERROR) {
         xbox_log_printf("[LAN] bind/listen on port %d failed (err=%d).\n", g_srv_port, WSAGetLastError());
         closesocket(g_listen_sock);
         g_listen_sock = INVALID_SOCKET;

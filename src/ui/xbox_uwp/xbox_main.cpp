@@ -102,6 +102,14 @@ extern "C" void sil_xbox_pin_ui_thread(void) {
     }
 }
 
+extern "C" void sil_xbox_pin_server_thread(void) {
+    init_xbox_cpu_sets();
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    if (g_n_cpu_sets >= 2 && g_fn_set_thr_cpu_sets) {
+        g_fn_set_thr_cpu_sets(GetCurrentThread(), &g_cpu_set_ids[0], 1);
+    }
+}
+
 extern "C" void sil_xbox_pin_compute_thread(void* hthread, int worker_idx) {
     (void)worker_idx;
     init_xbox_cpu_sets();

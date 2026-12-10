@@ -281,6 +281,7 @@ static inline void sil_thread_join(SilThread t) {
 extern "C" {
 #endif
 void sil_xbox_pin_compute_thread(void* hthread, int worker_idx);
+void sil_xbox_pin_server_thread(void);
 #ifdef __cplusplus
 }
 #endif

@@ -1891,11 +1891,17 @@ int d3d12_decode_burst(SilD3d12State* g, int32_t start_tok, int32_t start_pos, i
         return n_steps;
     }
 
+    uint64_t act_bytes = (uint64_t)sil_model_active_bytes(g->m);
+    int max_chunk = (act_bytes <= 120ull * 1024 * 1024) ? 16 :
+                    (act_bytes <= 260ull * 1024 * 1024) ? 8 :
+                    (act_bytes <= 550ull * 1024 * 1024) ? 4 :
+                    (act_bytes <= 950ull * 1024 * 1024) ? 2 : 1;
+
     int done = 0;
     int32_t cur_tok = start_tok;
     while (done < n_steps) {
         int chunk = n_steps - done;
-        if (chunk > 16) chunk = 16;
+        if (chunk > max_chunk) chunk = max_chunk;
 
         g->alloc->Reset();
         g->list->Reset(g->alloc, nullptr);

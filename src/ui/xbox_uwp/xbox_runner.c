@@ -198,18 +198,32 @@ static void scan_dir_into(const char* dir_path, XboxRunnerSnapshot* st) {
 
 void xbox_runner_rescan_files(void) {
     if (!g_run_inited) return;
+    char local_dir[512] = {0};
+    char install_dir[512] = {0};
     EnterCriticalSection(&g_run_cs);
-    g_state.n_models = 0;
-    g_state.n_bpes = 0;
-    g_state.n_corpora = 0;
-    g_state.n_all_files = 0;
+    snprintf(local_dir, sizeof(local_dir), "%s", g_state.hw.local_dir);
+    snprintf(install_dir, sizeof(install_dir), "%s", g_state.hw.install_dir);
+    LeaveCriticalSection(&g_run_cs);
 
-    scan_dir_into(g_state.hw.local_dir, &g_state);
-    if (g_state.hw.install_dir[0]) {
+    XboxRunnerSnapshot* tmp = (XboxRunnerSnapshot*)calloc(1, sizeof(XboxRunnerSnapshot));
+    if (!tmp) return;
+
+    scan_dir_into(local_dir, tmp);
+    if (install_dir[0]) {
         char inst_models[520];
-        snprintf(inst_models, sizeof(inst_models), "%s\\models", g_state.hw.install_dir);
-        scan_dir_into(inst_models, &g_state);
+        snprintf(inst_models, sizeof(inst_models), "%s\\models", install_dir);
+        scan_dir_into(inst_models, tmp);
     }
+
+    EnterCriticalSection(&g_run_cs);
+    g_state.n_models = tmp->n_models;
+    if (tmp->n_models > 0) memcpy(g_state.models, tmp->models, (size_t)tmp->n_models * sizeof(XboxFileEntry));
+    g_state.n_bpes = tmp->n_bpes;
+    if (tmp->n_bpes > 0) memcpy(g_state.bpes, tmp->bpes, (size_t)tmp->n_bpes * sizeof(XboxFileEntry));
+    g_state.n_corpora = tmp->n_corpora;
+    if (tmp->n_corpora > 0) memcpy(g_state.corpora, tmp->corpora, (size_t)tmp->n_corpora * sizeof(XboxFileEntry));
+    g_state.n_all_files = tmp->n_all_files;
+    if (tmp->n_all_files > 0) memcpy(g_state.all_files, tmp->all_files, (size_t)tmp->n_all_files * sizeof(XboxFileEntry));
 
     if (g_state.sel_model >= g_state.n_models) g_state.sel_model = g_state.n_models > 0 ? 0 : -1;
     if (g_state.sel_model < 0 && g_state.n_models > 0) g_state.sel_model = 0;
@@ -220,6 +234,7 @@ void xbox_runner_rescan_files(void) {
     auto_match_bpe_locked();
     auto_match_train_bpe_locked();
     LeaveCriticalSection(&g_run_cs);
+    free(tmp);
 }
 
 static void append_transcript(const char* text, size_t len) {
