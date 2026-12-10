@@ -2,7 +2,9 @@
 #include "core/platform.h"
 #include "backends/cpu/cpu_scalar.h"
 #include "backends/cpu/cpu_avx1.h"
+#include "backends/cpu/cpu_jaguar.h"
 #include "backends/opencl/gpu_engine.h"
+#include "backends/d3d12/d3d12_engine.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -86,9 +88,59 @@ static int wrap_gpu_prefill(void* ctx, const int32_t* tokens, int n_tokens, int3
 static double wrap_gpu_sparsity(const void* ctx) { (void)ctx; return 0.0; }
 #endif
 
+#if SIL_HAVE_JAGUAR
+/* ---- Xbox One S AMD Jaguar 6C AVX1 + SSSE3 INT8 Wrappers ---- */
+static void* wrap_jaguar_create(const SilModel* m, int num_threads, int fast_int8, SilKvType kv_type, const char* kernel_dir) {
+    (void)kernel_dir;
+    return jaguar_state_create_opts(m, num_threads > 0 ? num_threads : 6, fast_int8, kv_type);
+}
+static void* wrap_jaguar_int8_create(const SilModel* m, int num_threads, int fast_int8, SilKvType kv_type, const char* kernel_dir) {
+    (void)fast_int8; (void)kernel_dir;
+    return jaguar_state_create_opts(m, num_threads > 0 ? num_threads : 6, 1, kv_type);
+}
+static void wrap_jaguar_free(void* ctx) { jaguar_state_free((SilJaguarState*)ctx); }
+static void wrap_jaguar_reset(void* ctx) { jaguar_state_reset_kv((SilJaguarState*)ctx); }
+static int32_t wrap_jaguar_fwd(void* ctx, int32_t tok, int32_t pos, float* out) {
+    return jaguar_forward_token((SilJaguarState*)ctx, tok, pos, out);
+}
+static int wrap_jaguar_prefill(void* ctx, const int32_t* tokens, int n_tokens, int32_t start_pos) {
+    return jaguar_prefill_tokens((SilJaguarState*)ctx, tokens, n_tokens, start_pos);
+}
+static double wrap_jaguar_sparsity(const void* ctx) {
+    return jaguar_get_ffn_sparsity((const SilJaguarState*)ctx);
+}
+#endif
+
+#if SIL_HAVE_D3D12
+/* ---- Xbox One S AMD GCN 1.1 Direct3D 12 Compute Wrappers ---- */
+static void* wrap_d3d12_create(const SilModel* m, int num_threads, int fast_int8, SilKvType kv_type, const char* kernel_dir) {
+    (void)num_threads; (void)fast_int8;
+    return d3d12_state_create_kv(m, kv_type, kernel_dir);
+}
+static void wrap_d3d12_free(void* ctx) { d3d12_state_free((SilD3d12State*)ctx); }
+static void wrap_d3d12_reset(void* ctx) { d3d12_state_reset_kv((SilD3d12State*)ctx); }
+static int32_t wrap_d3d12_fwd(void* ctx, int32_t tok, int32_t pos, float* out) {
+    return d3d12_forward_token((SilD3d12State*)ctx, tok, pos, out);
+}
+static int wrap_d3d12_prefill(void* ctx, const int32_t* tokens, int n_tokens, int32_t start_pos) {
+    return d3d12_prefill_tokens((SilD3d12State*)ctx, tokens, n_tokens, start_pos);
+}
+static double wrap_d3d12_sparsity(const void* ctx) { (void)ctx; return 0.0; }
+#endif
+
 static const SilBackendOps g_backends[] = {
     { "scalar", "Portable ISO C99 reference (zero SIMD/OS/GPU deps)", 0,
       wrap_scalar_create, wrap_scalar_free, wrap_scalar_reset, wrap_scalar_fwd, wrap_scalar_prefill, wrap_scalar_sparsity },
+#if SIL_HAVE_JAGUAR
+    { "jaguar", "Xbox One S AMD Jaguar 6C AVX1 + F16C + L2-Padded", 1,
+      wrap_jaguar_create, wrap_jaguar_free, wrap_jaguar_reset, wrap_jaguar_fwd, wrap_jaguar_prefill, wrap_jaguar_sparsity },
+    { "jaguar_int8", "Xbox One S AMD Jaguar 6C SSSE3 pshufb INT8 LUT", 1,
+      wrap_jaguar_int8_create, wrap_jaguar_free, wrap_jaguar_reset, wrap_jaguar_fwd, wrap_jaguar_prefill, wrap_jaguar_sparsity },
+#endif
+#if SIL_HAVE_D3D12
+    { "d3d12", "Xbox One S AMD GCN 1.1 Direct3D 12 Compute (12 CU)", 1,
+      wrap_d3d12_create, wrap_d3d12_free, wrap_d3d12_reset, wrap_d3d12_fwd, wrap_d3d12_prefill, wrap_d3d12_sparsity },
+#endif
 #if SIL_HAVE_X86_AVX1
     { "cpu", "x86-64 Ivy Bridge AVX1 + F16C + sparse W2^T", 1,
       wrap_cpu_avx_create, wrap_cpu_free, wrap_cpu_reset, wrap_cpu_fwd, wrap_cpu_prefill, wrap_cpu_sparsity },
@@ -180,8 +232,8 @@ double sil_engine_ffn_sparsity(const SilEngine* e) {
 
 void sil_backend_list_print(void) {
     size_t n = sizeof(g_backends) / sizeof(g_backends[0]);
-    printf("Compiled Shale Backends (X86_AVX1=%d, OPENCL=%d, BIG_ENDIAN=%d):\n",
-           SIL_HAVE_X86_AVX1, SIL_HAVE_OPENCL, sil_is_big_endian());
+    printf("Compiled Shale Backends (X86_AVX1=%d, JAGUAR=%d, D3D12=%d, OPENCL=%d, BIG_ENDIAN=%d):\n",
+           SIL_HAVE_X86_AVX1, SIL_HAVE_JAGUAR, SIL_HAVE_D3D12, SIL_HAVE_OPENCL, sil_is_big_endian());
     for (size_t i = 0; i < n; i++) {
         printf("  %-10s | %-9s | %s\n",
                g_backends[i].name,

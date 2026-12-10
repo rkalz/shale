@@ -2624,6 +2624,19 @@ SilModel* train_model_gt740m(const SilConfig* cfg, const int32_t* tokens, size_t
     return m;
 }
 
+#elif SIL_HAVE_D3D12
+#include "backends/d3d12/d3d12_engine.h"
+#include <stdio.h>
+
+int train_sanity_check(const char* kernel_dir) {
+    return d3d12_train_sanity_check(kernel_dir);
+}
+
+SilModel* train_model_gt740m(const SilConfig* cfg, const int32_t* train_tokens, size_t n_tokens,
+                             const SilTrainOpts* opts, const char* kernel_dir) {
+    return d3d12_train_model(cfg, train_tokens, n_tokens, opts, kernel_dir, NULL, NULL, NULL);
+}
+
 #else
 int train_sanity_check(const char* kernel_dir) {
     (void)kernel_dir;
