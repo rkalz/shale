@@ -50,6 +50,7 @@
 - [23 — Wave 23: `hd=32` FlashAttention-2 LDS (`11.11x` Speedup, `2,183.4 tok/s` `25M` QAT)](xbox-one-s/23-wave23-hd32-flashattn-training.md)
 - [26 — Wave 26: Training Microarchitecture, Residual Fusion & Decode GPU Profiler (`2,271.8 tok/s` `25M` QAT)](xbox-one-s/26-wave26-training-microarch-and-residual-fusion.md)
 - [27 — Wave 27: Inference Decode Deep-Dive: Wave64 `Q4_0` + Stride Rotation & Multi-Token `KV-FP16` Attention (`47.75 tok/s` `TinyLlama-1.1B`, `654.30 tok/s` `Shale-25M`)](xbox-one-s/27-wave27-q4-wave64-stride-rotation-and-fp16-attn.md)
+- [28 — Wave 28: Inference Decode Polish (`111.62 tok/s` `SmolLM2-360M`, `48.51 tok/s` `TinyLlama-1.1B` @ `41.4%` DDR3 BW, `Split-K` `KV-FP16`)](xbox-one-s/28-wave28-q4-polish-and-splitk-fp16-attn.md)
 
 ---
 

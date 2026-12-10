@@ -822,7 +822,8 @@ static void DispatchGemvEx(SilD3d12State* g, const GpuMatrix* w, const GpuBuf* x
         g->list->SetComputeRootUnorderedAccessView(6, y->va);
         g->list->Dispatch((UINT)w->rows, 1, 1);
     } else if (w->quant_type == SIL_QUANT_Q4_0) {
-        int use_w64 = (w->rows <= 4096 && w->padded_cols <= 2048 && g->pso_gemv_q4_w64);
+        int is_pow2_k = (w->padded_cols >= 1024 && w->padded_cols <= 2048 && (w->padded_cols & (w->padded_cols - 1)) == 0);
+        int use_w64 = (w->rows <= 4096 && is_pow2_k && g->pso_gemv_q4_w64);
         g->list->SetPipelineState(use_w64 ? g->pso_gemv_q4_w64 : g->pso_gemv_q4);
         g->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
         g->list->SetComputeRootShaderResourceView(1, w->qs.va);

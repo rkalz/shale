@@ -565,6 +565,7 @@ static void bench_d3d12_and_hybrid(const SilModel* m, int n_toks, double active_
         }
     }
     d3d12_profile_decode(dg, 1, 32);
+    if (m->cfg.max_seq_len > 256) d3d12_profile_decode(dg, 1, 256);
 #if SIL_HAVE_JAGUAR && !defined(SIL_SINGLE_THREAD)
     if (m->cfg.vocab_size >= 16384 && !(m->cfg.arch_flags & SIL_FLAG_SOFTCAP)) {
         double ht0 = wall_sec();
