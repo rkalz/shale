@@ -2019,29 +2019,53 @@ int d3d12_prefill_tokens(SilD3d12State* g, const int32_t* tokens, int n_tokens, 
                 UavBarrierBatch(g->list, qkv_res, 3);
             }
 
-            /* RoPE + KV cache write (per token in sequence order) */
+            /* RoPE + KV cache write */
             g->list->SetPipelineState((g->kv_type == SIL_KV_INT8) ? g->pso_rope_kv_i8 : g->pso_rope_kv);
-            for (int t = 0; t < chunk; t++) {
-                int32_t pos = start_pos + done + t;
-                if (pos < 0) pos = 0;
-                if (pos >= c->max_seq_len) pos = c->max_seq_len - 1;
-                UINT64 q_va = gl->has_wqkv ? (g->pqkv.va + (UINT64)t * pqkv_b) : (g->pq.va + (UINT64)t * qs_b);
-                UINT64 k_va = gl->has_wqkv ? (q_va + (UINT64)q_dim * 4ull) : (g->pk.va + (UINT64)t * ks_b);
-                UINT64 v_va = gl->has_wqkv ? (k_va + (UINT64)kv_dim * 4ull) : (g->pv.va + (UINT64)t * ks_b);
+            if (start_pos + done >= 0 && start_pos + done + chunk <= c->max_seq_len) {
+                uint32_t q_str = gl->has_wqkv ? g->pqkv_stride : g->pq_stride;
+                uint32_t kv_str = gl->has_wqkv ? g->pqkv_stride : g->pk_stride;
+                D3D12_GPU_VIRTUAL_ADDRESS q_base_va = gl->has_wqkv ? g->pqkv.va : g->pq.va;
+                D3D12_GPU_VIRTUAL_ADDRESS k_base_va = gl->has_wqkv ? (g->pqkv.va + (UINT64)q_dim * 4ull) : g->pk.va;
+                D3D12_GPU_VIRTUAL_ADDRESS v_base_va = gl->has_wqkv ? (k_base_va + (UINT64)kv_dim * 4ull) : g->pv.va;
                 memset(&rc, 0, sizeof(rc));
-                rc.p0 = (uint32_t)pos; rc.p1 = (uint32_t)c->n_heads; rc.p2 = (uint32_t)c->n_kv_heads;
+                rc.p0 = (uint32_t)(start_pos + done); rc.p1 = (uint32_t)c->n_heads; rc.p2 = (uint32_t)c->n_kv_heads;
                 rc.p3 = (uint32_t)c->head_dim;
                 rc.p4 = (g->kv_type == SIL_KV_INT8) ? 2u : ((g->kv_type == SIL_KV_FP16) ? 1u : 0u);
                 rc.p5 = g->kv_i8_scale_off;
+                memcpy(&rc.f0, &q_str, 4);
+                memcpy(&rc.f1, &kv_str, 4);
                 g->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
                 g->list->SetComputeRootShaderResourceView(1, g->rope_cos.va);
                 g->list->SetComputeRootShaderResourceView(2, g->rope_sin.va);
-                g->list->SetComputeRootShaderResourceView(3, k_va);
-                g->list->SetComputeRootShaderResourceView(4, v_va);
-                g->list->SetComputeRootUnorderedAccessView(6, q_va);
+                g->list->SetComputeRootShaderResourceView(3, k_base_va);
+                g->list->SetComputeRootShaderResourceView(4, v_base_va);
+                g->list->SetComputeRootUnorderedAccessView(6, q_base_va);
                 g->list->SetComputeRootUnorderedAccessView(7, g->k_caches[l].va);
                 g->list->SetComputeRootUnorderedAccessView(8, g->v_caches[l].va);
-                g->list->Dispatch((g->kv_type == SIL_KV_INT8) ? (UINT)c->n_heads : (UINT)((q_dim + 63) / 64), 1, 1);
+                g->list->Dispatch((g->kv_type == SIL_KV_INT8) ? (UINT)c->n_heads : (UINT)((q_dim + 63) / 64), (UINT)chunk, 1);
+            } else {
+                for (int t = 0; t < chunk; t++) {
+                    int32_t pos = start_pos + done + t;
+                    if (pos < 0) pos = 0;
+                    if (pos >= c->max_seq_len) pos = c->max_seq_len - 1;
+                    UINT64 q_va = gl->has_wqkv ? (g->pqkv.va + (UINT64)t * pqkv_b) : (g->pq.va + (UINT64)t * qs_b);
+                    UINT64 k_va = gl->has_wqkv ? (q_va + (UINT64)q_dim * 4ull) : (g->pk.va + (UINT64)t * ks_b);
+                    UINT64 v_va = gl->has_wqkv ? (k_va + (UINT64)kv_dim * 4ull) : (g->pv.va + (UINT64)t * ks_b);
+                    memset(&rc, 0, sizeof(rc));
+                    rc.p0 = (uint32_t)pos; rc.p1 = (uint32_t)c->n_heads; rc.p2 = (uint32_t)c->n_kv_heads;
+                    rc.p3 = (uint32_t)c->head_dim;
+                    rc.p4 = (g->kv_type == SIL_KV_INT8) ? 2u : ((g->kv_type == SIL_KV_FP16) ? 1u : 0u);
+                    rc.p5 = g->kv_i8_scale_off;
+                    g->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
+                    g->list->SetComputeRootShaderResourceView(1, g->rope_cos.va);
+                    g->list->SetComputeRootShaderResourceView(2, g->rope_sin.va);
+                    g->list->SetComputeRootShaderResourceView(3, k_va);
+                    g->list->SetComputeRootShaderResourceView(4, v_va);
+                    g->list->SetComputeRootUnorderedAccessView(6, q_va);
+                    g->list->SetComputeRootUnorderedAccessView(7, g->k_caches[l].va);
+                    g->list->SetComputeRootUnorderedAccessView(8, g->v_caches[l].va);
+                    g->list->Dispatch((g->kv_type == SIL_KV_INT8) ? (UINT)c->n_heads : (UINT)((q_dim + 63) / 64), 1, 1);
+                }
             }
             {
                 ID3D12Resource* rope_res[3] = { gl->has_wqkv ? g->pqkv.res : g->pq.res, g->k_caches[l].res, g->v_caches[l].res };
@@ -2049,12 +2073,31 @@ int d3d12_prefill_tokens(SilD3d12State* g, const int32_t* tokens, int n_tokens, 
             }
 
             /* Causal GQA Attention */
-            for (int t = 0; t < chunk; t++) {
-                int32_t pos = start_pos + done + t;
-                if (pos < 0) pos = 0;
-                if (pos >= c->max_seq_len) pos = c->max_seq_len - 1;
-                UINT64 q_va = gl->has_wqkv ? (g->pqkv.va + (UINT64)t * pqkv_b) : (g->pq.va + (UINT64)t * qs_b);
-                DispatchGqaAttn(g, q_va, l, g->pxb2.va + (UINT64)t * qs_b, g->pxb2.res, pos, 0);
+            if (start_pos + done >= 0 && start_pos + done + chunk <= 64 && start_pos + done + chunk <= c->max_seq_len) {
+                uint32_t q_str = gl->has_wqkv ? g->pqkv_stride : g->pq_stride;
+                uint32_t packed = (g->pq_stride << 16u) | (q_str & 0xFFFFu);
+                memset(&rc, 0, sizeof(rc));
+                rc.p0 = (uint32_t)(start_pos + done); rc.p1 = (uint32_t)c->n_heads; rc.p2 = (uint32_t)c->n_kv_heads;
+                rc.p3 = (uint32_t)c->head_dim;
+                rc.p4 = (g->kv_type == SIL_KV_INT8) ? 2u : ((g->kv_type == SIL_KV_FP16) ? 1u : 0u);
+                rc.p5 = g->kv_i8_scale_off;
+                rc.f0 = 1.0f / sqrtf((float)c->head_dim);
+                memcpy(&rc.f1, &packed, 4);
+                g->list->SetPipelineState(g->pso_gqa_attn);
+                g->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
+                g->list->SetComputeRootShaderResourceView(1, gl->has_wqkv ? g->pqkv.va : g->pq.va);
+                g->list->SetComputeRootShaderResourceView(2, g->k_caches[l].va);
+                g->list->SetComputeRootShaderResourceView(3, g->v_caches[l].va);
+                g->list->SetComputeRootUnorderedAccessView(6, g->pxb2.va);
+                g->list->Dispatch((UINT)c->n_heads, (UINT)chunk, 1);
+            } else {
+                for (int t = 0; t < chunk; t++) {
+                    int32_t pos = start_pos + done + t;
+                    if (pos < 0) pos = 0;
+                    if (pos >= c->max_seq_len) pos = c->max_seq_len - 1;
+                    UINT64 q_va = gl->has_wqkv ? (g->pqkv.va + (UINT64)t * pqkv_b) : (g->pq.va + (UINT64)t * qs_b);
+                    DispatchGqaAttn(g, q_va, l, g->pxb2.va + (UINT64)t * qs_b, g->pxb2.res, pos, 0);
+                }
             }
             UavBarrier(g->list, g->pxb2.res);
 
@@ -2179,39 +2222,82 @@ static int RecordBatchForward(SilD3d12State* g, const int32_t* tokens, int n_tok
         }
 
         g->list->SetPipelineState((g->kv_type == SIL_KV_INT8) ? g->pso_rope_kv_i8 : g->pso_rope_kv);
-        for (int t = 0; t < n_tokens; t++) {
-            int32_t pos = start_pos + t;
-            if (pos < 0) pos = 0;
-            if (pos >= c->max_seq_len) pos = c->max_seq_len - 1;
-            UINT64 q_va = gl->has_wqkv ? (g->pqkv.va + (UINT64)t * pqkv_b) : (g->pq.va + (UINT64)t * qs_b);
-            UINT64 k_va = gl->has_wqkv ? (q_va + (UINT64)q_dim * 4ull) : (g->pk.va + (UINT64)t * ks_b);
-            UINT64 v_va = gl->has_wqkv ? (k_va + (UINT64)kv_dim * 4ull) : (g->pv.va + (UINT64)t * ks_b);
+        if (start_pos >= 0 && start_pos + n_tokens <= c->max_seq_len) {
+            uint32_t q_str = gl->has_wqkv ? g->pqkv_stride : g->pq_stride;
+            uint32_t kv_str = gl->has_wqkv ? g->pqkv_stride : g->pk_stride;
+            D3D12_GPU_VIRTUAL_ADDRESS q_base_va = gl->has_wqkv ? g->pqkv.va : g->pq.va;
+            D3D12_GPU_VIRTUAL_ADDRESS k_base_va = gl->has_wqkv ? (g->pqkv.va + (UINT64)q_dim * 4ull) : g->pk.va;
+            D3D12_GPU_VIRTUAL_ADDRESS v_base_va = gl->has_wqkv ? (k_base_va + (UINT64)kv_dim * 4ull) : g->pv.va;
             memset(&rc, 0, sizeof(rc));
-            rc.p0 = (uint32_t)pos; rc.p1 = (uint32_t)c->n_heads; rc.p2 = (uint32_t)c->n_kv_heads;
+            rc.p0 = (uint32_t)start_pos; rc.p1 = (uint32_t)c->n_heads; rc.p2 = (uint32_t)c->n_kv_heads;
             rc.p3 = (uint32_t)c->head_dim;
             rc.p4 = (g->kv_type == SIL_KV_INT8) ? 2u : ((g->kv_type == SIL_KV_FP16) ? 1u : 0u);
             rc.p5 = g->kv_i8_scale_off;
+            memcpy(&rc.f0, &q_str, 4);
+            memcpy(&rc.f1, &kv_str, 4);
             g->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
             g->list->SetComputeRootShaderResourceView(1, g->rope_cos.va);
             g->list->SetComputeRootShaderResourceView(2, g->rope_sin.va);
-            g->list->SetComputeRootShaderResourceView(3, k_va);
-            g->list->SetComputeRootShaderResourceView(4, v_va);
-            g->list->SetComputeRootUnorderedAccessView(6, q_va);
+            g->list->SetComputeRootShaderResourceView(3, k_base_va);
+            g->list->SetComputeRootShaderResourceView(4, v_base_va);
+            g->list->SetComputeRootUnorderedAccessView(6, q_base_va);
             g->list->SetComputeRootUnorderedAccessView(7, g->k_caches[l].va);
             g->list->SetComputeRootUnorderedAccessView(8, g->v_caches[l].va);
-            g->list->Dispatch((g->kv_type == SIL_KV_INT8) ? (UINT)c->n_heads : (UINT)((q_dim + 63) / 64), 1, 1);
+            g->list->Dispatch((g->kv_type == SIL_KV_INT8) ? (UINT)c->n_heads : (UINT)((q_dim + 63) / 64), (UINT)n_tokens, 1);
+        } else {
+            for (int t = 0; t < n_tokens; t++) {
+                int32_t pos = start_pos + t;
+                if (pos < 0) pos = 0;
+                if (pos >= c->max_seq_len) pos = c->max_seq_len - 1;
+                UINT64 q_va = gl->has_wqkv ? (g->pqkv.va + (UINT64)t * pqkv_b) : (g->pq.va + (UINT64)t * qs_b);
+                UINT64 k_va = gl->has_wqkv ? (q_va + (UINT64)q_dim * 4ull) : (g->pk.va + (UINT64)t * ks_b);
+                UINT64 v_va = gl->has_wqkv ? (k_va + (UINT64)kv_dim * 4ull) : (g->pv.va + (UINT64)t * ks_b);
+                memset(&rc, 0, sizeof(rc));
+                rc.p0 = (uint32_t)pos; rc.p1 = (uint32_t)c->n_heads; rc.p2 = (uint32_t)c->n_kv_heads;
+                rc.p3 = (uint32_t)c->head_dim;
+                rc.p4 = (g->kv_type == SIL_KV_INT8) ? 2u : ((g->kv_type == SIL_KV_FP16) ? 1u : 0u);
+                rc.p5 = g->kv_i8_scale_off;
+                g->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
+                g->list->SetComputeRootShaderResourceView(1, g->rope_cos.va);
+                g->list->SetComputeRootShaderResourceView(2, g->rope_sin.va);
+                g->list->SetComputeRootShaderResourceView(3, k_va);
+                g->list->SetComputeRootShaderResourceView(4, v_va);
+                g->list->SetComputeRootUnorderedAccessView(6, q_va);
+                g->list->SetComputeRootUnorderedAccessView(7, g->k_caches[l].va);
+                g->list->SetComputeRootUnorderedAccessView(8, g->v_caches[l].va);
+                g->list->Dispatch((g->kv_type == SIL_KV_INT8) ? (UINT)c->n_heads : (UINT)((q_dim + 63) / 64), 1, 1);
+            }
         }
         {
             ID3D12Resource* rope_res[3] = { gl->has_wqkv ? g->pqkv.res : g->pq.res, g->k_caches[l].res, g->v_caches[l].res };
             UavBarrierBatch(g->list, rope_res, 3);
         }
 
-        for (int t = 0; t < n_tokens; t++) {
-            int32_t pos = start_pos + t;
-            if (pos < 0) pos = 0;
-            if (pos >= c->max_seq_len) pos = c->max_seq_len - 1;
-            UINT64 q_va = gl->has_wqkv ? (g->pqkv.va + (UINT64)t * pqkv_b) : (g->pq.va + (UINT64)t * qs_b);
-            DispatchGqaAttn(g, q_va, l, g->pxb2.va + (UINT64)t * qs_b, g->pxb2.res, pos, 0);
+        if (start_pos >= 0 && start_pos + n_tokens <= 64 && start_pos + n_tokens <= c->max_seq_len) {
+            uint32_t q_str = gl->has_wqkv ? g->pqkv_stride : g->pq_stride;
+            uint32_t packed = (g->pq_stride << 16u) | (q_str & 0xFFFFu);
+            memset(&rc, 0, sizeof(rc));
+            rc.p0 = (uint32_t)start_pos; rc.p1 = (uint32_t)c->n_heads; rc.p2 = (uint32_t)c->n_kv_heads;
+            rc.p3 = (uint32_t)c->head_dim;
+            rc.p4 = (g->kv_type == SIL_KV_INT8) ? 2u : ((g->kv_type == SIL_KV_FP16) ? 1u : 0u);
+            rc.p5 = g->kv_i8_scale_off;
+            rc.f0 = 1.0f / sqrtf((float)c->head_dim);
+            memcpy(&rc.f1, &packed, 4);
+            g->list->SetPipelineState(g->pso_gqa_attn);
+            g->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
+            g->list->SetComputeRootShaderResourceView(1, gl->has_wqkv ? g->pqkv.va : g->pq.va);
+            g->list->SetComputeRootShaderResourceView(2, g->k_caches[l].va);
+            g->list->SetComputeRootShaderResourceView(3, g->v_caches[l].va);
+            g->list->SetComputeRootUnorderedAccessView(6, g->pxb2.va);
+            g->list->Dispatch((UINT)c->n_heads, (UINT)n_tokens, 1);
+        } else {
+            for (int t = 0; t < n_tokens; t++) {
+                int32_t pos = start_pos + t;
+                if (pos < 0) pos = 0;
+                if (pos >= c->max_seq_len) pos = c->max_seq_len - 1;
+                UINT64 q_va = gl->has_wqkv ? (g->pqkv.va + (UINT64)t * pqkv_b) : (g->pq.va + (UINT64)t * qs_b);
+                DispatchGqaAttn(g, q_va, l, g->pxb2.va + (UINT64)t * qs_b, g->pxb2.res, pos, 0);
+            }
         }
         UavBarrier(g->list, g->pxb2.res);
 

@@ -714,13 +714,17 @@ void gemv_t158_glu_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
 
 /* 6. RoPE + Optional QK-Norm + Optional Value Residual + KV Cache Write
  *    p0=pos, p1=n_heads, p2=n_kv_heads, p3=head_dim, p4=kv_type (0=FP32,1=FP16), p5=arch_flags
- *    f0=rms_eps
- *    srv0=rope_cos (at pos*(head_dim/2)), srv1=rope_sin, srv2=k_in, srv3=v_in
+ *    f0=asfloat(q_stride_f32), f1=asfloat(kv_stride_f32) (0 for single-token, >0 for 2D gid.y batch)
+ *    srv0=rope_cos, srv1=rope_sin, srv2=k_in, srv3=v_in
  *    uav0=q (in/out), uav1=k_cache, uav2=v_cache
  */
 [numthreads(64, 1, 1)]
 void rope_kv_write_gcn(uint3 tid : SV_DispatchThreadID) {
     uint i = tid.x;
+    uint tok_y = tid.y;
+    uint pos = p0 + tok_y;
+    uint q_base = tok_y * asuint(f0);
+    uint kv_base = tok_y * asuint(f1);
     uint hd = p3;
     uint half_hd = hd >> 1u;
     uint q_dim = p1 * hd;
@@ -730,12 +734,12 @@ void rope_kv_write_gcn(uint3 tid : SV_DispatchThreadID) {
         uint h = i / hd;
         uint d = i - h * hd;
         if (d < half_hd) {
-            uint i0 = h * hd + d;
+            uint i0 = q_base + h * hd + d;
             uint i1 = i0 + half_hd;
             float q0 = rw_read_f32(uav0, i0);
             float q1 = rw_read_f32(uav0, i1);
-            float c = read_f32(srv0, p0 * half_hd + d);
-            float s = read_f32(srv1, p0 * half_hd + d);
+            float c = read_f32(srv0, pos * half_hd + d);
+            float s = read_f32(srv1, pos * half_hd + d);
             rw_write_f32(uav0, i0, q0 * c - q1 * s);
             rw_write_f32(uav0, i1, q0 * s + q1 * c);
         }
@@ -744,23 +748,23 @@ void rope_kv_write_gcn(uint3 tid : SV_DispatchThreadID) {
     if (i < kv_dim) {
         uint h = i / hd;
         uint d = i - h * hd;
-        uint dst_off = p0 * kv_dim + i;
-        float k_val = read_f32(srv2, i);
+        uint dst_off = pos * kv_dim + i;
+        float k_val = read_f32(srv2, kv_base + i);
         if (d < half_hd) {
-            float k0 = read_f32(srv2, h * hd + d);
-            float k1 = read_f32(srv2, h * hd + d + half_hd);
-            float c = read_f32(srv0, p0 * half_hd + d);
-            float s = read_f32(srv1, p0 * half_hd + d);
+            float k0 = read_f32(srv2, kv_base + h * hd + d);
+            float k1 = read_f32(srv2, kv_base + h * hd + d + half_hd);
+            float c = read_f32(srv0, pos * half_hd + d);
+            float s = read_f32(srv1, pos * half_hd + d);
             k_val = k0 * c - k1 * s;
             float k_hi = k0 * s + k1 * c;
-            uint dst_hi = p0 * kv_dim + h * hd + d + half_hd;
+            uint dst_hi = pos * kv_dim + h * hd + d + half_hd;
             if (p4 == 1u) {
                 /* Wait: pairs for FP16 must not race on 32-bit word; handle pair at d%2==0 */
                 if ((d & 1u) == 0u) {
-                    float k0_b = read_f32(srv2, h * hd + d + 1u);
-                    float k1_b = read_f32(srv2, h * hd + d + 1u + half_hd);
-                    float c_b = read_f32(srv0, p0 * half_hd + d + 1u);
-                    float s_b = read_f32(srv1, p0 * half_hd + d + 1u);
+                    float k0_b = read_f32(srv2, kv_base + h * hd + d + 1u);
+                    float k1_b = read_f32(srv2, kv_base + h * hd + d + 1u + half_hd);
+                    float c_b = read_f32(srv0, pos * half_hd + d + 1u);
+                    float s_b = read_f32(srv1, pos * half_hd + d + 1u);
                     rw_write_f16_pair(uav1, dst_off >> 1u, k_val, k0_b * c_b - k1_b * s_b);
                     rw_write_f16_pair(uav1, dst_hi >> 1u, k_hi, k0_b * s_b + k1_b * c_b);
                 }
@@ -769,10 +773,10 @@ void rope_kv_write_gcn(uint3 tid : SV_DispatchThreadID) {
                 rw_write_f32(uav1, dst_hi, k_hi);
             }
         }
-        float v_val = read_f32(srv3, i);
+        float v_val = read_f32(srv3, kv_base + i);
         if (p4 == 1u) {
             if ((i & 1u) == 0u) {
-                float v_b = (i + 1u < kv_dim) ? read_f32(srv3, i + 1u) : 0.0f;
+                float v_b = (i + 1u < kv_dim) ? read_f32(srv3, kv_base + i + 1u) : 0.0f;
                 rw_write_f16_pair(uav2, dst_off >> 1u, v_val, v_b);
             }
         } else {
@@ -786,11 +790,16 @@ groupshared float s_q[256];
 
 /* 6b. RoPE + INT8 Symmetric KV Quantized Cache Write (1 wavefront = 64 lanes per head)
  *     p0=pos, p1=n_heads, p2=n_kv_heads, p3=head_dim, p4=2, p5=kv_i8_scale_off
+ *     f0=asfloat(q_stride_f32), f1=asfloat(kv_stride_f32)
  *     srv0=rope_cos, srv1=rope_sin, srv2=k_in, srv3=v_in
  *     uav0=q (in/out), uav1=k_cache+scales, uav2=v_cache+scales */
 [numthreads(64, 1, 1)]
 void rope_kv_write_i8_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint h = gid.x;
+    uint tok_y = gid.y;
+    uint pos = p0 + tok_y;
+    uint q_base = tok_y * asuint(f0);
+    uint kv_base = tok_y * asuint(f1);
     uint lane = gtid.x;
     if (h >= p1) return;
 
@@ -799,22 +808,22 @@ void rope_kv_write_i8_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     uint kv_dim = p2 * hd;
 
     for (uint d = lane; d < half_hd; d += 64u) {
-        uint i0 = h * hd + d;
+        uint i0 = q_base + h * hd + d;
         uint i1 = i0 + half_hd;
         float q0 = rw_read_f32(uav0, i0);
         float q1 = rw_read_f32(uav0, i1);
-        float c = read_f32(srv0, p0 * half_hd + d);
-        float s = read_f32(srv1, p0 * half_hd + d);
+        float c = read_f32(srv0, pos * half_hd + d);
+        float s = read_f32(srv1, pos * half_hd + d);
         rw_write_f32(uav0, i0, q0 * c - q1 * s);
         rw_write_f32(uav0, i1, q0 * s + q1 * c);
     }
 
     if (h < p2) {
         for (uint dk = lane; dk < half_hd; dk += 64u) {
-            float k0 = read_f32(srv2, h * hd + dk);
-            float k1 = read_f32(srv2, h * hd + dk + half_hd);
-            float c = read_f32(srv0, p0 * half_hd + dk);
-            float s = read_f32(srv1, p0 * half_hd + dk);
+            float k0 = read_f32(srv2, kv_base + h * hd + dk);
+            float k1 = read_f32(srv2, kv_base + h * hd + dk + half_hd);
+            float c = read_f32(srv0, pos * half_hd + dk);
+            float s = read_f32(srv1, pos * half_hd + dk);
             s_q[dk]           = k0 * c - k1 * s;
             s_q[dk + half_hd] = k0 * s + k1 * c;
         }
@@ -830,8 +839,8 @@ void rope_kv_write_i8_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         }
         float k_scale = max(s_att[0] / 127.0f, 1e-8f);
         float inv_ks = 1.0f / k_scale;
-        if (lane == 0u) uav1.Store(p5 + (p0 * p2 + h) * 4u, asuint(k_scale));
-        uint k_byte_base = p0 * kv_dim + h * hd;
+        if (lane == 0u) uav1.Store(p5 + (pos * p2 + h) * 4u, asuint(k_scale));
+        uint k_byte_base = pos * kv_dim + h * hd;
         for (uint w = lane; w < (hd >> 2u); w += 64u) {
             uint b0 = (uint)(int)clamp(round(s_q[w * 4u + 0u] * inv_ks), -127.0f, 127.0f) & 0xFFu;
             uint b1 = (uint)(int)clamp(round(s_q[w * 4u + 1u] * inv_ks), -127.0f, 127.0f) & 0xFFu;
@@ -843,7 +852,7 @@ void rope_kv_write_i8_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 
         float vmax = 0.0f;
         for (uint dv = lane; dv < hd; dv += 64u) {
-            float vv = read_f32(srv3, h * hd + dv);
+            float vv = read_f32(srv3, kv_base + h * hd + dv);
             s_q[dv] = vv;
             vmax = max(vmax, abs(vv));
         }
@@ -855,7 +864,7 @@ void rope_kv_write_i8_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
         }
         float v_scale = max(s_att[0] / 127.0f, 1e-8f);
         float inv_vs = 1.0f / v_scale;
-        if (lane == 0u) uav2.Store(p5 + (p0 * p2 + h) * 4u, asuint(v_scale));
+        if (lane == 0u) uav2.Store(p5 + (pos * p2 + h) * 4u, asuint(v_scale));
         for (uint w2 = lane; w2 < (hd >> 2u); w2 += 64u) {
             uint b0 = (uint)(int)clamp(round(s_q[w2 * 4u + 0u] * inv_vs), -127.0f, 127.0f) & 0xFFu;
             uint b1 = (uint)(int)clamp(round(s_q[w2 * 4u + 1u] * inv_vs), -127.0f, 127.0f) & 0xFFu;
@@ -868,7 +877,7 @@ void rope_kv_write_i8_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 
 /* 7. Causal GQA Attention (1 wavefront = 64 lanes per query head, 4-token-batched float4 reduction)
  *    p0=pos, p1=n_heads, p2=n_kv_heads, p3=head_dim, p4=kv_type (0=FP32,1=FP16,2=INT8), p5=kv_i8_scale_off
- *    f0=inv_sqrt_hd
+ *    f0=inv_sqrt_hd, f1=asfloat((out_stride << 16) | q_stride)
  *    srv0=q, srv1=k_cache, srv2=v_cache, uav0=xb2
  */
 groupshared float4 s_att4[64];
@@ -880,6 +889,11 @@ float read_kv_elem(ByteAddressBuffer buf, uint kv_type, uint idx) {
 [numthreads(64, 1, 1)]
 void gqa_attn_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint h = gid.x;
+    uint tok_y = gid.y;
+    uint pos = p0 + tok_y;
+    uint strides = asuint(f1);
+    uint q_base = tok_y * (strides & 0xFFFFu);
+    uint out_base = tok_y * (strides >> 16u);
     uint lane = gtid.x;
     if (h >= p1) return;
 
@@ -889,7 +903,7 @@ void gqa_attn_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint kv_dim = p2 * hd;
 
     for (uint d = lane; d < hd; d += 64u) {
-        s_q[d] = read_f32(srv0, h * hd + d);
+        s_q[d] = read_f32(srv0, q_base + h * hd + d);
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -898,7 +912,7 @@ void gqa_attn_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     float out0 = 0.0f, out1 = 0.0f, out2 = 0.0f, out3 = 0.0f;
 
     uint t = 0u;
-    for (; t + 3u <= p0; t += 4u) {
+    for (; t + 3u <= pos; t += 4u) {
         uint k_off0 = (t + 0u) * kv_dim + kv_h * hd;
         uint k_off1 = (t + 1u) * kv_dim + kv_h * hd;
         uint k_off2 = (t + 2u) * kv_dim + kv_h * hd;
@@ -972,7 +986,7 @@ void gqa_attn_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         GroupMemoryBarrierWithGroupSync();
     }
 
-    for (; t <= p0; t++) {
+    for (; t <= pos; t++) {
         uint k_off = t * kv_dim + kv_h * hd;
         float ks = (p4 == 2u) ? read_f32(srv1, (p5 >> 2u) + t * p2 + kv_h) : 1.0f;
         float vs = (p4 == 2u) ? read_f32(srv2, (p5 >> 2u) + t * p2 + kv_h) : 1.0f;
@@ -1001,10 +1015,10 @@ void gqa_attn_gcn(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     }
 
     float inv_l = 1.0f / max(l_sum, 1e-12f);
-    if (lane < hd)        rw_write_f32(uav0, h * hd + lane,        out0 * inv_l);
-    if (lane + 64u < hd)  rw_write_f32(uav0, h * hd + lane + 64u,  out1 * inv_l);
-    if (lane + 128u < hd) rw_write_f32(uav0, h * hd + lane + 128u, out2 * inv_l);
-    if (lane + 192u < hd) rw_write_f32(uav0, h * hd + lane + 192u, out3 * inv_l);
+    if (lane < hd)        rw_write_f32(uav0, out_base + h * hd + lane,        out0 * inv_l);
+    if (lane + 64u < hd)  rw_write_f32(uav0, out_base + h * hd + lane + 64u,  out1 * inv_l);
+    if (lane + 128u < hd) rw_write_f32(uav0, out_base + h * hd + lane + 128u, out2 * inv_l);
+    if (lane + 192u < hd) rw_write_f32(uav0, out_base + h * hd + lane + 192u, out3 * inv_l);
 }
 
 /* 7b. Split-K FlashDecoding (p0 = pos | (num_splits << 24), gid.x = head, gid.y = split)
