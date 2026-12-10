@@ -227,6 +227,7 @@ struct SilD3d12State {
     ID3D12PipelineState* pso_gemv_q4 = nullptr;
     ID3D12PipelineState* pso_gemv_q4_w64 = nullptr;
     ID3D12PipelineState* pso_gemv_q4_glu = nullptr;
+    ID3D12PipelineState* pso_gemv_q4_glu_w64 = nullptr;
     ID3D12PipelineState* pso_gemv_t158 = nullptr;
     ID3D12PipelineState* pso_gemv_t158_2r = nullptr;
     ID3D12PipelineState* pso_gemv_t158_direct = nullptr;
@@ -383,7 +384,7 @@ struct CachedDxbcEntry {
     size_t   size;
 };
 static volatile LONG    g_dxbc_lock = 0;
-static CachedDxbcEntry  g_dxbc_cache[64];
+static CachedDxbcEntry  g_dxbc_cache[96];
 static int              g_dxbc_count = 0;
 
 static uint64_t fnv1a_64(const char* p, size_t n) {
@@ -453,7 +454,7 @@ static void InsertDxbcCacheLocked(const char* key, uint64_t shash, uint8_t* data
     for (int c = 0; c < g_dxbc_count; c++) {
         if (strcmp(g_dxbc_cache[c].key, key) == 0) { slot = c; break; }
     }
-    if (slot < 0 && g_dxbc_count < 64) slot = g_dxbc_count++;
+    if (slot < 0 && g_dxbc_count < 96) slot = g_dxbc_count++;
     if (slot >= 0) {
         free(g_dxbc_cache[slot].data);
         snprintf(g_dxbc_cache[slot].key, sizeof(g_dxbc_cache[slot].key), "%s", key);
@@ -1101,26 +1102,26 @@ SilD3d12State* d3d12_state_create_kv(const SilModel* m, SilKvType kv_type, const
         return nullptr;
     }
 
-    static const char* const k_infer_entries[22] = {
+    static const char* const k_infer_entries[23] = {
         "embed_lookup", "rmsnorm_gcn", "gemv_fp32_gcn", "gemv_q4_0_gcn", "gemv_q4_0_w64_gcn",
-        "gemv_q4_0_glu_gcn", "gemv_t158_gcn", "gemv_t158_2r_gcn", "gemv_t158_direct_gcn", "gemv_t158_glu_gcn",
+        "gemv_q4_0_glu_gcn", "gemv_q4_0_glu_w64_gcn", "gemv_t158_gcn", "gemv_t158_2r_gcn", "gemv_t158_direct_gcn", "gemv_t158_glu_gcn",
         "gemm_fp32_gcn", "gemm_q4_0_gcn", "gemm_q4_0_glu_gcn", "gemm_t158_gcn",
         "rope_kv_write_gcn", "rope_kv_write_i8_gcn", "gqa_attn_gcn", "gqa_attn_splitk_gcn", "gqa_attn_reduce_gcn",
         "ffn_act_gcn", "softcap_logits_gcn", "argmax_gcn"
     };
-    const uint8_t* bc_ptrs[22] = {};
-    size_t         bc_sizes[22] = {};
-    bool ok = sil_d3d12_compile_batch(src, src_len, "gcn1_infer.hlsl", k_infer_entries, 22, bc_ptrs, bc_sizes) != 0;
+    const uint8_t* bc_ptrs[23] = {};
+    size_t         bc_sizes[23] = {};
+    bool ok = sil_d3d12_compile_batch(src, src_len, "gcn1_infer.hlsl", k_infer_entries, 23, bc_ptrs, bc_sizes) != 0;
     free(src);
     if (ok) {
-        ID3D12PipelineState** psos[22] = {
+        ID3D12PipelineState** psos[23] = {
             &g->pso_embed, &g->pso_rmsnorm, &g->pso_gemv_fp32, &g->pso_gemv_q4, &g->pso_gemv_q4_w64,
-            &g->pso_gemv_q4_glu, &g->pso_gemv_t158, &g->pso_gemv_t158_2r, &g->pso_gemv_t158_direct, &g->pso_gemv_t158_glu,
+            &g->pso_gemv_q4_glu, &g->pso_gemv_q4_glu_w64, &g->pso_gemv_t158, &g->pso_gemv_t158_2r, &g->pso_gemv_t158_direct, &g->pso_gemv_t158_glu,
             &g->pso_gemm_fp32, &g->pso_gemm_q4, &g->pso_gemm_q4_glu, &g->pso_gemm_t158,
             &g->pso_rope_kv, &g->pso_rope_kv_i8, &g->pso_gqa_attn, &g->pso_gqa_splitk, &g->pso_gqa_reduce,
             &g->pso_ffn_act, &g->pso_softcap, &g->pso_argmax
         };
-        for (int i = 0; i < 22; i++) {
+        for (int i = 0; i < 23; i++) {
             if (!CreatePsoFromBytecode(dev, g->rs, bc_ptrs[i], bc_sizes[i], psos[i])) {
                 ok = false;
                 break;
@@ -1210,11 +1211,11 @@ SilD3d12State* d3d12_state_create_kv(const SilModel* m, SilKvType kv_type, const
     }
     FreeUploadStage(g);
 
-    uok = uok && CreateDefaultBuf(dev, (uint64_t)c->d_model * 4u, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->x);
-    uok = uok && CreateDefaultBuf(dev, (uint64_t)c->d_model * 4u, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->xb);
-    uok = uok && CreateDefaultBuf(dev, (uint64_t)q_dim * 4u,      D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->xb2);
-    uok = uok && CreateDefaultBuf(dev, (uint64_t)c->d_ff * 4u,    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->hb);
-    uok = uok && CreateDefaultBuf(dev, (uint64_t)c->d_ff * 4u,    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->hb2);
+    uok = uok && CreateDefaultBuf(dev, ((uint64_t)c->d_model + 80ull) * 4u, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->x);
+    uok = uok && CreateDefaultBuf(dev, ((uint64_t)c->d_model + 80ull) * 4u, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->xb);
+    uok = uok && CreateDefaultBuf(dev, ((uint64_t)q_dim + 80ull) * 4u,     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->xb2);
+    uok = uok && CreateDefaultBuf(dev, ((uint64_t)c->d_ff + 80ull) * 4u,    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->hb);
+    uok = uok && CreateDefaultBuf(dev, ((uint64_t)c->d_ff + 80ull) * 4u,    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->hb2);
     uok = uok && CreateDefaultBuf(dev, (uint64_t)q_dim * 4u,      D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->q);
     uok = uok && CreateDefaultBuf(dev, (uint64_t)kv_dim * 4u,     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->k);
     uok = uok && CreateDefaultBuf(dev, (uint64_t)kv_dim * 4u,     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, &g->v);
@@ -1304,7 +1305,7 @@ void d3d12_state_free(SilD3d12State* g) {
     SafeRel(g->lm_head.qs.res); SafeRel(g->lm_head.scales.res);
 
     SafeRel(g->pso_embed); SafeRel(g->pso_rmsnorm);
-    SafeRel(g->pso_gemv_fp32); SafeRel(g->pso_gemv_q4); SafeRel(g->pso_gemv_q4_w64); SafeRel(g->pso_gemv_q4_glu);
+    SafeRel(g->pso_gemv_fp32); SafeRel(g->pso_gemv_q4); SafeRel(g->pso_gemv_q4_w64); SafeRel(g->pso_gemv_q4_glu); SafeRel(g->pso_gemv_q4_glu_w64);
     SafeRel(g->pso_gemv_t158); SafeRel(g->pso_gemv_t158_2r); SafeRel(g->pso_gemv_t158_direct); SafeRel(g->pso_gemv_t158_glu);
     SafeRel(g->pso_gemm_fp32); SafeRel(g->pso_gemm_q4); SafeRel(g->pso_gemm_q4_glu); SafeRel(g->pso_gemm_t158);
     SafeRel(g->pso_rope_kv); SafeRel(g->pso_rope_kv_i8); SafeRel(g->pso_gqa_attn);
@@ -1479,11 +1480,16 @@ static void RecordForwardStep(SilD3d12State* g, int32_t token, int use_indirect_
         int pff = DecProfBegin(g->list, prof, 6);
         if (gl->w1.quant_type == gl->w3.quant_type &&
             (gl->w1.quant_type == SIL_QUANT_T158 || gl->w1.quant_type == SIL_QUANT_Q4_0)) {
+            int q4_w64 = (gl->w1.quant_type == SIL_QUANT_Q4_0 && g->pso_gemv_q4_glu_w64 &&
+                          (gl->w1.padded_cols <= 576 || ((gl->w1.padded_cols >= 1024 && gl->w1.padded_cols <= 2048) &&
+                           (gl->w1.padded_cols & (gl->w1.padded_cols - 1)) == 0))) ? 1 : 0;
             memset(&rc, 0, sizeof(rc));
             rc.p0 = (uint32_t)gl->w1.rows;
             rc.p1 = (uint32_t)gl->w1.padded_cols;
             rc.p2 = (uint32_t)use_silu;
-            g->list->SetPipelineState((gl->w1.quant_type == SIL_QUANT_Q4_0) ? g->pso_gemv_q4_glu : g->pso_gemv_t158_glu);
+            g->list->SetPipelineState((gl->w1.quant_type == SIL_QUANT_Q4_0)
+                                      ? (q4_w64 ? g->pso_gemv_q4_glu_w64 : g->pso_gemv_q4_glu)
+                                      : g->pso_gemv_t158_glu);
             g->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
             g->list->SetComputeRootShaderResourceView(1, gl->w1.qs.va);
             g->list->SetComputeRootShaderResourceView(2, gl->w1.scales.va);
@@ -1492,7 +1498,7 @@ static void RecordForwardStep(SilD3d12State* g, int32_t token, int use_indirect_
             g->list->SetComputeRootShaderResourceView(5, g->xb.va);
             g->list->SetComputeRootUnorderedAccessView(6, g->hb.va);
             g->list->Dispatch((gl->w1.quant_type == SIL_QUANT_Q4_0)
-                              ? (UINT)((gl->w1.rows + 15) / 16)
+                              ? (q4_w64 ? (UINT)((gl->w1.rows + 3) / 4) : (UINT)((gl->w1.rows + 15) / 16))
                               : (UINT)((gl->w1.rows + 63) / 64), 1, 1);
             UavBarrier(g->list, g->hb.res);
         } else {
@@ -1873,9 +1879,14 @@ int32_t d3d12_forward_token_hybrid(SilD3d12State* g, int32_t token, int32_t pos,
         UavBarrier(g->list, g->xb.res);
         if (gl->w1.quant_type == gl->w3.quant_type &&
             (gl->w1.quant_type == SIL_QUANT_T158 || gl->w1.quant_type == SIL_QUANT_Q4_0)) {
+            int q4_w64 = (gl->w1.quant_type == SIL_QUANT_Q4_0 && g->pso_gemv_q4_glu_w64 &&
+                          (gl->w1.padded_cols <= 576 || ((gl->w1.padded_cols >= 1024 && gl->w1.padded_cols <= 2048) &&
+                           (gl->w1.padded_cols & (gl->w1.padded_cols - 1)) == 0))) ? 1 : 0;
             memset(&rc, 0, sizeof(rc));
             rc.p0 = (uint32_t)gl->w1.rows; rc.p1 = (uint32_t)gl->w1.padded_cols; rc.p2 = (uint32_t)use_silu;
-            g->list->SetPipelineState((gl->w1.quant_type == SIL_QUANT_Q4_0) ? g->pso_gemv_q4_glu : g->pso_gemv_t158_glu);
+            g->list->SetPipelineState((gl->w1.quant_type == SIL_QUANT_Q4_0)
+                                      ? (q4_w64 ? g->pso_gemv_q4_glu_w64 : g->pso_gemv_q4_glu)
+                                      : g->pso_gemv_t158_glu);
             g->list->SetComputeRoot32BitConstants(0, 8, &rc, 0);
             g->list->SetComputeRootShaderResourceView(1, gl->w1.qs.va);
             g->list->SetComputeRootShaderResourceView(2, gl->w1.scales.va);
@@ -1884,7 +1895,7 @@ int32_t d3d12_forward_token_hybrid(SilD3d12State* g, int32_t token, int32_t pos,
             g->list->SetComputeRootShaderResourceView(5, g->xb.va);
             g->list->SetComputeRootUnorderedAccessView(6, g->hb.va);
             g->list->Dispatch((gl->w1.quant_type == SIL_QUANT_Q4_0)
-                              ? (UINT)((gl->w1.rows + 15) / 16)
+                              ? (q4_w64 ? (UINT)((gl->w1.rows + 3) / 4) : (UINT)((gl->w1.rows + 15) / 16))
                               : (UINT)((gl->w1.rows + 63) / 64), 1, 1);
             UavBarrier(g->list, g->hb.res);
         } else {
