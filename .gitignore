@@ -20,3 +20,6 @@ models/*.gguf
 *.cer
 *.key
 *.tmp
+
+web/dist/
+web/node_modules/

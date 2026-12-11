@@ -1,0 +1,93 @@
+// WebAssembly CPU engine: thin host around web/shale.wasm (src/backends/wasm/shale_wasm.c).
+import { parseSil, type SilConfig } from './shale_format.js';
+import type { Engine, ForwardResult } from './engine.js';
+
+interface WasmExports {
+  memory: WebAssembly.Memory;
+  shale_alloc(bytes: number): number;
+  shale_heap_mark(): void;
+  shale_heap_release(): void;
+  shale_load(ptr: number, len: number): number;
+  shale_create(firstLayer: number): number;
+  shale_reset_kv(): void;
+  shale_x_ptr(): number;
+  shale_v0_ptr(): number;
+  shale_logits_ptr(): number;
+  shale_ffn_sparsity(): number;
+  shale_embed(token: number): void;
+  shale_layers(pos: number, l0: number, l1: number): number;
+  shale_head(): number;
+  shale_forward(token: number, pos: number): number;
+  shale_prefill(tokens: number, n: number, start: number): number;
+}
+
+export class WasmEngine implements Engine {
+  name = 'wasm';
+  x!: WasmExports;
+  cfg!: SilConfig;
+  firstLayer = 0;
+
+  /**
+   * @param wasm compiled module or bytes of shale.wasm
+   * @param silBuffer .sil file contents
+   * @param opts.firstLayer first layer this engine will execute (KV is only allocated from there)
+   */
+  static async create(wasm: BufferSource | WebAssembly.Module, silBuffer: ArrayBuffer, opts: { firstLayer?: number } = {}): Promise<WasmEngine> {
+    const self = new WasmEngine();
+    const imports = {
+      env: {
+        expf: (x: number) => Math.fround(Math.exp(x)),
+        tanhf: (x: number) => Math.fround(Math.tanh(x)),
+        powf: (a: number, b: number) => Math.fround(Math.pow(a, b)),
+        sinf: (x: number) => Math.fround(Math.sin(x)),
+        cosf: (x: number) => Math.fround(Math.cos(x)),
+      },
+    };
+    const mod = wasm instanceof WebAssembly.Module ? wasm : await WebAssembly.compile(wasm);
+    const inst = await WebAssembly.instantiate(mod, imports);
+    self.x = inst.exports as unknown as WasmExports;
+    self.cfg = parseSil(silBuffer).cfg;
+    const len = silBuffer.byteLength;
+    const ptr = self.x.shale_alloc(len);
+    if (!ptr) throw new Error('wasm: out of memory loading model (' + len + ' bytes)');
+    new Uint8Array(self.x.memory.buffer, ptr, len).set(new Uint8Array(silBuffer));
+    const rc = self.x.shale_load(ptr, len);
+    if (rc !== 0) throw new Error('wasm: shale_load failed (' + rc + ')');
+    self.firstLayer = opts.firstLayer ?? 0;
+    if (self.x.shale_create(self.firstLayer) !== 0) throw new Error('wasm: out of memory allocating state');
+    self.x.shale_heap_mark(); // everything allocated after this point is scratch (see prefill)
+    return self;
+  }
+
+  private f32(ptr: number, n: number): Float32Array { return new Float32Array(this.x.memory.buffer, ptr, n); }
+  resetKv(): void { this.x.shale_reset_kv(); }
+  ffnSparsity(): number { return this.x.shale_ffn_sparsity(); }
+
+  /** Hybrid hand-off: overwrite the residual stream (and V0 for value-residual models). */
+  setHidden(x: Float32Array, v0?: Float32Array | null): void {
+    this.f32(this.x.shale_x_ptr(), this.cfg.dModel).set(x);
+    if (v0) this.f32(this.x.shale_v0_ptr(), this.cfg.kvDim).set(v0);
+  }
+  runLayers(pos: number, l0: number, l1: number): void {
+    if (this.x.shale_layers(pos, l0, l1) !== 0) throw new Error('wasm: shale_layers range invalid');
+  }
+  /** Final norm + lm_head (+softcap). `logits` is a copy. */
+  head(): ForwardResult {
+    const token = this.x.shale_head();
+    return { token, logits: this.f32(this.x.shale_logits_ptr(), this.cfg.vocab).slice() };
+  }
+
+  async forward(token: number, pos: number): Promise<ForwardResult> {
+    const t = this.x.shale_forward(token, pos);
+    if (t < 0) throw new Error('wasm: forward failed');
+    return { token: t, logits: this.f32(this.x.shale_logits_ptr(), this.cfg.vocab).slice() };
+  }
+  async prefill(tokens: ArrayLike<number>, start = 0): Promise<void> {
+    const n = tokens.length;
+    const ptr = this.x.shale_alloc(n * 4);
+    new Int32Array(this.x.memory.buffer, ptr, n).set(tokens);
+    const rc = this.x.shale_prefill(ptr, n, start);
+    this.x.shale_heap_release();
+    if (rc !== 0) throw new Error('wasm: prefill out of range');
+  }
+}

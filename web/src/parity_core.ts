@@ -1,0 +1,68 @@
+// Parity harness: compares web engines against logits produced by the native portable
+// scalar backend (scripts/web/gen_reference.c). Runs in Node (wasm only) or a browser
+// with WebGPU (wasm + webgpu + hybrid).
+import { createEngine, parseSil, type Backend } from './shale.js';
+
+export const CASES = ['fp32', 'q4', 't158', 't158_subln', 'q4_silu', 't158_odd'];
+
+interface Ref { tokens: number[]; argmax: number[]; logits: number[][] }
+export interface ParityResult { label: string; pass: boolean }
+
+export interface ParityOptions {
+  load(rel: string, kind: 'buffer'): Promise<ArrayBuffer>;
+  load(rel: string, kind: 'json'): Promise<Ref>;
+  wasm: BufferSource;
+  device?: GPUDevice | null;
+  backends?: Backend[];
+  tol?: number;
+  log?: (line: string) => void;
+}
+
+export async function runParity(o: ParityOptions): Promise<ParityResult[]> {
+  const { load, wasm, device = null, backends = ['wasm'], tol = 2e-3, log = console.log } = o;
+  const results: ParityResult[] = [];
+  for (const name of CASES) {
+    const sil = await load(`${name}.sil`, 'buffer');
+    const ref = await load(`${name}.ref.json`, 'json');
+    for (const backend of backends) {
+      const splits: (number | undefined)[] = backend === 'hybrid' ? [1, 2].filter((s) => s < parseSil(sil).cfg.nLayers) : [undefined];
+      for (const split of splits) {
+        const label = `${name}/${backend}${split ? '@' + split : ''}`;
+        try {
+          const eng = await createEngine({ backend, sil, wasm, device, split });
+          let maxErr = 0, scale = 0, argmaxOk = 0, flips = 0;
+          eng.resetKv();
+          for (let i = 0; i < ref.tokens.length; i++) {
+            const r = await eng.forward(ref.tokens[i], i);
+            const exp = ref.logits[i];
+            for (let j = 0; j < exp.length; j++) {
+              maxErr = Math.max(maxErr, Math.abs(r.logits[j] - exp[j]));
+              scale = Math.max(scale, Math.abs(exp[j]));
+            }
+            if (r.token === ref.argmax[i]) argmaxOk++;
+            else {
+              // tolerate flips only when the reference top-2 gap is below the error bound
+              const s = [...exp].sort((a, b) => b - a);
+              if (s[0] - s[1] <= 2 * tol * Math.max(1, scale)) flips++;
+            }
+          }
+          const ok = maxErr <= tol * Math.max(1, scale) && argmaxOk + flips === ref.tokens.length;
+          // prefill path must leave the same KV state: prefill n-1 tokens then forward last
+          eng.resetKv();
+          await eng.prefill(ref.tokens.slice(0, -1), 0);
+          const last = ref.tokens.length - 1;
+          const r2 = await eng.forward(ref.tokens[last], last);
+          let e2 = 0;
+          for (let j = 0; j < r2.logits.length; j++) e2 = Math.max(e2, Math.abs(r2.logits[j] - ref.logits[last][j]));
+          const pass = ok && e2 <= tol * Math.max(1, scale);
+          log(`${pass ? 'PASS' : 'FAIL'} ${label}  max|dlogit|=${maxErr.toExponential(2)} prefill=${e2.toExponential(2)} argmax=${argmaxOk}/${ref.tokens.length}${flips ? ` (+${flips} near-tie)` : ''}`);
+          results.push({ label, pass });
+        } catch (e) {
+          log(`FAIL ${label}  ${e instanceof Error ? e.stack : String(e)}`);
+          results.push({ label, pass: false });
+        }
+      }
+    }
+  }
+  return results;
+}

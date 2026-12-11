@@ -1,0 +1,144 @@
+import { createEngine, generate, Telemetry, parseSil, describeWebGpu, type Engine, type Backend } from './shale.js';
+import { QUANT_NAMES, type SilModel } from './shale_format.js';
+import type { LogLevel, LogEntry } from './shale_telemetry.js';
+
+const $ = <T extends HTMLElement = HTMLElement>(id: string): T => document.getElementById(id) as T;
+const tel = new Telemetry({ level: 'debug' });
+let silBuf: ArrayBuffer | null = null, model: SilModel | null = null, eng: Engine | null = null;
+let abort: AbortController | null = null, wasmBytes: ArrayBuffer | null = null;
+
+// ---- log panel
+const logEl = $('log');
+const rank: Record<LogLevel, number> = { debug: 0, info: 1, warn: 2, error: 3 };
+function addLog(e: LogEntry): void {
+  if (rank[e.level] < rank[$<HTMLSelectElement>('lvl').value as LogLevel]) return;
+  const d = document.createElement('div'); d.className = e.level;
+  d.textContent = `${(e.t / 1000).toFixed(3)}s ${e.level.toUpperCase().padEnd(5)} ${e.msg}${e.data ? ' ' + JSON.stringify(e.data) : ''}`;
+  const stick = logEl.scrollTop + logEl.clientHeight >= logEl.scrollHeight - 8;
+  logEl.appendChild(d); if (logEl.childElementCount > 1500) logEl.firstChild?.remove();
+  if (stick) logEl.scrollTop = logEl.scrollHeight;
+}
+tel.on((ev) => { if (ev.type === 'log') addLog(ev.entry); });
+$('lvl').onchange = () => { logEl.textContent = ''; tel.entries.forEach(addLog); };
+$('clr').onclick = () => { tel.entries.length = 0; logEl.textContent = ''; };
+$('dl').onclick = () => {
+  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([tel.dump()], { type: 'text/plain' }));
+  a.download = 'shale-web.log'; a.click();
+};
+$('sysinfo').onclick = async () => { tel.info('WebGPU adapter', await describeWebGpu()); };
+window.addEventListener('error', (e) => tel.error('window error: ' + e.message));
+window.addEventListener('unhandledrejection', (e) => tel.error('unhandled rejection: ' + ((e.reason as Error)?.message ?? String(e.reason))));
+
+// ---- environment
+const hasGpu = !!navigator.gpu;
+$('env').textContent = `WebGPU: ${hasGpu ? 'yes' : 'no'}`;
+if (!hasGpu) {
+  for (const o of $<HTMLSelectElement>('backend').options) if (o.value !== 'wasm') o.disabled = true;
+  tel.warn('WebGPU unavailable; only the wasm backend can be used');
+}
+void describeWebGpu().then((i) => { if (i) tel.info(`GPU: ${[i.vendor, i.architecture, i.description].filter(Boolean).join(' ')}`); });
+
+// ---- model + layer map
+const fmt = (n: number): string => (n > 1 << 20 ? (n / (1 << 20)).toFixed(2) + ' MiB' : (n / 1024).toFixed(1) + ' KiB');
+function drawLayers(): void {
+  if (!model) return;
+  const n = model.cfg.nLayers, b = $<HTMLSelectElement>('backend').value, split = +$<HTMLInputElement>('split').value;
+  $('splitWrap').style.display = b === 'hybrid' ? '' : 'none';
+  $('splitv').textContent = `${split}/${n}`;
+  $('layers').textContent = '';
+  for (let l = 0; l < n; l++) {
+    const gpu = b === 'webgpu' || (b === 'hybrid' && l < split);
+    const d = document.createElement('div'); d.textContent = String(l);
+    d.style.background = gpu ? 'var(--gpu)' : 'var(--cpu)'; $('layers').appendChild(d);
+  }
+}
+$('backend').onchange = drawLayers; $('split').oninput = drawLayers;
+$<HTMLInputElement>('file').onchange = async (e) => {
+  const f = (e.target as HTMLInputElement).files?.[0]; if (!f) return;
+  silBuf = await f.arrayBuffer();
+  try { model = parseSil(silBuf); } catch (err) { tel.error('bad .sil: ' + (err as Error).message); return; }
+  const c = model.cfg;
+  $<HTMLInputElement>('split').max = String(Math.max(1, c.nLayers - 1));
+  $<HTMLInputElement>('split').value = String(Math.max(1, Math.floor(c.nLayers / 2)));
+  $('modelinfo').innerHTML = Object.entries({
+    file: f.name, size: fmt(silBuf.byteLength), layers: c.nLayers, d_model: c.dModel,
+    heads: `${c.nHeads} q / ${c.nKvHeads} kv × ${c.headDim}`, d_ff: c.dFf, vocab: c.vocab, 'max seq': c.maxSeq,
+    quant: QUANT_NAMES[c.quant], flags: '0x' + c.flags.toString(16),
+  }).map(([k, v]) => `<div>${k}</div><div>${v}</div>`).join('');
+  tel.info(`selected ${f.name} (${fmt(silBuf.byteLength)})`);
+  drawLayers(); $<HTMLButtonElement>('load').disabled = false;
+};
+$('load').onclick = async () => {
+  if (!silBuf) return;
+  $<HTMLButtonElement>('load').disabled = $<HTMLButtonElement>('go').disabled = true; tel.reset();
+  try {
+    wasmBytes ??= await (await fetch('./shale.wasm')).arrayBuffer();
+    eng = await createEngine({ backend: $<HTMLSelectElement>('backend').value as Backend, sil: silBuf, wasm: wasmBytes,
+      split: +$<HTMLInputElement>('split').value, telemetry: tel });
+    $<HTMLButtonElement>('go').disabled = false;
+  } catch (err) { tel.error('load failed: ' + ((err as Error).stack ?? String(err))); eng = null; }
+  $<HTMLButtonElement>('load').disabled = false;
+};
+
+// ---- generate
+const decode = (ids: number[]): string => String.fromCharCode(...ids.map((t) => (t >= 1 && t <= 256 ? t - 1 : 63)));
+$('go').onclick = async () => {
+  if (!eng) return;
+  const c = eng.cfg, text = $<HTMLTextAreaElement>('prompt').value, bytesMode = $<HTMLSelectElement>('mode').value === 'bytes';
+  const prompt = bytesMode ? [...new TextEncoder().encode(text)].map((b) => b + 1) : text.split(/[\s,]+/).filter(Boolean).map(Number);
+  if (!prompt.length || prompt.some((t) => !(t >= 0 && t < c.vocab))) { tel.error('prompt empty or has ids outside vocab'); return; }
+  abort = new AbortController();
+  $<HTMLButtonElement>('go').disabled = true; $<HTMLButtonElement>('stop').disabled = false; tel.reset();
+  const gen: number[] = []; $('out').textContent = '';
+  const t0 = performance.now();
+  try {
+    for await (const s of generate(eng, prompt, { maxNew: +$<HTMLInputElement>('maxnew').value, temperature: +$<HTMLInputElement>('temp').value, signal: abort.signal })) {
+      gen.push(s.token);
+      $('out').textContent = bytesMode ? text + '▸' + decode(gen) : prompt.join(' ') + ' ▸ ' + gen.join(' ');
+      showTopK(s.logits); refresh();
+    }
+  } catch (err) { tel.error('generation failed: ' + ((err as Error).stack ?? String(err))); }
+  tel.info(`generated ${gen.length} tokens in ${((performance.now() - t0) / 1000).toFixed(2)} s`);
+  $<HTMLButtonElement>('go').disabled = false; $<HTMLButtonElement>('stop').disabled = true;
+};
+$('stop').onclick = () => abort?.abort();
+
+// ---- stats rendering
+function showTopK(logits: Float32Array): void {
+  const idx = Array.from(logits.keys()).sort((a, b) => logits[b] - logits[a]).slice(0, 8);
+  const mx = logits[idx[0]];
+  let z = 0; for (let i = 0; i < logits.length; i++) z += Math.exp(logits[i] - mx);
+  $('topk').innerHTML = idx.map((i) => {
+    const p = Math.exp(logits[i] - mx) / z;
+    const ch = i >= 33 && i <= 127 ? JSON.stringify(String.fromCharCode(i - 1)) : '';
+    return `<div class="bar"><div class="n">${i} ${ch}</div><div class="t"><i style="width:${(p * 100).toFixed(1)}%"></i></div><div class="v">${(p * 100).toFixed(1)}%</div></div>`;
+  }).join('');
+}
+function spark(): void {
+  const cv = $<HTMLCanvasElement>('spark'), g = cv.getContext('2d')!, ms = tel.tokenMs;
+  g.clearRect(0, 0, cv.width, cv.height); if (ms.length < 2) return;
+  const mx = Math.max(...ms) * 1.1; g.strokeStyle = '#4fc3f7'; g.beginPath();
+  ms.forEach((v, i) => { const x = i / (ms.length - 1) * cv.width, y = cv.height - v / mx * cv.height; if (i) g.lineTo(x, y); else g.moveTo(x, y); });
+  g.stroke(); g.fillStyle = '#8b93a5'; g.fillText(`${mx.toFixed(1)} ms`, 4, 11); g.fillText('per-token latency', cv.width - 110, 11);
+}
+function refresh(): void {
+  const s = tel.snapshot();
+  $('big').innerHTML = `${s.tokPerSec.toFixed(1)} <small>tok/s (last 32)</small>`;
+  const rows = Object.entries(s.phases), mx = Math.max(1e-6, ...rows.map(([, p]) => p.total / p.count));
+  $('phases').innerHTML = rows.map(([n, p]) => {
+    const m = p.total / p.count;
+    return `<div class="bar"><div class="n">${n}</div><div class="t"><i style="width:${(m / mx * 100).toFixed(0)}%;${n.includes('wasm') ? 'background:var(--cpu)' : ''}"></i></div><div class="v">${m.toFixed(2)} · ${p.last.toFixed(2)}</div></div>`;
+  }).join('');
+  const gs = s.gauges, num = (k: string): number | undefined => (typeof gs[k] === 'number' ? (gs[k] as number) : undefined);
+  const rowsG: [string, string | undefined][] = [
+    ['model', num('model.bytes') !== undefined ? fmt(num('model.bytes')!) : undefined],
+    ['GPU buffers', num('gpu.buffer_bytes') !== undefined ? fmt(num('gpu.buffer_bytes')!) : undefined],
+    ['wasm memory', num('wasm.memory_bytes') !== undefined ? fmt(num('wasm.memory_bytes')!) : undefined],
+    ['FFN sparsity', num('ffn.sparsity_pct') !== undefined ? num('ffn.sparsity_pct')!.toFixed(1) + '%' : undefined],
+    ['tokens', tel.phases.get('forward')?.count?.toString()],
+  ];
+  $('gauges').innerHTML = rowsG.filter(([, v]) => v !== undefined).map(([k, v]) => `<div>${k}</div><div>${v}</div>`).join('');
+  spark();
+}
+setInterval(refresh, 500);
+tel.info('ready — pick a .sil file (generate fixtures with `make web-fixtures`)');

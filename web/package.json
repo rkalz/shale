@@ -1,0 +1,16 @@
+{
+  "name": "shale-web",
+  "private": true,
+  "type": "module",
+  "description": "Shale WASM / WebGPU / hybrid inference runtime (TypeScript)",
+  "scripts": {
+    "build": "tsc -p .",
+    "typecheck": "tsc -p . --noEmit",
+    "test": "tsc -p . && node dist/parity_node.js"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@webgpu/types": "^0.1.74",
+    "typescript": "^5.9.0"
+  }
+}

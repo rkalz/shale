@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Shale Web — WASM / WebGPU / Hybrid</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { color-scheme: dark; --bg:#0f1115; --panel:#181b22; --line:#2a2f3a; --fg:#e6e8ee; --dim:#8b93a5; --gpu:#4fc3f7; --cpu:#ffb74d; --ok:#81c784; --bad:#e57373; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font:13px/1.45 ui-monospace,Menlo,Consolas,monospace; }
+  header { padding:10px 16px; border-bottom:1px solid var(--line); display:flex; gap:16px; align-items:baseline; }
+  header h1 { margin:0; font-size:16px; } header span { color:var(--dim); }
+  main { display:grid; grid-template-columns: 1fr 1fr; gap:12px; padding:12px; }
+  section { background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:10px 12px; min-width:0; }
+  section h2 { margin:0 0 8px; font-size:12px; text-transform:uppercase; letter-spacing:.08em; color:var(--dim); }
+  label { display:inline-flex; gap:6px; align-items:center; margin:2px 10px 2px 0; }
+  input, select, button, textarea { background:#0f1115; color:var(--fg); border:1px solid var(--line); border-radius:4px; padding:4px 8px; font:inherit; }
+  button { cursor:pointer; } button:hover { border-color:var(--gpu); } button:disabled { opacity:.4; cursor:default; }
+  textarea { width:100%; min-height:54px; resize:vertical; }
+  #out { white-space:pre-wrap; word-break:break-all; min-height:60px; max-height:160px; overflow:auto; background:#0f1115; padding:6px; border-radius:4px; border:1px solid var(--line); }
+  #big { font-size:34px; font-weight:700; } #big small { font-size:13px; color:var(--dim); font-weight:400; }
+  .kv { display:grid; grid-template-columns: auto 1fr; gap:2px 12px; } .kv div:nth-child(odd){ color:var(--dim); }
+  #layers { display:flex; gap:3px; flex-wrap:wrap; margin:6px 0; }
+  #layers div { width:26px; height:20px; border-radius:3px; text-align:center; font-size:10px; line-height:20px; color:#000; }
+  .bar { display:flex; align-items:center; gap:8px; margin:2px 0; } .bar .n { width:150px; color:var(--dim); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .bar .t { flex:1; background:#0f1115; height:10px; border-radius:3px; overflow:hidden; } .bar .t i { display:block; height:100%; background:var(--gpu); }
+  .bar .v { width:90px; text-align:right; }
+  #log { height:230px; overflow:auto; background:#0f1115; border:1px solid var(--line); border-radius:4px; padding:4px 6px; font-size:12px; }
+  #log .debug{color:var(--dim)} #log .warn{color:var(--cpu)} #log .error{color:var(--bad)}
+  canvas { width:100%; height:70px; background:#0f1115; border:1px solid var(--line); border-radius:4px; }
+  .wide { grid-column: 1 / -1; }
+  .pill { padding:1px 8px; border-radius:10px; background:#0f1115; border:1px solid var(--line); }
+</style>
+</head>
+<body>
+<header><h1>Shale Web</h1><span>inference on WASM · WebGPU · hybrid</span><span id="env" class="pill"></span></header>
+<main>
+  <section>
+    <h2>Model &amp; backend</h2>
+    <div><label>.sil model <input type="file" id="file" accept=".sil"></label></div>
+    <div>
+      <label>Backend
+        <select id="backend"><option>wasm</option><option>webgpu</option><option>hybrid</option></select>
+      </label>
+      <label id="splitWrap">GPU layers <input type="range" id="split" min="1" max="1" value="1"><b id="splitv"></b></label>
+      <button id="load" disabled>Load</button>
+    </div>
+    <div id="layers"></div>
+    <div style="color:var(--dim)"><span style="color:var(--gpu)">■</span> WebGPU &nbsp; <span style="color:var(--cpu)">■</span> WASM (CPU)</div>
+    <div class="kv" id="modelinfo" style="margin-top:8px"></div>
+  </section>
+
+  <section>
+    <h2>Generate</h2>
+    <textarea id="prompt">Hello</textarea>
+    <div style="margin-top:4px">
+      <label>Input
+        <select id="mode"><option value="bytes">text → raw bytes (id = byte+1)</option><option value="ids">token ids (comma separated)</option></select>
+      </label>
+      <label>max new <input id="maxnew" type="number" value="48" style="width:64px"></label>
+      <label>temp <input id="temp" type="number" value="0" step="0.1" style="width:56px"></label>
+      <button id="go" disabled>Generate</button><button id="stop" disabled>Stop</button>
+    </div>
+    <div id="out"></div>
+    <div style="color:var(--dim);margin-top:4px">Byte mode matches BPE1 base ids only (1..256); merged-token models need ids until the JS tokenizer lands.</div>
+  </section>
+
+  <section>
+    <h2>Throughput</h2>
+    <div id="big">0.0 <small>tok/s</small></div>
+    <canvas id="spark" width="600" height="70"></canvas>
+    <div class="kv" id="gauges" style="margin-top:6px"></div>
+  </section>
+
+  <section>
+    <h2>Phase timing (mean ms · last)</h2>
+    <div id="phases"></div>
+    <h2 style="margin-top:10px">Top-8 next-token logits</h2>
+    <div id="topk"></div>
+  </section>
+
+  <section class="wide">
+    <h2>Log
+      <select id="lvl"><option>debug</option><option selected>info</option><option>warn</option><option>error</option></select>
+      <button id="dl">Download</button><button id="clr">Clear</button>
+      <button id="sysinfo">Print WebGPU info</button>
+    </h2>
+    <div id="log"></div>
+  </section>
+</main>
+<script type="module" src="./dist/app.js"></script>
+</body>
+</html>

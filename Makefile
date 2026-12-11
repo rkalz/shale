@@ -52,4 +52,22 @@ test: $(OUT)
 clean:
 	rm -rf build/shale build/shale.exe build/shale_portable build/shale_portable.exe
 
-.PHONY: all portable test clean
+# ---- Web: WASM / WebGPU / hybrid (see docs/ports/web.md) ----
+# web-wasm: build web/shale.wasm   web-fixtures: synthetic .sil + scalar reference logits
+# web-ts: build the TypeScript runtime into web/dist   web-test: wasm parity vs native scalar
+web-wasm:
+	./scripts/build_wasm.sh
+
+web-ts:
+	cd web && npm install --no-audit --no-fund && npx tsc -p .
+
+web-fixtures:
+	@mkdir -p build/web/fixtures
+	$(CC) -O2 -std=c99 -Wall -Wextra -Isrc -DSIL_NO_OPENCL -DSIL_NO_X86_SIMD -DSIL_SINGLE_THREAD \
+	  scripts/web/gen_reference.c src/core/silicon_format.c src/backends/cpu/cpu_scalar.c -o build/web/gen_reference -lm
+	build/web/gen_reference build/web/fixtures
+
+web-test: web-wasm web-fixtures web-ts
+	node web/dist/parity_node.js build/web/fixtures
+
+.PHONY: all portable test clean web-wasm web-ts web-fixtures web-test
