@@ -5,6 +5,7 @@ import { describeWebGpu } from '../../backends/webgpu/webgpu_device.js';
 import type { Engine, Backend } from '../../backends/web_backend.js';
 import { loadAssets, URLS, type Assets } from './web_host.js';
 import { WebTokenizer } from '../../backends/wasm/wasm_tokenizer.js';
+import { runBench } from '../../bench/web_bench.js';
 import { QUANT_NAMES, parseSil, type SilModel } from '../../core/web_silicon_format.js';
 import type { LogLevel, LogEntry } from '../../runtime/web_telemetry.js';
 
@@ -140,14 +141,14 @@ async function initDefaultModel(): Promise<void> {
 }
 $('load').onclick = async () => {
   if (!silBuf) return;
-  $<HTMLButtonElement>('load').disabled = $<HTMLButtonElement>('go').disabled = true; tel.reset();
+  $<HTMLButtonElement>('load').disabled = $<HTMLButtonElement>('go').disabled = $<HTMLButtonElement>('benchbtn').disabled = true; tel.reset();
   await yieldFrame();
   try {
     assets ??= await loadAssets();
     await yieldFrame();
     eng = await createEngine({ backend: $<HTMLSelectElement>('backend').value as Backend, sil: silBuf, wasm: assets.wasm, kernels: assets.kernels,
       split: $<HTMLInputElement>('autosplit').checked ? 'auto' : +$<HTMLInputElement>('split').value, telemetry: tel });
-    $<HTMLButtonElement>('go').disabled = false;
+    $<HTMLButtonElement>('go').disabled = $<HTMLButtonElement>('benchbtn').disabled = false;
   } catch (err) { tel.error('load failed: ' + ((err as Error).stack ?? String(err))); eng = null; }
   $<HTMLButtonElement>('load').disabled = false;
   drawLayers();
@@ -181,6 +182,34 @@ $('go').onclick = async () => {
 };
 $('stop').onclick = () => abort?.abort();
 
+$('benchbtn').onclick = async () => {
+  if (!silBuf) return;
+  $<HTMLButtonElement>('benchbtn').disabled = $<HTMLButtonElement>('go').disabled = true;
+  $('benchout').textContent = 'Running benchmark…';
+  try {
+    assets ??= await loadAssets();
+    const backends: Backend[] = hasGpu ? ['wasm', 'webgpu', 'hybrid'] : ['wasm'];
+    const rep = await runBench({
+      models: [{ name: $<HTMLSelectElement>('modelsel').value || 'model', sil: silBuf }],
+      backends,
+      hybridSplits: 'auto',
+      promptTokens: 16, decodeTokens: 32, warmupTokens: 4, repeats: 1, profileTokens: 0,
+      createEngine: (backend, sil, split, t) => createEngine({ backend, sil, wasm: assets!.wasm, kernels: assets!.kernels, split, telemetry: t }),
+      log: (l) => tel.info(l),
+    });
+    const mx = Math.max(1, ...rep.records.map((r) => r.decodeTokPerSec ?? 0));
+    $('benchout').innerHTML = rep.records.map((r) => {
+      if (r.error) return `<div class="bar"><div class="n">${r.backend}</div><div style="color:var(--bad)">${r.error}</div></div>`;
+      const tps = r.decodeTokPerSec ?? 0;
+      const color = r.backend === 'webgpu' ? 'var(--gpu)' : r.backend === 'wasm' ? 'var(--cpu)' : 'var(--ok)';
+      return `<div class="bar"><div class="n">${r.backend}${r.split === 'auto' ? ' (auto)' : ''}</div><div class="t"><i style="width:${(100 * tps / mx).toFixed(1)}%;background:${color}"></i></div><div class="v">${tps.toFixed(1)} tok/s</div></div>`;
+    }).join('');
+  } catch (err) {
+    $('benchout').textContent = 'Benchmark failed: ' + ((err as Error).message ?? String(err));
+  }
+  $<HTMLButtonElement>('benchbtn').disabled = $<HTMLButtonElement>('go').disabled = false;
+};
+
 // ---- stats rendering
 function spark(): void {
   const cv = $<HTMLCanvasElement>('spark'), g = cv.getContext('2d')!, ms = tel.tokenMs;
@@ -193,12 +222,14 @@ function refresh(): void {
   const s = tel.snapshot();
   $('big').innerHTML = `${s.tokPerSec.toFixed(1)} <small>tok/s (last 32)</small>`;
   const b = $<HTMLSelectElement>('backend').value;
-  const gpuMs = s.phases['hybrid.gpu']?.total ?? 0;
-  const cpuMs = (s.phases['hybrid.cpu_layers']?.total ?? 0) + (s.phases['hybrid.cpu_head']?.total ?? 0);
-  const totMs = gpuMs + cpuMs;
-  const gpuPct = b === 'webgpu' ? 100 : b === 'wasm' ? 0 : (totMs > 0 ? (100 * gpuMs / totMs) : 50);
-  const cpuPct = 100 - gpuPct;
-  $('util').innerHTML = `<div class="bar"><div class="n">GPU ${gpuPct.toFixed(0)}% · CPU ${cpuPct.toFixed(0)}%</div><div class="t" style="display:flex"><i style="width:${gpuPct.toFixed(1)}%;background:var(--gpu)"></i><i style="width:${cpuPct.toFixed(1)}%;background:var(--cpu)"></i></div></div>`;
+  const wallMs = s.phases['forward']?.total ?? 0;
+  const gpuMs = s.phases['hybrid.gpu']?.total ?? (b === 'webgpu' ? wallMs : 0);
+  const cpuMs = (s.phases['hybrid.cpu_layers']?.total ?? 0) + (s.phases['hybrid.cpu_head']?.total ?? 0) + (b === 'wasm' ? wallMs : 0);
+  const gpuActive = wallMs > 0 ? Math.min(100, 100 * gpuMs / wallMs) : 0;
+  const cpuActive = wallMs > 0 ? Math.min(100, 100 * cpuMs / wallMs) : 0;
+  $('util').innerHTML =
+    `<div class="bar"><div class="n">GPU active</div><div class="t"><i style="width:${gpuActive.toFixed(1)}%;background:var(--gpu)"></i></div><div class="v">${gpuActive.toFixed(0)}%</div></div>` +
+    `<div class="bar"><div class="n">CPU active</div><div class="t"><i style="width:${cpuActive.toFixed(1)}%;background:var(--cpu)"></i></div><div class="v">${cpuActive.toFixed(0)}%</div></div>`;
   if (b === 'hybrid' && $<HTMLInputElement>('autosplit').checked) drawLayers();
   const rows = Object.entries(s.phases), mx = Math.max(1e-6, ...rows.map(([, p]) => p.total / p.count));
   $('phases').innerHTML = rows.map(([n, p]) => {

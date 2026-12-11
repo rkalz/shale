@@ -57,6 +57,7 @@
       <label>max new <input id="maxnew" type="number" value="48" style="width:64px"></label>
       <label>temp <input id="temp" type="number" value="0" step="0.1" style="width:56px"></label>
       <button id="go" disabled>Generate</button><button id="stop" disabled>Stop</button>
+      <button id="benchbtn" disabled>Benchmark</button>
     </div>
     <div id="out"></div>
   </section>
@@ -72,6 +73,8 @@
   <section>
     <h2>Phase timing (mean ms · last)</h2>
     <div id="phases"></div>
+    <h2 style="margin-top:10px">Benchmark</h2>
+    <div id="benchout" style="color:var(--dim)">Click Benchmark to compare backends on the current model.</div>
   </section>
 
   <section class="wide">
