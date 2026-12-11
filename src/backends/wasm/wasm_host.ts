@@ -51,9 +51,17 @@ export class WasmEngine implements Engine {
     self.x = inst.exports as unknown as WasmExports;
     self.cfg = parseSil(silBuffer).cfg;
     const len = silBuffer.byteLength;
-    const ptr = self.x.shale_alloc(len);
+    const ptr = self.x.shale_alloc(len) >>> 0;
     if (!ptr) throw new Error('wasm: out of memory loading model (' + len + ' bytes)');
-    new Uint8Array(self.x.memory.buffer, ptr, len).set(new Uint8Array(silBuffer));
+    const src = new Uint8Array(silBuffer);
+    const CHUNK = 32 * 1024 * 1024;
+    const inBrowserMain = typeof document !== 'undefined';
+    for (let off = 0; off < len; off += CHUNK) {
+      const end = Math.min(len, off + CHUNK);
+      new Uint8Array(self.x.memory.buffer, ptr + off, end - off).set(src.subarray(off, end));
+      if (inBrowserMain && end < len) await new Promise((r) => setTimeout(r, 0));
+    }
+    if (inBrowserMain && len > CHUNK) await new Promise((r) => setTimeout(r, 0));
     const rc = self.x.shale_load(ptr, len);
     if (rc !== 0) throw new Error('wasm: shale_load failed (' + rc + ')');
     self.firstLayer = opts.firstLayer ?? 0;
@@ -62,7 +70,7 @@ export class WasmEngine implements Engine {
     return self;
   }
 
-  private f32(ptr: number, n: number): Float32Array { return new Float32Array(this.x.memory.buffer, ptr, n); }
+  private f32(ptr: number, n: number): Float32Array { return new Float32Array(this.x.memory.buffer, ptr >>> 0, n); }
   resetKv(): void { this.x.shale_reset_kv(); }
   ffnSparsity(): number { return this.x.shale_ffn_sparsity(); }
 
@@ -95,7 +103,8 @@ export class WasmEngine implements Engine {
   /** Profile layers [l0, l1) (+ optional embed / head); used standalone and by HybridEngine. */
   async profileSegment(token: number, pos: number, l0: number, l1: number, doEmb: boolean, doHead: boolean): Promise<ProfileResult> {
     const nL = Math.max(0, l1 - l0);
-    const ptr = this.x.shale_alloc((10 + Math.max(1, nL)) * 8);
+    const ptr = this.x.shale_alloc((10 + Math.max(1, nL)) * 8) >>> 0;
+    if (!ptr) throw new Error('wasm: out of memory profiling step');
     this.x.shale_profile_step(token, pos, l0, l1, doEmb ? 1 : 0, doHead ? 1 : 0, ptr, ptr + 80);
     const cats = new Float64Array(this.x.memory.buffer, ptr, 10);
     const perLayer = Array.from(new Float64Array(this.x.memory.buffer, ptr + 80, nL));
@@ -129,7 +138,8 @@ export class WasmEngine implements Engine {
   }
   async prefill(tokens: ArrayLike<number>, start = 0): Promise<void> {
     const n = tokens.length;
-    const ptr = this.x.shale_alloc(n * 4);
+    const ptr = this.x.shale_alloc(n * 4) >>> 0;
+    if (!ptr) throw new Error('wasm: out of memory in prefill');
     new Int32Array(this.x.memory.buffer, ptr, n).set(tokens);
     const rc = this.x.shale_prefill(ptr, n, start);
     this.x.shale_heap_release();

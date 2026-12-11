@@ -11,7 +11,8 @@
   *{box-sizing:border-box}
   html,body{height:100%;margin:0;overflow:hidden}
   body{display:flex;flex-direction:column;background:#0e1117;color:#e6edf3;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px}
-  @media(max-width:980px){html,body{height:auto;overflow:auto}.wrap{grid-template-columns:1fr!important;flex:none;height:auto}.tm{min-height:560px}}
+  @media(max-width:980px){html,body{height:auto;overflow:auto}.wrap{grid-template-columns:1fr!important;flex:none;height:auto}.tm{min-height:480px;height:auto;overflow:visible}}
+  @media(max-width:740px){.tm{grid-template-columns:1fr}input,select{font-size:16px}}
   .top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding:9px 14px;background:#161b22;border-bottom:1px solid #2d3542;flex-shrink:0}
   .brand-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
   .brand{font-size:15px;font-weight:700;color:#58a6ff}
@@ -30,7 +31,6 @@
   select.err{border-color:#f85149;color:#f85149}
   .wrap{width:100%;flex:1;min-height:0;padding:10px 12px;display:grid;grid-template-columns:minmax(500px,1.28fr) minmax(400px,1fr);gap:10px}
   .tm{display:grid;grid-template-columns:220px 1fr;gap:10px;background:#161b22;border:1px solid #2d3542;border-radius:6px;padding:10px;min-height:0;overflow:hidden}
-  @media(max-width:740px){.tm{grid-template-columns:1fr}}
   .cards{display:flex;flex-direction:column;gap:6px;min-height:0;height:100%}
   .card{flex:0 0 auto;min-height:54px;display:flex;align-items:center;justify-content:space-between;gap:6px;padding:7px 9px;background:#0e1117;border:1px solid #2d3542;border-radius:5px;cursor:pointer}
   .card:hover{border-color:#445063}
@@ -73,13 +73,20 @@
   .ctab.act{background:#1f6feb;border-color:#388bfd;color:#fff}
   .chat-box{background:#0b0f14;border:1px solid #2d3542;border-radius:4px;padding:7px 9px;min-height:84px;max-height:145px;overflow-y:auto;font-size:12px;line-height:1.42;color:#e6edf3;white-space:pre-wrap;word-break:break-word}
   .chat-box.empty{color:#8b949e}
-  .bench-vis{background:#0b0f14;border:1px solid #2d3542;border-radius:4px;padding:8px 10px;max-height:190px;overflow-y:auto;display:flex;flex-direction:column;gap:4px;font-size:11px}
+  .bench-vis{background:#0b0f14;border:1px solid #2d3542;border-radius:4px;padding:8px 10px;max-height:250px;overflow-y:auto;display:flex;flex-direction:column;gap:5px;font-size:11px}
+  .suite-tbl{width:100%;border-collapse:collapse;font-size:11px;margin-bottom:4px}
+  .suite-tbl th{color:#8b949e;font-weight:700;text-align:right;padding:3px 6px;border-bottom:1px solid #2d3542;white-space:nowrap}
+  .suite-tbl th:first-child,.suite-tbl th:nth-child(2){text-align:left}
+  .suite-tbl td{text-align:right;padding:3px 6px;border-bottom:1px solid #161b22;white-space:nowrap;color:#c9d1d9}
+  .suite-tbl td:first-child{text-align:left;font-weight:700;color:#e6edf3}
+  .suite-tbl td:nth-child(2){text-align:left;color:#8b949e}
   .io-box{background:#0b0f14;border:1px solid #2d3542;border-radius:4px;padding:7px 9px;font-size:11px;display:flex;flex-direction:column;gap:5px}
   .prog{height:12px;background:#161b22;border:1px solid #2d3542;border-radius:3px;overflow:hidden}
   .prog i{display:block;height:100%;background:#3fb950;transition:width .1s linear}
   .lan-list{max-height:135px;overflow-y:auto;display:flex;flex-direction:column;gap:4px;background:#0b0f14;border:1px solid #2d3542;border-radius:4px;padding:6px}
   .lan-it{display:flex;justify-content:space-between;align-items:center;gap:6px;font-size:11px;border-bottom:1px solid #161b22;padding-bottom:3px}
   .warn-banner{background:#2d1215;border:1px solid #f85149;color:#ffa198;border-radius:4px;padding:5px 8px;font-size:11px}
+  .amber-banner{background:#2d220e;border:1px solid #d29922;color:#f0c674;border-radius:4px;padding:6px 9px;font-size:11px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px}
   pre#logs{margin:0;background:#0b0f14;border:1px solid #2d3542;border-radius:4px;padding:9px;flex:1;min-height:160px;overflow-y:auto;white-space:pre-wrap;word-break:break-word;font-size:12px;line-height:1.38;color:#c9d1d9}
   .toast-wrap{position:fixed;top:56px;right:16px;z-index:9000;display:flex;flex-direction:column;gap:8px;pointer-events:none}
   .toast{width:330px;background:#161b22;border:1px solid #30363d;border-left:4px solid #58a6ff;border-radius:5px;padding:8px 11px;box-shadow:0 8px 24px rgba(0,0,0,.5)}
@@ -149,6 +156,7 @@
   </div>
 
   <div class="right-col" id="rightCol">
+    <div class="amber-banner hide" id="gpuWarn"></div>
     <div class="panel" id="ctrlPanel">
       <div class="bar">
         <div class="ctabs">
@@ -191,6 +199,7 @@
           <span style="flex:1"></span>
           <button class="go" id="qSelfTest">Self-Test</button>
           <button id="qBench">Bench</button>
+          <button id="qSuite" title="Run multi-model benchmark suite across catalog models">Bench Suite</button>
           <button id="qShapes">Bench Shapes</button>
           <button id="qVerify">Verify</button>
           <button id="qProf">Profile</button>
@@ -213,15 +222,31 @@
 
       <div id="cp_ben" class="panel hide" style="padding:0;border:0;background:transparent">
         <div class="row">
-          <button class="go" id="bRunBench">Bench Selected Model</button>
+          <button class="go" id="bRunSuite">Run Full Model Suite</button>
+          <select id="bSuitePreset" title="Select which real .sil models to benchmark">
+            <option value="canonical">Canonical Suite (2M → 1.1B)</option>
+            <option value="shale">Shale Release Suite (2M → 25M)</option>
+            <option value="all">All Catalog Models</option>
+          </select>
+          <label class="sub" style="display:flex;align-items:center;gap:4px;cursor:pointer" title="Verify WebGPU &amp; Hybrid logits against reference / WASM C99 scalar"><input type="checkbox" id="bVerifySuite" checked> Verify</label>
+          <span style="flex:1"></span>
+          <button id="bDlSuiteMd" disabled title="Download Markdown report">Export MD</button>
+          <button id="bDlSuiteJson" disabled title="Download structured JSON report">Export JSON</button>
+        </div>
+        <div class="row">
+          <button id="bRunBench">Bench Selected</button>
           <label class="sub" style="display:flex;align-items:center;gap:4px;cursor:pointer"><input type="checkbox" id="bSweep"> Sweep Splits</label>
           <button id="bRunShapes">Bench Shapes</button>
+          <select id="bShapesScope" title="Synthetic industry shape sweep scope">
+            <option value="core">Core Shapes (2M → 360M)</option>
+            <option value="industry">Full Industry (2M → 7B + @512)</option>
+          </select>
           <button id="bRunVerify">Verify Parity</button>
-          <button id="bRunProf">Decode Profile</button>
+          <button id="bRunProf">Profile</button>
           <button id="bRunSelf">Self-Test</button>
         </div>
         <div class="bench-vis" id="benchVis">
-          <span class="sub">Run <b>Bench</b> (`--bench`), <b>Bench Shapes</b> (`--bench-shapes`), <b>Verify</b> (`--verify`), or <b>Profile</b> (`--profile`) to visualize decode/prefill tok/s, memory bandwidth, and per-kernel timings.</span>
+          <span class="sub">Run <b>Full Model Suite</b> (multi-model 2M → 1.1B sweep), <b>Bench Selected</b> (`--bench`), <b>Bench Shapes</b> (`--bench-shapes`), <b>Verify</b> (`--verify`), or <b>Profile</b> (`--profile`) to compare throughput, memory bandwidth, and per-kernel timings.</span>
         </div>
       </div>
 

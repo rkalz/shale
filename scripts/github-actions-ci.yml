@@ -2,7 +2,7 @@ name: Shale CI
 
 on:
   push:
-    branches: [ main, xbox-one ]
+    branches: [ main, xbox-one, wasm-webgpu ]
   pull_request:
 
 concurrency:
@@ -116,12 +116,36 @@ jobs:
         run: xwin --accept-license --arch x86_64 splat --disable-symlinks --output "$HOME/.xwin"
       - name: Cross-compile & sign Xbox UWP MSIX from macOS ARM64
         run: ./scripts/xbox_uwp/build_xbox.sh
+      - name: Build freestanding WebAssembly modules (-Werror) on macOS ARM64
+        run: ./scripts/web/build_wasm.sh
       - name: Upload macOS-built Xbox UWP MSIX artifact
         uses: actions/upload-artifact@v7
         with:
           name: shale-xbox-uwp-msix-macos-arm64
           path: build/xbox/shale_xbox.msix
           retention-days: 14
+
+  web-wasm-ts:
+    name: Web (Freestanding WASM + TypeScript + Parity & Bench Smoke)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Clang & LLD (wasm-ld)
+        run: sudo apt-get update && sudo apt-get install -y clang lld
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+      - name: Build WASM (-Werror), compile TypeScript, & run parity + tokenizer + bench CI suite
+        run: |
+          ./scripts/web/build_wasm.sh
+          npm ci --no-audit --no-fund
+          npx tsc -p .
+          make web-fixtures web-tok-refs
+          node build/web/js/scripts/web/web_parity_cli.js build/web/fixtures
+          node build/web/js/scripts/web/web_tokenizer_cli.js build/web/tokenizer_fixtures build/web/tokenizer_refs
+          node build/web/js/scripts/web/web_bench_cli.js --models build/web/fixtures/t158.sil,build/web/fixtures/q4_silu.sil --repeats 1 --prompt 4 --decode 6 --refs build/web/fixtures --label ci-smoke --out build/web/results/ci-smoke.json
+          node build/web/js/scripts/web/web_analyze_cli.js build/web/results/ci-smoke.json
 
   docs-lint:
     name: Mermaid Chart Syntax Lint

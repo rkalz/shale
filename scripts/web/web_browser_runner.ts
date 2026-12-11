@@ -1,7 +1,8 @@
 // Automated browser benchmark: serves the repo, launches Chrome with WebGPU, runs src/ui/web/bench.html and
 // saves the JSON report (+ Markdown).   node build/web/js/scripts/web/web_browser_runner.js [options]
-//   --models a,b        model names under models/ (default shale_13m_15k_best_t158)
-//   --backends wasm,webgpu,hybrid   --splits auto|sweep|1,2,3   --prompt 32 --decode 64 --repeats 3
+//   --suite             run canonical multi-model suite (2M -> 1.1B) with adaptive token budgets
+//   --models a,b|suite|shale|all   model names under models/ (default shale_13m_15k_best_t158)
+//   --backends wasm,webgpu,hybrid   --splits auto|sweep|1,2,3   --prompt 32 --decode 64 --repeats 3 --adaptive 1
 //   --label name   --chrome /path/to/chrome   --headed   --out file.json   --port 8137
 import http from 'node:http';
 import { createReadStream, existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
@@ -62,7 +63,15 @@ try {
   page.on('console', (m) => { if (m.type() === 'error') console.error('[page]', m.text()); });
   page.on('pageerror', (e) => console.error('[pageerror]', String(e)));
   const q = new URLSearchParams({ auto: '1' });
-  for (const k of ['models', 'backends', 'splits', 'prompt', 'decode', 'repeats', 'label']) { const v = args.get(k); if (v) q.set(k, v); }
+  if (args.has('suite')) {
+    if (!args.has('models')) args.set('models', 'suite');
+    if (!args.has('adaptive')) args.set('adaptive', '1');
+    if (!args.has('repeats')) args.set('repeats', '1');
+    if (!args.has('decode')) args.set('decode', '32');
+    if (!args.has('prompt')) args.set('prompt', '16');
+    if (!args.has('label')) args.set('label', 'suite');
+  }
+  for (const k of ['models', 'backends', 'splits', 'prompt', 'decode', 'repeats', 'adaptive', 'label']) { const v = args.get(k); if (v) q.set(k, v); }
   await page.goto(`${base}/src/ui/web/bench.html?${q}`);
   let seen = 0;
   const timeoutMs = Number(args.get('timeout') ?? 900) * 1000, t0 = Date.now();

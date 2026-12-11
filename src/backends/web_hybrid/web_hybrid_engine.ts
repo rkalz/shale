@@ -197,11 +197,27 @@ export class HybridEngine implements Engine {
       if (s === N) return null;
       x = r.x!; v0 = r.v0 ?? null;
     }
-    // CPU: layers [s, N) (+ lm_head)
-    const t1 = performance.now();
+    // CPU: layers [s, N) (+ lm_head). Slice large models across frames on browser main thread so UI never stalls.
     this.wasm.setHidden(x, v0);
-    this.wasm.runLayers(pos, s, N);
-    const layersMs = performance.now() - t1;
+    let layersMs = 0;
+    const inBrowserMain = typeof document !== 'undefined';
+    if (inBrowserMain && c.dModel >= 768 && N - s > 2) {
+      let frameStart = performance.now();
+      for (let l = s; l < N; l += 2) {
+        const end = Math.min(N, l + 2);
+        const ts = performance.now();
+        this.wasm.runLayers(pos, l, end);
+        layersMs += performance.now() - ts;
+        if (end < N && performance.now() - frameStart >= 18) {
+          await new Promise((res) => setTimeout(res, 0));
+          frameStart = performance.now();
+        }
+      }
+    } else {
+      const t1 = performance.now();
+      this.wasm.runLayers(pos, s, N);
+      layersMs = performance.now() - t1;
+    }
     tel.record('hybrid.cpu_layers', layersMs); this.last['wasm.layers'] = { ms: layersMs, count: N - s };
     let res: ForwardResult | null = null, headMs: number | null = null;
     if (needHead) {

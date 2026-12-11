@@ -82,6 +82,13 @@ web-tok-refs:
 web-tok-test: web-wasm web-ts web-tok-refs
 	node build/web/js/scripts/web/web_tokenizer_cli.js
 
+web-ci: web-test web-tok-test
+	node build/web/js/scripts/web/web_bench_cli.js --models build/web/fixtures/t158.sil,build/web/fixtures/q4_silu.sil --repeats 1 --prompt 4 --decode 6 --refs build/web/fixtures --label ci-smoke --out build/web/results/ci-smoke.json
+	node build/web/js/scripts/web/web_analyze_cli.js build/web/results/ci-smoke.json
+
+web-serve:
+	python3 scripts/web/serve_web.py
+
 web-models:
 	./scripts/fetch_models.sh
 
@@ -97,10 +104,16 @@ web-bench: web-wasm web-ts web-refs
 web-bench-browser: web-wasm web-ts web-refs
 	node build/web/js/scripts/web/web_browser_runner.js --models $(WEB_MODEL_NAMES) --backends wasm,webgpu,hybrid --label browser
 
+web-bench-suite: web-wasm web-ts web-refs
+	node build/web/js/scripts/web/web_browser_runner.js --suite --backends wasm,webgpu,hybrid
+
+web-bench-node-suite: web-wasm web-ts web-refs
+	node build/web/js/scripts/web/web_bench_cli.js --suite
+
 web-analyze:
 	node build/web/js/scripts/web/web_analyze_cli.js $(ARGS) $(wildcard build/web/results/*.json)
 
 web-clean:
 	rm -rf build/web
 
-.PHONY: all portable test clean web-wasm web-ts web-fixtures web-test web-tok-refs web-tok-test web-models web-external-models web-refs web-bench web-bench-browser web-analyze web-clean
+.PHONY: all portable test clean web-wasm web-ts web-fixtures web-test web-tok-refs web-tok-test web-ci web-serve web-models web-external-models web-refs web-bench web-bench-browser web-bench-suite web-bench-node-suite web-analyze web-clean

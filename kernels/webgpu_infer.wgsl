@@ -263,7 +263,6 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_id) lid
     workgroupBarrier();
   }
   let inv = 1.0 / red[0];
-  storageBarrier();
   workgroupBarrier();
 
   for (var i = lane; i < p.hd; i = i + 64u) {

@@ -78,11 +78,10 @@ static void* bump(size_t n) {
 }
 
 static void zero(void* p, size_t n) {
-    uint8_t* b = (uint8_t*)p;
-    for (size_t i = 0; i < n; i++) b[i] = 0;
+    if (n) __builtin_memset(p, 0, n);
 }
 static void copyf(float* d, const float* s, size_t n) {
-    for (size_t i = 0; i < n; i++) d[i] = s[i];
+    if (n) __builtin_memcpy(d, s, n * sizeof(float));
 }
 
 /* ---------------- engine state ---------------- */
@@ -221,7 +220,8 @@ EXPORT int32_t shale_create(int32_t first_layer) {
     g_rsin = (float*)bump((size_t)c->max_seq_len * half * 4u);
     if (!g_x || !g_xb || !g_xb2 || !g_hb || !g_hb2 || !g_q || !g_k || !g_v || !g_v0 || !g_att ||
         !g_logits || !g_lut || !g_kc || !g_vc || !g_rcos || !g_rsin) return -1;
-    zero(g_kc, kv_n * 4u); zero(g_vc, kv_n * 4u); zero(g_v0, (size_t)kvdim * 4u);
+    /* Freshly grown WASM linear memory is guaranteed zero-initialized by the spec; only clear if reusing heap. */
+    if (g_heap_mark) { zero(g_kc, kv_n * 4u); zero(g_vc, kv_n * 4u); zero(g_v0, (size_t)kvdim * 4u); }
     for (int32_t p = 0; p < c->max_seq_len; p++)
         for (int32_t i = 0; i < half; i++) {
             float freq = 1.0f / js_powf(c->rope_theta, (float)(2 * i) / (float)c->head_dim);

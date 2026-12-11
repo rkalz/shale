@@ -17,6 +17,35 @@ export function renderReport(rep: BenchReport, baseline?: BenchReport, threshold
 
   const models = [...new Set(rep.records.map((r) => r.model))];
   const base = new Map((baseline?.records ?? []).map((r) => [key(r), r]));
+
+  if (models.length > 1) {
+    out.push('## Multi-Model Suite Summary', '');
+    out.push('| model | quant & shape | streamed/tok | wasm tok/s | webgpu tok/s | hybrid (auto) tok/s | vs wasm | peak GB/s | verify |');
+    out.push('|:--|:--|--:|--:|--:|--:|--:|--:|:--:|');
+    for (const m of models) {
+      const recs = rep.records.filter((r) => r.model === m);
+      const first = recs[0];
+      const w = recs.find((r) => r.backend === 'wasm' && !r.error);
+      const g = recs.find((r) => r.backend === 'webgpu' && !r.error);
+      const h = recs.find((r) => r.backend === 'hybrid' && (r.split === 'auto' || r.split === undefined) && !r.error);
+      const valid = recs.filter((r) => !r.error && r.decodeTokPerSec);
+      const best = valid.length ? valid.reduce((a, b) => (b.decodeTokPerSec! > a.decodeTokPerSec! ? b : a)) : undefined;
+      const peakGbs = valid.length ? Math.max(...valid.map((r) => r.effectiveGBs ?? 0)) : undefined;
+      const nonWasm = [g, h].filter((r): r is BenchRecord => Boolean(r && r.decodeTokPerSec));
+      const bestAccel = nonWasm.length ? Math.max(...nonWasm.map((r) => r.decodeTokPerSec!)) : undefined;
+      const vs = w?.decodeTokPerSec && bestAccel ? `${f(bestAccel / w.decodeTokPerSec, 2)}×` : '–';
+      const verRecs = recs.filter((r) => r.verify);
+      const ver = verRecs.length === 0 ? '–'
+        : verRecs.every((r) => r.verify!.pass)
+          ? `✅ ${Math.max(...verRecs.map((r) => r.verify!.maxAbsDiff)).toExponential(1)}`
+          : '❌ FAIL';
+      const fmtCell = (r: BenchRecord | undefined): string =>
+        !r ? '–' : (r === best ? `**${f(r.decodeTokPerSec)}**` : f(r.decodeTokPerSec));
+      out.push(`| **${m}** | ${first.quant} (L=${first.layers}, d=${first.dModel}, V=${first.vocab}) | ${(first.activeBytes / 1048576).toFixed(2)} MiB | ${fmtCell(w)} | ${fmtCell(g)} | ${fmtCell(h)} | ${vs} | ${f(peakGbs, 2)} | ${ver} |`);
+    }
+    out.push('');
+  }
+
   for (const m of models) {
     const recs = rep.records.filter((r) => r.model === m);
     const first = recs[0];

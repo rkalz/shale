@@ -1,16 +1,130 @@
 // Platform-agnostic benchmark / profiling harness (no DOM, Node or GPU APIs; hosts inject engines + env).
-// Benchmark / profiling harness: the web analogue of `shale --bench`, `--verify` and `--profile`.
+// Benchmark / profiling harness: the web analogue of `shale --bench`, `--bench-shapes`, `--verify` and `--profile`.
 // Environment-agnostic (Node + browser). Produces a structured, versioned JSON report that
-// analyze.ts turns into Markdown tables and regression verdicts.
-import type { Backend, Engine, EngineFactory, HybridSplit } from '../backends/web_backend.js';
+// web_report.ts turns into Markdown tables and regression verdicts.
+import type { Backend, Engine, EngineFactory, HybridSplit, ProfileResult } from '../backends/web_backend.js';
 import { Telemetry } from '../runtime/web_telemetry.js';
-import { QUANT_NAMES, parseSil, type SilModel } from '../core/web_silicon_format.js';
-import type { ProfileResult } from '../backends/web_backend.js';
+import { FLAG, QUANT, QUANT_NAMES, parseSil, type SilModel } from '../core/web_silicon_format.js';
 
 export const REPORT_SCHEMA = 1;
 
-export interface ModelInput { name: string; sil: ArrayBuffer; ref?: Ref }
 export interface Ref { tokens: number[]; argmax: number[]; logits: number[][] }
+
+export interface ModelInput {
+  name: string;
+  sil?: ArrayBuffer;
+  ref?: Ref;
+  /** Lazy loader so multi-model suites stream & benchmark one .sil buffer in memory at a time. */
+  load?: () => Promise<{ sil: ArrayBuffer; ref?: Ref }>;
+  promptTokens?: number;
+  decodeTokens?: number;
+  warmupTokens?: number;
+}
+
+/** Canonical 6-scale pretrained model suite spanning 2M -> 1.1B across T158 & Q4_0. */
+export const CANONICAL_MODEL_SUITE = [
+  'shale_2m_8k_muon_best_t158',
+  'shale_13m_15k_best_t158',
+  'shale_25m_organic_v3_sft_t158',
+  'smollm2_135m_q4',
+  'smollm2_360m_q4',
+  'tinyllama_1b_q4',
+] as const;
+
+/** Fast Shale-native T158 release suite (2M / 13M 4K / 13M 8K / 25M). */
+export const SHALE_RELEASE_SUITE = [
+  'shale_2m_8k_muon_best_t158',
+  'shale_13m_15k_best_t158',
+  'shale_13m_organic_v3_8k_sft_t158',
+  'shale_25m_organic_v3_sft_t158',
+] as const;
+
+export type SuitePreset = 'canonical' | 'shale' | 'all';
+
+/** Resolve and size-sort a multi-model suite preset against the models available in manifest/disk. */
+export function resolveSuiteModels(preset: SuitePreset, available: { name: string; bytes?: number }[]): string[] {
+  const byName = new Map(available.map((m) => [m.name.replace(/\.sil$/, ''), m.bytes ?? 0]));
+  const pick = (want: readonly string[]): string[] => want.filter((n) => byName.has(n));
+  if (preset === 'canonical') {
+    const got = pick(CANONICAL_MODEL_SUITE);
+    if (got.length > 0) return got;
+  }
+  if (preset === 'shale') {
+    const got = pick(SHALE_RELEASE_SUITE);
+    if (got.length > 0) return got;
+  }
+  return [...byName.entries()]
+    .sort((a, b) => (a[1] - b[1]) || a[0].localeCompare(b[0]))
+    .map(([name]) => name);
+}
+
+/** Industry Small-LLM synthetic benchmark shapes (mirrors `cmd_bench_shapes` in `src/bench/bench.c`). */
+export interface IndustryShapeSpec {
+  name: string;
+  dModel: number;
+  nLayers: number;
+  nHeads: number;
+  nKvHeads: number;
+  headDim: number;
+  dFf: number;
+  vocab: number;
+  quants: number[];
+  flags?: number;
+  tier: 'core' | 'industry';
+}
+
+export const INDUSTRY_BENCH_SHAPES: IndustryShapeSpec[] = [
+  { name: 'Shale-2M',       dModel: 160,  nLayers: 4,  nHeads: 5,  nKvHeads: 1, headDim: 32,  dFf: 480,   vocab: 4096,   quants: [QUANT.T158],             tier: 'core' },
+  { name: 'Shale-13M',      dModel: 320,  nLayers: 10, nHeads: 10, nKvHeads: 2, headDim: 32,  dFf: 960,   vocab: 4096,   quants: [QUANT.T158],             tier: 'core' },
+  { name: 'Shale-25M',      dModel: 448,  nLayers: 12, nHeads: 14, nKvHeads: 2, headDim: 32,  dFf: 1280,  vocab: 4096,   quants: [QUANT.T158],             tier: 'core' },
+  { name: 'SmolLM2-135M',   dModel: 576,  nLayers: 30, nHeads: 9,  nKvHeads: 3, headDim: 64,  dFf: 1536,  vocab: 49152,  quants: [QUANT.T158, QUANT.Q4_0], flags: FLAG.SILU, tier: 'core' },
+  { name: 'SmolLM2-360M',   dModel: 960,  nLayers: 32, nHeads: 15, nKvHeads: 5, headDim: 64,  dFf: 2560,  vocab: 49152,  quants: [QUANT.T158, QUANT.Q4_0], flags: FLAG.SILU, tier: 'core' },
+  { name: 'Qwen2.5-0.5B',   dModel: 896,  nLayers: 24, nHeads: 14, nKvHeads: 2, headDim: 64,  dFf: 4864,  vocab: 151936, quants: [QUANT.T158, QUANT.Q4_0], flags: FLAG.SILU, tier: 'industry' },
+  { name: 'TinyLlama-1.1B', dModel: 2048, nLayers: 22, nHeads: 32, nKvHeads: 4, headDim: 64,  dFf: 5632,  vocab: 32000,  quants: [QUANT.T158, QUANT.Q4_0], flags: FLAG.SILU, tier: 'industry' },
+  { name: 'Qwen2.5-1.5B',   dModel: 1536, nLayers: 28, nHeads: 12, nKvHeads: 2, headDim: 128, dFf: 8960,  vocab: 151936, quants: [QUANT.T158, QUANT.Q4_0], flags: FLAG.SILU, tier: 'industry' },
+  { name: 'Llama-3.2-3B',   dModel: 3072, nLayers: 28, nHeads: 24, nKvHeads: 8, headDim: 128, dFf: 8192,  vocab: 128256, quants: [QUANT.T158, QUANT.Q4_0], flags: FLAG.SILU, tier: 'industry' },
+  { name: 'Mistral-7B',     dModel: 4096, nLayers: 32, nHeads: 32, nKvHeads: 8, headDim: 128, dFf: 14336, vocab: 32000,  quants: [QUANT.T158, QUANT.Q4_0], flags: FLAG.SILU, tier: 'industry' },
+];
+
+export interface ShapeFootprint {
+  paramsM: number;
+  embBytes: number;
+  activeBytes: number;
+  kvBytes: number;
+  silBytes: number;
+  maxGpuBindingBytes: number;
+  wasmTotalBytes: number;
+}
+
+/** Compute exact parameter count and memory/buffer requirements prior to allocating synthetic weights. */
+export function estimateShapeFootprint(sp: IndustryShapeSpec, quant: number, maxSeq = 64): ShapeFootprint {
+  const qDim = sp.nHeads * sp.headDim, kvDim = sp.nKvHeads * sp.headDim;
+  const perLayerParams = 2 * sp.dModel + 2 * sp.dModel * qDim + 2 * sp.dModel * kvDim + 3 * sp.dModel * sp.dFf;
+  const paramsM = (sp.vocab * sp.dModel + sp.nLayers * perLayerParams + sp.dModel) / 1e6;
+
+  const matBytes = (rows: number, cols: number): { qs: number; sc: number; tot: number } => {
+    if (quant === QUANT.FP32) { const b = rows * cols * 4; return { qs: b, sc: 0, tot: b }; }
+    const blk = quant === QUANT.Q4_0 ? 32 : 80;
+    const pcols = Math.ceil(cols / blk) * blk;
+    const nb = pcols / blk;
+    const qs = rows * (quant === QUANT.Q4_0 ? pcols / 2 : nb * 16);
+    const sc = rows * nb * 2;
+    return { qs, sc, tot: qs + sc };
+  };
+
+  const embBytes = sp.vocab * sp.dModel * 4;
+  const head = matBytes(sp.vocab, sp.dModel);
+  const wq = matBytes(qDim, sp.dModel), wk = matBytes(kvDim, sp.dModel), wv = matBytes(kvDim, sp.dModel), wo = matBytes(sp.dModel, qDim);
+  const w1 = matBytes(sp.dFf, sp.dModel), w3 = matBytes(sp.dFf, sp.dModel), w2 = matBytes(sp.dModel, sp.dFf);
+  const layerWeightBytes = sp.dModel * 8 + wq.tot + wk.tot + wv.tot + wo.tot + w1.tot + w3.tot + w2.tot;
+  const active = sp.dModel * 4 + sp.dModel * 4 + head.tot + sp.nLayers * layerWeightBytes;
+  const silBytes = 64 + embBytes + sp.dModel * 4 + head.tot + sp.nLayers * layerWeightBytes;
+  const kvSingle = sp.nLayers * maxSeq * kvDim * 4;
+  const kvBytes = kvSingle * 2;
+  const maxGpuBindingBytes = Math.max(head.qs, w1.qs, w2.qs, wq.qs, kvSingle, sp.vocab * 4);
+  const wasmTotalBytes = silBytes + kvBytes + (sp.vocab + sp.dFf * 4 + sp.dModel * 6) * 4 + 8 * 1024 * 1024;
+  return { paramsM, embBytes, activeBytes: active, kvBytes, silBytes, maxGpuBindingBytes, wasmTotalBytes };
+}
 
 export interface BenchOptions {
   models: ModelInput[];
@@ -22,6 +136,10 @@ export interface BenchOptions {
   warmupTokens?: number;
   repeats?: number;
   profileTokens?: number;
+  /** Scale token budgets per model size & backend so multi-model suites (2M -> 1.1B+) finish promptly. */
+  adaptiveTokens?: boolean;
+  /** When true and a model has no external `.ref.json`, capture 12-token WASM reference logits to verify WebGPU & Hybrid. */
+  verifyAgainstWasm?: boolean;
   /** host-provided engine construction (keeps this module platform-agnostic) */
   createEngine: EngineFactory;
   /** host/environment description recorded in the report (browser UA + GPU, node version, ...) */
@@ -31,6 +149,8 @@ export interface BenchOptions {
   /** when > 0, yield between timed tokens every N ms so browser UIs stay responsive */
   yieldEveryMs?: number;
   onToken?: (info: { backend: Backend; ms: number; activeBytes: number; tel: Telemetry }) => void;
+  onModelStart?: (name: string, index: number, total: number) => void;
+  onRecord?: (rec: BenchRecord, allSoFar: BenchRecord[]) => void;
 }
 
 export interface Dist { mean: number; stdev: number; min: number; max: number; p50: number; p95: number; p99: number }
@@ -57,7 +177,7 @@ export interface BenchRecord {
 export interface BenchReport {
   schema: number; timestamp: string; label: string;
   env: Record<string, unknown>;
-  options: { promptTokens: number; decodeTokens: number; warmupTokens: number; repeats: number; profileTokens: number };
+  options: { promptTokens: number; decodeTokens: number; warmupTokens: number; repeats: number; profileTokens: number; adaptiveTokens?: boolean };
   records: BenchRecord[];
 }
 
@@ -87,6 +207,20 @@ function tokens(n: number, vocab: number, seed: number): number[] {
   return out;
 }
 
+async function captureRefFromEngine(eng: Engine, vocab: number, maxSeq: number): Promise<Ref> {
+  const n = Math.min(12, maxSeq - 2);
+  const toks = tokens(n, vocab, 4242);
+  eng.resetKv();
+  const argmax: number[] = [];
+  const logits: number[][] = [];
+  for (let i = 0; i < n; i++) {
+    const r = await eng.forward(toks[i], i);
+    argmax.push(r.token);
+    logits.push(Array.from(r.logits));
+  }
+  return { tokens: toks, argmax, logits };
+}
+
 async function verify(eng: Engine, ref: Ref): Promise<NonNullable<BenchRecord['verify']>> {
   eng.resetKv();
   let maxAbsDiff = 0, match = 0, scale = 1;
@@ -102,14 +236,79 @@ async function verify(eng: Engine, ref: Ref): Promise<NonNullable<BenchRecord['v
   return { maxAbsDiff, argmaxMatch: match, total: ref.tokens.length, pass: maxAbsDiff <= 2e-3 * scale && match === ref.tokens.length };
 }
 
+function chooseTokenBudget(
+  activeB: number,
+  backend: Backend,
+  maxSeq: number,
+  basePrompt: number,
+  baseDecode: number,
+  baseWarmup: number,
+  adaptive: boolean,
+): { prompt: number; decode: number; warmup: number } {
+  let prompt = basePrompt, decode = baseDecode, warmup = baseWarmup;
+  if (adaptive) {
+    const mb = activeB / 1048576;
+    const isCpuBound = backend === 'wasm';
+    if (mb > 250) {
+      prompt = isCpuBound ? Math.min(prompt, 6) : Math.min(prompt, 12);
+      decode = isCpuBound ? Math.min(decode, 6) : Math.min(decode, 18);
+      warmup = isCpuBound ? 1 : Math.min(warmup, 2);
+    } else if (mb > 100) {
+      prompt = isCpuBound ? Math.min(prompt, 8) : Math.min(prompt, 16);
+      decode = isCpuBound ? Math.min(decode, 10) : Math.min(decode, 24);
+      warmup = isCpuBound ? 1 : Math.min(warmup, 3);
+    } else if (mb > 25) {
+      prompt = isCpuBound ? Math.min(prompt, 10) : Math.min(prompt, 16);
+      decode = isCpuBound ? Math.min(decode, 14) : Math.min(decode, 28);
+      warmup = Math.min(warmup, 3);
+    }
+  }
+  prompt = Math.max(2, Math.min(prompt, Math.floor(maxSeq / 3)));
+  decode = Math.max(4, Math.min(decode, maxSeq - prompt - 1));
+  warmup = Math.max(1, Math.min(warmup, prompt, maxSeq - prompt - 1));
+  return { prompt, decode, warmup };
+}
+
 export async function runBench(o: BenchOptions): Promise<BenchReport> {
   const log = o.log ?? ((l: string) => console.log(l));
   const promptTokens = o.promptTokens ?? 32, decodeTokens = o.decodeTokens ?? 64;
   const warmupTokens = o.warmupTokens ?? 8, repeats = o.repeats ?? 3, profileTokens = o.profileTokens ?? 4;
+  const adaptive = o.adaptiveTokens === true;
   const records: BenchRecord[] = [];
 
-  for (const mi of o.models) {
-    const model = parseSil(mi.sil), c = model.cfg;
+  for (let mIdx = 0; mIdx < o.models.length; mIdx++) {
+    if (o.signal?.aborted) throw new Error('cancelled');
+    const mi = o.models[mIdx];
+    o.onModelStart?.(mi.name, mIdx, o.models.length);
+
+    let silBuf: ArrayBuffer;
+    let modelRef: Ref | undefined = mi.ref;
+    try {
+      if (mi.sil) {
+        silBuf = mi.sil;
+      } else if (mi.load) {
+        const loaded = await mi.load();
+        silBuf = loaded.sil;
+        if (loaded.ref) modelRef = loaded.ref;
+      } else {
+        throw new Error(`ModelInput "${mi.name}" missing sil buffer and load() callback`);
+      }
+    } catch (e) {
+      const errMsg = e instanceof Error ? e.message : String(e);
+      const errRec: BenchRecord = {
+        model: mi.name, backend: o.backends[0] ?? 'wasm', engine: '',
+        quant: '?', layers: 0, dModel: 0, vocab: 0, modelBytes: 0, activeBytes: 0, error: errMsg,
+      };
+      log(`${mi.name}: ERROR loading model — ${errMsg}`);
+      records.push(errRec);
+      o.onRecord?.(errRec, records);
+      continue;
+    }
+
+    const model = parseSil(silBuf), c = model.cfg;
+    const actBytes = activeBytes(model);
+    let wasmCapturedRef: Ref | undefined;
+
     const jobs: { backend: Backend; split?: HybridSplit }[] = [];
     for (const b of o.backends) {
       if (b !== 'hybrid') { jobs.push({ backend: b }); continue; }
@@ -119,28 +318,42 @@ export async function runBench(o: BenchOptions): Promise<BenchReport> {
         : hs === 'auto' ? ['auto'] : hs.filter((s) => s === 'auto' || (s > 0 && s < c.nLayers));
       for (const s of splits) jobs.push({ backend: 'hybrid', split: s });
     }
+
     for (const job of jobs) {
+      if (o.signal?.aborted) throw new Error('cancelled');
       const rec: BenchRecord = {
         model: mi.name, backend: job.backend, split: job.split as number | 'auto' | undefined, engine: '',
         quant: QUANT_NAMES[c.quant], layers: c.nLayers, dModel: c.dModel, vocab: c.vocab,
-        modelBytes: mi.sil.byteLength, activeBytes: activeBytes(model),
+        modelBytes: silBuf.byteLength, activeBytes: actBytes,
       };
       const tag = `${mi.name} / ${job.backend}${job.split !== undefined ? '@' + String(job.split) : ''}`;
       let eng: Engine | null = null;
       try {
         const tel = new Telemetry({ level: 'warn' });
         const t0 = performance.now();
-        eng = await o.createEngine(job.backend, mi.sil, job.split, tel);
+        eng = await o.createEngine(job.backend, silBuf, job.split, tel);
         rec.loadMs = performance.now() - t0; rec.engine = eng.name;
-        const prompt = tokens(promptTokens, c.vocab, 1234);
+
+        const budget = chooseTokenBudget(
+          actBytes,
+          job.backend,
+          c.maxSeq,
+          mi.promptTokens ?? promptTokens,
+          mi.decodeTokens ?? decodeTokens,
+          mi.warmupTokens ?? warmupTokens,
+          adaptive && mi.decodeTokens === undefined,
+        );
+        const pTok = budget.prompt;
+        const nDec = budget.decode;
+        const wTok = budget.warmup;
+        const prompt = tokens(pTok, c.vocab, 1234);
         const maxPos = c.maxSeq - 1;
-        const nDec = Math.min(decodeTokens, maxPos - promptTokens);
-        if (nDec < 4) throw new Error(`max_seq_len ${c.maxSeq} too small for prompt ${promptTokens} + decode`);
+        if (nDec < 4) throw new Error(`max_seq_len ${c.maxSeq} too small for prompt ${pTok} + decode`);
 
         // warmup (pipeline compilation, JIT, caches)
         eng.resetKv();
-        await eng.prefill(prompt.slice(0, Math.min(warmupTokens, promptTokens)), 0);
-        for (let i = 0; i < warmupTokens && promptTokens + i < maxPos; i++) await eng.forward(prompt[i % prompt.length], i);
+        await eng.prefill(prompt.slice(0, Math.min(wTok, pTok)), 0);
+        for (let i = 0; i < wTok && pTok + i < maxPos; i++) await eng.forward(prompt[i % prompt.length], i);
 
         const rates: number[] = [], prefillRates: number[] = [], allMs: number[] = [];
         let lastYield = performance.now();
@@ -150,9 +363,9 @@ export async function runBench(o: BenchOptions): Promise<BenchReport> {
           let s = performance.now();
           await eng.prefill(prompt.slice(0, -1), 0);
           const preMs = performance.now() - s;
-          prefillRates.push(1000 * (promptTokens - 1) / preMs);
-          o.onToken?.({ backend: job.backend, ms: preMs, activeBytes: rec.activeBytes * (promptTokens - 1), tel });
-          let tok = prompt[promptTokens - 1], pos = promptTokens - 1;
+          prefillRates.push(1000 * (pTok - 1) / preMs);
+          o.onToken?.({ backend: job.backend, ms: preMs, activeBytes: rec.activeBytes * (pTok - 1), tel });
+          let tok = prompt[pTok - 1], pos = pTok - 1;
           const ms: number[] = [];
           for (let i = 0; i < nDec; i++) {
             if (o.signal?.aborted) throw new Error('cancelled');
@@ -184,10 +397,11 @@ export async function runBench(o: BenchOptions): Promise<BenchReport> {
 
         if (eng.profileToken && profileTokens > 0) {
           let acc: ProfileResult | null = null;
+          const profPre = Math.min(15, pTok - 1, c.maxSeq - profileTokens - 2);
           eng.resetKv();
-          await eng.prefill(prompt.slice(0, 15), 0);
+          if (profPre > 0) await eng.prefill(prompt.slice(0, profPre), 0);
           for (let i = 0; i < profileTokens; i++) {
-            const p = await eng.profileToken(prompt[i], 15 + i);
+            const p = await eng.profileToken(prompt[i % prompt.length], profPre + i);
             if (!acc) acc = p;
             else {
               acc.totalMs += p.totalMs;
@@ -200,7 +414,7 @@ export async function runBench(o: BenchOptions): Promise<BenchReport> {
               p.perLayer.forEach((v, j) => { acc!.perLayer[j] = (acc!.perLayer[j] ?? 0) + v; });
             }
           }
-          if (acc) { // mean per token
+          if (acc) {
             acc.totalMs /= profileTokens;
             if (acc.gpuMs !== undefined) acc.gpuMs /= profileTokens;
             if (acc.cpuMs !== undefined) acc.cpuMs /= profileTokens;
@@ -209,7 +423,17 @@ export async function runBench(o: BenchOptions): Promise<BenchReport> {
             rec.profile = acc;
           }
         }
-        if (mi.ref) rec.verify = await verify(eng, mi.ref);
+
+        if (modelRef) {
+          rec.verify = await verify(eng, modelRef);
+        } else if (o.verifyAgainstWasm) {
+          if (job.backend === 'wasm') {
+            wasmCapturedRef = await captureRefFromEngine(eng, c.vocab, c.maxSeq);
+          } else if (wasmCapturedRef) {
+            rec.verify = await verify(eng, wasmCapturedRef);
+          }
+        }
+
         log(`${tag}: decode ${rec.decodeTokPerSec.toFixed(1)} tok/s (p50 ${rec.decodeMs.p50.toFixed(2)} ms, p99 ${rec.decodeMs.p99.toFixed(2)} ms), prefill ${rec.prefillTokPerSec.toFixed(1)} tok/s, ${rec.effectiveGBs.toFixed(2)} GB/s${rec.verify ? `, verify ${rec.verify.pass ? 'OK' : 'FAIL'} (${rec.verify.maxAbsDiff.toExponential(1)})` : ''}`);
       } catch (e) {
         rec.error = e instanceof Error ? e.message : String(e);
@@ -218,12 +442,13 @@ export async function runBench(o: BenchOptions): Promise<BenchReport> {
         eng?.destroy?.();
       }
       records.push(rec);
+      o.onRecord?.(rec, records);
     }
   }
   return {
     schema: REPORT_SCHEMA, timestamp: new Date().toISOString(), label: '',
     env: o.env ?? {},
-    options: { promptTokens, decodeTokens, warmupTokens, repeats, profileTokens },
+    options: { promptTokens, decodeTokens, warmupTokens, repeats, profileTokens, adaptiveTokens: adaptive || undefined },
     records,
   };
 }

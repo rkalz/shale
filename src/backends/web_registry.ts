@@ -2,6 +2,7 @@
 // src/backends/backend.c. Only this file and the per-backend directories know which engines exist.
 import { parseSil, FLAG, QUANT_NAMES } from '../core/web_silicon_format.js';
 import { WasmEngine } from './wasm/wasm_host.js';
+import { WasmWorkerEngine } from './wasm/wasm_worker_host.js';
 import { HybridEngine } from './web_hybrid/web_hybrid_engine.js';
 import { WebGpuEngine } from './webgpu/webgpu_engine.js';
 import { requestDevice } from './webgpu/webgpu_device.js';
@@ -19,6 +20,8 @@ export interface CreateEngineOptions {
   telemetry?: Telemetry;
   /** WGSL source (kernels/webgpu_infer.wgsl contents); required for webgpu/hybrid */
   kernels?: string;
+  /** Run standalone WASM in a dedicated Web Worker when available in the browser (default true). */
+  useWorker?: boolean;
 }
 
 export async function createEngine(o: CreateEngineOptions): Promise<Engine> {
@@ -31,7 +34,8 @@ export async function createEngine(o: CreateEngineOptions): Promise<Engine> {
   const t0 = performance.now();
   let eng: Engine;
   if (o.backend === 'wasm') {
-    eng = await WasmEngine.create(o.wasm, o.sil);
+    const canWorker = o.useWorker !== false && typeof Worker !== 'undefined' && typeof document !== 'undefined';
+    eng = canWorker ? await WasmWorkerEngine.create(o.wasm, o.sil) : await WasmEngine.create(o.wasm, o.sil);
   } else {
     const device = o.device ?? await requestDevice();
     if (!hookedDevices.has(device)) {
@@ -44,9 +48,13 @@ export async function createEngine(o: CreateEngineOptions): Promise<Engine> {
     else throw new Error('unknown backend ' + String(o.backend));
   }
   tel.info(`engine ready: ${eng.name} in ${(performance.now() - t0).toFixed(0)} ms`);
-  if (o.backend !== 'wasm') {
+  if (eng instanceof WebGpuEngine) {
     await eng.forward(0, 0);
     eng.resetKv();
+  } else if (eng instanceof HybridEngine) {
+    // Warm up GPU compute pipelines directly without running slow CPU layers on the main thread
+    await eng.gpu.forward(0, 0);
+    eng.gpu.resetKv();
   }
   const gpu = eng instanceof HybridEngine ? eng.gpu : eng instanceof WebGpuEngine ? eng : null;
   if (gpu) { tel.gauge('gpu.buffer_bytes', gpu.gpuBytes); tel.info('GPU dispatches per token', gpu.opCounts()); }
@@ -54,6 +62,7 @@ export async function createEngine(o: CreateEngineOptions): Promise<Engine> {
 }
 
 function wasmMemoryBytes(eng: Engine): number | null {
+  if (eng instanceof WasmWorkerEngine) return eng.memBytes;
   const w = eng instanceof HybridEngine ? eng.wasm : eng instanceof WasmEngine ? eng : null;
   return w ? w.x.memory.buffer.byteLength : null;
 }

@@ -55,8 +55,9 @@ export class WebGpuEngine implements Engine {
     self.withHead = opts.head ?? (self.nLayers === cfg.nLayers);
     if (!opts.kernels) throw new Error('webgpu: kernel source missing (pass the contents of kernels/webgpu_infer.wgsl)');
     self.kernels = parseKernels(opts.kernels);
-    self.buildBuffers();
-    await self.buildPipelines();
+    const pipePromise = self.buildPipelines();
+    await self.buildBuffers();
+    await pipePromise;
     self.buildPlan();
     return self;
   }
@@ -82,7 +83,7 @@ export class WebGpuEngine implements Engine {
     return b;
   }
 
-  private buildBuffers(): void {
+  private async buildBuffers(): Promise<void> {
     const { cfg, model } = this;
     const nL = this.nLayers;
     const b: Record<string, GPUBuffer> = {
@@ -107,6 +108,7 @@ export class WebGpuEngine implements Engine {
       ? { w: this.upload(m.f32!) }
       : { qs: this.upload(m.qs!), sc: this.upload(new Uint8Array(m.sc!.buffer, m.sc!.byteOffset, m.sc!.byteLength)) });
     this.W = { layers: [] };
+    const inBrowserMain = typeof document !== 'undefined';
     for (let l = 0; l < nL; l++) {
       const L = model.layers[l];
       const o: LayerBufs = {
@@ -115,6 +117,7 @@ export class WebGpuEngine implements Engine {
       };
       if (cfg.subln) { o.rmsSubAtt = this.upload(L.rmsSubAtt!); o.rmsSubFfn = this.upload(L.rmsSubFfn!); }
       this.W.layers.push(o);
+      if (inBrowserMain && nL > 6 && (l & 3) === 3) await new Promise((r) => setTimeout(r, 0));
     }
     if (this.withHead) { this.W.rmsFinal = this.upload(model.rmsFinal); this.W.head = wbuf(model.head); }
   }

@@ -3,30 +3,30 @@
 > **Target**: Modern Web Browsers (`WebAssembly` `wasm32` + `WebGPU` WGSL Compute) & Headless Node/Chromium CI  
 > **Scope**: Inference-only (`FP32`, `Q4_0`, `T158`; `ReLU^2-GLU` & `SwiGLU`; `SubLN`, `QKNorm`, `Value-Residual`, `Softcap`; `BPE1` / `GPT-2` / `SentencePiece` `.silbpe` tokenizers) — zero training code  
 > **Build Toolchain**: Zero-Emscripten `clang --target=wasm32` + `wasm-ld` (`32.6 KB` `shale.wasm`, `18.7 KB` `shale_bpe.wasm`) + strict TypeScript (`tsc`)  
-> **Observed Highlights (Apple Silicon Metal-3 / Chromium WebGPU + Node v26)**: **`5,977.2 tok/s`** (`Shale-2M T158` WASM, **`4,705.9 tok/s`** Hybrid auto), **`1,071.4 tok/s`** (`Shale-13M T158` WASM, **`1,578.9 tok/s`** WebGPU prefill, **`975.6 tok/s`** Hybrid auto), **`477.1 tok/s`** (`Shale-25M T158` WASM), **`219.8 tok/s`** (`SmolLM2-135M Q4_0` WebGPU, **`7.50x`** vs WASM), **`169.3 tok/s`** (`SmolLM2-360M Q4_0` WebGPU, **`15.53x`** vs WASM, `34.50 GB/s`), **`107.0 tok/s`** (`TinyLlama-1.1B Q4_0` WebGPU, **`27.44x`** vs WASM, **`62.31 GB/s`**), **`100%` greedy parity** across synthetic & pretrained `.sil` models, and **`54/54` (`100%`) byte-exact tokenizer parity** across `BPE1`, `GPT-2`, and `SentencePiece` vocabularies.
+> **Observed Highlights (Apple Silicon Metal-3 / Chromium WebGPU + Node v26)**: **`5,333.3 tok/s`** (`Shale-2M T158` Hybrid auto, **`5,977.2`** Node WASM), **`1,059.6 tok/s`** (`Shale-13M T158` WASM, **`1,612.9 tok/s`** WebGPU prefill), **`682.3 tok/s`** (`Shale-25M T158` WebGPU, **`1.41x`** vs WASM, **`1,102.9 tok/s`** prefill), **`234.3 tok/s`** (`SmolLM2-135M Q4_0` WebGPU, **`8.09x`** vs WASM), **`171.7 tok/s`** (`SmolLM2-360M Q4_0` Hybrid auto, **`15.70x`** vs WASM, `34.98 GB/s`), **`105.2–107.0 tok/s`** (`TinyLlama-1.1B Q4_0` WebGPU, **`27.45x`** vs WASM, **`61.25–62.31 GB/s`**), **`100%` greedy parity** across synthetic & 6-model pretrained suite, and **`54/54` (`100%`) byte-exact tokenizer parity** across `BPE1`, `GPT-2`, and `SentencePiece` vocabularies.
 
 ---
 
-## 1. Observed Performance & Parity Snapshot
+## 1. Observed Performance & Parity Snapshot (`make web-bench-suite`)
 
-All numbers below were measured directly via `web_bench_cli.ts` (Node v26 `wasm`) and `web_browser_runner.ts` (`HeadlessChrome` with `WebGPU` `apple metal-3` and `timestamp-query` enabled) against native `cpu_scalar` reference logits (`make web-refs`).
+All numbers below were measured directly via `web_browser_runner.ts --suite` (`HeadlessChrome` with `WebGPU` `apple metal-3` and `timestamp-query` enabled) and `web_bench_cli.ts` (Node v26 `wasm`) against native `cpu_scalar` reference logits (`make web-refs`).
 
-| Model (`.sil` Split-SoA) | Quant & Shape | Streamed / Token | `wasm` Decode / Prefill | `webgpu` Decode / Prefill | `hybrid` Peak Decode | Peak Stream BW | `--verify` Max `\|Δlogit\|` |
+| Model (`.sil` Split-SoA) | Quant & Shape | Streamed / Token | `wasm` Decode / Prefill | `webgpu` Decode / Prefill | `hybrid (auto)` Decode | Peak Stream BW | `--verify` Max `\|Δlogit\|` |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`shale_2m_8k_muon_best`** | `T158` (`d=160, L=4, V=4096`) | `0.37 MiB` | **`5,465.8`** (`5,977.2` Node) / **`9,375.0 tok/s`** | `1,818.2` / `3,846.2 tok/s` | **`4,705.9`** (`auto`) · `2,297.1` (`1G+3C`) | `2.35 GB/s` | `8.6e-6` (`100%`) |
-| **`shale_13m_15k_best`** | `T158` (`d=320, L=10, V=4096`) | `2.57 MiB` | **`1,071.4`** (`1,024.6` Node) / `1,239.7 tok/s` | `875.9` / **`1,578.9 tok/s`** | **`975.6`** (`auto`) · `868.0` (`4G+6C`) | `2.89 GB/s` | `1.0e-5` (`100%`) |
-| **`shale_25m_organic_v3_sft`** | `T158` (`d=448, L=12, V=4096`) | `5.77 MiB` | **`477.1`** / **`542.2 tok/s`** *(Node)* | *supported* | *supported* | `2.89 GB/s` | `4.8e-6` (`100%`) |
-| **`smollm2_135m_q4`** | `Q4_0` (`d=576, L=30, V=49152`) | `72.28 MiB` | `29.3` / `37.0 tok/s` | **`219.8`** (**`7.50x`**) / **`327.5 tok/s`** | `37.9 tok/s` *(15G+15C)* | **`16.66 GB/s`** | `7.1e-5` (`100%`) |
-| **`smollm2_360m_q4`** | `Q4_0` (`d=960, L=32, V=49152`) | `194.30 MiB` | `10.9` / `12.7 tok/s` | **`169.3`** (**`15.53x`**) / **`228.3 tok/s`** | `16.7 tok/s` *(16G+16C)* | **`34.50 GB/s`** | `6.5e-5` (`100%`) |
-| **`tinyllama_1b_q4`** | `Q4_0` (`d=2048, L=22, V=32000`) | `555.27 MiB` | `3.9` / `4.1 tok/s` | **`107.0`** (**`27.44x`**) / **`126.3 tok/s`** | `6.5 tok/s` *(11G+11C)* | **`62.31 GB/s`** | `3.3e-5` (`100%`) |
+| **`shale_2m_8k_muon_best`** | `T158` (`d=160, L=4, V=4096`) | `0.37 MiB` | `5,161.3` (`5,977.2` Node) / **`8,823.5 tok/s`** | `1,839.1` / `4,285.7 tok/s` | **`5,333.3 tok/s`** | `2.35 GB/s` | `8.6e-6` (`100%`) |
+| **`shale_13m_15k_best`** | `T158` (`d=320, L=10, V=4096`) | `2.57 MiB` | **`1,059.6`** (`1,132.8` Node) / `1,200.0 tok/s` | `911.7` / **`1,612.9 tok/s`** | `1,015.9 tok/s` | `3.05 GB/s` | `9.5e-6` (`100%`) |
+| **`shale_25m_organic_v3_sft`** | `T158` (`d=448, L=12, V=4096`) | `5.77 MiB` | `483.4` (`508.8` Node) / `545.5 tok/s` | **`682.3`** (**`1.41x`**) / **`1,102.9 tok/s`** | `600.4 tok/s` | `4.13 GB/s` | `1.0e-5` (`100%`) |
+| **`smollm2_135m_q4`** | `Q4_0` (`d=576, L=30, V=49152`) | `72.28 MiB` | `29.0` / `36.7 tok/s` | **`234.3`** (**`8.09x`**) / **`344.0 tok/s`** | `195.3 tok/s` | **`17.76 GB/s`** | `7.1e-5` (`100%`) |
+| **`smollm2_360m_q4`** | `Q4_0` (`d=960, L=32, V=49152`) | `194.30 MiB` | `10.9` / `12.6 tok/s` | `163.2` / **`228.0 tok/s`** | **`171.7 tok/s`** (**`15.70x`**) | **`34.98 GB/s`** | `6.4e-5` (`100%`) |
+| **`tinyllama_1b_q4`** | `Q4_0` (`d=2048, L=22, V=32000`) | `555.27 MiB` | `3.8` / `4.0 tok/s` | **`105.2`** (**`27.45x`**) / **`126.4 tok/s`** | `94.9 tok/s` | **`61.25 GB/s`** | `3.3e-5` (`100%`) |
 
 ```mermaid
 xychart-beta
-    title "Browser Decode Throughput: WASM vs WebGPU Across Model Scale (tok/s)"
-    x-axis ["Shale-13M T158", "SmolLM2-135M Q4", "SmolLM2-360M Q4", "TinyLlama-1.1B Q4"]
+    title "Browser Decode Throughput: WASM vs WebGPU Across 6-Model Suite (tok/s)"
+    x-axis ["Shale-13M T158", "Shale-25M T158", "SmolLM2-135M Q4", "SmolLM2-360M Q4", "TinyLlama-1.1B Q4"]
     y-axis "Decode Throughput (tok/s)" 0 --> 1100
-    bar [1013.7, 29.3, 10.9, 3.9]
-    bar [751.6, 219.8, 169.3, 107.0]
+    bar [1059.6, 483.4, 29.0, 10.9, 3.8]
+    bar [911.7, 682.3, 234.3, 163.2, 105.2]
 ```
 *Bars (left to right): `wasm` freestanding CPU decode (`tok/s`), `webgpu` WGSL compute decode (`tok/s`).*
 
@@ -51,7 +51,7 @@ Following Shale's modular port conventions, all shared portable C files (`src/co
 | Subsystem | Files | Responsibility |
 | :--- | :--- | :--- |
 | **WASM Inference & Tokenizer (`C99`)** | [`src/backends/wasm/wasm_engine.c`](../../src/backends/wasm/wasm_engine.c), [`wasm_bpe.c`](../../src/backends/wasm/wasm_bpe.c), [`libc/`](../../src/backends/wasm/libc/) | Freestanding `wasm32` transformer engine (layer-granular `embed` / `layers[l0,l1)` / `head` + 10-bucket profiler) and freestanding libc shim compiling unmodified [`src/core/bpe.c`](../../src/core/bpe.c). |
-| **WASM TypeScript Hosts** | [`src/backends/wasm/wasm_host.ts`](../../src/backends/wasm/wasm_host.ts), [`wasm_tokenizer.ts`](../../src/backends/wasm/wasm_tokenizer.ts) | Zero-copy linear-memory loader, KV read/write accessors, incremental UTF-8 `TokenStream`, and `ChatML` / `Zephyr` / `Shale` prompt formatting. |
+| **WASM TypeScript Hosts** | [`src/backends/wasm/wasm_host.ts`](../../src/backends/wasm/wasm_host.ts), [`wasm_worker.ts`](../../src/backends/wasm/wasm_worker.ts), [`wasm_worker_host.ts`](../../src/backends/wasm/wasm_worker_host.ts), [`wasm_tokenizer.ts`](../../src/backends/wasm/wasm_tokenizer.ts) | Zero-copy linear-memory loader, dedicated off-main-thread Web Worker WASM host (`16 MiB` transferable chunked load + instant `worker.terminate()` RAM free), KV accessors, and `TokenStream`. |
 | **WebGPU Compute Engine & WGSL** | [`src/backends/webgpu/webgpu_engine.ts`](../../src/backends/webgpu/webgpu_engine.ts), [`webgpu_device.ts`](../../src/backends/webgpu/webgpu_device.ts), [`kernels/webgpu_infer.wgsl`](../../kernels/webgpu_infer.wgsl) | Runtime-loaded `@kernel` WGSL shaders (`FP32`/`Q4_0`/`T158` GEMV, `RMSNorm`, `RoPE+QKNorm`, `KV_STORE+VRes`, `GQA Attention`, `ReLU^2`/`SwiGLU`), pre-recorded dispatch plan, `timestamp-query` profiler, and `GPUBuffer.destroy()` lifecycle. |
 | **Dynamic Hybrid Engine** | [`src/backends/web_hybrid/web_hybrid_engine.ts`](../../src/backends/web_hybrid/web_hybrid_engine.ts) | Online `LoadBalancer` (`split: 'auto'`), runtime CPU/GPU layer splitting (`0..N`), and bidirectional KV-cache migration (`migrate`). |
 | **Backend Interface & Registry** | [`src/backends/web_backend.ts`](../../src/backends/web_backend.ts), [`web_registry.ts`](../../src/backends/web_registry.ts) | `Engine` interface, canonical 10-bucket `[DECODE-PROF]` keys (`Emb`, `RMS`, `Wqkv`, `RoPE`, `Attn`, `Wo`, `FFN`, `W2`, `LMH`, `Arg`), telemetry wrapping, and 1-token GPU warmup on load. |
@@ -150,14 +150,21 @@ make web-models
 # 3. (Optional) Download & convert external GGUF reference models (SmolLM2-135M, SmolLM2-360M, TinyLlama-1.1B)
 make web-external-models
 
-# 4. Serve the repository root and open the Web Control & Task Manager UI
-python3 -m http.server 8137
-# Open http://localhost:8137/src/ui/web/index.html
+# 4. Serve the repository root over HTTP (:8137) + HTTPS (:8443, Secure Context for iPhone / iPad / LAN WebGPU)
+make web-serve
+# Desktop : http://localhost:8137/src/ui/web/index.html
+# iPhone  : https://<LAN-IP>:8443/src/ui/web/index.html (accept local dev cert on first visit)
 ```
 
-### Automated Verification, Headless Benchmarks & Regression Analysis
+> [!IMPORTANT]
+> Browsers only expose `navigator.gpu` (`WebGPU`) inside a **Secure Context** (`https://` or `http://localhost`). Opening `http://<LAN-IP>:8137` on an iPhone, iPad, or another LAN machine hides WebGPU (`WASM ONLY`); use `make web-serve` (`scripts/web/serve_web.py`) and open `https://<LAN-IP>:8443/src/ui/web/index.html` (or tap the UI's **Switch to HTTPS** button).
+
+### Automated Verification, CI, Headless Benchmarks & Regression Analysis
 
 ```sh
+# Run the full offline CI gate (freestanding WASM -Werror + TypeScript + 6-config parity + BPE1/GPT2/SPM tokenizers + smoke bench)
+make web-ci
+
 # Run synthetic 6-config parity suite (FP32, Q4_0, T158, SubLN+QKNorm+VRes+Softcap, SwiGLU, odd dims)
 make web-test
 
@@ -167,7 +174,10 @@ make web-tok-test
 # Generate native cpu_scalar reference logits for real models and benchmark WASM under Node
 make web-bench
 
-# Run automated headless Chrome benchmark across wasm + webgpu + hybrid (writes JSON + Markdown to build/web/results/)
+# Run full 6-model canonical browser suite (2M -> 13M -> 25M -> 135M -> 360M -> 1.1B) across wasm + webgpu + hybrid
+make web-bench-suite
+
+# Run automated headless Chrome benchmark on Shale release models (writes JSON + Markdown to build/web/results/)
 make web-bench-browser
 
 # Run a full hybrid split sweep or external GGUF sweep in headless Chrome with unquantized GPU timestamps
