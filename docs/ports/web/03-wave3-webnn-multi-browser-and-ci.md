@@ -44,7 +44,7 @@
 - **Parallel Multi-OS Browser CI Matrix (`branches: [ main, xbox-one, web ]`)**:
   - **`linux-web-node` (`ubuntu-latest`)**: Builds freestanding `shale.wasm` + `shale_bpe.wasm` (`-Werror`) and runs offline Node WASM parity, tokenizer parity, and smoke benchmarks.
   - **`linux-web` (`ubuntu-latest`, parallel `matrix.browser: [chrome, firefox, ladybird]`, `fail-fast: false`)**: Runs **Headless Chrome** (Mesa Vulkan/SwiftShader WebGPU + Hybrid + WebNN TFLite + WASM), **Headless Firefox**, and **Headless Ladybird** (`apt.ladybird.org`) concurrently on independent runners.
-  - **`macos-web` (`macos-latest`, single runner launching `--browser chrome,firefox,ladybird` concurrently)**: Runs **Headless Chrome** (Apple Metal WebGPU + Hybrid + WebNN CoreML/ANE), **Headless Firefox**, and **Headless Ladybird** (`brew install --cask ladybird`) in parallel inside one macOS ARM64 VM to stay within GitHub's hosted macOS runner concurrency quota.
+  - **`macos-arm64` (`macos-latest`, unified single macOS runner)**: Builds & tests native ARM64 portable C99, cross-compiles & signs the Xbox UWP MSIX, builds freestanding WASM, and runs **Headless Chrome** (Apple Metal WebGPU + Hybrid + WebNN CoreML/ANE), **Headless Firefox**, and **Headless Ladybird** (`--browser chrome,firefox,ladybird`) concurrently inside a single macOS VM so CI needs only one hosted macOS runner slot.
   - **`windows-web` (`windows-latest`, parallel `matrix.browser: [chrome, firefox]`, `fail-fast: false`)**: Builds freestanding WASM via Windows LLVM `clang.exe` + `wasm-ld.exe` and runs Node WASM/BPE parity plus **Headless Chrome** (D3D11/SwiftShader WebGPU + Hybrid + WebNN) and **Headless Firefox** concurrently.
 
 ---

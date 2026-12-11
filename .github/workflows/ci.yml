@@ -64,30 +64,54 @@ jobs:
           path: build/xbox/shale_xbox_unsigned.msix
           retention-days: 14
 
-  macos-arm64-xbox-cross:
-    name: macOS ARM64 (Portable + Xbox UWP Cross-Compile)
+  macos-arm64:
+    name: macOS ARM64 (Portable + Xbox UWP + Web Chrome/Firefox/Ladybird)
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
       - name: Build & test native macOS ARM64 portable C99 (-Werror)
         run: |
           make PORTABLE=1 WERROR=1
           ./build/shale_portable --backends
           ./build/shale_portable --self-test
-      - name: Install Xbox UWP cross-compile toolchain (llvm, lld, xwin, osslsigncode)
-        run: brew install llvm lld xwin osslsigncode
-      - name: Splat xwin Windows SDK + CRT
-        run: xwin --accept-license --arch x86_64 splat --disable-symlinks --output "$HOME/.xwin"
-      - name: Cross-compile & sign Xbox UWP MSIX from macOS ARM64
-        run: ./scripts/xbox_uwp/build_xbox.sh
-      - name: Build freestanding WebAssembly modules (-Werror) on macOS ARM64
-        run: ./scripts/web/build_wasm.sh
+      - name: Install toolchains (llvm, lld, xwin, osslsigncode) & browsers (Firefox, Ladybird)
+        run: |
+          rm -rf "$(brew --cache)/api"
+          brew update
+          brew install llvm lld xwin osslsigncode
+          CASKS=()
+          if [ ! -x "/Applications/Firefox.app/Contents/MacOS/firefox" ] && ! command -v firefox >/dev/null 2>&1; then
+            CASKS+=(firefox)
+          fi
+          if [ ! -x "/Applications/Ladybird.app/Contents/MacOS/ladybird-driver" ] && ! command -v ladybird-driver >/dev/null 2>&1; then
+            CASKS+=(ladybird)
+          fi
+          if [ "${#CASKS[@]}" -gt 0 ]; then
+            brew install --cask "${CASKS[@]}"
+          fi
+          xattr -dr com.apple.quarantine /Applications/Firefox.app /Applications/Ladybird.app 2>/dev/null || true
+      - name: Splat xwin Windows SDK + CRT & cross-compile signed Xbox UWP MSIX
+        run: |
+          xwin --accept-license --arch x86_64 splat --disable-symlinks --output "$HOME/.xwin"
+          ./scripts/xbox_uwp/build_xbox.sh
       - name: Upload macOS-built Xbox UWP MSIX artifact
         uses: actions/upload-artifact@v7
         with:
           name: shale-xbox-uwp-msix-macos-arm64
           path: build/xbox/shale_xbox.msix
           retention-days: 14
+      - name: Build WASM (-Werror), compile TypeScript & run parallel Headless Chrome, Firefox & Ladybird
+        run: |
+          export PATH="$(brew --prefix llvm)/bin:$(brew --prefix lld)/bin:$PATH"
+          ./scripts/web/build_wasm.sh
+          npm ci --no-audit --no-fund
+          npx tsc -p .
+          make web-fixtures web-tok-refs
+          node build/web/js/scripts/web/web_browser_parity_runner.js --browser chrome,firefox,ladybird
 
   linux-web-node:
     name: Linux Web (Node WASM + BPE + Smoke Bench)
@@ -155,40 +179,6 @@ jobs:
           make web-fixtures web-tok-refs
       - name: Run Headless ${{ matrix.browser }} Parity & UI Capability Audit
         run: node build/web/js/scripts/web/web_browser_parity_runner.js --browser ${{ matrix.browser }}
-
-  macos-web:
-    name: macOS ARM64 Web (Headless Chrome, Firefox & Ladybird)
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install LLVM, LLD, Firefox & Ladybird
-        run: |
-          brew install llvm lld
-          CASKS=()
-          if [ ! -x "/Applications/Firefox.app/Contents/MacOS/firefox" ] && ! command -v firefox >/dev/null 2>&1; then
-            CASKS+=(firefox)
-          fi
-          if [ ! -x "/Applications/Ladybird.app/Contents/MacOS/ladybird-driver" ] && ! command -v ladybird-driver >/dev/null 2>&1; then
-            CASKS+=(ladybird)
-          fi
-          if [ "${#CASKS[@]}" -gt 0 ]; then
-            brew update
-            brew install --cask "${CASKS[@]}"
-          fi
-          xattr -dr com.apple.quarantine /Applications/Firefox.app /Applications/Ladybird.app 2>/dev/null || true
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          cache: 'npm'
-      - name: Build WASM (-Werror), compile TypeScript & fixtures
-        run: |
-          export PATH="$(brew --prefix llvm)/bin:$(brew --prefix lld)/bin:$PATH"
-          ./scripts/web/build_wasm.sh
-          npm ci --no-audit --no-fund
-          npx tsc -p .
-          make web-fixtures web-tok-refs
-      - name: Run Parallel Headless Chrome, Firefox & Ladybird Parity & UI Capability Audit
-        run: node build/web/js/scripts/web/web_browser_parity_runner.js --browser chrome,firefox,ladybird
 
   windows-web:
     name: Windows Web (Headless ${{ matrix.browser }})
