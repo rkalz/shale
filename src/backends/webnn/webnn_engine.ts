@@ -201,14 +201,15 @@ export class WebNnEngine implements Engine {
   private rcosTable!: Float32Array;
   private rsinTable!: Float32Array;
   private maskScratch!: Float32Array;
-  private posIdxScratch!: Int32Array;
+  private wMaskScratch!: Float32Array;
+  private lastWMaskPos = -1;
 
   private xA!: MLTensor;
   private xB!: MLTensor;
   private rcosT!: MLTensor;
   private rsinT!: MLTensor;
   private maskT!: MLTensor;
-  private posIdxT!: MLTensor;
+  private wMaskT!: MLTensor;
   private v0T: MLTensor | null = null;
   private logitsT!: MLTensor;
   private kc: MLTensor[] = [];
@@ -227,7 +228,19 @@ export class WebNnEngine implements Engine {
     self.tokEmb = model.tokEmb;
 
     const lim = context.opSupportLimits?.();
-    const hwSupportsF16 = lim?.gemm?.a?.dataTypes ? lim.gemm.a.dataTypes.includes('float16') : true;
+    let hwSupportsF16 = lim?.gemm?.a?.dataTypes ? lim.gemm.a.dataTypes.includes('float16') : true;
+    if (hwSupportsF16 && cfg.quant !== QUANT.FP32 && (opts.precision ?? 'auto') !== 'fp32') {
+      try {
+        const pbd = createGraphBuilder(context);
+        const px = pbd.input('x', { dataType: 'float32', shape: [1, 2] });
+        const pw = pbd.constant({ dataType: 'float16', shape: [2, 2] }, new Uint16Array([0x3c00, 0, 0, 0x3c00]));
+        const py = pbd.cast(pbd.gemm(pbd.cast(px, 'float16'), pw, { bTranspose: true }), 'float32');
+        const pg = await pbd.build({ y: py });
+        pg.destroy?.();
+      } catch {
+        hwSupportsF16 = false;
+      }
+    }
     const reqPrec = opts.precision ?? 'auto';
     self.useFp16Gemm = reqPrec === 'fp16'
       ? hwSupportsF16
@@ -239,7 +252,7 @@ export class WebNnEngine implements Engine {
     self.rcosTable = rt.cos;
     self.rsinTable = rt.sin;
     self.maskScratch = new Float32Array(cfg.maxSeq);
-    self.posIdxScratch = new Int32Array(cfg.nKvHeads * cfg.headDim);
+    self.wMaskScratch = new Float32Array(cfg.maxSeq);
 
     await self.allocateTensors();
     await self.compileGraphs(model);
@@ -264,7 +277,7 @@ export class WebNnEngine implements Engine {
     this.rcosT = await this.mkTensor([1, half], 'float32', false, true);
     this.rsinT = await this.mkTensor([1, half], 'float32', false, true);
     this.maskT = await this.mkTensor([1, 1, c.maxSeq], 'float32', false, true);
-    this.posIdxT = await this.mkTensor([c.nKvHeads, 1, c.headDim], 'int32', false, true);
+    this.wMaskT = await this.mkTensor([1, c.maxSeq, 1], 'float32', false, true);
     if (c.flags & FLAG.VRES) {
       this.v0T = await this.mkTensor([c.nKvHeads, 1, c.headDim], 'float32', false, true);
     }
@@ -320,11 +333,13 @@ export class WebNnEngine implements Engine {
       new Float32Array([1 / Math.fround(Math.sqrt(c.headDim))]),
     );
 
+    const oneConst = bd.constant({ dataType: 'float32', shape: [1, 1, 1] }, new Float32Array([1.0]));
+
     const xIn = bd.input('x', { dataType: 'float32', shape: [1, c.dModel] });
     const rcos = bd.input('rcos', { dataType: 'float32', shape: [1, half] });
     const rsin = bd.input('rsin', { dataType: 'float32', shape: [1, half] });
     const mask = bd.input('mask', { dataType: 'float32', shape: [1, 1, c.maxSeq] });
-    const posIdx = bd.input('posIdx', { dataType: 'int32', shape: [c.nKvHeads, 1, c.headDim] });
+    const wMask = bd.input('wMask', { dataType: 'float32', shape: [1, c.maxSeq, 1] });
     const kcIn = bd.input('kc', { dataType: 'float32', shape: [c.nKvHeads, c.maxSeq, c.headDim] });
     const vcIn = bd.input('vc', { dataType: 'float32', shape: [c.nKvHeads, c.maxSeq, c.headDim] });
 
@@ -347,7 +362,7 @@ export class WebNnEngine implements Engine {
     const qRot = applyRope(qProj, c.nHeads);
     const kRot = applyRope(kProj, c.nKvHeads);
 
-    // 3. Value-Residual + functional KV cache scatterElements update
+    // 3. Value-Residual + portable 1-hot broadcast KV cache update (works across CoreML/ANE, TFLite/XNNPACK & DirectML)
     let vUpd = bd.reshape(vProj, [c.nKvHeads, 1, c.headDim]);
     let v0Out: MLOperand | undefined;
     if (vres) {
@@ -359,9 +374,10 @@ export class WebNnEngine implements Engine {
         vUpd = bd.mul(bd.add(vUpd, v0In), halfC);
       }
     }
+    const keepMask = bd.sub(oneConst, wMask);
     const kUpd = bd.reshape(kRot, [c.nKvHeads, 1, c.headDim]);
-    const kcOut = bd.scatterElements(kcIn, posIdx, kUpd, { axis: 1 });
-    const vcOut = bd.scatterElements(vcIn, posIdx, vUpd, { axis: 1 });
+    const kcOut = bd.add(bd.mul(kcIn, keepMask), bd.mul(kUpd, wMask));
+    const vcOut = bd.add(bd.mul(vcIn, keepMask), bd.mul(vUpd, wMask));
 
     // 4. Batched 3D Grouped-Query Attention: [nKvHeads, kvMul, headDim] @ [nKvHeads, headDim, maxSeq]
     const q3d = bd.reshape(qRot, [c.nKvHeads, kvMul, c.headDim]);
@@ -483,8 +499,10 @@ export class WebNnEngine implements Engine {
     const mask = this.maskScratch;
     for (let t = 0; t < c.maxSeq; t++) mask[t] = t <= p ? 0.0 : -1e9;
     this.context.writeTensor(this.maskT, mask);
-    this.posIdxScratch.fill(p);
-    this.context.writeTensor(this.posIdxT, this.posIdxScratch);
+    if (this.lastWMaskPos >= 0 && this.lastWMaskPos < c.maxSeq) this.wMaskScratch[this.lastWMaskPos] = 0.0;
+    this.wMaskScratch[p] = 1.0;
+    this.lastWMaskPos = p;
+    this.context.writeTensor(this.wMaskT, this.wMaskScratch);
   }
 
   private dispatchLayers(token: number, pos: number): MLTensor {
@@ -499,7 +517,7 @@ export class WebNnEngine implements Engine {
         rcos: this.rcosT,
         rsin: this.rsinT,
         mask: this.maskT,
-        posIdx: this.posIdxT,
+        wMask: this.wMaskT,
         kc: this.kc[l],
         vc: this.vc[l],
       };
@@ -576,7 +594,7 @@ export class WebNnEngine implements Engine {
     let layersTotalMs = 0;
     for (let l = 0; l < c.nLayers; l++) {
       const inputs: Record<string, MLTensor> = {
-        x: xCur, rcos: this.rcosT, rsin: this.rsinT, mask: this.maskT, posIdx: this.posIdxT,
+        x: xCur, rcos: this.rcosT, rsin: this.rsinT, mask: this.maskT, wMask: this.wMaskT,
         kc: this.kc[l], vc: this.vc[l],
       };
       const outputs: Record<string, MLTensor> = { xOut: xNext, kcOut: this.spareK, vcOut: this.spareV };

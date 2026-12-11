@@ -18,9 +18,10 @@ fi
 [ -n "$WASMLD" ] || { echo "wasm-ld not found (install lld or set WASM_LD)"; exit 1; }
 
 supports_wasm32() {
-  "$1" --target=wasm32 -x c -c /dev/null -o /tmp/shale_wasm_probe.$$.o >/dev/null 2>&1
+  echo "int shale_probe;" > "build/web/.wasm_probe_$$.c"
+  "$1" --target=wasm32 -c "build/web/.wasm_probe_$$.c" -o "build/web/.wasm_probe_$$.o" >/dev/null 2>&1
   rc=$?
-  rm -f /tmp/shale_wasm_probe.$$.o
+  rm -f "build/web/.wasm_probe_$$.c" "build/web/.wasm_probe_$$.o"
   return $rc
 }
 

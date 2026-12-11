@@ -31,11 +31,12 @@ const MIME: Record<string, string> = {
   '.json': 'application/json; charset=utf-8',
 };
 
+const rootWithSep = root.endsWith(path.sep) ? root : root + path.sep;
 const server = http.createServer((req, res) => {
   const urlPath = decodeURIComponent((req.url ?? '/').split('?')[0]);
   if (urlPath === '/favicon.ico') { res.writeHead(204); res.end(); return; }
-  const p = path.join(root, urlPath);
-  if (!p.startsWith(root) || !existsSync(p) || !statSync(p).isFile()) { res.writeHead(404); res.end(); return; }
+  const p = path.resolve(root, urlPath.replace(/^\/+/, ''));
+  if ((p !== root && !p.startsWith(rootWithSep)) || !existsSync(p) || !statSync(p).isFile()) { res.writeHead(404); res.end(); return; }
   res.writeHead(200, {
     'content-type': MIME[path.extname(p)] ?? 'application/octet-stream',
     'content-length': statSync(p).size,
@@ -54,6 +55,12 @@ function chromeAttemptArgs(): string[][] {
   if (process.platform === 'linux') {
     return [
       ['--use-angle=vulkan'],
+      ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--use-webgpu-adapter=swiftshader'],
+    ];
+  }
+  if (process.platform === 'win32') {
+    return [
+      ['--use-angle=d3d11'],
       ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--use-webgpu-adapter=swiftshader'],
     ];
   }
@@ -201,28 +208,36 @@ if (!browserList.length) {
   process.exit(2);
 }
 
-let allPassed = true;
 for (const kind of browserList) {
   if (!resolveBrowserExecutable(kind, args.get('executable'))) {
     console.error(`${kind} executable not found; install ${kind} or pass --executable`);
     server.close();
     process.exit(2);
   }
-  console.log(`=== [${kind.toUpperCase()}] Headless Browser Parity & UI Capability Audit ===`);
+}
+
+async function runBrowserWithFallbacks(kind: BrowserKind): Promise<{ kind: BrowserKind; ok: boolean; lines: string[] }> {
   const attempts = kind === 'chrome' ? chromeAttemptArgs() : [[]];
-  let kindOk = false;
   let lastLines: string[] = [];
   for (const extra of attempts) {
     try {
       const res = await runSingleBrowserAttempt(kind, extra);
       lastLines = res.lines;
-      if (res.ok) { kindOk = true; break; }
+      if (res.ok) return { kind, ok: true, lines: lastLines };
     } catch (e) {
       lastLines = [`ERROR launching ${kind}: ${e instanceof Error ? e.message : String(e)}`];
     }
   }
-  for (const l of lastLines) console.log(l);
-  if (!kindOk) allPassed = false;
+  return { kind, ok: false, lines: lastLines };
+}
+
+// Run all requested browsers concurrently
+const results = await Promise.all(browserList.map((kind) => runBrowserWithFallbacks(kind)));
+let allPassed = true;
+for (const res of results) {
+  console.log(`=== [${res.kind.toUpperCase()}] Headless Browser Parity & UI Capability Audit ===`);
+  for (const l of res.lines) console.log(l);
+  if (!res.ok) allPassed = false;
 }
 
 server.close();

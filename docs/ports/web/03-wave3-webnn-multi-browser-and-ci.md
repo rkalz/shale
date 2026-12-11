@@ -16,8 +16,9 @@
     1. `uint4` `dequantizeLinear` inside the `MLGraph` took **`1,356 ms` per matrix** (`> 3.5 minutes` on a 22-layer `1.1B` model).
     2. `bd.cast(constant_fp16, 'float32')` inside the `MLGraph` triggered single-threaded CoreML constant folding taking **`6,704 ms` per matrix**.
   - `WebNnEngine` avoids both traps by unpacking `T158` (`sc ^ 0x8000` sign-bit flip, zero floating-point math) and `Q4_0` (16-entry per-block FP16 LUT) weights into `float16` `MLOperand` constants on load and casting only the 1D `[1, K]` runtime activation vector (`bd.cast(x, 'float16') -> bd.gemm(x16, w16, { bTranspose: true }) -> bd.cast(y16, 'float32')`), compiling in **`~125 ms` per matrix (`53x` faster)** in sliding 4-layer parallel batches (`BATCH = 4`) while keeping `RMSNorm`, `RoPE`, `QKNorm`, `Value-Residual`, `KV Cache`, `Softmax`, and residual streams in `float32`.
-- **Zero-Copy `(spareK, spareV)` Pointer Rotation & Host/Accelerator Telemetry**:
+- **Zero-Copy `(spareK, spareV)` Pointer Rotation, Portable 1-Hot KV Update & Host/Accelerator Telemetry**:
   - Because WebNN forbids aliasing the same `MLTensor` as both input and output in `context.dispatch()`, `WebNnEngine` allocates `N` layer KV pairs `kc[0..N-1]`/`vc[0..N-1]` plus **one** shared `(spareK, spareV)` output pair and rotates references in $O(1)$ after each layer (`+1/N` memory overhead, zero tensor copies).
+  - Replaces `scatterElements` (which fails on Linux Chromium's TFLite/XNNPACK backend because TFLite requires compile-time constant scatter indices) with a universal 3D `float32` 1-hot position mask `wMask` (`[1, maxSeq, 1]`): `kcOut = kcIn * (1 - wMask) + kUpd * wMask`, running natively across macOS CoreML/ANE, Linux TFLite/XNNPACK, and Windows DirectML.
   - `forward()` and `prefill()` time host JS submission + vocabulary `softcapAndArgmax` (`webnn.host_cpu_ms`) separately from async `MLContext` queue execution (`webnn.device_ms`), feeding separate real-time `CPU`, `GPU`, and `NPU` utilization series into the Task Manager.
 
 ### 1.2 Hardware Capability Badges, `CPU` / `GPU` / `NPU` Task Manager Cards, Live Benchmark Dispatch & Default Decode Profile ([`src/ui/web/index.html`](../../../src/ui/web/index.html), [`src/ui/web/web_app.ts`](../../../src/ui/web/web_app.ts))
@@ -40,9 +41,11 @@
   - **`chrome`**: Puppeteer CDP launcher with `ignoreDefaultArgs: ['--enable-features=PdfOopif']` so Puppeteer's built-in `--enable-features=PdfOopif` flag never collides with Chromium's `--enable-features=PdfOopif,WebGPU,Vulkan,WebMachineLearningNeuralNetwork,WebMachineLearningNeuralNetworkExperimental,WebNNCoreML,WebNNCoreMLExplicitGPUOrNPU`.
   - **`firefox`**: Puppeteer WebDriver BiDi `--headless` session (`browser: 'firefox'`).
   - **`ladybird`**: Zero-dependency W3C WebDriver HTTP client over Node `fetch`, spawning `ladybird-driver --headless --disable-sandbox --force-cpu-painting` (`QT_QPA_PLATFORM=offscreen` on headless Linux) with automatic binary discovery across macOS `/Applications/Ladybird.app` and Linux `/usr/libexec/ladybird-driver` (`apt.ladybird.org`).
-- **GitHub Actions CI Targets (`branches: [ main, xbox-one, web ]`)**:
-  - **`linux-web` (`ubuntu-latest`)**: Builds freestanding `shale.wasm` + `shale_bpe.wasm` (`-Werror`), runs `make web-ci`, and runs `web_browser_parity_runner.js` across **Headless Chrome** (Vulkan/SwiftShader WebGPU + Hybrid + WASM), **Headless Firefox**, and **Headless Ladybird** (`apt.ladybird.org`).
-  - **`macos-web` (`macos-latest`)**: Builds WASM + TypeScript and runs **Headless Chrome** (Apple Metal WebGPU + Hybrid + WebNN CoreML) and **Headless Firefox** parity + UI capability audits.
+- **Parallel Multi-OS Browser CI Matrix (`branches: [ main, xbox-one, web ]`)**:
+  - **`linux-web-node` (`ubuntu-latest`)**: Builds freestanding `shale.wasm` + `shale_bpe.wasm` (`-Werror`) and runs offline Node WASM parity, tokenizer parity, and smoke benchmarks.
+  - **`linux-web` (`ubuntu-latest`, parallel `matrix.browser: [chrome, firefox, ladybird]`, `fail-fast: false`)**: Runs **Headless Chrome** (Mesa Vulkan/SwiftShader WebGPU + Hybrid + WebNN TFLite + WASM), **Headless Firefox**, and **Headless Ladybird** (`apt.ladybird.org`) concurrently on independent runners.
+  - **`macos-web` (`macos-latest`, parallel `matrix.browser: [chrome, firefox, ladybird]`, `fail-fast: false`)**: Runs **Headless Chrome** (Apple Metal WebGPU + Hybrid + WebNN CoreML/ANE), **Headless Firefox**, and **Headless Ladybird** (`brew install --cask ladybird`) concurrently.
+  - **`windows-web` (`windows-latest`, parallel `matrix.browser: [chrome, firefox]`, `fail-fast: false`)**: Builds freestanding WASM via Windows LLVM `clang.exe` + `wasm-ld.exe` and runs Node WASM/BPE parity plus **Headless Chrome** (D3D11/SwiftShader WebGPU + Hybrid + WebNN) and **Headless Firefox** concurrently.
 
 ---
 

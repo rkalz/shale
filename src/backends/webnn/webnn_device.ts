@@ -143,6 +143,14 @@ export async function describeWebNnDevice(deviceType: MLDeviceType): Promise<Web
   if (!getNavigatorMl()) return null;
   try {
     const ctx = await requestWebNnContext(deviceType);
+    // Smoke-build a tiny 2x2 gemm graph + tensor to confirm the OS/driver backend can compile & allocate on this device
+    const bd = createGraphBuilder(ctx);
+    const a = bd.input('a', { dataType: 'float32', shape: [1, 2] });
+    const b = bd.constant({ dataType: 'float32', shape: [2, 2] }, new Float32Array([1, 0, 0, 1]));
+    const g = await bd.build({ y: bd.gemm(a, b, { bTranspose: true }) });
+    const t = await ctx.createTensor({ dataType: 'float32', shape: [1, 2], readable: true, writable: true });
+    t.destroy();
+    g.destroy?.();
     const lim = ctx.opSupportLimits?.();
     const float16Gemm = lim?.gemm?.a?.dataTypes ? lim.gemm.a.dataTypes.includes('float16') : true;
     return {
@@ -151,6 +159,7 @@ export async function describeWebNnDevice(deviceType: MLDeviceType): Promise<Web
       float16Gemm,
     };
   } catch {
+    cachedContexts.delete(deviceType);
     return null;
   }
 }

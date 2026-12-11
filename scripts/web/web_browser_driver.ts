@@ -30,7 +30,9 @@ export interface BrowserSession {
 
 function tryWhich(cmd: string): string | null {
   try {
-    const out = execFileSync('which', [cmd], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    const bin = process.platform === 'win32' ? 'where.exe' : 'which';
+    const out = execFileSync(bin, [cmd], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
+      .split(/\r?\n/)[0]?.trim() ?? '';
     return out && existsSync(out) ? out : null;
   } catch {
     return null;
@@ -59,8 +61,9 @@ export function resolveBrowserExecutable(kind: BrowserKind, explicit?: string): 
       '/usr/bin/chromium',
       '/usr/bin/chromium-browser',
       'C:/Program Files/Google/Chrome/Application/chrome.exe',
+      'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe',
     ];
-    return cands.find((c): c is string => Boolean(c && existsSync(c))) ?? tryWhich('google-chrome') ?? tryWhich('chromium');
+    return cands.find((c): c is string => Boolean(c && existsSync(c))) ?? tryWhich('google-chrome') ?? tryWhich('chromium') ?? tryWhich('chrome');
   }
   if (kind === 'firefox') {
     const cands = [
@@ -71,6 +74,7 @@ export function resolveBrowserExecutable(kind: BrowserKind, explicit?: string): 
       '/usr/local/bin/firefox',
       '/snap/bin/firefox',
       'C:/Program Files/Mozilla Firefox/firefox.exe',
+      'C:/Program Files (x86)/Mozilla Firefox/firefox.exe',
     ];
     return cands.find((c): c is string => Boolean(c && existsSync(c))) ?? tryWhich('firefox') ?? tryWhich('firefox-esr');
   }
@@ -113,6 +117,7 @@ async function launchPuppeteerSession(
   const errors: string[] = [];
   let browser: Browser;
   if (kind === 'chrome') {
+    const vulkanFeat = process.platform === 'linux' ? ',Vulkan' : '';
     const baseArgs = [
       '--no-sandbox',
       '--disable-setuid-sandbox',
@@ -122,7 +127,7 @@ async function launchPuppeteerSession(
       '--enable-unsafe-webgpu',
       '--enable-dawn-features=allow_unsafe_apis,disable_timestamp_query_conversion',
       '--disable_webnn_for_npu=0',
-      `--enable-features=PdfOopif,WebGPU,Vulkan,${CHROME_WEBNN_FEATURES}`,
+      `--enable-features=PdfOopif,WebGPU${vulkanFeat},${CHROME_WEBNN_FEATURES}`,
     ];
     browser = await puppeteer.launch({
       browser: 'chrome',

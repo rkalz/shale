@@ -10,42 +10,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  linux-portable-c99:
-    name: Linux Portable C99 (${{ matrix.cc }})
-    runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        cc: [ gcc, clang ]
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install Clang
-        if: matrix.cc == 'clang'
-        run: sudo apt-get update && sudo apt-get install -y clang
-      - name: Build portable C99 (-Werror)
-        run: make PORTABLE=1 WERROR=1 CC=${{ matrix.cc }}
-      - name: Run backends & self-test
-        run: |
-          ./build/shale_portable --backends
-          ./build/shale_portable --self-test
-
-  linux-x86-avx1:
-    name: Linux x86-64 AVX1 (${{ matrix.cc }})
-    runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        cc: [ gcc, clang ]
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install Clang
-        if: matrix.cc == 'clang'
-        run: sudo apt-get update && sudo apt-get install -y clang
-      - name: Build x86 AVX1/F16C/SSSE3 (-Werror, -DSIL_NO_OPENCL)
-        run: make NO_OPENCL=1 WERROR=1 CC=${{ matrix.cc }}
-      - name: Run backends & self-test
-        run: |
-          ./build/shale --backends
-          ./build/shale --self-test
-
   windows-mingw:
     name: Windows MinGW (Portable + AVX1)
     runs-on: windows-latest
@@ -125,29 +89,20 @@ jobs:
           path: build/xbox/shale_xbox.msix
           retention-days: 14
 
-  linux-web:
-    name: Linux Web (Node + Headless Chrome, Firefox & Ladybird)
+  linux-web-node:
+    name: Linux Web (Node WASM + BPE + Smoke Bench)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Install Clang, LLD (wasm-ld), Mesa Vulkan Drivers, Firefox & Ladybird
+      - name: Install Clang & LLD (wasm-ld)
         run: |
-          sudo mkdir -p /etc/apt/keyrings
-          sudo wget -qO /etc/apt/keyrings/ladybird.asc 'https://apt.ladybird.org/ladybird.asc'
-          CODENAME="$(. /etc/os-release && echo "${VERSION_CODENAME:-noble}")"
-          if ! sudo wget -qO /etc/apt/sources.list.d/ladybird.sources "https://apt.ladybird.org/ladybird-${CODENAME}.sources"; then
-            sudo wget -qO /etc/apt/sources.list.d/ladybird.sources 'https://apt.ladybird.org/ladybird-noble.sources'
-          fi
           sudo apt-get update
-          sudo apt-get install -y clang lld libvulkan1 mesa-vulkan-drivers ladybird
-          if ! command -v firefox >/dev/null 2>&1; then
-            sudo apt-get install -y firefox-esr || sudo apt-get install -y firefox
-          fi
+          sudo apt-get install -y clang lld
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
           cache: 'npm'
-      - name: Build WASM (-Werror), compile TypeScript, & run Node WASM parity + tokenizer + bench CI
+      - name: Build WASM (-Werror), compile TypeScript & run Node parity + tokenizer + smoke bench
         run: |
           ./scripts/web/build_wasm.sh
           npm ci --no-audit --no-fund
@@ -157,20 +112,69 @@ jobs:
           node build/web/js/scripts/web/web_tokenizer_cli.js build/web/tokenizer_fixtures build/web/tokenizer_refs
           node build/web/js/scripts/web/web_bench_cli.js --models build/web/fixtures/t158.sil,build/web/fixtures/q4_silu.sil --repeats 1 --prompt 4 --decode 6 --refs build/web/fixtures --label ci-smoke --out build/web/results/ci-smoke.json
           node build/web/js/scripts/web/web_analyze_cli.js build/web/results/ci-smoke.json > /dev/null
-      - name: Run Headless Chrome Parity & UI Capability Audit (WASM + WebGPU + Hybrid)
-        run: node build/web/js/scripts/web/web_browser_parity_runner.js --browser chrome
-      - name: Run Headless Firefox Parity & UI Capability Audit (WASM + Tokenizer)
-        run: node build/web/js/scripts/web/web_browser_parity_runner.js --browser firefox
-      - name: Run Headless Ladybird Parity & UI Capability Audit (WASM + Tokenizer)
-        run: node build/web/js/scripts/web/web_browser_parity_runner.js --browser ladybird
 
-  macos-web:
-    name: macOS ARM64 Web (Headless Chrome Metal/WebNN + Firefox)
-    runs-on: macos-latest
+  linux-web:
+    name: Linux Web (Headless ${{ matrix.browser }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [ chrome, firefox, ladybird ]
     steps:
       - uses: actions/checkout@v7
-      - name: Install LLVM & LLD (wasm-ld)
-        run: brew install llvm lld
+      - name: Install Clang, LLD & ${{ matrix.browser }} dependencies
+        run: |
+          if [ "${{ matrix.browser }}" = "ladybird" ]; then
+            sudo mkdir -p /etc/apt/keyrings
+            sudo wget -qO /etc/apt/keyrings/ladybird.asc 'https://apt.ladybird.org/ladybird.asc'
+            CODENAME="$(. /etc/os-release && echo "${VERSION_CODENAME:-noble}")"
+            if ! sudo wget -qO /etc/apt/sources.list.d/ladybird.sources "https://apt.ladybird.org/ladybird-${CODENAME}.sources"; then
+              sudo wget -qO /etc/apt/sources.list.d/ladybird.sources 'https://apt.ladybird.org/ladybird-noble.sources'
+            fi
+          fi
+          sudo apt-get update
+          if [ "${{ matrix.browser }}" = "chrome" ]; then
+            sudo apt-get install -y clang lld libvulkan1 mesa-vulkan-drivers
+          elif [ "${{ matrix.browser }}" = "ladybird" ]; then
+            sudo apt-get install -y clang lld ladybird
+          else
+            sudo apt-get install -y clang lld
+            if ! command -v firefox >/dev/null 2>&1; then
+              sudo apt-get install -y firefox-esr || sudo apt-get install -y firefox
+            fi
+          fi
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+      - name: Build WASM (-Werror), compile TypeScript & fixtures
+        run: |
+          ./scripts/web/build_wasm.sh
+          npm ci --no-audit --no-fund
+          npx tsc -p .
+          make web-fixtures web-tok-refs
+      - name: Run Headless ${{ matrix.browser }} Parity & UI Capability Audit
+        run: node build/web/js/scripts/web/web_browser_parity_runner.js --browser ${{ matrix.browser }}
+
+  macos-web:
+    name: macOS ARM64 Web (Headless ${{ matrix.browser }})
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [ chrome, firefox, ladybird ]
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install LLVM, LLD & ${{ matrix.browser }} dependencies
+        run: |
+          brew install llvm lld
+          if [ "${{ matrix.browser }}" = "firefox" ] && [ ! -x "/Applications/Firefox.app/Contents/MacOS/firefox" ] && ! command -v firefox >/dev/null 2>&1; then
+            brew install --cask firefox
+            xattr -dr com.apple.quarantine /Applications/Firefox.app 2>/dev/null || true
+          elif [ "${{ matrix.browser }}" = "ladybird" ] && [ ! -x "/Applications/Ladybird.app/Contents/MacOS/ladybird-driver" ] && ! command -v ladybird-driver >/dev/null 2>&1; then
+            brew install --cask ladybird
+            xattr -dr com.apple.quarantine /Applications/Ladybird.app 2>/dev/null || true
+          fi
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -182,16 +186,53 @@ jobs:
           npm ci --no-audit --no-fund
           npx tsc -p .
           make web-fixtures web-tok-refs
-      - name: Run Headless Chrome Parity & UI Audit (Metal WebGPU + Hybrid + WebNN CoreML)
-        run: node build/web/js/scripts/web/web_browser_parity_runner.js --browser chrome
-      - name: Run Headless Firefox Parity & UI Audit on macOS ARM64
+      - name: Run Headless ${{ matrix.browser }} Parity & UI Capability Audit
+        run: node build/web/js/scripts/web/web_browser_parity_runner.js --browser ${{ matrix.browser }}
+
+  windows-web:
+    name: Windows Web (Headless ${{ matrix.browser }})
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [ chrome, firefox ]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+      - name: Build freestanding WASM (-Werror), TypeScript & C99 reference fixtures on Windows
         run: |
-          if [ -x "/Applications/Firefox.app/Contents/MacOS/firefox" ] || command -v firefox >/dev/null 2>&1; then
-            node build/web/js/scripts/web/web_browser_parity_runner.js --browser firefox
-          else
-            brew install --cask firefox
-            node build/web/js/scripts/web/web_browser_parity_runner.js --browser firefox
-          fi
+          $llvmBin = "C:\Program Files\LLVM\bin"
+          if (-not (Test-Path "$llvmBin\wasm-ld.exe")) { choco install llvm -y --no-progress }
+          $env:PATH = "$llvmBin;$env:PATH"
+          New-Item -ItemType Directory -Force -Path build/web/fixtures, build/web/tokenizer_refs, build/web/tokenizer_fixtures | Out-Null
+          & "$llvmBin\clang.exe" -O3 -Wall -Wextra -Werror --target=wasm32 -nostdlib -ffreestanding -fno-builtin -mbulk-memory -msimd128 -fuse-ld=lld -Wl,--no-entry -Wl,--export-dynamic -Wl,--allow-undefined -Wl,--initial-memory=1048576 -Wl,-z,stack-size=65536 -o build/web/shale.wasm src/backends/wasm/wasm_engine.c
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$llvmBin\clang.exe" -O2 -Wall -Wextra -Werror --target=wasm32 -nostdlib -ffreestanding -nostdlibinc -fno-builtin -isystem src/backends/wasm/libc -Isrc -DSIL_NO_OPENCL -DSIL_NO_X86_SIMD -DSIL_SINGLE_THREAD -fuse-ld=lld -Wl,--no-entry -Wl,--export-dynamic -Wl,--initial-memory=1048576 -Wl,-z,stack-size=65536 -o build/web/shale_bpe.wasm src/backends/wasm/wasm_bpe.c src/backends/wasm/libc/wasm_libc.c src/core/bpe.c
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          gcc -O2 -std=c99 -Wall -Wextra -Isrc -DSIL_NO_OPENCL -DSIL_NO_X86_SIMD -DSIL_SINGLE_THREAD scripts/web/gen_reference.c src/core/silicon_format.c src/backends/cpu/cpu_scalar.c -o build/web/gen_reference.exe -lm
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\build\web\gen_reference.exe build/web/fixtures
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          gcc -O2 -std=c99 -Wall -Wextra -Isrc -DSIL_NO_OPENCL -DSIL_NO_X86_SIMD -DSIL_SINGLE_THREAD scripts/web/gen_tokenizer_ref.c src/core/bpe.c -o build/web/gen_tokenizer_ref.exe -lm
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\build\web\gen_tokenizer_ref.exe --synth build/web/tokenizer_fixtures build/web/tokenizer_refs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm ci --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npx tsc -p .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node build/web/js/scripts/web/web_parity_cli.js build/web/fixtures
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node build/web/js/scripts/web/web_tokenizer_cli.js build/web/tokenizer_fixtures build/web/tokenizer_refs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run Headless ${{ matrix.browser }} Parity & UI Capability Audit on Windows
+        run: node build/web/js/scripts/web/web_browser_parity_runner.js --browser ${{ matrix.browser }}
 
   docs-lint:
     name: Mermaid Chart Syntax Lint

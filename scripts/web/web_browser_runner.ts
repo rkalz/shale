@@ -34,11 +34,12 @@ const MIME: Record<string, string> = {
   '.json': 'application/json; charset=utf-8',
   '.map': 'application/json; charset=utf-8',
 };
+const rootWithSep = root.endsWith(path.sep) ? root : root + path.sep;
 const server = http.createServer((req, res) => {
   const urlPath = decodeURIComponent((req.url ?? '/').split('?')[0]);
   if (urlPath === '/favicon.ico') { res.writeHead(204); res.end(); return; }
-  const p = path.join(root, urlPath);
-  if (!p.startsWith(root) || !existsSync(p) || !statSync(p).isFile()) { res.writeHead(404); res.end(); return; }
+  const p = path.resolve(root, urlPath.replace(/^\/+/, ''));
+  if ((p !== root && !p.startsWith(rootWithSep)) || !existsSync(p) || !statSync(p).isFile()) { res.writeHead(404); res.end(); return; }
   res.writeHead(200, {
     'content-type': MIME[path.extname(p)] ?? 'application/octet-stream',
     'content-length': statSync(p).size,
