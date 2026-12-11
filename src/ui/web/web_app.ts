@@ -1,11 +1,16 @@
-import { createEngine, generate, Telemetry, parseSil, describeWebGpu, type Engine, type Backend } from './shale.js';
-import { QUANT_NAMES, type SilModel } from './shale_format.js';
-import type { LogLevel, LogEntry } from './shale_telemetry.js';
+import { createEngine } from '../../backends/web_registry.js';
+import { generate } from '../../runtime/web_generate.js';
+import { Telemetry } from '../../runtime/web_telemetry.js';
+import { describeWebGpu } from '../../backends/webgpu/webgpu_device.js';
+import type { Engine, Backend } from '../../backends/web_backend.js';
+import { loadAssets, type Assets } from './web_host.js';
+import { QUANT_NAMES, parseSil, type SilModel } from '../../core/web_silicon_format.js';
+import type { LogLevel, LogEntry } from '../../runtime/web_telemetry.js';
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string): T => document.getElementById(id) as T;
 const tel = new Telemetry({ level: 'debug' });
 let silBuf: ArrayBuffer | null = null, model: SilModel | null = null, eng: Engine | null = null;
-let abort: AbortController | null = null, wasmBytes: ArrayBuffer | null = null;
+let abort: AbortController | null = null, assets: Assets | null = null;
 
 // ---- log panel
 const logEl = $('log');
@@ -72,8 +77,8 @@ $('load').onclick = async () => {
   if (!silBuf) return;
   $<HTMLButtonElement>('load').disabled = $<HTMLButtonElement>('go').disabled = true; tel.reset();
   try {
-    wasmBytes ??= await (await fetch('./shale.wasm')).arrayBuffer();
-    eng = await createEngine({ backend: $<HTMLSelectElement>('backend').value as Backend, sil: silBuf, wasm: wasmBytes,
+    assets ??= await loadAssets();
+    eng = await createEngine({ backend: $<HTMLSelectElement>('backend').value as Backend, sil: silBuf, wasm: assets.wasm, kernels: assets.kernels,
       split: +$<HTMLInputElement>('split').value, telemetry: tel });
     $<HTMLButtonElement>('go').disabled = false;
   } catch (err) { tel.error('load failed: ' + ((err as Error).stack ?? String(err))); eng = null; }

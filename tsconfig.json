@@ -3,8 +3,8 @@
     "target": "ES2022",
     "module": "ES2022",
     "moduleResolution": "Bundler",
-    "rootDir": "src",
-    "outDir": "dist",
+    "rootDir": ".",
+    "outDir": "build/web/js",
     "strict": true,
     "noUnusedLocals": true,
     "noImplicitReturns": true,
@@ -13,5 +13,5 @@
     "types": ["@webgpu/types", "node"],
     "skipLibCheck": true
   },
-  "include": ["src/**/*.ts"]
+  "include": ["src/**/*.ts", "scripts/web/**/*.ts"]
 }

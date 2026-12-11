@@ -12,7 +12,7 @@
  * The API is deliberately layer-granular (embed / layers[l0,l1) / head) so the
  * host can split a model between WebGPU and WASM ("hybrid" mode).
  *
- * Build: scripts/build_wasm.sh   (clang --target=wasm32 + wasm-ld)
+ * Build: scripts/web/build_wasm.sh   (clang --target=wasm32 + wasm-ld)
  */
 #include <stdint.h>
 #include <stddef.h>

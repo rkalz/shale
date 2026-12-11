@@ -56,6 +56,8 @@
 
 ## 3. Target Porting Logs (`docs/ports/`)
 
+- [Web (`WebAssembly` + `WebGPU` + hybrid)](ports/web.md) — Inference-only browser port: freestanding `wasm_engine.c`, `kernels/webgpu_infer.wgsl`, layer-split hybrid, `web_`-prefixed TypeScript host/UI, automated headless-Chrome benchmarks, `timestamp-query` profiling, and baseline-regression analysis
+
 - [Xbox One S (`UWP` — AMD Jaguar `6C` + GCN 1.1 `D3D12`)](ports/xbox-one-s.md) — Zero-Windows macOS cross-compile & `makemsix` pipeline, UWP Game Mode (`5120 MB`), `cpu_jaguar` + `gcn1_{infer,train}.hlsl`, and verified hardware peaks (**`807.22 tok/s`** `13M` Jaguar INT8, **`727.65 tok/s`** `13M` `d3d12_burst`, **`115.28 tok/s`** `SmolLM2-135M`, **`352.40–372.90 GFLOP/s`** `SGEMM`, **`2,281.0 tok/s`** on-console `QAT`)
   - [01 — Wave 0: UWP Bring-Up, macOS Cross-Compile Pipeline & Baselines](ports/xbox-one-s/01-uwp-bringup-and-baselines.md) — Hardware profile, `clang-cl -march=btver2` + `makemsix`, `9` UWP/AppContainer/`Q4_0`/Async Compute fixes, & baselines
   - [02 — Wave 1: GCN 1.1 `T2+T3` GEMV, `O(S^2)` `attn_bwd_dkv`, Zero-Reupload Workflow & Zero-Warning CI](ports/xbox-one-s/02-wave1-gcn1-gemv-and-attn-bwd.md) — `3.07x`–`21.13x` GPU inference (`493.60` `13M`, `66.98` `1.1B`), `14.57x` `2M QAT` (`2,281.0 tok/s`), & `fxc /WX` CI

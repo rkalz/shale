@@ -52,14 +52,20 @@ test: $(OUT)
 clean:
 	rm -rf build/shale build/shale.exe build/shale_portable build/shale_portable.exe
 
-# ---- Web: WASM / WebGPU / hybrid (see docs/ports/web.md) ----
-# web-wasm: build web/shale.wasm   web-fixtures: synthetic .sil + scalar reference logits
-# web-ts: build the TypeScript runtime into web/dist   web-test: wasm parity vs native scalar
+# ---- Web: WASM / WebGPU / hybrid (see docs/ports/web.md). TypeScript is web-only and web_-prefixed, like the xbox_ files ----
+# web-wasm: build/web/shale.wasm        web-ts: compile TS -> build/web/js
+# web-fixtures: synthetic .sil + scalar reference logits    web-test: wasm parity vs native scalar (Node)
+# web-models: download release models   web-refs: scalar reference logits for real models
+# web-bench: Node WASM benchmark        web-bench-browser: WASM+WebGPU+hybrid in headless Chrome
+# web-analyze: Markdown report/regression check for build/web/results/*.json
+WEB_MODELS ?= models/shale_2m_8k_muon_best_t158.sil,models/shale_13m_15k_best_t158.sil,models/shale_25m_organic_v3_sft_t158.sil
+WEB_MODEL_NAMES ?= shale_2m_8k_muon_best_t158,shale_13m_15k_best_t158,shale_25m_organic_v3_sft_t158
 web-wasm:
-	./scripts/build_wasm.sh
+	./scripts/web/build_wasm.sh
 
 web-ts:
-	cd web && npm install --no-audit --no-fund && npx tsc -p .
+	npm install --no-audit --no-fund
+	npx tsc -p .
 
 web-fixtures:
 	@mkdir -p build/web/fixtures
@@ -68,6 +74,21 @@ web-fixtures:
 	build/web/gen_reference build/web/fixtures
 
 web-test: web-wasm web-fixtures web-ts
-	node web/dist/parity_node.js build/web/fixtures
+	node build/web/js/scripts/web/web_parity_cli.js build/web/fixtures
 
-.PHONY: all portable test clean web-wasm web-ts web-fixtures web-test
+web-models:
+	./scripts/fetch_models.sh
+
+web-refs: web-fixtures
+	./scripts/web/make_refs.sh
+
+web-bench: web-wasm web-ts web-refs
+	node build/web/js/scripts/web/web_bench_cli.js --models $(WEB_MODELS) --label node-wasm
+
+web-bench-browser: web-wasm web-ts web-refs
+	node build/web/js/scripts/web/web_browser_runner.js --models $(WEB_MODEL_NAMES) --backends wasm,webgpu,hybrid --label browser
+
+web-analyze:
+	node build/web/js/scripts/web/web_analyze_cli.js $(ARGS) $(wildcard build/web/results/*.json)
+
+.PHONY: all portable test clean web-wasm web-ts web-fixtures web-test web-models web-refs web-bench web-bench-browser web-analyze

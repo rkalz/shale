@@ -1,7 +1,9 @@
 // Parity harness: compares web engines against logits produced by the native portable
-// scalar backend (scripts/web/gen_reference.c). Runs in Node (wasm only) or a browser
-// with WebGPU (wasm + webgpu + hybrid).
-import { createEngine, parseSil, type Backend } from './shale.js';
+// scalar backend (scripts/web/gen_reference.c). Platform-agnostic: the host supplies engines
+// (Node: wasm only; browser with WebGPU: wasm + webgpu + hybrid).
+import { parseSil } from '../core/web_silicon_format.js';
+import type { Backend, EngineFactory } from '../backends/web_backend.js';
+import { Telemetry } from '../runtime/web_telemetry.js';
 
 export const CASES = ['fp32', 'q4', 't158', 't158_subln', 'q4_silu', 't158_odd'];
 
@@ -11,15 +13,14 @@ export interface ParityResult { label: string; pass: boolean }
 export interface ParityOptions {
   load(rel: string, kind: 'buffer'): Promise<ArrayBuffer>;
   load(rel: string, kind: 'json'): Promise<Ref>;
-  wasm: BufferSource;
-  device?: GPUDevice | null;
+  createEngine: EngineFactory;
   backends?: Backend[];
   tol?: number;
   log?: (line: string) => void;
 }
 
 export async function runParity(o: ParityOptions): Promise<ParityResult[]> {
-  const { load, wasm, device = null, backends = ['wasm'], tol = 2e-3, log = console.log } = o;
+  const { load, createEngine, backends = ['wasm'], tol = 2e-3, log = console.log } = o;
   const results: ParityResult[] = [];
   for (const name of CASES) {
     const sil = await load(`${name}.sil`, 'buffer');
@@ -29,7 +30,7 @@ export async function runParity(o: ParityOptions): Promise<ParityResult[]> {
       for (const split of splits) {
         const label = `${name}/${backend}${split ? '@' + split : ''}`;
         try {
-          const eng = await createEngine({ backend, sil, wasm, device, split });
+          const eng = await createEngine(backend, sil, split, new Telemetry({ level: 'warn' }));
           let maxErr = 0, scale = 0, argmaxOk = 0, flips = 0;
           eng.resetKv();
           for (let i = 0; i < ref.tokens.length; i++) {

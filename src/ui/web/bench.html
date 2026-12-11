@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Shale Web bench</title>
+<style>
+  body { background:#0f1115; color:#e6e8ee; font:13px/1.45 ui-monospace,Menlo,monospace; margin:16px; }
+  input, button { background:#181b22; color:inherit; border:1px solid #2a2f3a; border-radius:4px; padding:4px 8px; font:inherit; }
+  label { margin-right:12px; display:inline-block; margin-bottom:6px; } pre { background:#181b22; padding:8px; border-radius:6px; overflow:auto; max-height:40vh; }
+</style></head>
+<body>
+<h3>Shale Web benchmark <small style="color:#8b93a5">(files are fetched from /models/ and /build/web/refs/ — serve the repo root)</small></h3>
+<label>models <input id="models" size="40"></label><label>backends <input id="backends" size="22"></label>
+<label>hybrid splits <input id="splits" size="8"></label><br>
+<label>prompt <input id="prompt" size="4"></label><label>decode <input id="decode" size="4"></label>
+<label>repeats <input id="repeats" size="3"></label><label>label <input id="label" size="14"></label>
+<button id="go">Run</button> <button id="dl">Download JSON</button>
+<h4>Log</h4><pre id="log"></pre><h4>Report</h4><pre id="md"></pre><pre id="json" style="display:none"></pre>
+<script type="module" src="/build/web/js/src/ui/web/web_bench_page.js"></script>
+</body></html>

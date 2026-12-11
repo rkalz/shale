@@ -1,9 +1,8 @@
 // WebGPU engine: runs transformer layers [0, nLayers) (and optionally the lm_head)
 // as WGSL compute dispatches. Embedding gather happens on the host (token_emb never
 // leaves system memory). FP32 KV cache.
-import { parseSil, ropeTables, softcapAndArgmax, FLAG, QUANT, type SilConfig, type SilMatrix, type SilModel } from './shale_format.js';
-import * as K from './shale_wgsl.js';
-import type { Engine, ForwardResult } from './engine.js';
+import { parseSil, ropeTables, softcapAndArgmax, FLAG, QUANT, type SilConfig, type SilMatrix, type SilModel } from '../../core/web_silicon_format.js';
+import type { Engine, ForwardResult, ProfileResult } from '../web_backend.js';
 
 const USAGE_STORAGE = 0x80 | 0x08 | 0x04; // STORAGE | COPY_DST | COPY_SRC
 const USAGE_UNIFORM = 0x40 | 0x08;        // UNIFORM | COPY_DST
@@ -14,7 +13,7 @@ interface LayerBufs {
   rmsAtt: GPUBuffer; rmsFfn: GPUBuffer; rmsSubAtt?: GPUBuffer; rmsSubFfn?: GPUBuffer;
   wq: MatBufs; wk: MatBufs; wv: MatBufs; wo: MatBufs; w1: MatBufs; w3: MatBufs; w2: MatBufs;
 }
-interface Op { pipeline: GPUComputePipeline; bind: GPUBindGroup; groups: [number, number, number]; kind: string }
+interface Op { pipeline: GPUComputePipeline; bind: GPUBindGroup; groups: [number, number, number]; kind: string; layer: number }
 interface ReadSpec { src: GPUBuffer; dstOffset: number; bytes: number }
 
 export interface WebGpuOptions {
@@ -22,6 +21,8 @@ export interface WebGpuOptions {
   nLayers?: number;
   /** whether the GPU also runs final norm + lm_head (default: true iff all layers are on GPU) */
   head?: boolean;
+  /** contents of kernels/webgpu_infer.wgsl */
+  kernels?: string;
 }
 
 export class WebGpuEngine implements Engine {
@@ -36,7 +37,9 @@ export class WebGpuEngine implements Engine {
   private b!: Record<string, GPUBuffer>;
   private W!: { layers: LayerBufs[]; rmsFinal?: GPUBuffer; head?: MatBufs };
   private P!: Record<string, GPUComputePipeline>;
+  private kernels: Record<string, string> = {};
   private ops: Op[] = [];
+  private curLayer = -1;
   private dyn!: GPUBuffer;
   private readback!: GPUBuffer;
 
@@ -47,6 +50,8 @@ export class WebGpuEngine implements Engine {
     const cfg = self.cfg = self.model.cfg;
     self.nLayers = opts.nLayers ?? cfg.nLayers;
     self.withHead = opts.head ?? (self.nLayers === cfg.nLayers);
+    if (!opts.kernels) throw new Error('webgpu: kernel source missing (pass the contents of kernels/webgpu_infer.wgsl)');
+    self.kernels = parseKernels(opts.kernels);
     self.buildBuffers();
     await self.buildPipelines();
     self.buildPlan();
@@ -112,6 +117,7 @@ export class WebGpuEngine implements Engine {
     const dev = this.device;
     const mk = (code: string, label: string): Promise<GPUComputePipeline> =>
       dev.createComputePipelineAsync({ layout: 'auto', compute: { module: dev.createShaderModule({ code, label }), entryPoint: 'main' } });
+    const K = this.kernels;
     const [gf, gq, gt, rms, rope, kv, att, glu, add] = await Promise.all([
       mk(K.GEMV_FP32, 'gemv_fp32'), mk(K.GEMV_Q4, 'gemv_q4'), mk(K.GEMV_T158, 'gemv_t158'),
       mk(K.RMSNORM, 'rmsnorm'), mk(K.ROPE_QK, 'rope_qk'), mk(K.KV_STORE, 'kv_store'),
@@ -125,7 +131,7 @@ export class WebGpuEngine implements Engine {
       layout: pipeline.getBindGroupLayout(0),
       entries: entries.map((buffer, binding) => ({ binding, resource: { buffer } })),
     });
-    this.ops.push({ pipeline, bind, groups, kind });
+    this.ops.push({ pipeline, bind, groups, kind, layer: this.curLayer });
   }
   private gemv(m: SilMatrix, wb: MatBufs, xBuf: GPUBuffer, yBuf: GPUBuffer): void {
     const u = this.uniform([m.rows, m.cols, m.pcols, 0]);
@@ -143,6 +149,7 @@ export class WebGpuEngine implements Engine {
     const { cfg, b } = this;
     this.ops = [];
     for (let l = 0; l < this.nLayers; l++) {
+      this.curLayer = l;
       const W = this.W.layers[l], M = this.model.layers[l], layerOff = l * cfg.maxSeq * cfg.kvDim;
       this.rms(cfg.dModel, b.x, W.rmsAtt, b.xn);
       this.gemv(M.wq, W.wq, b.xn, b.q);
@@ -172,6 +179,7 @@ export class WebGpuEngine implements Engine {
       this.add(cfg.dModel, b.x, b.o);
     }
     this.layerOps = this.ops.length;
+    this.curLayer = -1;
     if (this.withHead) {
       this.rms(cfg.dModel, b.x, this.W.rmsFinal!, b.xn);
       this.gemv(this.model.head, this.W.head!, b.xn, b.logits);
@@ -229,6 +237,68 @@ export class WebGpuEngine implements Engine {
     return { x: out.subarray(0, c.dModel), v0: vres ? out.subarray(c.dModel) : null };
   }
 
+  /**
+   * Time every dispatch of one token individually. Uses GPU timestamp queries when the device has
+   * the `timestamp-query` feature (Chrome quantizes them unless launched with
+   * --enable-dawn-features=disable_timestamp_query_conversion), else submit+wait wall-clock per op.
+   */
+  async profileToken(token: number, pos: number): Promise<ProfileResult> {
+    const dev = this.device, n = this.ops.length;
+    this.setX(this.embed(token));
+    dev.queue.writeBuffer(this.dyn, 0, new Uint32Array([Math.min(Math.max(pos, 0), this.cfg.maxSeq - 1), 0, 0, 0]));
+    const ms = new Float64Array(n);
+    let method: string;
+    if (dev.features.has('timestamp-query')) {
+      method = 'gpu-timestamp';
+      const qs = dev.createQuerySet({ type: 'timestamp', count: 2 * n });
+      const resolve = dev.createBuffer({ size: 16 * n, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
+      const out = dev.createBuffer({ size: 16 * n, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+      const enc = dev.createCommandEncoder();
+      this.ops.forEach((op, i) => {
+        const pass = enc.beginComputePass({ timestampWrites: { querySet: qs, beginningOfPassWriteIndex: 2 * i, endOfPassWriteIndex: 2 * i + 1 } });
+        pass.setPipeline(op.pipeline); pass.setBindGroup(0, op.bind); pass.dispatchWorkgroups(...op.groups); pass.end();
+      });
+      enc.resolveQuerySet(qs, 0, 2 * n, resolve, 0);
+      enc.copyBufferToBuffer(resolve, 0, out, 0, 16 * n);
+      dev.queue.submit([enc.finish()]);
+      await out.mapAsync(GPUMapMode.READ);
+      const t = new BigUint64Array(out.getMappedRange().slice(0));
+      out.unmap();
+      for (let i = 0; i < n; i++) ms[i] = Number(t[2 * i + 1] - t[2 * i]) / 1e6;
+      qs.destroy(); resolve.destroy(); out.destroy();
+    } else {
+      method = 'gpu-wallclock';
+      for (let i = 0; i < n; i++) {
+        const op = this.ops[i], enc = dev.createCommandEncoder(), pass = enc.beginComputePass();
+        pass.setPipeline(op.pipeline); pass.setBindGroup(0, op.bind); pass.dispatchWorkgroups(...op.groups); pass.end();
+        const s = performance.now();
+        dev.queue.submit([enc.finish()]);
+        await dev.queue.onSubmittedWorkDone();
+        ms[i] = performance.now() - s;
+      }
+    }
+    const byKind: Record<string, { ms: number; count: number }> = {};
+    const perLayer: number[] = new Array(this.nLayers).fill(0);
+    let total = 0;
+    this.ops.forEach((op, i) => {
+      const k = (byKind[op.kind] ??= { ms: 0, count: 0 });
+      k.ms += ms[i]; k.count++; total += ms[i];
+      if (op.layer >= 0) perLayer[op.layer] += ms[i];
+    });
+    return { method, byKind, perLayer, totalMs: total };
+  }
+
+  /** Read the hidden state (and V0) currently in GPU memory, e.g. after profileToken. */
+  async readHidden(): Promise<{ x: Float32Array; v0: Float32Array | null }> {
+    const c = this.cfg, vres = !!(c.flags & FLAG.VRES);
+    const enc = this.device.createCommandEncoder();
+    enc.copyBufferToBuffer(this.b.x, 0, this.readback, 0, c.dModel * 4);
+    if (vres) enc.copyBufferToBuffer(this.b.v0, 0, this.readback, c.dModel * 4, c.kvDim * 4);
+    this.device.queue.submit([enc.finish()]);
+    const out = await this.read((c.dModel + (vres ? c.kvDim : 0)) * 4);
+    return { x: out.subarray(0, c.dModel), v0: vres ? out.subarray(c.dModel) : null };
+  }
+
   async forward(token: number, pos: number): Promise<ForwardResult> {
     if (!this.withHead) throw new Error('webgpu: engine built without lm_head');
     this.setX(this.embed(token));
@@ -242,4 +312,12 @@ export class WebGpuEngine implements Engine {
     for (let i = 0; i < tokens.length; i++) { this.setX(this.embed(tokens[i])); this.submit(start + i, this.layerOps, null); }
     await this.device.queue.onSubmittedWorkDone();
   }
+}
+
+/** Split kernels/webgpu_infer.wgsl into its `// @kernel NAME` sections. */
+export function parseKernels(src: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  const parts = src.split(/^\/\/ @kernel (\w+)\s*$/m);
+  for (let i = 1; i < parts.length; i += 2) out[parts[i]] = parts[i + 1];
+  return out;
 }

@@ -2,15 +2,16 @@
   "name": "shale-web",
   "private": true,
   "type": "module",
-  "description": "Shale WASM / WebGPU / hybrid inference runtime (TypeScript)",
+  "description": "Shale WASM / WebGPU / hybrid inference runtime (TypeScript, web-only, files prefixed web_)",
   "scripts": {
     "build": "tsc -p .",
     "typecheck": "tsc -p . --noEmit",
-    "test": "tsc -p . && node dist/parity_node.js"
+    "test": "tsc -p . && node build/web/js/scripts/web/web_parity_cli.js build/web/fixtures"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
     "@webgpu/types": "^0.1.74",
+    "puppeteer-core": "^26.1.0",
     "typescript": "^5.9.0"
   }
 }

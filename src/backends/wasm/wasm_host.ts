@@ -1,6 +1,6 @@
-// WebAssembly CPU engine: thin host around web/shale.wasm (src/backends/wasm/shale_wasm.c).
-import { parseSil, type SilConfig } from './shale_format.js';
-import type { Engine, ForwardResult } from './engine.js';
+// WebAssembly CPU engine: thin host around build/web/shale.wasm (src/backends/wasm/wasm_engine.c).
+import { parseSil, type SilConfig } from '../../core/web_silicon_format.js';
+import type { Engine, ForwardResult, ProfileResult } from '../web_backend.js';
 
 interface WasmExports {
   memory: WebAssembly.Memory;
@@ -75,6 +75,32 @@ export class WasmEngine implements Engine {
   head(): ForwardResult {
     const token = this.x.shale_head();
     return { token, logits: this.f32(this.x.shale_logits_ptr(), this.cfg.vocab).slice() };
+  }
+
+  /** Per-layer + head wall-clock timing for one token (layers run one at a time). */
+  async profileToken(token: number, pos: number): Promise<ProfileResult> {
+    const s = performance.now();
+    this.x.shale_embed(token);
+    return this.profileFromHidden(pos, performance.now() - s);
+  }
+  /** Like profileToken but starts from the residual stream already in WASM memory (hybrid hand-off). */
+  async profileFromHidden(pos: number, embed = 0): Promise<ProfileResult> {
+    const perLayer: number[] = [];
+    let s: number;
+    for (let l = this.firstLayer; l < this.cfg.nLayers; l++) {
+      s = performance.now();
+      this.runLayers(pos, l, l + 1);
+      perLayer.push(performance.now() - s);
+    }
+    s = performance.now();
+    this.x.shale_head();
+    const head = performance.now() - s;
+    const layers = perLayer.reduce((a, b) => a + b, 0);
+    return {
+      method: 'cpu-wallclock',
+      byKind: { embed: { ms: embed, count: 1 }, layers: { ms: layers, count: perLayer.length }, head: { ms: head, count: 1 } },
+      perLayer, totalMs: embed + layers + head,
+    };
   }
 
   async forward(token: number, pos: number): Promise<ForwardResult> {

@@ -12,6 +12,7 @@
 #include "core/silicon_format.h"
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 
 typedef struct {
     const char* name;
@@ -31,8 +32,44 @@ static const Case kCases[] = {
     { "t158_odd",    SIL_QUANT_T158, 0, 0, 2, 96, 3, 1, 32, 160 },
 };
 
+/* gen_reference --model <model.sil> <out.ref.json> [n_tokens=16]
+ * Reference logits from the scalar backend for a real model (used by the web bench's verify step). */
+static int ref_for_model(const char* model_path, const char* out_path, int n) {
+    SilModel* m = sil_model_load(model_path);
+    if (!m) { fprintf(stderr, "cannot load %s\n", model_path); return 1; }
+    const SilConfig* c = &m->cfg;
+    if (n > c->max_seq_len) n = c->max_seq_len;
+    SilScalarState* st = cpu_scalar_create_kv(m, 1, 0, SIL_KV_FP32);
+    float* logits = (float*)sil_alloc_aligned((size_t)c->vocab_size * sizeof(float));
+    FILE* f = fopen(out_path, "w");
+    if (!f || !st || !logits) { fprintf(stderr, "setup failed\n"); return 1; }
+    int32_t* toks = (int32_t*)sil_alloc_aligned((size_t)n * sizeof(int32_t));
+    int32_t* am = (int32_t*)sil_alloc_aligned((size_t)n * sizeof(int32_t));
+    float* all = (float*)sil_alloc_aligned((size_t)n * c->vocab_size * sizeof(float));
+    for (int i = 0; i < n; i++) {
+        toks[i] = 1 + (int32_t)(((uint32_t)i * 977u + 13u) % (uint32_t)(c->vocab_size - 1));
+        am[i] = cpu_scalar_forward_token(st, toks[i], i, logits);
+        memcpy(all + (size_t)i * c->vocab_size, logits, (size_t)c->vocab_size * sizeof(float));
+    }
+    fprintf(f, "{\"tokens\":[");
+    for (int i = 0; i < n; i++) fprintf(f, "%s%d", i ? "," : "", toks[i]);
+    fprintf(f, "],\"argmax\":[");
+    for (int i = 0; i < n; i++) fprintf(f, "%s%d", i ? "," : "", am[i]);
+    fprintf(f, "],\"logits\":[");
+    for (int i = 0; i < n; i++) {
+        fprintf(f, "%s[", i ? "," : "");
+        for (int j = 0; j < c->vocab_size; j++) fprintf(f, "%s%.9g", j ? "," : "", all[(size_t)i * c->vocab_size + j]);
+        fprintf(f, "]");
+    }
+    fprintf(f, "]}\n");
+    fclose(f);
+    printf("wrote %s (%d tokens, vocab %d)\n", out_path, n, c->vocab_size);
+    return 0;
+}
+
 int main(int argc, char** argv) {
-    if (argc < 2) { fprintf(stderr, "usage: %s <out_dir>\n", argv[0]); return 2; }
+    if (argc >= 4 && strcmp(argv[1], "--model") == 0) return ref_for_model(argv[2], argv[3], argc >= 5 ? atoi(argv[4]) : 16);
+    if (argc < 2) { fprintf(stderr, "usage: %s <out_dir> | --model <m.sil> <out.json> [n]\n", argv[0]); return 2; }
     const int32_t tokens[] = { 3, 17, 42, 7, 200, 5, 99, 1, 64, 128, 250, 9 };
     const int n_tok = (int)(sizeof(tokens) / sizeof(tokens[0]));
     for (size_t ci = 0; ci < sizeof(kCases) / sizeof(kCases[0]); ci++) {
