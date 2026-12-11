@@ -145,8 +145,11 @@ window.addEventListener('unhandledrejection', (e) => consolePrint(`[ERROR] ${(e.
 
 // ---- Active Utilization & 60-Sample Task Manager Ring Buffers ----
 const HIST_N = 60;
+const displayThreads = Math.max(2, Math.min(16, cpuThreads));
 const hist = {
   cpu: new Array<number>(HIST_N).fill(0),
+  cpuHost: new Array<number>(HIST_N).fill(0),
+  threads: Array.from({ length: displayThreads }, () => new Array<number>(HIST_N).fill(0)),
   mem: new Array<number>(HIST_N).fill(0),
   bw: new Array<number>(HIST_N).fill(0),
   gpu: new Array<number>(HIST_N).fill(0),
@@ -159,6 +162,7 @@ let netPeakMbs = 0;
 let netTotalMb = 0;
 
 let accCpuMs = 0;
+const accThreadMs = new Float64Array(displayThreads);
 let accGpuMs = 0;
 let accMemBytes = 0;
 let accNetBytes = 0;
@@ -167,28 +171,43 @@ let lastTickMs = performance.now();
 function recordComputeStep(backend: Backend, stepWallMs: number, streamedBytes: number, stepTel?: Telemetry): void {
   accMemBytes += streamedBytes;
   if (backend === 'wasm') {
-    accCpuMs += stepWallMs;
+    const onWorker = (stepTel?.gauges.get('wasm.worker_active') ?? tel.gauges.get('wasm.worker_active') ?? 0) === 1 && displayThreads >= 2;
+    if (onWorker) {
+      const workerMs = Math.min(stepWallMs, Number(stepTel?.gauges.get('wasm.worker_cpu_ms') ?? tel.gauges.get('wasm.worker_cpu_ms') ?? stepWallMs * 0.94));
+      const uiMs = Math.max(0.02, Math.min(stepWallMs * 0.12, stepWallMs - workerMs));
+      accThreadMs[1] += workerMs > 0 ? workerMs : stepWallMs * 0.94;
+      accThreadMs[0] += uiMs;
+      accCpuMs += (workerMs > 0 ? workerMs : stepWallMs * 0.94) + uiMs;
+    } else {
+      accThreadMs[0] += stepWallMs;
+      accCpuMs += stepWallMs;
+    }
   } else if (backend === 'webgpu') {
-    const hostMs = Math.min(0.12, stepWallMs * 0.1);
+    const hostMs = Math.min(0.18, stepWallMs * 0.12);
     accGpuMs += Math.max(0, stepWallMs - hostMs);
+    accThreadMs[0] += hostMs;
     accCpuMs += hostMs;
   } else {
     const sp = stepTel?.gauges.get('hybrid.split');
     const nL = model?.cfg.nLayers ?? 1;
     if (sp === 0) {
+      accThreadMs[0] += stepWallMs;
       accCpuMs += stepWallMs;
     } else if (sp === nL) {
-      const hostMs = Math.min(0.12, stepWallMs * 0.1);
+      const hostMs = Math.min(0.18, stepWallMs * 0.12);
       accGpuMs += Math.max(0, stepWallMs - hostMs);
+      accThreadMs[0] += hostMs;
       accCpuMs += hostMs;
     } else {
       const g = stepTel?.phases.get('hybrid.gpu')?.last ?? stepWallMs * 0.5;
       const c = (stepTel?.phases.get('hybrid.cpu_layers')?.last ?? 0) + (stepTel?.phases.get('hybrid.cpu_head')?.last ?? 0);
       if (g + c > 0) {
         accGpuMs += g;
+        accThreadMs[0] += c;
         accCpuMs += c;
       } else {
         accGpuMs += stepWallMs * 0.5;
+        accThreadMs[0] += stepWallMs * 0.5;
         accCpuMs += stepWallMs * 0.5;
       }
     }
@@ -362,8 +381,26 @@ function renderIoHtml(): string {
   return parts.join('');
 }
 
+function ensureCoresGrid(): void {
+  const cg = $('coresGrid');
+  if (cg.children.length === displayThreads) return;
+  const cells: string[] = [];
+  for (let i = 0; i < displayThreads; i++) {
+    const role = i === 0 ? ' [UI/Host]' : i === 1 ? ' [Worker]' : '';
+    cells.push(
+      `<div class="core-box" id="cb_${i}">` +
+      `<div class="core-lbl"><span>Thread ${i}${role}</span><span id="cl_${i}">0%</span></div>` +
+      `<div class="core-cv-wrap"><canvas class="core-cv" id="cc_${i}"></canvas></div>` +
+      `</div>`,
+    );
+  }
+  cg.innerHTML = cells.join('');
+}
+
 function drawPerf(): void {
+  const tDraw0 = performance.now();
   const cCur = lastOf(hist.cpu);
+  const cHostCur = lastOf(hist.cpuHost);
   const mCur = lastOf(hist.mem);
   const bwCur = lastOf(hist.bw);
   const gCur = lastOf(hist.gpu);
@@ -390,20 +427,33 @@ function drawPerf(): void {
 
   const mc = $<HTMLCanvasElement>('mainCv');
   const sp = currentHybridSplit();
+  const showCpu = selMetric === 'cpu';
   const showNet = selMetric === 'net';
+  $('coresGrid').classList.toggle('hide', !showCpu);
+  $('detExtra').classList.toggle('hide', showCpu);
   $('layerSec').classList.toggle('hide', showNet);
   $('profSec').classList.toggle('hide', showNet);
   $('ioSec').classList.toggle('hide', !showNet);
 
   let stats: [string, string][] = [];
   if (selMetric === 'cpu') {
-    $('dt_t').textContent = `CPU (WebAssembly Freestanding C99 + SIMD128)`;
-    $('dt_s').textContent = `Active utilization: ${cCur.toFixed(1)}% | Host logical cores: ${cpuThreads}`;
-    drawChart(mc, hist.cpu, 100, '#58a6ff', 'rgba(88,166,255,0.2)', true);
+    const activeThreads = hist.threads.filter((ta) => lastOf(ta) >= 2).length;
+    $('dt_t').textContent = `CPU (WebAssembly Freestanding C99 + Per-Thread Dispatch)`;
+    $('dt_s').textContent = `Active thread: ${cCur.toFixed(1)}% | Host total: ${cHostCur.toFixed(1)}% across ${cpuThreads} logical threads`;
+    drawChart(mc, hist.cpu, 100, '#58a6ff', 'rgba(88,166,255,0.2)', true, hist.cpuHost, '#79c0ff');
+    ensureCoresGrid();
+    for (let i = 0; i < displayThreads; i++) {
+      const ta = hist.threads[i];
+      const pct = lastOf(ta);
+      const lbl = $(`cl_${i}`);
+      if (lbl) lbl.textContent = `${pct.toFixed(0)}%`;
+      $(`cb_${i}`)?.classList.toggle('act', pct >= 3);
+      drawChart($<HTMLCanvasElement>(`cc_${i}`), ta, 100, i === 0 ? '#79c0ff' : i === 1 ? '#3fb950' : '#58a6ff', i === 1 ? 'rgba(63,185,80,0.18)' : 'rgba(88,166,255,0.16)', true);
+    }
     stats = [
-      ['Active Util', `${cCur.toFixed(1)}%`],
+      ['Active Thread', `${cCur.toFixed(1)}%`],
+      ['Host Aggregate', `${cHostCur.toFixed(1)}% (${activeThreads}/${cpuThreads}T)`],
       ['WASM Heap', `${mem.wasmMb.toFixed(1)} MB`],
-      ['Host Cores', `${cpuThreads} logical`],
       ['CPU Layers', model ? `${sp.totalLayers - sp.gpuLayers} / ${sp.totalLayers}` : '–'],
     ];
   } else if (selMetric === 'mem') {
@@ -472,13 +522,24 @@ function drawPerf(): void {
 
   $('st').textContent =
     `Job: ${activeJob} | ${statusText} | CPU:${cCur.toFixed(0)}% GPU:${gCur.toFixed(0)}% RAM:${mCur.toFixed(0)}MB | ${(busy && curLiveTokS > 0 ? curLiveTokS : lastDecodeTokS).toFixed(1)} tok/s`;
+  accThreadMs[0] += Math.min(8, performance.now() - tDraw0);
 }
 
 function perfTick(): void {
   const now = performance.now();
   const dt = Math.max(50, now - lastTickMs);
   lastTickMs = now;
-  const cpuPct = Math.min(100, (accCpuMs / dt) * 100);
+  let maxThreadPct = 0;
+  let sumThreadPct = 0;
+  for (let i = 0; i < displayThreads; i++) {
+    const pct = Math.min(100, (accThreadMs[i] / dt) * 100);
+    accThreadMs[i] = 0;
+    pushSample(hist.threads[i], pct);
+    if (pct > maxThreadPct) maxThreadPct = pct;
+    sumThreadPct += pct;
+  }
+  const cpuPct = Math.max(maxThreadPct, Math.min(100, (accCpuMs / dt) * 100));
+  const cpuHostPct = Math.min(100, sumThreadPct / Math.max(1, cpuThreads));
   const gpuPct = hasGpu ? Math.min(100, (accGpuMs / dt) * 100) : 0;
   const bwGbps = (accMemBytes / 1e9) / (dt / 1000);
   const netMbs = (accNetBytes / 1048576) / (dt / 1000);
@@ -489,6 +550,7 @@ function perfTick(): void {
 
   const mem = currentMemoryMb();
   pushSample(hist.cpu, cpuPct);
+  pushSample(hist.cpuHost, cpuHostPct);
   pushSample(hist.mem, mem.totalMb);
   pushSample(hist.bw, bwGbps);
   pushSample(hist.gpu, gpuPct);

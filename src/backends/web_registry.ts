@@ -69,7 +69,9 @@ function wasmMemoryBytes(eng: Engine): number | null {
 
 function instrument(eng: Engine, tel: Telemetry): Engine {
   const fwd = eng.forward.bind(eng), pre = eng.prefill.bind(eng);
+  const isWorker = eng instanceof WasmWorkerEngine;
   eng.tel = tel;
+  tel.gauge('wasm.worker_active', isWorker ? 1 : 0);
   const wm = wasmMemoryBytes(eng);
   if (wm !== null) tel.gauge('wasm.memory_bytes', wm);
   eng.forward = async (token, pos) => {
@@ -77,6 +79,7 @@ function instrument(eng: Engine, tel: Telemetry): Engine {
     const r = await fwd(token, pos);
     const ms = performance.now() - s;
     tel.record('forward', ms); tel.token(ms);
+    if (isWorker) tel.gauge('wasm.worker_cpu_ms', eng.lastCpuMs);
     tel.gauge('ffn.sparsity_pct', eng.ffnSparsity ? eng.ffnSparsity() : 0);
     const m = wasmMemoryBytes(eng); if (m !== null) tel.gauge('wasm.memory_bytes', m);
     tel.debug(`forward tok=${token} pos=${pos} -> ${r.token} (${ms.toFixed(2)} ms)`);
@@ -87,6 +90,7 @@ function instrument(eng: Engine, tel: Telemetry): Engine {
     await pre(tokens, start);
     const ms = performance.now() - s;
     tel.record('prefill', ms);
+    if (isWorker) tel.gauge('wasm.worker_cpu_ms', eng.lastCpuMs);
     tel.info(`prefill ${tokens.length} tokens in ${ms.toFixed(1)} ms (${(1000 * tokens.length / ms).toFixed(1)} tok/s)`);
   };
   return eng;

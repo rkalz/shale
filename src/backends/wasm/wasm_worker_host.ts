@@ -10,6 +10,7 @@ export class WasmWorkerEngine implements Engine {
   name = 'wasm';
   cfg!: SilConfig;
   memBytes = 0;
+  lastCpuMs = 0;
   private worker!: Worker;
   private nextId = 1;
   private pending = new Map<number, Pending>();
@@ -90,6 +91,7 @@ export class WasmWorkerEngine implements Engine {
     const r = await this.rpc({ cmd: 'forward', token, pos });
     this.lastSparsity = (r.sparsity as number) ?? this.lastSparsity;
     this.memBytes = (r.memBytes as number) ?? this.memBytes;
+    this.lastCpuMs = (r.cpuMs as number) ?? 0;
     return { token: r.token as number, logits: new Float32Array(r.logitsBuf as ArrayBuffer) };
   }
 
@@ -98,6 +100,7 @@ export class WasmWorkerEngine implements Engine {
     const r = await this.rpc({ cmd: 'prefill', tokens: arr, start }, [arr.buffer]);
     this.lastSparsity = (r.sparsity as number) ?? this.lastSparsity;
     this.memBytes = (r.memBytes as number) ?? this.memBytes;
+    this.lastCpuMs = (r.cpuMs as number) ?? 0;
   }
 
   async profileToken(token: number, pos: number): Promise<ProfileResult> {

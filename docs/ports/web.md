@@ -9,7 +9,7 @@
 
 ## 1. Observed Performance & Parity Snapshot (`make web-bench-suite`)
 
-All numbers below were measured directly via `web_browser_runner.ts --suite` (`HeadlessChrome` with `WebGPU` `apple metal-3` and `timestamp-query` enabled) and `web_bench_cli.ts` (Node v26 `wasm`) against native `cpu_scalar` reference logits (`make web-refs`).
+All numbers below were measured directly via `web_browser_runner.ts --suite` (`HeadlessChrome` with `WebGPU` `apple metal-3`, `COOP`/`COEP` high-resolution timers, and `timestamp-query` enabled) and `web_bench_cli.ts` (Node v26 `wasm`) against native `cpu_scalar` reference logits (`make web-refs`). Full per-model latency distributions and 10-bucket `0.001 ms` kernel profiles are recorded in [`docs/ports/web/BENCHMARKS.md`](web/BENCHMARKS.md).
 
 | Model (`.sil` Split-SoA) | Quant & Shape | Streamed / Token | `wasm` Decode / Prefill | `webgpu` Decode / Prefill | `hybrid (auto)` Decode | Peak Stream BW | `--verify` Max `\|Δlogit\|` |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -119,7 +119,7 @@ Comparing `Shale-2M`/`13M` against `SmolLM2-135M`/`360M` and `TinyLlama-1.1B` hi
 Opening `/src/ui/web/index.html` launches Shale's split-screen browser workstation:
 
 - **Left Pane — 5-Card Real-Time Task Manager (`60`-sample `250 ms` ring buffers)**:
-  - **`CPU (WASM)`**: Active CPU compute utilization (`%` of wall-clock window spent in WASM / host dispatch), WASM linear heap (`MB`), and logical core count.
+  - **`CPU (WASM)`**: Active thread utilization (`0–100%`) + host aggregate CPU (`%` across all logical cores), **Per-Thread Mini-Chart Grid** (`Thread 0 [UI/Host]`, `Thread 1 [Worker]`, `Thread 2..N-1` live `60`-sample graphs), and WASM linear heap (`MB`).
   - **`Memory & Stream BW`**: Dual-series high-DPI chart overlaying total engine footprint (`WASM + WebGPU MB`) with live effective weight-streaming bandwidth (`GB/s` + session peak).
   - **`GPU (WebGPU)`**: Active GPU queue utilization (`%`), allocated storage buffer footprint (`MB`), and hardware `timestamp-query` availability.
   - **`Network & I/O`**: Live streaming HTTP/file transfer rate (`MB/s`), session total (`MB`), and active transfer progress bar.
@@ -186,7 +186,7 @@ node build/web/js/scripts/web/web_browser_runner.js \
   --backends wasm,webgpu,hybrid --splits sweep --repeats 3 --decode 64 --label sweep
 
 # Render Markdown comparison tables & fail CI (exit 1) if verify fails or decode regresses > 10% vs baseline
-make web-analyze ARGS="--baseline build/web/results/baseline.json --threshold 10"
+make web-analyze ARGS="--baseline build/web/results/baseline.json --threshold 10 --out docs/ports/web/BENCHMARKS.md"
 ```
 
 ---

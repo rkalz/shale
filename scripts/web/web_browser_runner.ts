@@ -3,7 +3,7 @@
 //   --suite             run canonical multi-model suite (2M -> 1.1B) with adaptive token budgets
 //   --models a,b|suite|shale|all   model names under models/ (default shale_13m_15k_best_t158)
 //   --backends wasm,webgpu,hybrid   --splits auto|sweep|1,2,3   --prompt 32 --decode 64 --repeats 3 --adaptive 1
-//   --label name   --chrome /path/to/chrome   --headed   --out file.json   --port 8137
+//   --label name   --chrome /path/to/chrome   --headed   --out file.json   --md-out docs/ports/web/BENCHMARKS.md   --port 8137
 import http from 'node:http';
 import { createReadStream, existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
@@ -97,7 +97,12 @@ try {
   mkdirSync(path.dirname(out), { recursive: true });
   writeFileSync(out, JSON.stringify(rep, null, 1));
   const { md, failures } = renderReport(rep);
-  writeFileSync(out.replace(/\.json$/, '.md'), md + '\n');
+  const mdOut = args.get('md-out');
+  if (mdOut) {
+    mkdirSync(path.dirname(mdOut), { recursive: true });
+    writeFileSync(mdOut, md + '\n');
+    console.log(`wrote ${mdOut}`);
+  }
   console.log(`wrote ${out}`);
   if (failures.length) { console.error(failures.join('\n')); code = 1; }
 } catch (e) {

@@ -105,7 +105,7 @@ web-bench-browser: web-wasm web-ts web-refs
 	node build/web/js/scripts/web/web_browser_runner.js --models $(WEB_MODEL_NAMES) --backends wasm,webgpu,hybrid --label browser
 
 web-bench-suite: web-wasm web-ts web-refs
-	node build/web/js/scripts/web/web_browser_runner.js --suite --backends wasm,webgpu,hybrid
+	node build/web/js/scripts/web/web_browser_runner.js --suite --backends wasm,webgpu,hybrid --md-out docs/ports/web/BENCHMARKS.md
 
 web-bench-node-suite: web-wasm web-ts web-refs
 	node build/web/js/scripts/web/web_bench_cli.js --suite

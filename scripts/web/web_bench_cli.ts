@@ -1,6 +1,6 @@
 // Node CLI (WASM backend only; WebGPU/hybrid need a browser -> web_browser_runner.ts).
 //   node build/web/js/scripts/web/web_bench_cli.js --models models/a.sil[,b.sil]|suite|shale|all [--backends wasm]
-//        [--prompt 32] [--decode 64] [--repeats 3] [--adaptive 1] [--refs build/web/refs] [--label name] [--out results.json]
+//        [--prompt 32] [--decode 64] [--repeats 3] [--adaptive 1] [--refs build/web/refs] [--label name] [--out results.json] [--md-out path.md]
 import { writeFileSync, existsSync, readFileSync, mkdirSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { runBench, resolveSuiteModels, type ModelInput, type Ref, type SuitePreset } from '../../src/bench/web_bench.js';
@@ -68,6 +68,10 @@ rep.label = a.get('label') ?? 'node-wasm';
 const out = a.get('out') ?? path.join(repoRoot, 'build/web/results', `${rep.timestamp.replace(/[:.]/g, '-')}-${rep.label}.json`);
 mkdirSync(path.dirname(out), { recursive: true });
 writeFileSync(out, JSON.stringify(rep, null, 1));
-const { md } = renderReport(rep);
-writeFileSync(out.replace(/\.json$/, '.md'), md + '\n');
+const mdOut = a.get('md-out');
+if (mdOut) {
+  mkdirSync(path.dirname(mdOut), { recursive: true });
+  writeFileSync(mdOut, renderReport(rep).md + '\n');
+  console.log('wrote ' + mdOut);
+}
 console.log('wrote ' + out);

@@ -112,12 +112,14 @@ scope.onmessage = async (ev: MessageEvent) => {
 
     if (cmd === 'forward') {
       if (!x || !cfg) throw new Error('wasm worker: not ready');
+      const t0 = performance.now();
       const token = x.shale_forward(msg.token as number, msg.pos as number);
       if (token < 0) throw new Error('wasm worker: forward failed');
       const logitsPtr = x.shale_logits_ptr() >>> 0;
       const logits = new Float32Array(x.memory.buffer, logitsPtr, cfg.vocab).slice();
+      const cpuMs = performance.now() - t0;
       scope.postMessage(
-        { id, ok: true, token, logitsBuf: logits.buffer, sparsity: x.shale_ffn_sparsity(), memBytes: x.memory.buffer.byteLength },
+        { id, ok: true, token, logitsBuf: logits.buffer, cpuMs, sparsity: x.shale_ffn_sparsity(), memBytes: x.memory.buffer.byteLength },
         [logits.buffer],
       );
       return;
@@ -125,6 +127,7 @@ scope.onmessage = async (ev: MessageEvent) => {
 
     if (cmd === 'prefill') {
       if (!x) throw new Error('wasm worker: not ready');
+      const t0 = performance.now();
       const toks = msg.tokens as Int32Array;
       const start = msg.start as number;
       const ptr = x.shale_alloc(toks.length * 4) >>> 0;
@@ -133,7 +136,8 @@ scope.onmessage = async (ev: MessageEvent) => {
       const rc = x.shale_prefill(ptr, toks.length, start);
       x.shale_heap_release();
       if (rc !== 0) throw new Error('wasm worker: prefill out of range');
-      scope.postMessage({ id, ok: true, sparsity: x.shale_ffn_sparsity(), memBytes: x.memory.buffer.byteLength });
+      const cpuMs = performance.now() - t0;
+      scope.postMessage({ id, ok: true, cpuMs, sparsity: x.shale_ffn_sparsity(), memBytes: x.memory.buffer.byteLength });
       return;
     }
 
