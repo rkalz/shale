@@ -172,6 +172,7 @@ jobs:
             CASKS+=(ladybird)
           fi
           if [ "${#CASKS[@]}" -gt 0 ]; then
+            brew update
             brew install --cask "${CASKS[@]}"
           fi
           xattr -dr com.apple.quarantine /Applications/Firefox.app /Applications/Ladybird.app 2>/dev/null || true
