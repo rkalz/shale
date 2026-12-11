@@ -20,3 +20,10 @@ $CLANG $FLAGS -fuse-ld="$WASMLD" -Wl,--no-entry -Wl,--export-dynamic -Wl,--allow
   -Wl,--initial-memory=1048576 -Wl,-z,stack-size=65536 \
   -o build/web/shale.wasm src/backends/wasm/wasm_engine.c
 ls -l build/web/shale.wasm
+
+# tokenizer: the unmodified src/core/bpe.c + a tiny libc shim (src/backends/wasm/libc)
+$CLANG -O2 -Wall -Wextra -Werror --target=wasm32 -nostdlib -ffreestanding -nostdlibinc -fno-builtin \
+  -isystem src/backends/wasm/libc -Isrc -DSIL_NO_OPENCL -DSIL_NO_X86_SIMD -DSIL_SINGLE_THREAD \
+  -fuse-ld="$WASMLD" -Wl,--no-entry -Wl,--export-dynamic -Wl,--initial-memory=1048576 -Wl,-z,stack-size=65536 \
+  -o build/web/shale_bpe.wasm src/backends/wasm/wasm_bpe.c src/backends/wasm/libc/wasm_libc.c src/core/bpe.c
+ls -l build/web/shale_bpe.wasm

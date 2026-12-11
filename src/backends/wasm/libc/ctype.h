@@ -1,0 +1,10 @@
+#pragma once
+int isspace(int);
+int isalpha(int);
+int isdigit(int);
+int isalnum(int);
+int isupper(int);
+int islower(int);
+int tolower(int);
+int toupper(int);
+int ispunct(int);

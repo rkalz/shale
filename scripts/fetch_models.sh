@@ -20,16 +20,5 @@ while read -r want name; do
   got="$(sha "$DEST/$name")"
   if [ "$got" != "$want" ]; then echo "CHECKSUM MISMATCH $name ($got != $want)"; FAIL=1; else echo "ok           $name"; fi
 done < "$DEST/.SHA256SUMS.$TAG"
-# manifest for the web UI's model dropdown (static servers cannot list directories)
-{
-  printf '{"models":['
-  first=1
-  for f in "$DEST"/*.sil; do
-    [ -f "$f" ] || continue
-    [ $first = 1 ] || printf ','
-    first=0
-    printf '{"name":"%s","bytes":%s}' "$(basename "$f" .sil)" "$(wc -c < "$f" | tr -d ' ')"
-  done
-  printf ']}\n'
-} > "$DEST/manifest.json"
+scripts/web/make_manifest.sh "$DEST" >/dev/null
 exit $FAIL

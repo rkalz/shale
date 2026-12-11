@@ -11,6 +11,7 @@ interface WasmExports {
   shale_create(firstLayer: number): number;
   shale_reset_kv(): void;
   shale_x_ptr(): number;
+  shale_kv_ptr(which: number, layer: number): number;
   shale_v0_ptr(): number;
   shale_logits_ptr(): number;
   shale_ffn_sparsity(): number;
@@ -62,6 +63,14 @@ export class WasmEngine implements Engine {
   private f32(ptr: number, n: number): Float32Array { return new Float32Array(this.x.memory.buffer, ptr, n); }
   resetKv(): void { this.x.shale_reset_kv(); }
   ffnSparsity(): number { return this.x.shale_ffn_sparsity(); }
+
+  /** Copy of the first `n` positions of one layer's K or V cache (hybrid KV migration). */
+  readKv(which: 'k' | 'v', layer: number, n: number): Float32Array {
+    return this.f32(this.x.shale_kv_ptr(which === 'k' ? 0 : 1, layer), n * this.cfg.kvDim).slice();
+  }
+  writeKv(which: 'k' | 'v', layer: number, data: Float32Array, n: number): void {
+    this.f32(this.x.shale_kv_ptr(which === 'k' ? 0 : 1, layer), n * this.cfg.kvDim).set(data.subarray(0, n * this.cfg.kvDim));
+  }
 
   /** Hybrid hand-off: overwrite the residual stream (and V0 for value-residual models). */
   setHidden(x: Float32Array, v0?: Float32Array | null): void {

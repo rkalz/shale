@@ -6,7 +6,7 @@ import { HybridEngine } from './web_hybrid/web_hybrid_engine.js';
 import { WebGpuEngine } from './webgpu/webgpu_engine.js';
 import { requestDevice } from './webgpu/webgpu_device.js';
 import { Telemetry, silent } from '../runtime/web_telemetry.js';
-import type { Engine, Backend } from './web_backend.js';
+import type { Engine, Backend, HybridSplit } from './web_backend.js';
 
 export { HybridEngine };
 
@@ -15,7 +15,7 @@ export interface CreateEngineOptions {
   sil: ArrayBuffer;
   wasm: BufferSource | WebAssembly.Module;
   device?: GPUDevice | null;
-  split?: number;
+  split?: HybridSplit;
   telemetry?: Telemetry;
   /** WGSL source (kernels/webgpu_infer.wgsl contents); required for webgpu/hybrid */
   kernels?: string;

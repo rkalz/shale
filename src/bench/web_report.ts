@@ -2,8 +2,8 @@
 import type { BenchRecord, BenchReport } from './web_bench.js';
 
 const f = (x: number | undefined, d = 1): string => (x === undefined || !Number.isFinite(x) ? '–' : x.toFixed(d));
-const key = (r: BenchRecord): string => `${r.model}|${r.backend}${r.split ? '@' + r.split : ''}`;
-const label = (r: BenchRecord): string => `${r.backend}${r.split ? ` (gpu ${r.split}/${r.layers})` : ''}`;
+const key = (r: BenchRecord): string => `${r.model}|${r.backend}${r.split !== undefined ? '@' + String(r.split) : ''}`;
+const label = (r: BenchRecord): string => `${r.backend}${r.split === 'auto' ? ' (auto)' : r.split ? ` (gpu ${r.split}/${r.layers})` : ''}`;
 
 export function renderReport(rep: BenchReport, baseline?: BenchReport, thresholdPct = 10): { md: string; failures: string[] } {
   const out: string[] = [], failures: string[] = [];
@@ -39,13 +39,18 @@ export function renderReport(rep: BenchReport, baseline?: BenchReport, threshold
       out.push(`| ${label(r)} | **${f(r.decodeTokPerSec)}** | ${f(sd)} | ${f(r.decodeMs?.p50, 2)} | ${f(r.decodeMs?.p95, 2)} | ${f(r.decodeMs?.p99, 2)} | ${f(r.prefillTokPerSec)} | ${f(r.effectiveGBs, 2)} | ${vs} | ${v} | ${d} |`);
     }
     out.push('');
-    const sweep = recs.filter((r) => r.backend === 'hybrid' && !r.error && r.decodeTokPerSec);
+    const sweep = recs.filter((r) => r.backend === 'hybrid' && typeof r.split === 'number' && !r.error && r.decodeTokPerSec);
     if (sweep.length > 1) {
       const best = sweep.reduce((a, b) => (b.decodeTokPerSec! > a.decodeTokPerSec! ? b : a));
       out.push(`**Hybrid split sweep** — best split: ${best.split}/${best.layers} GPU layers at ${f(best.decodeTokPerSec)} tok/s`, '');
       const mx = Math.max(...sweep.map((s) => s.decodeTokPerSec!));
       for (const s of sweep) out.push(`    split ${String(s.split).padStart(2)} ${'█'.repeat(Math.round(30 * s.decodeTokPerSec! / mx))} ${f(s.decodeTokPerSec)}`);
       out.push('');
+    }
+    for (const r of recs.filter((x) => x.scheduler)) {
+      const sc = r.scheduler!;
+      const hist = Object.entries(sc.histogram).map(([k, v]) => `${k}:${v}`).join(' ');
+      out.push(`**Load balancer — ${label(r)}**: ended at split ${sc.split}/${r.layers}, ${sc.switches} switches, steps per split {${hist}}; ${sc.model}`, '');
     }
     for (const r of recs) {
       const p = r.profile; if (!p) continue;

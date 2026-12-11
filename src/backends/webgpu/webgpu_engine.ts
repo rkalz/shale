@@ -40,6 +40,8 @@ export class WebGpuEngine implements Engine {
   private kernels: Record<string, string> = {};
   private ops: Op[] = [];
   private curLayer = -1;
+  /** op index where each layer starts (+ one past the last layer); the lm_head ops follow */
+  private layerStart: number[] = [];
   private dyn!: GPUBuffer;
   private readback!: GPUBuffer;
 
@@ -148,8 +150,10 @@ export class WebGpuEngine implements Engine {
   private buildPlan(): void {
     const { cfg, b } = this;
     this.ops = [];
+    this.layerStart = [];
     for (let l = 0; l < this.nLayers; l++) {
       this.curLayer = l;
+      this.layerStart.push(this.ops.length);
       const W = this.W.layers[l], M = this.model.layers[l], layerOff = l * cfg.maxSeq * cfg.kvDim;
       this.rms(cfg.dModel, b.x, W.rmsAtt, b.xn);
       this.gemv(M.wq, W.wq, b.xn, b.q);
@@ -179,6 +183,7 @@ export class WebGpuEngine implements Engine {
       this.add(cfg.dModel, b.x, b.o);
     }
     this.layerOps = this.ops.length;
+    this.layerStart.push(this.layerOps);
     this.curLayer = -1;
     if (this.withHead) {
       this.rms(cfg.dModel, b.x, this.W.rmsFinal!, b.xn);
@@ -199,12 +204,12 @@ export class WebGpuEngine implements Engine {
     this.device.queue.submit([enc.finish()]);
   }
 
-  private submit(pos: number, upTo: number, readSpec: ReadSpec[] | null): void {
+  private submit(pos: number, from: number, upTo: number, readSpec: ReadSpec[] | null): void {
     const dev = this.device, q = dev.queue;
     q.writeBuffer(this.dyn, 0, new Uint32Array([Math.min(Math.max(pos, 0), this.cfg.maxSeq - 1), 0, 0, 0]));
     const enc = dev.createCommandEncoder();
     const pass = enc.beginComputePass();
-    for (let i = 0; i < upTo; i++) {
+    for (let i = from; i < upTo; i++) {
       const op = this.ops[i];
       pass.setPipeline(op.pipeline); pass.setBindGroup(0, op.bind); pass.dispatchWorkgroups(...op.groups);
     }
@@ -232,7 +237,7 @@ export class WebGpuEngine implements Engine {
     this.setX(x);
     const spec: ReadSpec[] = [{ src: this.b.x, dstOffset: 0, bytes: c.dModel * 4 }];
     if (vres) spec.push({ src: this.b.v0, dstOffset: c.dModel * 4, bytes: c.kvDim * 4 });
-    this.submit(pos, this.layerOps, spec);
+    this.submit(pos, 0, this.layerOps, spec);
     const out = await this.read((c.dModel + (vres ? c.kvDim : 0)) * 4);
     return { x: out.subarray(0, c.dModel), v0: vres ? out.subarray(c.dModel) : null };
   }
@@ -299,17 +304,66 @@ export class WebGpuEngine implements Engine {
     return { x: out.subarray(0, c.dModel), v0: vres ? out.subarray(c.dModel) : null };
   }
 
+  /** Wait for all submitted GPU work. */
+  async idle(): Promise<void> { await this.device.queue.onSubmittedWorkDone(); }
+
+  /**
+   * Run layers [l0, l1) on hidden state `x` (optionally followed by final norm + lm_head when `head`).
+   * `read` returns the new hidden state (+V0) or, with `head`, the logits; `wait` blocks until the GPU is
+   * done even when nothing is read back (needed for honest timing).
+   */
+  async runSegment(o: { x: Float32Array; pos: number; l0: number; l1: number; head: boolean; read: boolean; wait?: boolean }):
+      Promise<{ x?: Float32Array; v0?: Float32Array | null; logits?: Float32Array }> {
+    const c = this.cfg, vres = !!(c.flags & FLAG.VRES);
+    if (o.head && (!this.withHead || o.l1 !== this.nLayers)) throw new Error('webgpu: head requires the full layer range and an engine built with lm_head');
+    this.setX(o.x);
+    const from = this.layerStart[o.l0], to = o.head ? this.ops.length : this.layerStart[o.l1];
+    const spec: ReadSpec[] = [];
+    if (o.head) spec.push({ src: this.b.logits, dstOffset: 0, bytes: c.vocab * 4 });
+    else if (o.read) {
+      spec.push({ src: this.b.x, dstOffset: 0, bytes: c.dModel * 4 });
+      if (vres) spec.push({ src: this.b.v0, dstOffset: c.dModel * 4, bytes: c.kvDim * 4 });
+    }
+    this.submit(o.pos, from, to, spec.length ? spec : null);
+    if (o.head) return { logits: await this.read(c.vocab * 4) };
+    if (o.read) {
+      const out = await this.read((c.dModel + (vres ? c.kvDim : 0)) * 4);
+      return { x: out.subarray(0, c.dModel), v0: vres ? out.subarray(c.dModel) : null };
+    }
+    if (o.wait) await this.idle();
+    return {};
+  }
+
+  /** KV migration: copy of the first `n` positions of a layer's K/V cache. */
+  async readKv(layer: number, n: number): Promise<{ k: Float32Array; v: Float32Array }> {
+    const c = this.cfg, bytes = n * c.kvDim * 4, off = layer * c.maxSeq * c.kvDim * 4;
+    const stage = this.device.createBuffer({ size: bytes * 2, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+    const enc = this.device.createCommandEncoder();
+    enc.copyBufferToBuffer(this.b.kc, off, stage, 0, bytes);
+    enc.copyBufferToBuffer(this.b.vc, off, stage, bytes, bytes);
+    this.device.queue.submit([enc.finish()]);
+    await stage.mapAsync(GPUMapMode.READ);
+    const all = new Float32Array(stage.getMappedRange().slice(0));
+    stage.unmap(); stage.destroy();
+    return { k: all.subarray(0, n * c.kvDim), v: all.subarray(n * c.kvDim) };
+  }
+  writeKv(layer: number, k: Float32Array, v: Float32Array, n: number): void {
+    const c = this.cfg, off = layer * c.maxSeq * c.kvDim * 4, bytes = n * c.kvDim * 4;
+    this.device.queue.writeBuffer(this.b.kc, off, k.buffer as ArrayBuffer, k.byteOffset, bytes);
+    this.device.queue.writeBuffer(this.b.vc, off, v.buffer as ArrayBuffer, v.byteOffset, bytes);
+  }
+
   async forward(token: number, pos: number): Promise<ForwardResult> {
     if (!this.withHead) throw new Error('webgpu: engine built without lm_head');
     this.setX(this.embed(token));
-    this.submit(pos, this.ops.length, [{ src: this.b.logits, dstOffset: 0, bytes: this.cfg.vocab * 4 }]);
+    this.submit(pos, 0, this.ops.length, [{ src: this.b.logits, dstOffset: 0, bytes: this.cfg.vocab * 4 }]);
     const logits = await this.read(this.cfg.vocab * 4);
     return { token: softcapAndArgmax(logits, this.cfg), logits };
   }
 
   async prefill(tokens: ArrayLike<number>, start = 0): Promise<void> {
     if (start + tokens.length > this.cfg.maxSeq) throw new Error('webgpu: prefill beyond max_seq_len');
-    for (let i = 0; i < tokens.length; i++) { this.setX(this.embed(tokens[i])); this.submit(start + i, this.layerOps, null); }
+    for (let i = 0; i < tokens.length; i++) { this.setX(this.embed(tokens[i])); this.submit(start + i, 0, this.layerOps, null); }
     await this.device.queue.onSubmittedWorkDone();
   }
 }

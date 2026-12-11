@@ -2,7 +2,7 @@
 // Benchmark / profiling harness: the web analogue of `shale --bench`, `--verify` and `--profile`.
 // Environment-agnostic (Node + browser). Produces a structured, versioned JSON report that
 // analyze.ts turns into Markdown tables and regression verdicts.
-import type { Backend, Engine, EngineFactory } from '../backends/web_backend.js';
+import type { Backend, Engine, EngineFactory, HybridSplit } from '../backends/web_backend.js';
 import { Telemetry } from '../runtime/web_telemetry.js';
 import { QUANT_NAMES, parseSil, type SilModel } from '../core/web_silicon_format.js';
 import type { ProfileResult } from '../backends/web_backend.js';
@@ -15,8 +15,8 @@ export interface Ref { tokens: number[]; argmax: number[]; logits: number[][] }
 export interface BenchOptions {
   models: ModelInput[];
   backends: Backend[];
-  /** hybrid splits to test: 'auto' = middle only, 'sweep' = every split 1..N-1, or explicit list */
-  hybridSplits?: 'auto' | 'sweep' | number[];
+  /** hybrid dispatch to test: 'auto' = the dynamic load balancer, 'sweep' = auto + every fixed split 1..N-1, or an explicit list (numbers and/or 'auto') */
+  hybridSplits?: 'auto' | 'sweep' | (number | 'auto')[];
   promptTokens?: number;
   decodeTokens?: number;
   warmupTokens?: number;
@@ -31,7 +31,9 @@ export interface BenchOptions {
 
 export interface Dist { mean: number; stdev: number; min: number; max: number; p50: number; p95: number; p99: number }
 export interface BenchRecord {
-  model: string; backend: Backend; split?: number; engine: string;
+  model: string; backend: Backend; split?: number | 'auto'; engine: string;
+  /** hybrid auto only: where the load balancer ended up */
+  scheduler?: { mode: string; split: number; switches: number; histogram: Record<number, number>; model: string };
   quant: string; layers: number; dModel: number; vocab: number; modelBytes: number; activeBytes: number;
   prefillTokPerSec?: number;
   decodeTokPerSec?: number;
@@ -104,22 +106,22 @@ export async function runBench(o: BenchOptions): Promise<BenchReport> {
 
   for (const mi of o.models) {
     const model = parseSil(mi.sil), c = model.cfg;
-    const jobs: { backend: Backend; split?: number }[] = [];
+    const jobs: { backend: Backend; split?: HybridSplit }[] = [];
     for (const b of o.backends) {
       if (b !== 'hybrid') { jobs.push({ backend: b }); continue; }
       if (c.nLayers < 2) continue;
       const hs = o.hybridSplits ?? 'auto';
-      const splits = hs === 'sweep' ? Array.from({ length: c.nLayers - 1 }, (_, i) => i + 1)
-        : hs === 'auto' ? [Math.floor(c.nLayers / 2)] : hs.filter((s) => s > 0 && s < c.nLayers);
+      const splits: (number | 'auto')[] = hs === 'sweep' ? ['auto', ...Array.from({ length: c.nLayers - 1 }, (_, i) => i + 1)]
+        : hs === 'auto' ? ['auto'] : hs.filter((s) => s === 'auto' || (s > 0 && s < c.nLayers));
       for (const s of splits) jobs.push({ backend: 'hybrid', split: s });
     }
     for (const job of jobs) {
       const rec: BenchRecord = {
-        model: mi.name, backend: job.backend, split: job.split, engine: '',
+        model: mi.name, backend: job.backend, split: job.split as number | 'auto' | undefined, engine: '',
         quant: QUANT_NAMES[c.quant], layers: c.nLayers, dModel: c.dModel, vocab: c.vocab,
         modelBytes: mi.sil.byteLength, activeBytes: activeBytes(model),
       };
-      const tag = `${mi.name} / ${job.backend}${job.split ? '@' + job.split : ''}`;
+      const tag = `${mi.name} / ${job.backend}${job.split !== undefined ? '@' + String(job.split) : ''}`;
       try {
         const tel = new Telemetry({ level: 'warn' });
         const t0 = performance.now();
@@ -158,6 +160,7 @@ export async function runBench(o: BenchOptions): Promise<BenchReport> {
         rec.prefillTokPerSec = prefillRates.reduce((a, b) => a + b, 0) / prefillRates.length;
         rec.effectiveGBs = rec.activeBytes * rec.decodeTokPerSec / 1e9;
         rec.ffnSparsityPct = eng.ffnSparsity?.();
+        rec.scheduler = eng.schedulerStats?.();
         const snap = tel.snapshot();
         rec.gpuBufferBytes = snap.gauges['gpu.buffer_bytes'] as number | undefined;
         rec.wasmMemoryBytes = snap.gauges['wasm.memory_bytes'] as number | undefined;

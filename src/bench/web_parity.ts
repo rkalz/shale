@@ -2,7 +2,7 @@
 // scalar backend (scripts/web/gen_reference.c). Platform-agnostic: the host supplies engines
 // (Node: wasm only; browser with WebGPU: wasm + webgpu + hybrid).
 import { parseSil } from '../core/web_silicon_format.js';
-import type { Backend, EngineFactory } from '../backends/web_backend.js';
+import type { Backend, EngineFactory, HybridSplit } from '../backends/web_backend.js';
 import { Telemetry } from '../runtime/web_telemetry.js';
 
 export const CASES = ['fp32', 'q4', 't158', 't158_subln', 'q4_silu', 't158_odd'];
@@ -26,9 +26,12 @@ export async function runParity(o: ParityOptions): Promise<ParityResult[]> {
     const sil = await load(`${name}.sil`, 'buffer');
     const ref = await load(`${name}.ref.json`, 'json');
     for (const backend of backends) {
-      const splits: (number | undefined)[] = backend === 'hybrid' ? [1, 2].filter((s) => s < parseSil(sil).cfg.nLayers) : [undefined];
+      const nL = parseSil(sil).cfg.nLayers;
+      // fixed splits, the live load balancer, and deterministic schedules that force KV migration both ways
+      const splits: (HybridSplit | undefined)[] = backend === 'hybrid'
+        ? [1, 2].filter((s) => s < nL).concat(['auto' as never], [[nL, 0, 1, nL - 1, 0, nL, 1] as never, [0, nL, 0, nL] as never]) : [undefined];
       for (const split of splits) {
-        const label = `${name}/${backend}${split ? '@' + split : ''}`;
+        const label = `${name}/${backend}${split === undefined ? '' : '@' + (Array.isArray(split) ? 'sched[' + split.join(',') + ']' : String(split))}`;
         try {
           const eng = await createEngine(backend, sil, split, new Telemetry({ level: 'warn' }));
           let maxErr = 0, scale = 0, argmaxOk = 0, flips = 0;

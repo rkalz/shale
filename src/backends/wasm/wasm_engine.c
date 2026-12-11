@@ -239,6 +239,12 @@ EXPORT void shale_reset_kv(void) {
     g_ffn_zero = g_ffn_total = 0;
 }
 
+/* base of the K (which=0) or V (which=1) cache of `layer` ([max_seq][kv_dim] floats) */
+EXPORT float* shale_kv_ptr(int32_t which, int32_t layer) {
+    if (layer < g_first_layer || layer >= g_cfg.n_layers) return 0;
+    size_t off = (size_t)(layer - g_first_layer) * g_cfg.max_seq_len * g_cfg.n_kv_heads * g_cfg.head_dim;
+    return (which ? g_vc : g_kc) + off;
+}
 EXPORT float* shale_x_ptr(void)      { return g_x; }
 EXPORT float* shale_v0_ptr(void)     { return g_v0; }
 EXPORT float* shale_logits_ptr(void) { return g_logits; }
