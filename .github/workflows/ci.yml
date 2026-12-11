@@ -157,24 +157,24 @@ jobs:
         run: node build/web/js/scripts/web/web_browser_parity_runner.js --browser ${{ matrix.browser }}
 
   macos-web:
-    name: macOS ARM64 Web (Headless ${{ matrix.browser }})
+    name: macOS ARM64 Web (Headless Chrome, Firefox & Ladybird)
     runs-on: macos-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        browser: [ chrome, firefox, ladybird ]
     steps:
       - uses: actions/checkout@v7
-      - name: Install LLVM, LLD & ${{ matrix.browser }} dependencies
+      - name: Install LLVM, LLD, Firefox & Ladybird
         run: |
           brew install llvm lld
-          if [ "${{ matrix.browser }}" = "firefox" ] && [ ! -x "/Applications/Firefox.app/Contents/MacOS/firefox" ] && ! command -v firefox >/dev/null 2>&1; then
-            brew install --cask firefox
-            xattr -dr com.apple.quarantine /Applications/Firefox.app 2>/dev/null || true
-          elif [ "${{ matrix.browser }}" = "ladybird" ] && [ ! -x "/Applications/Ladybird.app/Contents/MacOS/ladybird-driver" ] && ! command -v ladybird-driver >/dev/null 2>&1; then
-            brew install --cask ladybird
-            xattr -dr com.apple.quarantine /Applications/Ladybird.app 2>/dev/null || true
+          CASKS=()
+          if [ ! -x "/Applications/Firefox.app/Contents/MacOS/firefox" ] && ! command -v firefox >/dev/null 2>&1; then
+            CASKS+=(firefox)
           fi
+          if [ ! -x "/Applications/Ladybird.app/Contents/MacOS/ladybird-driver" ] && ! command -v ladybird-driver >/dev/null 2>&1; then
+            CASKS+=(ladybird)
+          fi
+          if [ "${#CASKS[@]}" -gt 0 ]; then
+            brew install --cask "${CASKS[@]}"
+          fi
+          xattr -dr com.apple.quarantine /Applications/Firefox.app /Applications/Ladybird.app 2>/dev/null || true
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -186,8 +186,8 @@ jobs:
           npm ci --no-audit --no-fund
           npx tsc -p .
           make web-fixtures web-tok-refs
-      - name: Run Headless ${{ matrix.browser }} Parity & UI Capability Audit
-        run: node build/web/js/scripts/web/web_browser_parity_runner.js --browser ${{ matrix.browser }}
+      - name: Run Parallel Headless Chrome, Firefox & Ladybird Parity & UI Capability Audit
+        run: node build/web/js/scripts/web/web_browser_parity_runner.js --browser chrome,firefox,ladybird
 
   windows-web:
     name: Windows Web (Headless ${{ matrix.browser }})

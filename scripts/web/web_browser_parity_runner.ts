@@ -200,7 +200,7 @@ async function runSingleBrowserAttempt(
 const requested = (args.get('browser') ?? 'chrome').toLowerCase();
 const browserList: BrowserKind[] = requested === 'all'
   ? (['chrome', 'firefox', 'ladybird'] as const).filter((k) => Boolean(resolveBrowserExecutable(k)))
-  : [requested as BrowserKind];
+  : (requested.split(',').map((s) => s.trim()).filter(Boolean) as BrowserKind[]);
 
 if (!browserList.length) {
   console.error('No browsers discovered on host');
