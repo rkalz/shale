@@ -159,8 +159,10 @@ const decode = (ids: number[]): string => String.fromCharCode(...ids.map((t) => 
 $('go').onclick = async () => {
   if (!eng) return;
   const c = eng.cfg, text = $<HTMLTextAreaElement>('prompt').value;
-  const prompt = tok ? tok.encode(text) : [...new TextEncoder().encode(text)].map((b) => b + 1);
-  if (!prompt.length || prompt.some((t) => !(t >= 0 && t < c.vocab))) { tel.error('prompt empty or has ids outside vocab'); return; }
+  const prompt = tok && tok.vocab === c.vocab ? tok.encode(text) : [...new TextEncoder().encode(text)].map((b) => b + 1);
+  if (!prompt.length) { tel.error('prompt is empty'); return; }
+  const bad = prompt.find((t) => !(t >= 0 && t < c.vocab));
+  if (bad !== undefined) { tel.error(`token id ${bad} outside vocab (0..${c.vocab - 1})`); return; }
   abort = new AbortController();
   $<HTMLButtonElement>('go').disabled = true; $<HTMLButtonElement>('stop').disabled = false; tel.reset();
   const gen: number[] = []; $('out').textContent = '';
