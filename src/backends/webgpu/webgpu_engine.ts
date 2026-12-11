@@ -46,6 +46,12 @@ export class WebGpuEngine implements Engine {
   private allocatedBuffers: GPUBuffer[] = [];
   private dyn!: GPUBuffer;
   private readback!: GPUBuffer;
+  private pipeCap = 0;
+  private pipeXIn: GPUBuffer | null = null;
+  private pipeDynIn: GPUBuffer | null = null;
+  private pipeOut: [GPUBuffer | null, GPUBuffer | null] = [null, null];
+  private pipeXScratch: Float32Array | null = null;
+  private pipeDynScratch: Uint32Array | null = null;
 
   static async create(device: GPUDevice, sil: ArrayBuffer | SilModel, opts: WebGpuOptions = {}): Promise<WebGpuEngine> {
     const self = new WebGpuEngine();
@@ -473,21 +479,139 @@ export class WebGpuEngine implements Engine {
 
   /** KV migration: copy of the first `n` positions of a layer's K/V cache. */
   async readKv(layer: number, n: number): Promise<{ k: Float32Array; v: Float32Array }> {
-    const c = this.cfg, bytes = n * c.kvDim * 4, off = layer * c.maxSeq * c.kvDim * 4;
-    const stage = this.device.createBuffer({ size: bytes * 2, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+    const all = await this.readKvRange(layer, layer + 1, 0, n);
+    const len = n * this.cfg.kvDim;
+    return { k: all.subarray(0, len), v: all.subarray(len, len * 2) };
+  }
+  /**
+   * Batched KV migration: read `[startPos, startPos + count)` K and V rows for every layer in `[l0, l1)`
+   * using a single command encoder and a single `mapAsync` round-trip.
+   * Packed layout per layer `l` (`0 .. l1-l0-1`): `K[l]` (`count * kvDim` floats), then `V[l]` (`count * kvDim` floats).
+   */
+  async readKvRange(l0: number, l1: number, startPos: number, count: number): Promise<Float32Array> {
+    const nL = Math.max(0, l1 - l0);
+    if (nL === 0 || count <= 0) return new Float32Array(0);
+    const c = this.cfg;
+    const sliceBytes = count * c.kvDim * 4;
+    const layerStrideBytes = c.maxSeq * c.kvDim * 4;
+    const posOffBytes = startPos * c.kvDim * 4;
+    const totalBytes = nL * 2 * sliceBytes;
+    const stage = this.device.createBuffer({ size: Math.max(16, totalBytes), usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
     const enc = this.device.createCommandEncoder();
-    enc.copyBufferToBuffer(this.b.kc, off, stage, 0, bytes);
-    enc.copyBufferToBuffer(this.b.vc, off, stage, bytes, bytes);
+    for (let i = 0; i < nL; i++) {
+      const srcOff = (l0 + i) * layerStrideBytes + posOffBytes;
+      const dstOff = i * 2 * sliceBytes;
+      enc.copyBufferToBuffer(this.b.kc, srcOff, stage, dstOff, sliceBytes);
+      enc.copyBufferToBuffer(this.b.vc, srcOff, stage, dstOff + sliceBytes, sliceBytes);
+    }
     this.device.queue.submit([enc.finish()]);
-    await awaitGpu(this.device, stage.mapAsync(GPUMapMode.READ));
-    const all = new Float32Array(stage.getMappedRange().slice(0));
-    stage.unmap(); stage.destroy();
-    return { k: all.subarray(0, n * c.kvDim), v: all.subarray(n * c.kvDim) };
+    await awaitGpu(this.device, stage.mapAsync(GPUMapMode.READ, 0, totalBytes));
+    const all = new Float32Array(stage.getMappedRange(0, totalBytes).slice(0));
+    stage.unmap();
+    stage.destroy();
+    return all;
   }
   writeKv(layer: number, k: Float32Array, v: Float32Array, n: number): void {
-    const c = this.cfg, off = layer * c.maxSeq * c.kvDim * 4, bytes = n * c.kvDim * 4;
+    this.writeKvSlice(layer, 0, n, k, v);
+  }
+  writeKvSlice(layer: number, startPos: number, count: number, k: Float32Array, v: Float32Array): void {
+    if (count <= 0) return;
+    const c = this.cfg;
+    const off = (layer * c.maxSeq + startPos) * c.kvDim * 4;
+    const bytes = count * c.kvDim * 4;
     this.device.queue.writeBuffer(this.b.kc, off, k.buffer as ArrayBuffer, k.byteOffset, bytes);
     this.device.queue.writeBuffer(this.b.vc, off, v.buffer as ArrayBuffer, v.byteOffset, bytes);
+  }
+
+  private ensurePipeBuffers(minCap: number): void {
+    if (this.pipeCap >= minCap && this.pipeXIn && this.pipeDynIn && this.pipeOut[0] && this.pipeOut[1]) return;
+    const cap = Math.max(16, minCap);
+    const c = this.cfg;
+    const vres = !!(c.flags & FLAG.VRES);
+    const strideFloats = c.dModel + (vres ? c.kvDim : 0);
+    const outBytes = Math.max(16, cap * strideFloats * 4);
+    for (const old of [this.pipeXIn, this.pipeDynIn, this.pipeOut[0], this.pipeOut[1]]) {
+      if (old) { try { old.destroy(); } catch { /* ignore */ } }
+    }
+    const mk = (size: number, usage: number, label: string): GPUBuffer => {
+      const b = this.device.createBuffer({ size: Math.max(16, size), usage, label });
+      this.allocatedBuffers.push(b);
+      this.gpuBytes += Math.max(16, size);
+      return b;
+    };
+    this.pipeXIn = mk(cap * c.dModel * 4, GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST, 'pipe_xin');
+    this.pipeDynIn = mk(cap * 16, GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST, 'pipe_dyn');
+    this.pipeOut = [
+      mk(outBytes, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST, 'pipe_out0'),
+      mk(outBytes, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST, 'pipe_out1'),
+    ];
+    this.pipeXScratch = new Float32Array(cap * c.dModel);
+    this.pipeDynScratch = new Uint32Array(cap * 4);
+    this.pipeCap = cap;
+  }
+
+  /**
+   * Submit a micro-batch of `count` prefill tokens across GPU layers `[0, l1)` in a single command
+   * buffer and immediately initiate `mapAsync` on double-buffered `pipeOut[slot]` without waiting,
+   * allowing the host CPU to execute WASM layers `[l1, N)` on the prior micro-batch concurrently.
+   */
+  submitPrefillChunk(
+    slot: 0 | 1,
+    tokens: ArrayLike<number>,
+    tokOffset: number,
+    count: number,
+    startPos: number,
+    l1: number,
+  ): { promise: Promise<void>; readAndUnmap: () => Float32Array } {
+    const c = this.cfg;
+    const vres = !!(c.flags & FLAG.VRES);
+    this.ensurePipeBuffers(count);
+    const xScratch = this.pipeXScratch!;
+    const dynScratch = this.pipeDynScratch!;
+    for (let i = 0; i < count; i++) {
+      xScratch.set(this.embed(tokens[tokOffset + i]), i * c.dModel);
+      const p = Math.min(Math.max(startPos + i, 0), c.maxSeq - 1);
+      dynScratch[i * 4] = p;
+      dynScratch[i * 4 + 1] = 0;
+      dynScratch[i * 4 + 2] = 0;
+      dynScratch[i * 4 + 3] = 0;
+    }
+    const q = this.device.queue;
+    q.writeBuffer(this.pipeXIn!, 0, xScratch.buffer as ArrayBuffer, 0, count * c.dModel * 4);
+    q.writeBuffer(this.pipeDynIn!, 0, dynScratch.buffer as ArrayBuffer, 0, count * 16);
+
+    const stage = this.pipeOut[slot]!;
+    const xBytes = c.dModel * 4;
+    const v0Bytes = c.kvDim * 4;
+    const strideBytes = xBytes + (vres ? v0Bytes : 0);
+    const upTo = this.layerStart[l1];
+    const enc = this.device.createCommandEncoder();
+    for (let i = 0; i < count; i++) {
+      enc.copyBufferToBuffer(this.pipeXIn!, i * xBytes, this.b.x, 0, xBytes);
+      enc.copyBufferToBuffer(this.pipeDynIn!, i * 16, this.dyn, 0, 16);
+      const pass = enc.beginComputePass();
+      for (let opIdx = 0; opIdx < upTo; opIdx++) {
+        const op = this.ops[opIdx];
+        pass.setPipeline(op.pipeline);
+        pass.setBindGroup(0, op.bind);
+        pass.dispatchWorkgroups(...op.groups);
+      }
+      pass.end();
+      const dstBase = i * strideBytes;
+      enc.copyBufferToBuffer(this.b.x, 0, stage, dstBase, xBytes);
+      if (vres) enc.copyBufferToBuffer(this.b.v0, 0, stage, dstBase + xBytes, v0Bytes);
+    }
+    q.submit([enc.finish()]);
+    const totalOutBytes = count * strideBytes;
+    const promise = awaitGpu(this.device, stage.mapAsync(GPUMapMode.READ, 0, totalOutBytes));
+    return {
+      promise,
+      readAndUnmap: (): Float32Array => {
+        const copy = new Float32Array(stage.getMappedRange(0, totalOutBytes).slice(0));
+        stage.unmap();
+        return copy;
+      },
+    };
   }
 
   async forward(token: number, pos: number): Promise<ForwardResult> {

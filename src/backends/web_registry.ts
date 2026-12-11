@@ -51,8 +51,7 @@ export async function createEngine(o: CreateEngineOptions): Promise<Engine> {
   if (eng instanceof WebGpuEngine) {
     await eng.forward(0, 0);
     eng.resetKv();
-  } else if (eng instanceof HybridEngine) {
-    // Warm up GPU compute pipelines directly without running slow CPU layers on the main thread
+  } else if (eng instanceof HybridEngine && !eng.warmedUp) {
     await eng.gpu.forward(0, 0);
     eng.gpu.resetKv();
   }

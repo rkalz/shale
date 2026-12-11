@@ -3,32 +3,37 @@
 > **Target**: Modern Web Browsers (`WebAssembly` `wasm32` + `WebGPU` WGSL Compute) & Headless Node/Chromium CI  
 > **Scope**: Inference-only (`FP32`, `Q4_0`, `T158`; `ReLU^2-GLU` & `SwiGLU`; `SubLN`, `QKNorm`, `Value-Residual`, `Softcap`; `BPE1` / `GPT-2` / `SentencePiece` `.silbpe` tokenizers) — zero training code  
 > **Build Toolchain**: Zero-Emscripten `clang --target=wasm32` + `wasm-ld` (`32.6 KB` `shale.wasm`, `18.7 KB` `shale_bpe.wasm`) + strict TypeScript (`tsc`)  
-> **Observed Highlights (Apple Silicon Metal-3 / Chromium WebGPU + Node v26)**: **`5,333.3 tok/s`** (`Shale-2M T158` Hybrid auto, **`5,977.2`** Node WASM), **`1,059.6 tok/s`** (`Shale-13M T158` WASM, **`1,612.9 tok/s`** WebGPU prefill), **`682.3 tok/s`** (`Shale-25M T158` WebGPU, **`1.41x`** vs WASM, **`1,102.9 tok/s`** prefill), **`234.3 tok/s`** (`SmolLM2-135M Q4_0` WebGPU, **`8.09x`** vs WASM), **`171.7 tok/s`** (`SmolLM2-360M Q4_0` Hybrid auto, **`15.70x`** vs WASM, `34.98 GB/s`), **`105.2–107.0 tok/s`** (`TinyLlama-1.1B Q4_0` WebGPU, **`27.45x`** vs WASM, **`61.25–62.31 GB/s`**), **`100%` greedy parity** across synthetic & 6-model pretrained suite, and **`54/54` (`100%`) byte-exact tokenizer parity** across `BPE1`, `GPT-2`, and `SentencePiece` vocabularies.
+> **Observed Highlights (Apple Silicon Metal-3 / Chromium WebGPU + Node v26)**: **`6,544.0 tok/s`** (`Shale-2M T158` Hybrid auto decode, **`10,416.7 tok/s`** Hybrid prefill), **`1,126.6 tok/s`** (`Shale-13M T158` Hybrid auto decode, **`1,721.2 tok/s`** concurrent `5G+5C` pipelined Hybrid prefill), **`683.1 tok/s`** (`Shale-25M T158` Hybrid auto decode, **`1,100.1 tok/s`** Hybrid prefill), **`236.8 tok/s`** (`SmolLM2-135M Q4_0` WebGPU / **`234.3 tok/s`** Hybrid auto, **`348.3 tok/s`** prefill), **`171.2 tok/s`** (`SmolLM2-360M Q4_0` WebGPU / **`169.8 tok/s`** Hybrid auto, **`229.8 tok/s`** prefill, `34.88 GB/s`), **`106.6 tok/s`** (`TinyLlama-1.1B Q4_0` Hybrid auto / `106.5 tok/s` WebGPU, **`33.52x`** vs WASM, **`62.05 GB/s`**, **`124.9 tok/s`** prefill), **`100%` greedy parity** (`40/40` synthetic + `6/6` pretrained), and **`54/54` (`100%`) byte-exact tokenizer parity** across `BPE1`, `GPT-2`, and `SentencePiece` vocabularies.
 
 ---
 
 ## 1. Observed Performance & Parity Snapshot (`make web-bench-suite`)
 
-All numbers below were measured directly via `web_browser_runner.ts --suite` (`HeadlessChrome` with `WebGPU` `apple metal-3`, `COOP`/`COEP` high-resolution timers, and `timestamp-query` enabled) and `web_bench_cli.ts` (Node v26 `wasm`) against native `cpu_scalar` reference logits (`make web-refs`). Full per-model latency distributions and 10-bucket `0.001 ms` kernel profiles are recorded in [`docs/ports/web/BENCHMARKS.md`](web/BENCHMARKS.md).
+All numbers below were measured directly via `web_browser_runner.ts --suite` (`HeadlessChrome` with `WebGPU` `apple metal-3`, `COOP`/`COEP` high-resolution timers, and `timestamp-query` enabled) against native `cpu_scalar` reference logits (`make web-refs`). Full per-model latency distributions and 10-bucket `0.001 ms` kernel profiles are recorded in [`docs/ports/web/BENCHMARKS.md`](web/BENCHMARKS.md).
 
-| Model (`.sil` Split-SoA) | Quant & Shape | Streamed / Token | `wasm` Decode / Prefill | `webgpu` Decode / Prefill | `hybrid (auto)` Decode | Peak Stream BW | `--verify` Max `\|Δlogit\|` |
+| Model (`.sil` Split-SoA) | Quant & Shape | Streamed / Token | `wasm` Decode / Prefill | `webgpu` Decode / Prefill | `hybrid (auto)` Decode / Prefill | Peak Stream BW | `--verify` Max `\|Δlogit\|` |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **`shale_2m_8k_muon_best`** | `T158` (`d=160, L=4, V=4096`) | `0.37 MiB` | `5,161.3` (`5,977.2` Node) / **`8,823.5 tok/s`** | `1,839.1` / `4,285.7 tok/s` | **`5,333.3 tok/s`** | `2.35 GB/s` | `8.6e-6` (`100%`) |
-| **`shale_13m_15k_best`** | `T158` (`d=320, L=10, V=4096`) | `2.57 MiB` | **`1,059.6`** (`1,132.8` Node) / `1,200.0 tok/s` | `911.7` / **`1,612.9 tok/s`** | `1,015.9 tok/s` | `3.05 GB/s` | `9.5e-6` (`100%`) |
-| **`shale_25m_organic_v3_sft`** | `T158` (`d=448, L=12, V=4096`) | `5.77 MiB` | `483.4` (`508.8` Node) / `545.5 tok/s` | **`682.3`** (**`1.41x`**) / **`1,102.9 tok/s`** | `600.4 tok/s` | `4.13 GB/s` | `1.0e-5` (`100%`) |
-| **`smollm2_135m_q4`** | `Q4_0` (`d=576, L=30, V=49152`) | `72.28 MiB` | `29.0` / `36.7 tok/s` | **`234.3`** (**`8.09x`**) / **`344.0 tok/s`** | `195.3 tok/s` | **`17.76 GB/s`** | `7.1e-5` (`100%`) |
-| **`smollm2_360m_q4`** | `Q4_0` (`d=960, L=32, V=49152`) | `194.30 MiB` | `10.9` / `12.6 tok/s` | `163.2` / **`228.0 tok/s`** | **`171.7 tok/s`** (**`15.70x`**) | **`34.98 GB/s`** | `6.4e-5` (`100%`) |
-| **`tinyllama_1b_q4`** | `Q4_0` (`d=2048, L=22, V=32000`) | `555.27 MiB` | `3.8` / `4.0 tok/s` | **`105.2`** (**`27.45x`**) / **`126.4 tok/s`** | `94.9 tok/s` | **`61.25 GB/s`** | `3.3e-5` (`100%`) |
+| **`shale_2m_8k_muon_best`** | `T158` (`d=160, L=4, V=4096`) | `0.37 MiB` | `5,067.3` / `7,500.0 tok/s` | `1,699.0` / `3,405.2 tok/s` | **`6,544.0` / `10,416.7 tok/s`** | `2.57 GB/s` | `8.6e-6` (`100%`) |
+| **`shale_13m_15k_best`** | `T158` (`d=320, L=10, V=4096`) | `2.57 MiB` | `1,119.7` / `1,317.5 tok/s` | `893.9` / `1,299.8 tok/s` | **`1,126.6` / `1,721.2 tok/s`** (`pipe@5`) | `3.03 GB/s` | `9.5e-6` (`100%`) |
+| **`shale_25m_organic_v3_sft`** | `T158` (`d=448, L=12, V=4096`) | `5.77 MiB` | `521.6` / `573.4 tok/s` | `645.9` / `1,096.5 tok/s` | **`683.1` / `1,100.1 tok/s`** | `4.13 GB/s` | `1.0e-5` (`100%`) |
+| **`smollm2_135m_q4`** | `Q4_0` (`d=576, L=30, V=49152`) | `72.28 MiB` | `24.6` / `30.7 tok/s` | **`236.8`** / `345.0 tok/s` | `234.3` / **`348.3 tok/s`** | **`17.95 GB/s`** | `7.1e-5` (`100%`) |
+| **`smollm2_360m_q4`** | `Q4_0` (`d=960, L=32, V=49152`) | `194.30 MiB` | `9.1` / `10.5 tok/s` | **`171.2`** / `227.5 tok/s` | `169.8` / **`229.8 tok/s`** | **`34.88 GB/s`** | `6.4e-5` (`100%`) |
+| **`tinyllama_1b_q4`** | `Q4_0` (`d=2048, L=22, V=32000`) | `555.27 MiB` | `3.2` / `3.4 tok/s` | `106.5` / `124.9 tok/s` | **`106.6` / `124.9 tok/s`** (**`33.52x`**) | **`62.05 GB/s`** | `3.3e-5` (`100%`) |
 
 ```mermaid
 xychart-beta
-    title "Browser Decode Throughput: WASM vs WebGPU Across 6-Model Suite (tok/s)"
+    title "Browser Decode Throughput: WASM vs WebGPU vs Wave-1 Hybrid (tok/s)"
     x-axis ["Shale-13M T158", "Shale-25M T158", "SmolLM2-135M Q4", "SmolLM2-360M Q4", "TinyLlama-1.1B Q4"]
-    y-axis "Decode Throughput (tok/s)" 0 --> 1100
-    bar [1059.6, 483.4, 29.0, 10.9, 3.8]
-    bar [911.7, 682.3, 234.3, 163.2, 105.2]
+    y-axis "Decode Throughput (tok/s)" 0 --> 1200
+    bar [1119.7, 521.6, 24.6, 9.1, 3.2]
+    bar [893.9, 645.9, 236.8, 171.2, 106.5]
+    bar [1126.6, 683.1, 234.3, 169.8, 106.6]
 ```
-*Bars (left to right): `wasm` freestanding CPU decode (`tok/s`), `webgpu` WGSL compute decode (`tok/s`).*
+*Bars (left to right): `wasm` freestanding CPU decode (`tok/s`), `webgpu` WGSL compute decode (`tok/s`), and Wave-1 zero-regret `hybrid (auto)` decode (`tok/s`).*
+
+### Per-Wave Porting & Optimization Logs
+- [Full 6-Model Benchmark & Microsecond Decode Profile Report](web/BENCHMARKS.md) — Complete observed `wasm`, `webgpu`, and `hybrid (auto)` throughput, latency percentiles, streaming bandwidth, parity verification, and 10-bucket per-kernel timings across `Shale-2M` through `TinyLlama-1.1B`
+- [01 — Wave 1: Zero-Regret Phase-Aware Hybrid Runtime, Concurrent 2-Stage GPU+CPU Pipelined Prefill & Single-Submit Batched KV Migration](web/01-wave1-zero-regret-hybrid-and-pipelined-prefill.md) — `1.17x–3.11x` hybrid decode speedups (`TinyLlama-1.1B` `34.3 -> 106.6 tok/s`, `36.2x` lower `p95`; `Shale-2M` `6,544.0 tok/s`), `1.49x–34.69x` hybrid prefill speedups (`Shale-13M` `1,721.2 tok/s` concurrent `5G+5C` pipelined prefill, `+30.6%` vs `wasm` & `+32.4%` vs `webgpu`), & `40/40` browser parity
 
 ---
 
@@ -88,15 +93,17 @@ Rather than re-implementing `BPE1`, GPT-2 ByteLevel BPE, and SentencePiece merge
 - **Pre-Recorded Dispatch Plan & 1-Token Warmup**: All bind groups and uniform buffers are pre-built once at load time into `ops[]` indexed by `layerStart[0..L]`. `createEngine()` runs one warmup token (`forward(0, 0)` + `resetKv()`) during model load so Dawn/Metal/DX12 shader JIT compilation is never counted inside generation `tok/s`.
 - **Shared `GPUDevice`, Firefox `POLL_TIME_MS = 100` Workaround & Explicit VRAM Reclamation**: `requestDevice()` caches a single `GPUDevice` across model/backend switches (with tiered limit fallbacks for iOS Safari), `awaitGpu()` works around Mozilla Bug 1870699 (`dom/webgpu/ipc/WebGPUParent.cpp`'s 100 ms / 10 Hz `mapAsync` polling timer) via a zero-cost `MessageChannel` `queue.submit([])` poll pump on Firefox (`10.0 tok/s -> 833.9 tok/s` on `Shale-2M`, `158.5 tok/s` on `SmolLM2-135M`), and `WebGpuEngine.destroy()` destroys every allocated `GPUBuffer` immediately when switching models or running multi-shape benchmark sweeps.
 
-### 3.4 Dynamic Hybrid Load Balancer & Live KV Migration (`web_hybrid_engine.ts`)
+### 3.4 Zero-Regret Phase-Aware Hybrid Runtime, Concurrent Pipelined Prefill & Batched KV Migration (`web_hybrid_engine.ts`)
 
 In `hybrid` mode (`split: 'auto'`, the default when WebGPU is present), layers `[0, s)` execute on WebGPU while layers `[s, N)` (and `lm_head` when `s < N`) execute on WASM:
 
-1. **Single Handoff Per Token**: At most one vector (`d_model` floats, plus `kv_dim` floats for `V0` when `SIL_FLAG_VRES` is set) crosses the GPU→CPU boundary per token. At the extremes, `s = N` runs the entire forward pass + `lm_head` on WebGPU (`0` WASM layers), while `s = 0` runs `100%` in WASM (`0` GPU submits).
-2. **Online Least-Squares Cost Model (`LoadBalancer`)**:
-   - Models GPU segment latency as $T_{\text{GPU}}(s) \approx a + b \cdot s$ (capturing fixed WebGPU queue submit + `mapAsync` readback latency $a$ separately from per-layer GPU compute $b$) via online least-squares over recent observations, alongside an EMA of full-GPU decode $T_{\text{GPU,full}}$ (`s = N`) and CPU per-layer / `lm_head` costs ($b_{\text{CPU}}, h_{\text{CPU}}$).
-   - Runs a 9-step 3-point calibration (`mid`, `N`, `0`), re-evaluates $\arg\min_{s \in [0, N]} \hat{T}(s)$ every 8 tokens with a `5%` hysteresis threshold to prevent thrashing, and periodically probes neighboring splits to adapt to thermal or background load shifts.
-3. **Bidirectional KV-Cache Migration (`migrate`)**: Whenever `s` moves from `s_old` to `s_new` at sequence position `pos > 0`, only the layers changing ownership (`l in [min(s_old, s_new), max(s_old, s_new))`) copy their `[0, pos)` K/V slices (`wasm.readKv` -> `gpu.writeKv` or `gpu.readKv` -> `wasm.writeKv`), preserving exact attention state mid-generation. Verified bit-accurately under adversarial per-token migration schedules (`[N, 0, 1, N-1, 0, N, 1]`).
+1. **Zero-Overhead Endpoint Fast-Paths (`s = 0` & `s = N`)**: At `s = N`, `HybridEngine` delegates `forward()` and `prefill()` straight to `WebGpuEngine` (`0` WASM calls, `0` extra GPU fences); at `s = 0`, it calls `WasmEngine.forward/prefill` (`shale_forward` / `shale_prefill` in one native C call, skipping Worker `postMessage` hops). Interior splits (`0 < s < N`) cross the GPU→CPU boundary at most once per token (`d_model` floats + optional `kv_dim` floats for `V0`).
+2. **Sub-Layer Load-Time Micro-Calibration & Passive Drift Guard (`LoadBalancer`)**:
+   - `calibrateAtLoad()` warms GPU pipelines + WASM JIT once during `HybridEngine.create()`, times trimmed-mean GPU decode (`s = N`), mid-segment GPU readback (`s = mid`), and batched GPU prefill, and samples CPU cost using **only `1` layer** on `> 20 MiB` models (`1.1–13.6 ms`, zero browser stall).
+   - Eliminates blind periodic runtime probes (`0` spurious switches during steady-state decode); passively monitors active decode step EMA and fires a 1-token re-probe only if latency degrades by `> 45%` for `>= 8` consecutive tokens *and* the alternative split's predicted cost is within `1.15x` of the degraded EMA.
+3. **Concurrent 2-Stage GPU + CPU Pipelined Prefill (`submitPrefillChunk` + `shale_layers_batch`)**:
+   - When CPU and GPU prefill rates are within `4.5x` (e.g. `Shale-13M`), `HybridEngine.prefill()` double-buffers micro-batches across `pipeOut[0..1]`, dispatching GPU layers `[0, s_pipe)` on micro-batch `m + 1` in one command buffer (`submitPrefillChunk`) **while CPU WASM concurrently executes layers `[s_pipe, N)` on micro-batch `m`** (`shale_layers_batch`), lifting `Shale-13M` prefill to **`1,721.2 tok/s`** (`+30.6%` over `wasm` and `+32.4%` over `webgpu`).
+4. **Single-Submit Batched Bidirectional KV-Cache Migration (`migrateSlice`)**: Moving KV ownership `CPU -> GPU` streams zero-copy WASM views via `queue.writeBuffer` (`0` waits); moving `GPU -> CPU` coalesces all `(hi - lo)` layers' `K` and `V` slices into **one `readKvRange` command encoder + one `mapAsync` DMA** (`0.337 ms` for 5 layers on `Shale-13M`). Verified bit-accurately under adversarial per-token migration schedules (`[N, 0, 1, N-1, 0, N, 1]`).
 
 ---
 

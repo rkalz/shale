@@ -491,6 +491,28 @@ EXPORT int32_t shale_prefill(const int32_t* tokens, int32_t n, int32_t start) {
     return 0;
 }
 
+/* Hybrid pipelined prefill: run layers [l0, l1) across `count` consecutive positions starting at
+ * `start_pos`, reading packed per-token hidden states [x_0, (v0_0), x_1, (v0_1), ...] from `packed_xv0`. */
+EXPORT int32_t shale_layers_batch(int32_t start_pos, int32_t count, int32_t l0, int32_t l1, const float* packed_xv0) {
+    const Cfg* c = &g_cfg;
+    if (count < 0 || start_pos < 0 || start_pos + count > c->max_seq_len) return -1;
+    if (l0 < g_first_layer || l1 > c->n_layers || l0 > l1) return -1;
+    int32_t d = c->d_model;
+    int32_t kvdim = c->n_kv_heads * c->head_dim;
+    int32_t vres = (c->arch_flags & FLAG_VRES) ? 1 : 0;
+    const float* src = packed_xv0;
+    for (int32_t i = 0; i < count; i++) {
+        copyf(g_x, src, (size_t)d);
+        src += d;
+        if (vres) {
+            copyf(g_v0, src, (size_t)kvdim);
+            src += kvdim;
+        }
+        if (shale_layers(start_pos + i, l0, l1)) return -1;
+    }
+    return 0;
+}
+
 /* Decode profiler using Shale's 10-bucket keys:
  *   0=Emb, 1=RMS, 2=Wqkv, 3=RoPE, 4=Attn, 5=Wo, 6=FFN, 7=W2, 8=LMH, 9=Arg
  * Repeats each kernel bucket `reps` times inside one timer bracket (preserving exact input/output

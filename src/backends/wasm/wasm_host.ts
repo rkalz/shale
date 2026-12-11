@@ -17,6 +17,7 @@ interface WasmExports {
   shale_ffn_sparsity(): number;
   shale_embed(token: number): void;
   shale_layers(pos: number, l0: number, l1: number): number;
+  shale_layers_batch(startPos: number, count: number, l0: number, l1: number, packedXv0Ptr: number): number;
   shale_head(): number;
   shale_forward(token: number, pos: number): number;
   shale_prefill(tokens: number, n: number, start: number): number;
@@ -81,6 +82,16 @@ export class WasmEngine implements Engine {
   writeKv(which: 'k' | 'v', layer: number, data: Float32Array, n: number): void {
     this.f32(this.x.shale_kv_ptr(which === 'k' ? 0 : 1, layer), n * this.cfg.kvDim).set(data.subarray(0, n * this.cfg.kvDim));
   }
+  /** Zero-copy view of `[startPos, startPos + count)` KV rows in linear memory for synchronous GPU upload. */
+  readKvSlice(which: 'k' | 'v', layer: number, startPos: number, count: number): Float32Array {
+    const base = (this.x.shale_kv_ptr(which === 'k' ? 0 : 1, layer) >>> 0) + startPos * this.cfg.kvDim * 4;
+    return new Float32Array(this.x.memory.buffer, base, count * this.cfg.kvDim);
+  }
+  /** Write `[startPos, startPos + count)` KV rows directly into linear memory. */
+  writeKvSlice(which: 'k' | 'v', layer: number, startPos: number, data: Float32Array, count: number): void {
+    const base = (this.x.shale_kv_ptr(which === 'k' ? 0 : 1, layer) >>> 0) + startPos * this.cfg.kvDim * 4;
+    new Float32Array(this.x.memory.buffer, base, count * this.cfg.kvDim).set(data.subarray(0, count * this.cfg.kvDim));
+  }
 
   /** Hybrid hand-off: overwrite the residual stream (and V0 for value-residual models). */
   setHidden(x: Float32Array, v0?: Float32Array | null): void {
@@ -89,6 +100,16 @@ export class WasmEngine implements Engine {
   }
   runLayers(pos: number, l0: number, l1: number): void {
     if (this.x.shale_layers(pos, l0, l1) !== 0) throw new Error('wasm: shale_layers range invalid');
+  }
+  /** Run layers `[l0, l1)` across `count` consecutive tokens using packed `[x_i, (v0_i)]` inputs in one C call. */
+  runLayersBatch(startPos: number, count: number, l0: number, l1: number, packedXv0: Float32Array): void {
+    if (count <= 0 || l0 >= l1) return;
+    const ptr = this.x.shale_alloc(packedXv0.byteLength) >>> 0;
+    if (!ptr) throw new Error('wasm: out of memory in runLayersBatch');
+    new Float32Array(this.x.memory.buffer, ptr, packedXv0.length).set(packedXv0);
+    const rc = this.x.shale_layers_batch(startPos, count, l0, l1, ptr);
+    this.x.shale_heap_release();
+    if (rc !== 0) throw new Error('wasm: shale_layers_batch failed');
   }
   /** Final norm + lm_head (+softcap). `logits` is a copy. */
   head(): ForwardResult {
