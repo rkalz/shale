@@ -99,7 +99,7 @@ async function fetchModel(name: string): Promise<boolean> {
     return await selectModel(await r.arrayBuffer(), name + '.sil');
   } finally { sel.disabled = false; }
 }
-$('modelsel').onchange = () => { void fetchModel($<HTMLSelectElement>('modelsel').value); };
+$('modelsel').onchange = async () => { if (await fetchModel($<HTMLSelectElement>('modelsel').value)) $('load').click(); };
 async function initDefaultModel(): Promise<void> {
   const names = await loadCatalog();
   const sel = $<HTMLSelectElement>('modelsel');
