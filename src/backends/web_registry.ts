@@ -41,6 +41,10 @@ export async function createEngine(o: CreateEngineOptions): Promise<Engine> {
     else throw new Error('unknown backend ' + String(o.backend));
   }
   tel.info(`engine ready: ${eng.name} in ${(performance.now() - t0).toFixed(0)} ms`);
+  if (o.backend !== 'wasm') {
+    await eng.forward(0, 0);
+    eng.resetKv();
+  }
   const gpu = eng instanceof HybridEngine ? eng.gpu : eng instanceof WebGpuEngine ? eng : null;
   if (gpu) { tel.gauge('gpu.buffer_bytes', gpu.gpuBytes); tel.info('GPU dispatches per token', gpu.opCounts()); }
   return instrument(eng, tel);
