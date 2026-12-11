@@ -3,7 +3,7 @@ import { generate } from '../../runtime/web_generate.js';
 import { Telemetry } from '../../runtime/web_telemetry.js';
 import { describeWebGpu } from '../../backends/webgpu/webgpu_device.js';
 import type { Engine, Backend } from '../../backends/web_backend.js';
-import { loadAssets, type Assets } from './web_host.js';
+import { loadAssets, URLS, type Assets } from './web_host.js';
 import { QUANT_NAMES, parseSil, type SilModel } from '../../core/web_silicon_format.js';
 import type { LogLevel, LogEntry } from '../../runtime/web_telemetry.js';
 
@@ -58,21 +58,57 @@ function drawLayers(): void {
   }
 }
 $('backend').onchange = drawLayers; $('split').oninput = drawLayers;
-$<HTMLInputElement>('file').onchange = async (e) => {
-  const f = (e.target as HTMLInputElement).files?.[0]; if (!f) return;
-  silBuf = await f.arrayBuffer();
-  try { model = parseSil(silBuf); } catch (err) { tel.error('bad .sil: ' + (err as Error).message); return; }
+async function selectModel(buf: ArrayBuffer, name: string): Promise<boolean> {
+  silBuf = buf;
+  try { model = parseSil(silBuf); } catch (err) { tel.error('bad .sil: ' + (err as Error).message); return false; }
   const c = model.cfg;
   $<HTMLInputElement>('split').max = String(Math.max(1, c.nLayers - 1));
   $<HTMLInputElement>('split').value = String(Math.max(1, Math.floor(c.nLayers / 2)));
   $('modelinfo').innerHTML = Object.entries({
-    file: f.name, size: fmt(silBuf.byteLength), layers: c.nLayers, d_model: c.dModel,
+    file: name, size: fmt(silBuf.byteLength), layers: c.nLayers, d_model: c.dModel,
     heads: `${c.nHeads} q / ${c.nKvHeads} kv × ${c.headDim}`, d_ff: c.dFf, vocab: c.vocab, 'max seq': c.maxSeq,
     quant: QUANT_NAMES[c.quant], flags: '0x' + c.flags.toString(16),
   }).map(([k, v]) => `<div>${k}</div><div>${v}</div>`).join('');
-  tel.info(`selected ${f.name} (${fmt(silBuf.byteLength)})`);
+  tel.info(`selected ${name} (${fmt(silBuf.byteLength)})`);
   drawLayers(); $<HTMLButtonElement>('load').disabled = false;
+  return true;
+}
+$<HTMLInputElement>('file').onchange = async (e) => {
+  const f = (e.target as HTMLInputElement).files?.[0]; if (!f) return;
+  await selectModel(await f.arrayBuffer(), f.name);
 };
+
+// ---- model catalog (like the Xbox UI's GET /models): models/manifest.json is written by scripts/fetch_models.sh
+const DEFAULT_MODEL = 'shale_13m_15k_best_t158';
+const KNOWN_MODELS = ['shale_2m_8k_muon_best_t158', 'shale_13m_15k_best_t158', 'shale_13m_organic_v3_8k_qat_t158',
+  'shale_13m_organic_v3_8k_sft_t158', 'shale_25m_organic_v3_t158', 'shale_25m_organic_v3_sft_t158'];
+async function loadCatalog(): Promise<string[]> {
+  try {
+    const r = await fetch(URLS.models + 'manifest.json');
+    if (r.ok) return ((await r.json()) as { models: { name: string }[] }).models.map((m) => m.name);
+  } catch { /* fall through */ }
+  tel.warn('models/manifest.json missing (run scripts/fetch_models.sh); using the known release list');
+  return KNOWN_MODELS;
+}
+async function fetchModel(name: string): Promise<boolean> {
+  const sel = $<HTMLSelectElement>('modelsel');
+  sel.disabled = true;
+  try {
+    const r = await fetch(`${URLS.models}${name}.sil`);
+    if (!r.ok) { tel.error(`cannot fetch ${name}.sil (HTTP ${r.status}); run scripts/fetch_models.sh and serve the repo root`); return false; }
+    return await selectModel(await r.arrayBuffer(), name + '.sil');
+  } finally { sel.disabled = false; }
+}
+$('modelsel').onchange = () => { void fetchModel($<HTMLSelectElement>('modelsel').value); };
+async function initDefaultModel(): Promise<void> {
+  const names = await loadCatalog();
+  const sel = $<HTMLSelectElement>('modelsel');
+  sel.innerHTML = names.map((n) => `<option>${n}</option>`).join('');
+  const def = names.includes(DEFAULT_MODEL) ? DEFAULT_MODEL : names[0];
+  if (!def) return;
+  sel.value = def;
+  if (await fetchModel(def)) $('load').click(); // auto-load like the Xbox UI's default model
+}
 $('load').onclick = async () => {
   if (!silBuf) return;
   $<HTMLButtonElement>('load').disabled = $<HTMLButtonElement>('go').disabled = true; tel.reset();
@@ -146,4 +182,5 @@ function refresh(): void {
   spark();
 }
 setInterval(refresh, 500);
-tel.info('ready — pick a .sil file (generate fixtures with `make web-fixtures`)');
+tel.info('ready');
+void initDefaultModel();

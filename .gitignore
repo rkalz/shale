@@ -23,3 +23,4 @@ models/*.gguf
 
 node_modules/
 models/.SHA256SUMS.*
+models/manifest.json
