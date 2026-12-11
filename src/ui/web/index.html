@@ -54,20 +54,17 @@
     <h2>Generate</h2>
     <textarea id="prompt">Hello</textarea>
     <div style="margin-top:4px">
-      <label>Input
-        <select id="mode"><option value="bytes">text → raw bytes (id = byte+1)</option><option value="ids">token ids (comma separated)</option></select>
-      </label>
       <label>max new <input id="maxnew" type="number" value="48" style="width:64px"></label>
       <label>temp <input id="temp" type="number" value="0" step="0.1" style="width:56px"></label>
       <button id="go" disabled>Generate</button><button id="stop" disabled>Stop</button>
     </div>
     <div id="out"></div>
-    <div style="color:var(--dim);margin-top:4px">Byte mode matches BPE1 base ids only (1..256); merged-token models need ids until the JS tokenizer lands.</div>
   </section>
 
   <section>
-    <h2>Throughput</h2>
+    <h2>Throughput &amp; utilization</h2>
     <div id="big">0.0 <small>tok/s</small></div>
+    <div id="util" style="margin:6px 0"></div>
     <canvas id="spark" width="600" height="70"></canvas>
     <div class="kv" id="gauges" style="margin-top:6px"></div>
   </section>
@@ -75,8 +72,6 @@
   <section>
     <h2>Phase timing (mean ms · last)</h2>
     <div id="phases"></div>
-    <h2 style="margin-top:10px">Top-8 next-token logits</h2>
-    <div id="topk"></div>
   </section>
 
   <section class="wide">

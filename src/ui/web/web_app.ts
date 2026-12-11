@@ -63,9 +63,15 @@ function drawLayers(): void {
     d.style.background = gpu ? 'var(--gpu)' : 'var(--cpu)'; $('layers').appendChild(d);
   }
 }
-$('backend').onchange = drawLayers; $('split').oninput = drawLayers; $('autosplit').onchange = drawLayers;
+const yieldFrame = (): Promise<void> => new Promise((r) => setTimeout(r, 0));
+
+$('backend').onchange = () => { drawLayers(); if (silBuf) $('load').click(); };
+$('split').oninput = drawLayers;
+$('split').onchange = () => { if (silBuf && $<HTMLSelectElement>('backend').value === 'hybrid') $('load').click(); };
+$('autosplit').onchange = () => { drawLayers(); if (silBuf && $<HTMLSelectElement>('backend').value === 'hybrid') $('load').click(); };
 async function selectModel(buf: ArrayBuffer, name: string): Promise<boolean> {
   silBuf = buf;
+  await yieldFrame();
   try { model = parseSil(silBuf); } catch (err) { tel.error('bad .sil: ' + (err as Error).message); return false; }
   const c = model.cfg;
   $<HTMLInputElement>('split').max = String(Math.max(1, c.nLayers - 1));
@@ -135,36 +141,38 @@ async function initDefaultModel(): Promise<void> {
 $('load').onclick = async () => {
   if (!silBuf) return;
   $<HTMLButtonElement>('load').disabled = $<HTMLButtonElement>('go').disabled = true; tel.reset();
+  await yieldFrame();
   try {
     assets ??= await loadAssets();
+    await yieldFrame();
     eng = await createEngine({ backend: $<HTMLSelectElement>('backend').value as Backend, sil: silBuf, wasm: assets.wasm, kernels: assets.kernels,
       split: $<HTMLInputElement>('autosplit').checked ? 'auto' : +$<HTMLInputElement>('split').value, telemetry: tel });
     $<HTMLButtonElement>('go').disabled = false;
   } catch (err) { tel.error('load failed: ' + ((err as Error).stack ?? String(err))); eng = null; }
   $<HTMLButtonElement>('load').disabled = false;
+  drawLayers();
 };
 
 // ---- generate
 const decode = (ids: number[]): string => String.fromCharCode(...ids.map((t) => (t >= 1 && t <= 256 ? t - 1 : 63)));
 $('go').onclick = async () => {
   if (!eng) return;
-  const c = eng.cfg, text = $<HTMLTextAreaElement>('prompt').value, mode = $<HTMLSelectElement>('mode').value;
-  const useTok = mode === 'bytes' && tok !== null;
-  const prompt = useTok ? tok!.encode(text) : mode === 'bytes' ? [...new TextEncoder().encode(text)].map((b) => b + 1) : text.split(/[\s,]+/).filter(Boolean).map(Number);
+  const c = eng.cfg, text = $<HTMLTextAreaElement>('prompt').value;
+  const prompt = tok ? tok.encode(text) : [...new TextEncoder().encode(text)].map((b) => b + 1);
   if (!prompt.length || prompt.some((t) => !(t >= 0 && t < c.vocab))) { tel.error('prompt empty or has ids outside vocab'); return; }
   abort = new AbortController();
   $<HTMLButtonElement>('go').disabled = true; $<HTMLButtonElement>('stop').disabled = false; tel.reset();
   const gen: number[] = []; $('out').textContent = '';
-  const stream = useTok ? tok!.stream() : null;
+  const stream = tok ? tok.stream() : null;
   let outText = '';
   const t0 = performance.now();
   try {
     for await (const s of generate(eng, prompt, { maxNew: +$<HTMLInputElement>('maxnew').value, temperature: +$<HTMLInputElement>('temp').value, signal: abort.signal })) {
-      if (useTok && tok!.isStop(s.token)) break;
+      if (tok && tok.isStop(s.token)) break;
       gen.push(s.token);
       if (stream) { outText += stream.push(s.token); $('out').textContent = text + outText; }
-      else $('out').textContent = mode === 'bytes' ? text + '▸' + decode(gen) : prompt.join(' ') + ' ▸ ' + gen.join(' ');
-      showTopK(s.logits); refresh();
+      else $('out').textContent = text + '▸' + decode(gen);
+      refresh();
     }
     if (stream) { outText += stream.flush(); $('out').textContent = text + outText; }
   } catch (err) { tel.error('generation failed: ' + ((err as Error).stack ?? String(err))); }
@@ -174,16 +182,6 @@ $('go').onclick = async () => {
 $('stop').onclick = () => abort?.abort();
 
 // ---- stats rendering
-function showTopK(logits: Float32Array): void {
-  const idx = Array.from(logits.keys()).sort((a, b) => logits[b] - logits[a]).slice(0, 8);
-  const mx = logits[idx[0]];
-  let z = 0; for (let i = 0; i < logits.length; i++) z += Math.exp(logits[i] - mx);
-  $('topk').innerHTML = idx.map((i) => {
-    const p = Math.exp(logits[i] - mx) / z;
-    const ch = i >= 33 && i <= 127 ? JSON.stringify(String.fromCharCode(i - 1)) : '';
-    return `<div class="bar"><div class="n">${i} ${ch}</div><div class="t"><i style="width:${(p * 100).toFixed(1)}%"></i></div><div class="v">${(p * 100).toFixed(1)}%</div></div>`;
-  }).join('');
-}
 function spark(): void {
   const cv = $<HTMLCanvasElement>('spark'), g = cv.getContext('2d')!, ms = tel.tokenMs;
   g.clearRect(0, 0, cv.width, cv.height); if (ms.length < 2) return;
@@ -194,6 +192,14 @@ function spark(): void {
 function refresh(): void {
   const s = tel.snapshot();
   $('big').innerHTML = `${s.tokPerSec.toFixed(1)} <small>tok/s (last 32)</small>`;
+  const b = $<HTMLSelectElement>('backend').value;
+  const gpuMs = s.phases['hybrid.gpu']?.total ?? 0;
+  const cpuMs = (s.phases['hybrid.cpu_layers']?.total ?? 0) + (s.phases['hybrid.cpu_head']?.total ?? 0);
+  const totMs = gpuMs + cpuMs;
+  const gpuPct = b === 'webgpu' ? 100 : b === 'wasm' ? 0 : (totMs > 0 ? (100 * gpuMs / totMs) : 50);
+  const cpuPct = 100 - gpuPct;
+  $('util').innerHTML = `<div class="bar"><div class="n">GPU ${gpuPct.toFixed(0)}% · CPU ${cpuPct.toFixed(0)}%</div><div class="t" style="display:flex"><i style="width:${gpuPct.toFixed(1)}%;background:var(--gpu)"></i><i style="width:${cpuPct.toFixed(1)}%;background:var(--cpu)"></i></div></div>`;
+  if (b === 'hybrid' && $<HTMLInputElement>('autosplit').checked) drawLayers();
   const rows = Object.entries(s.phases), mx = Math.max(1e-6, ...rows.map(([, p]) => p.total / p.count));
   $('phases').innerHTML = rows.map(([n, p]) => {
     const m = p.total / p.count;
