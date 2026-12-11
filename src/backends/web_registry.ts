@@ -1,4 +1,4 @@
-// Engine registry for the web backends (WebAssembly, WebGPU, hybrid): the TypeScript counterpart of
+// Engine registry for the web backends (WebAssembly, WebGPU, Hybrid, WebNN CPU/GPU/NPU): the TypeScript counterpart of
 // src/backends/backend.c. Only this file and the per-backend directories know which engines exist.
 import { parseSil, FLAG, QUANT_NAMES } from '../core/web_silicon_format.js';
 import { WasmEngine } from './wasm/wasm_host.js';
@@ -6,8 +6,10 @@ import { WasmWorkerEngine } from './wasm/wasm_worker_host.js';
 import { HybridEngine } from './web_hybrid/web_hybrid_engine.js';
 import { WebGpuEngine } from './webgpu/webgpu_engine.js';
 import { requestDevice } from './webgpu/webgpu_device.js';
+import { WebNnEngine } from './webnn/webnn_engine.js';
+import { requestWebNnContext } from './webnn/webnn_device.js';
 import { Telemetry, silent } from '../runtime/web_telemetry.js';
-import type { Engine, Backend, HybridSplit } from './web_backend.js';
+import { isWebNnBackend, webNnDeviceType, type Engine, type Backend, type HybridSplit } from './web_backend.js';
 
 const hookedDevices = new WeakSet<GPUDevice>();
 
@@ -38,6 +40,10 @@ export async function createEngine(o: CreateEngineOptions): Promise<Engine> {
   if (o.backend === 'wasm') {
     const canWorker = o.useWorker !== false && typeof Worker !== 'undefined' && typeof document !== 'undefined';
     eng = canWorker ? await WasmWorkerEngine.create(o.wasm, o.sil) : await WasmEngine.create(o.wasm, o.sil);
+  } else if (isWebNnBackend(o.backend)) {
+    const devType = webNnDeviceType(o.backend);
+    const ctx = await requestWebNnContext(devType);
+    eng = await WebNnEngine.create(ctx, model, { deviceType: devType, detachHostBuffer: o.detachHostBuffer });
   } else {
     const device = o.device ?? await requestDevice();
     if (!hookedDevices.has(device)) {
@@ -62,17 +68,31 @@ export async function createEngine(o: CreateEngineOptions): Promise<Engine> {
   if (eng instanceof WebGpuEngine) {
     await eng.warm();
     tel.gauge('host.emb_bytes', eng.tokEmb.byteLength);
+  } else if (eng instanceof WebNnEngine) {
+    await eng.warm();
+    tel.gauge('host.emb_bytes', eng.tokEmb.byteLength);
   } else if (eng instanceof HybridEngine && !eng.warmedUp && eng.gpu) {
     await eng.gpu.warm();
   }
   if (eng instanceof HybridEngine) {
     tel.gauge('gpu.buffer_bytes', eng.gpu ? eng.gpu.gpuBytes : 0);
+    tel.gauge('webnn.buffer_bytes', 0);
+    tel.gauge('webnn.device_type', '');
     if (eng.gpu) tel.info('GPU dispatches per token', eng.gpu.opCounts());
   } else if (eng instanceof WebGpuEngine) {
     tel.gauge('gpu.buffer_bytes', eng.gpuBytes);
+    tel.gauge('webnn.buffer_bytes', 0);
+    tel.gauge('webnn.device_type', '');
     tel.info('GPU dispatches per token', eng.opCounts());
+  } else if (eng instanceof WebNnEngine) {
+    tel.gauge('gpu.buffer_bytes', 0);
+    tel.gauge('webnn.buffer_bytes', eng.npuBytes);
+    tel.gauge('webnn.device_type', eng.deviceType);
   } else {
     tel.gauge('gpu.buffer_bytes', 0);
+    tel.gauge('webnn.buffer_bytes', 0);
+    tel.gauge('webnn.device_type', '');
+    tel.gauge('host.emb_bytes', 0);
   }
   return instrument(eng, tel);
 }

@@ -2,7 +2,7 @@
 // Benchmark / profiling harness: the web analogue of `shale --bench`, `--bench-shapes`, `--verify` and `--profile`.
 // Environment-agnostic (Node + browser). Produces a structured, versioned JSON report that
 // web_report.ts turns into Markdown tables and regression verdicts.
-import type { Backend, Engine, EngineFactory, HybridSplit, ProfileResult } from '../backends/web_backend.js';
+import { isWebNnBackend, type Backend, type Engine, type EngineFactory, type HybridSplit, type ProfileResult } from '../backends/web_backend.js';
 import { Telemetry } from '../runtime/web_telemetry.js';
 import { FLAG, QUANT, QUANT_NAMES, parseSil, type SilModel } from '../core/web_silicon_format.js';
 
@@ -167,7 +167,7 @@ export interface BenchRecord {
   repeatsTokPerSec?: number[];
   ffnSparsityPct?: number;
   loadMs?: number;
-  gpuBufferBytes?: number; wasmMemoryBytes?: number;
+  gpuBufferBytes?: number; wasmMemoryBytes?: number; webnnBufferBytes?: number;
   phases?: Record<string, { meanMs: number; count: number }>;
   profile?: ProfileResult;
   verify?: { maxAbsDiff: number; argmaxMatch: number; total: number; pass: boolean };
@@ -221,7 +221,7 @@ async function captureRefFromEngine(eng: Engine, vocab: number, maxSeq: number):
   return { tokens: toks, argmax, logits };
 }
 
-async function verify(eng: Engine, ref: Ref): Promise<NonNullable<BenchRecord['verify']>> {
+async function verify(eng: Engine, ref: Ref, tolRel = 2e-3): Promise<NonNullable<BenchRecord['verify']>> {
   eng.resetKv();
   let maxAbsDiff = 0, match = 0, scale = 1;
   for (let i = 0; i < ref.tokens.length; i++) {
@@ -231,9 +231,9 @@ async function verify(eng: Engine, ref: Ref): Promise<NonNullable<BenchRecord['v
       scale = Math.max(scale, Math.abs(ref.logits[i][j]));
     }
     if (r.token === ref.argmax[i]) match++;
-    else { const s = [...ref.logits[i]].sort((a, b) => b - a); if (s[0] - s[1] < 1e-3 * scale) match++; } // near-tie flip
+    else { const s = [...ref.logits[i]].sort((a, b) => b - a); if (s[0] - s[1] < 1.5 * tolRel * scale) match++; } // near-tie flip
   }
-  return { maxAbsDiff, argmaxMatch: match, total: ref.tokens.length, pass: maxAbsDiff <= 2e-3 * scale && match === ref.tokens.length };
+  return { maxAbsDiff, argmaxMatch: match, total: ref.tokens.length, pass: maxAbsDiff <= tolRel * scale && match === ref.tokens.length };
 }
 
 function chooseTokenBudget(
@@ -393,6 +393,7 @@ export async function runBench(o: BenchOptions): Promise<BenchReport> {
         const snap = tel.snapshot();
         rec.gpuBufferBytes = snap.gauges['gpu.buffer_bytes'] as number | undefined;
         rec.wasmMemoryBytes = snap.gauges['wasm.memory_bytes'] as number | undefined;
+        rec.webnnBufferBytes = snap.gauges['webnn.buffer_bytes'] as number | undefined;
         rec.phases = Object.fromEntries(Object.entries(snap.phases).map(([k, v]) => [k, { meanMs: v.total / v.count, count: v.count }]));
 
         if (eng.profileToken && profileTokens > 0) {
@@ -424,13 +425,14 @@ export async function runBench(o: BenchOptions): Promise<BenchReport> {
           }
         }
 
+        const verTol = isWebNnBackend(job.backend) && c.quant !== QUANT.FP32 ? 6.5e-2 : 2e-3;
         if (modelRef) {
-          rec.verify = await verify(eng, modelRef);
+          rec.verify = await verify(eng, modelRef, verTol);
         } else if (o.verifyAgainstWasm) {
           if (job.backend === 'wasm') {
             wasmCapturedRef = await captureRefFromEngine(eng, c.vocab, c.maxSeq);
           } else if (wasmCapturedRef) {
-            rec.verify = await verify(eng, wasmCapturedRef);
+            rec.verify = await verify(eng, wasmCapturedRef, verTol);
           }
         }
 

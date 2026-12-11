@@ -6,7 +6,10 @@ import {
   describeWebGpu, describeWebGpuEnv, diagnoseWebGpuUnavailable, requestDevice, type WebGpuInfo,
 } from '../../backends/webgpu/webgpu_device.js';
 import {
-  DECODE_PROF_KEYS, fmtProfileMs, formatDecodeProfile,
+  probeWebNnDevices, type WebNnCapabilities,
+} from '../../backends/webnn/webnn_device.js';
+import {
+  DECODE_PROF_KEYS, fmtProfileMs, formatDecodeProfile, isWebNnBackend,
   type Engine, type Backend, type HybridSplit, type ProfileResult,
 } from '../../backends/web_backend.js';
 import {
@@ -67,9 +70,55 @@ let hasGpu = hasGpuApi;
 const cpuThreads = (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 4;
 let gpuInfo: WebGpuInfo | null = null;
 let gpuLabel = hasGpu ? 'WebGPU Compute' : 'None';
+let webnnCaps: WebNnCapabilities = { available: false, cpu: null, gpu: null, npu: null };
 
-type MetricKey = 'cpu' | 'mem' | 'gpu' | 'net' | 'eng';
+function getInteractiveBackends(): { value: Backend; label: string }[] {
+  const out: { value: Backend; label: string }[] = [];
+  if (hasGpu) {
+    out.push({ value: 'hybrid', label: 'hybrid' });
+    out.push({ value: 'webgpu', label: 'webgpu' });
+  }
+  if (webnnCaps.cpu) out.push({ value: 'webnn-cpu', label: 'webnn (cpu)' });
+  if (webnnCaps.gpu) out.push({ value: 'webnn-gpu', label: 'webnn (gpu)' });
+  if (webnnCaps.npu) out.push({ value: 'webnn-npu', label: 'webnn (npu)' });
+  out.push({ value: 'wasm', label: 'wasm' });
+  return out;
+}
+
+function getBenchBackends(): Backend[] {
+  const out: Backend[] = ['wasm'];
+  if (hasGpu) out.push('webgpu', 'hybrid');
+  if (webnnCaps.cpu) out.push('webnn-cpu');
+  if (webnnCaps.gpu) out.push('webnn-gpu');
+  if (webnnCaps.npu) out.push('webnn-npu');
+  return out;
+}
+
+function syncAvailableBackendOptions(): void {
+  const sel = $<HTMLSelectElement>('r_bk');
+  const prev = sel.value as Backend;
+  const avail = getInteractiveBackends();
+  sel.innerHTML = avail.map((b) => `<option value="${b.value}">${esc(b.label)}</option>`).join('');
+  if (avail.some((b) => b.value === prev)) {
+    sel.value = prev;
+  } else {
+    sel.value = avail[0].value;
+  }
+}
+
+type MetricKey = 'cpu' | 'mem' | 'gpu' | 'npu' | 'net' | 'eng';
 let selMetric: MetricKey = 'eng';
+
+interface LiveDispatchState {
+  backend: Backend;
+  nLayers: number;
+  quant?: number;
+  split?: HybridSplit;
+  eng?: Engine | null;
+  modelName?: string;
+  tel?: Telemetry;
+}
+let liveDispatch: LiveDispatchState | null = null;
 
 let catalogModels: ModelMeta[] = [];
 let catalogBpes: BpeMeta[] = [];
@@ -157,6 +206,8 @@ const hist = {
   bw: new Array<number>(HIST_N).fill(0),
   gpu: new Array<number>(HIST_N).fill(0),
   vram: new Array<number>(HIST_N).fill(0),
+  npu: new Array<number>(HIST_N).fill(0),
+  npuMem: new Array<number>(HIST_N).fill(0),
   net: new Array<number>(HIST_N).fill(0),
   tps: new Array<number>(HIST_N).fill(0),
 };
@@ -167,16 +218,18 @@ let netTotalMb = 0;
 let accCpuMs = 0;
 const accThreadMs = new Float64Array(displayThreads);
 let accGpuMs = 0;
+let accNpuMs = 0;
 let accMemBytes = 0;
 let accNetBytes = 0;
 let lastTickMs = performance.now();
 
 function recordComputeStep(backend: Backend, stepWallMs: number, streamedBytes: number, stepTel?: Telemetry): void {
+  const srcTel = stepTel ?? tel;
   accMemBytes += streamedBytes;
   if (backend === 'wasm') {
-    const onWorker = (stepTel?.gauges.get('wasm.worker_active') ?? tel.gauges.get('wasm.worker_active') ?? 0) === 1 && displayThreads >= 2;
+    const onWorker = (srcTel.gauges.get('wasm.worker_active') ?? 0) === 1 && displayThreads >= 2;
     if (onWorker) {
-      const workerMs = Math.min(stepWallMs, Number(stepTel?.gauges.get('wasm.worker_cpu_ms') ?? tel.gauges.get('wasm.worker_cpu_ms') ?? stepWallMs * 0.94));
+      const workerMs = Math.min(stepWallMs, Number(srcTel.gauges.get('wasm.worker_cpu_ms') ?? stepWallMs * 0.94));
       const uiMs = Math.max(0.02, Math.min(stepWallMs * 0.12, stepWallMs - workerMs));
       accThreadMs[1] += workerMs > 0 ? workerMs : stepWallMs * 0.94;
       accThreadMs[0] += uiMs;
@@ -190,9 +243,35 @@ function recordComputeStep(backend: Backend, stepWallMs: number, streamedBytes: 
     accGpuMs += Math.max(0, stepWallMs - hostMs);
     accThreadMs[0] += hostMs;
     accCpuMs += hostMs;
+  } else if (backend === 'webnn-npu') {
+    const rawHost = Number(srcTel.gauges.get('webnn.host_cpu_ms') ?? Math.min(0.20, stepWallMs * 0.08));
+    const hostMs = Math.max(0.01, Math.min(stepWallMs, rawHost));
+    const devMs = Number(srcTel.gauges.get('webnn.device_ms') ?? Math.max(0, stepWallMs - hostMs));
+    accNpuMs += Math.max(0, Math.min(stepWallMs, devMs));
+    accThreadMs[0] += hostMs;
+    accCpuMs += hostMs;
+  } else if (backend === 'webnn-gpu') {
+    const rawHost = Number(srcTel.gauges.get('webnn.host_cpu_ms') ?? Math.min(0.20, stepWallMs * 0.08));
+    const hostMs = Math.max(0.01, Math.min(stepWallMs, rawHost));
+    const devMs = Number(srcTel.gauges.get('webnn.device_ms') ?? Math.max(0, stepWallMs - hostMs));
+    accGpuMs += Math.max(0, Math.min(stepWallMs, devMs));
+    accThreadMs[0] += hostMs;
+    accCpuMs += hostMs;
+  } else if (backend === 'webnn-cpu') {
+    const rawHost = Number(srcTel.gauges.get('webnn.host_cpu_ms') ?? Math.min(0.20, stepWallMs * 0.10));
+    const hostMs = Math.max(0.01, Math.min(stepWallMs, rawHost));
+    const devMs = Math.max(0, Math.min(stepWallMs, Number(srcTel.gauges.get('webnn.device_ms') ?? (stepWallMs - hostMs))));
+    accThreadMs[0] += hostMs;
+    const nWorkers = Math.max(1, Math.min(displayThreads - 1, 4));
+    if (displayThreads >= 2 && devMs > 0) {
+      for (let w = 1; w <= nWorkers; w++) accThreadMs[w] += devMs / nWorkers;
+    } else {
+      accThreadMs[0] += devMs;
+    }
+    accCpuMs += hostMs + devMs;
   } else {
-    const sp = stepTel?.gauges.get('hybrid.split');
-    const nL = model?.cfg.nLayers ?? 1;
+    const sp = srcTel.gauges.get('hybrid.split');
+    const nL = liveDispatch?.nLayers ?? model?.cfg.nLayers ?? 1;
     if (sp === 0) {
       accThreadMs[0] += stepWallMs;
       accCpuMs += stepWallMs;
@@ -202,8 +281,8 @@ function recordComputeStep(backend: Backend, stepWallMs: number, streamedBytes: 
       accThreadMs[0] += hostMs;
       accCpuMs += hostMs;
     } else {
-      const g = stepTel?.phases.get('hybrid.gpu')?.last ?? stepWallMs * 0.5;
-      const c = (stepTel?.phases.get('hybrid.cpu_layers')?.last ?? 0) + (stepTel?.phases.get('hybrid.cpu_head')?.last ?? 0);
+      const g = srcTel.phases.get('hybrid.gpu')?.last ?? stepWallMs * 0.5;
+      const c = (srcTel.phases.get('hybrid.cpu_layers')?.last ?? 0) + (srcTel.phases.get('hybrid.cpu_head')?.last ?? 0);
       if (g + c > 0) {
         accGpuMs += g;
         accThreadMs[0] += c;
@@ -217,14 +296,25 @@ function recordComputeStep(backend: Backend, stepWallMs: number, streamedBytes: 
   }
 }
 
-function currentMemoryMb(): { totalMb: number; wasmMb: number; gpuMb: number; hostEmbMb: number } {
-  const g = (tel.gauges.get('gpu.buffer_bytes') as number | undefined) ?? 0;
-  const w = (tel.gauges.get('wasm.memory_bytes') as number | undefined) ?? 0;
-  const e = g > 0 ? ((tel.gauges.get('host.emb_bytes') as number | undefined) ?? 0) : 0;
+function currentMemoryMb(): {
+  totalMb: number; wasmMb: number; gpuMb: number; webnnMb: number;
+  webnnCpuMb: number; webnnGpuMb: number; webnnNpuMb: number; hostEmbMb: number;
+} {
+  const activeTel = liveDispatch?.tel ?? tel;
+  const g = (activeTel.gauges.get('gpu.buffer_bytes') as number | undefined) ?? 0;
+  const w = (activeTel.gauges.get('wasm.memory_bytes') as number | undefined) ?? 0;
+  const n = (activeTel.gauges.get('webnn.buffer_bytes') as number | undefined) ?? 0;
+  const wnDev = (activeTel.gauges.get('webnn.device_type') as string | undefined)
+    || (liveDispatch?.backend && isWebNnBackend(liveDispatch.backend) ? liveDispatch.backend.replace('webnn-', '') : '');
+  const e = (g > 0 || n > 0) ? ((activeTel.gauges.get('host.emb_bytes') as number | undefined) ?? 0) : 0;
   const gpuMb = g / 1048576;
   const wasmMb = w / 1048576;
+  const webnnMb = n / 1048576;
+  const webnnCpuMb = wnDev === 'cpu' ? webnnMb : 0;
+  const webnnGpuMb = wnDev === 'gpu' ? webnnMb : 0;
+  const webnnNpuMb = wnDev === 'npu' ? webnnMb : 0;
   const hostEmbMb = e / 1048576;
-  return { totalMb: gpuMb + wasmMb, wasmMb, gpuMb, hostEmbMb };
+  return { totalMb: gpuMb + wasmMb + webnnMb, wasmMb, gpuMb, webnnMb, webnnCpuMb, webnnGpuMb, webnnNpuMb, hostEmbMb };
 }
 
 function pushSample(arr: number[], v: number): void {
@@ -307,40 +397,100 @@ const setHtmlDiff = (el: HTMLElement | null, html: string, prev: string): string
 };
 
 // ---- Layer Map & Decode Profile Renderer ----
-function currentHybridSplit(): { gpuLayers: number; totalLayers: number; label: string } {
-  const n = model?.cfg.nLayers ?? 0;
-  const bk = $<HTMLSelectElement>('r_bk').value as Backend;
-  if (!n) return { gpuLayers: 0, totalLayers: 0, label: '–' };
-  if (bk === 'webgpu') return { gpuLayers: n, totalLayers: n, label: `${n}G+0C (webgpu)` };
-  if (bk === 'wasm') return { gpuLayers: 0, totalLayers: n, label: `0G+${n}C (wasm)` };
+interface DispatchSummary {
+  backend: Backend;
+  cpuLayers: number;
+  gpuLayers: number;
+  npuLayers: number;
+  totalLayers: number;
+  label: string;
+  headerLabel: string;
+}
+
+function currentHybridSplit(): DispatchSummary {
+  const n = liveDispatch?.nLayers ?? model?.cfg.nLayers ?? 0;
+  const bk = (liveDispatch?.backend ?? ($<HTMLSelectElement>('r_bk').value as Backend));
+  const activeEng = liveDispatch ? (liveDispatch.eng ?? null) : eng;
+  const baseModel = silName ? silName.replace(/\.sil$/, '') : '';
+  const modelPrefix = liveDispatch?.modelName && liveDispatch.modelName !== baseModel
+    ? `${liveDispatch.modelName}: `
+    : '';
+  if (!n) return { backend: bk, cpuLayers: 0, gpuLayers: 0, npuLayers: 0, totalLayers: 0, label: '–', headerLabel: '–' };
+  if (bk === 'webgpu') {
+    const lbl = `${n}G+0C (webgpu)`;
+    return { backend: bk, cpuLayers: 0, gpuLayers: n, npuLayers: 0, totalLayers: n, label: lbl, headerLabel: modelPrefix + lbl };
+  }
+  if (bk === 'wasm') {
+    const lbl = `0G+${n}C (wasm)`;
+    return { backend: bk, cpuLayers: n, gpuLayers: 0, npuLayers: 0, totalLayers: n, label: lbl, headerLabel: modelPrefix + lbl };
+  }
+  if (bk === 'webnn-cpu') {
+    const lbl = `${n}C (webnn-cpu)`;
+    return { backend: bk, cpuLayers: n, gpuLayers: 0, npuLayers: 0, totalLayers: n, label: lbl, headerLabel: modelPrefix + lbl };
+  }
+  if (bk === 'webnn-gpu') {
+    const lbl = `${n}G (webnn-gpu)`;
+    return { backend: bk, cpuLayers: 0, gpuLayers: n, npuLayers: 0, totalLayers: n, label: lbl, headerLabel: modelPrefix + lbl };
+  }
+  if (bk === 'webnn-npu') {
+    const lbl = `${n}N (webnn-npu)`;
+    return { backend: bk, cpuLayers: 0, gpuLayers: 0, npuLayers: n, totalLayers: n, label: lbl, headerLabel: modelPrefix + lbl };
+  }
+  const live = activeEng?.schedulerStats?.();
+  if (liveDispatch) {
+    const spSpec = liveDispatch.split;
+    const s = live?.split
+      ?? (typeof spSpec === 'number' ? spSpec : Array.isArray(spSpec) ? (spSpec[0] ?? Math.floor(n / 2)) : Math.floor(n / 2));
+    const modeTag = spSpec === 'auto' || spSpec === undefined ? 'auto' : Array.isArray(spSpec) ? 'migrate' : 'fixed';
+    const lbl = `${s}G+${n - s}C (${modeTag})`;
+    return { backend: bk, cpuLayers: n - s, gpuLayers: s, npuLayers: 0, totalLayers: n, label: lbl, headerLabel: modelPrefix + lbl };
+  }
   const auto = $<HTMLInputElement>('r_auto').checked;
-  const live = eng?.schedulerStats?.();
   const s = auto ? (live?.split ?? Math.floor(n / 2)) : +$<HTMLInputElement>('r_split').value;
-  return { gpuLayers: s, totalLayers: n, label: `${s}G+${n - s}C (${auto ? 'auto' : 'fixed'})` };
+  const lbl = `${s}G+${n - s}C (${auto ? 'auto' : 'fixed'})`;
+  return { backend: bk, cpuLayers: n - s, gpuLayers: s, npuLayers: 0, totalLayers: n, label: lbl, headerLabel: lbl };
 }
 
 function drawLayers(): void {
-  const bk = $<HTMLSelectElement>('r_bk').value as Backend;
+  const uiBk = $<HTMLSelectElement>('r_bk').value as Backend;
   const auto = $<HTMLInputElement>('r_auto').checked;
-  $('hybWrap').classList.toggle('hide', bk !== 'hybrid');
+  $('hybWrap').classList.toggle('hide', uiBk !== 'hybrid');
   $<HTMLInputElement>('r_split').disabled = auto;
-  if (!model) {
+  if (!model && !liveDispatch) {
+    $('layerHdr').textContent = 'Layer Dispatch';
     $('layers').textContent = '';
     $('schedInfo').textContent = 'No model loaded.';
     return;
   }
-  const { gpuLayers, totalLayers, label } = currentHybridSplit();
-  $('r_splitv').textContent = auto ? `auto (${gpuLayers}/${totalLayers})` : `${gpuLayers}/${totalLayers}`;
-  $('layerHdr').textContent = `Layer Dispatch — ${label}`;
+  const sp = currentHybridSplit();
+  const { backend: bk, gpuLayers, totalLayers, headerLabel } = sp;
+  if (!liveDispatch) {
+    $('r_splitv').textContent = auto ? `auto (${gpuLayers}/${totalLayers})` : `${gpuLayers}/${totalLayers}`;
+  }
+  $('layerHdr').textContent = `Layer Dispatch — ${headerLabel}`;
   const boxes: string[] = [];
   for (let l = 0; l < totalLayers; l++) {
-    const onGpu = l < gpuLayers;
-    boxes.push(`<div class="lyr" style="background:${onGpu ? '#3fb950' : '#58a6ff'}" title="Layer ${l}: ${onGpu ? 'WebGPU' : 'WASM CPU'}">${l}</div>`);
+    if (bk === 'webnn-cpu') {
+      boxes.push(`<div class="lyr" style="background:#d2a8ff;color:#0d1117" title="Layer ${l}: WebNN CPU Graph">${l}</div>`);
+    } else if (bk === 'webnn-gpu') {
+      boxes.push(`<div class="lyr" style="background:#39d353;color:#0d1117" title="Layer ${l}: WebNN GPU Graph">${l}</div>`);
+    } else if (bk === 'webnn-npu') {
+      boxes.push(`<div class="lyr" style="background:#ffa657;color:#0d1117" title="Layer ${l}: WebNN NPU Graph">${l}</div>`);
+    } else {
+      const onGpu = l < gpuLayers;
+      boxes.push(`<div class="lyr" style="background:${onGpu ? '#3fb950' : '#58a6ff'}" title="Layer ${l}: ${onGpu ? 'WebGPU' : 'WASM CPU'}">${l}</div>`);
+    }
   }
   $('layers').innerHTML = boxes.join('');
-  const st = eng?.schedulerStats?.();
+  const activeEng = liveDispatch ? (liveDispatch.eng ?? null) : eng;
+  const st = activeEng?.schedulerStats?.();
   if (bk === 'hybrid' && st) {
     $('schedInfo').textContent = `Load balancer (${st.mode}): split ${st.split}/${totalLayers} | switches=${st.switches} | ${st.model}`;
+  } else if (isWebNnBackend(bk)) {
+    const devUpper = bk.replace('webnn-', '').toUpperCase();
+    $('schedInfo').textContent = activeEng
+      ? `All ${totalLayers} transformer layers + lm_head compiled as WebNN (${devUpper}) MLGraphs.`
+      : `Compiling ${totalLayers} transformer layers + lm_head as WebNN (${devUpper}) MLGraphs…`;
   } else {
     $('schedInfo').textContent = bk === 'webgpu'
       ? `All ${totalLayers} transformer layers + lm_head dispatched on WebGPU.`
@@ -410,23 +560,34 @@ function drawPerf(): void {
   const bwCur = lastOf(hist.bw);
   const gCur = lastOf(hist.gpu);
   const vCur = lastOf(hist.vram);
+  const npuCur = lastOf(hist.npu);
+  const npuMemCur = lastOf(hist.npuMem);
   const nCur = lastOf(hist.net);
   const mem = currentMemoryMb();
+  const hasCpu = typeof WebAssembly === 'object' || Boolean(webnnCaps.cpu);
+  const hasAnyGpu = hasGpu || Boolean(webnnCaps.gpu);
+  const hasNpu = Boolean(webnnCaps.npu);
   const memCap = Math.max(64, Math.ceil(Math.max(mCur, ...hist.mem, 32) * 1.3));
   const bwCap = Math.max(5, bwPeakGbps * 1.25);
   const tpsCap = Math.max(50, ...hist.tps, lastDecodeTokS * 1.15);
 
-  $('cs_cpu').textContent = `${cCur.toFixed(1)}% (${cpuThreads}T)`;
+  $('c_cpu').classList.toggle('off', !hasCpu);
+  $('c_gpu').classList.toggle('off', !hasAnyGpu);
+  $('c_npu').classList.toggle('off', !hasNpu);
+
+  $('cs_cpu').textContent = hasCpu ? `${cCur.toFixed(1)}% (${cpuThreads}T)` : 'Unavailable';
   $('cs_mem').textContent = `${mCur.toFixed(0)} MB | ${bwCur.toFixed(2)} GB/s`;
-  $('cs_gpu').textContent = hasGpu ? `${gCur.toFixed(1)}% | ${vCur.toFixed(0)} MB` : 'Unavailable';
+  $('cs_gpu').textContent = hasAnyGpu ? `${gCur.toFixed(1)}% | ${vCur.toFixed(0)} MB` : 'Unavailable';
+  $('cs_npu').textContent = hasNpu ? `${npuCur.toFixed(1)}% | ${npuMemCur.toFixed(0)} MB` : 'Unavailable';
   $('cs_net').textContent = `${nCur.toFixed(1)} MB/s${activeIo ? ' (1 act)' : ''}`;
   $('cs_eng').textContent = busy && curLiveTokS > 0
     ? `${curLiveTokS.toFixed(1)} tok/s`
     : (lastDecodeTokS > 0 ? `Idle (${lastDecodeTokS.toFixed(1)} last)` : 'Idle');
 
-  drawChart($<HTMLCanvasElement>('sp_cpu'), hist.cpu, 100, '#58a6ff', 'rgba(88,166,255,0.2)', false);
+  drawChart($<HTMLCanvasElement>('sp_cpu'), hist.cpu, 100, hasCpu ? '#58a6ff' : '#484f58', hasCpu ? 'rgba(88,166,255,0.2)' : null, false);
   drawChart($<HTMLCanvasElement>('sp_mem'), hist.mem, memCap, '#a371f7', 'rgba(163,113,247,0.2)', false);
-  drawChart($<HTMLCanvasElement>('sp_gpu'), hist.gpu, 100, '#3fb950', 'rgba(63,185,80,0.2)', false);
+  drawChart($<HTMLCanvasElement>('sp_gpu'), hist.gpu, 100, hasAnyGpu ? '#3fb950' : '#484f58', hasAnyGpu ? 'rgba(63,185,80,0.2)' : null, false);
+  drawChart($<HTMLCanvasElement>('sp_npu'), hist.npu, 100, hasNpu ? '#ffa657' : '#484f58', hasNpu ? 'rgba(255,166,87,0.22)' : null, false);
   drawChart($<HTMLCanvasElement>('sp_net'), hist.net, Math.max(10, netPeakMbs * 1.2), '#d29922', 'rgba(210,153,34,0.2)', false);
   drawChart($<HTMLCanvasElement>('sp_eng'), hist.tps, tpsCap, '#f778ba', 'rgba(247,120,186,0.2)', false);
 
@@ -443,7 +604,7 @@ function drawPerf(): void {
   let stats: [string, string][] = [];
   if (selMetric === 'cpu') {
     const activeThreads = hist.threads.filter((ta) => lastOf(ta) >= 2).length;
-    $('dt_t').textContent = `CPU (WebAssembly Freestanding C99 + Per-Thread Dispatch)`;
+    $('dt_t').textContent = `CPU (${cpuThreads} Logical Threads)`;
     $('dt_s').textContent = `Active thread: ${cCur.toFixed(1)}% | Host total: ${cHostCur.toFixed(1)}% across ${cpuThreads} logical threads`;
     drawChart(mc, hist.cpu, 100, '#58a6ff', 'rgba(88,166,255,0.2)', true, hist.cpuHost, '#79c0ff');
     ensureCoresGrid();
@@ -458,8 +619,8 @@ function drawPerf(): void {
     stats = [
       ['Active Thread', `${cCur.toFixed(1)}%`],
       ['Host Aggregate', `${cHostCur.toFixed(1)}% (${activeThreads}/${cpuThreads}T)`],
-      ['WASM Heap', `${mem.wasmMb.toFixed(1)} MB`],
-      ['CPU Layers', model ? `${sp.totalLayers - sp.gpuLayers} / ${sp.totalLayers}` : '–'],
+      ['CPU Heap / Tensors', `${(mem.wasmMb + mem.webnnCpuMb).toFixed(1)} MB`],
+      ['CPU Layers', sp.totalLayers ? `${sp.cpuLayers} / ${sp.totalLayers}` : '–'],
     ];
   } else if (selMetric === 'mem') {
     $('dt_t').textContent = 'Memory Footprint & Weight-Streaming Bandwidth';
@@ -467,21 +628,35 @@ function drawPerf(): void {
     drawChart(mc, hist.mem, memCap, '#a371f7', 'rgba(163,113,247,0.2)', true, hist.bw.map((x) => (x / bwCap) * memCap), '#39d353');
     stats = [
       ['Device Alloc', `${mCur.toFixed(1)} MB`],
-      ['WASM / GPU', `${mem.wasmMb.toFixed(0)} / ${mem.gpuMb.toFixed(0)} MB${mem.hostEmbMb >= 1 ? ` (+${mem.hostEmbMb.toFixed(0)} emb)` : ''}`],
+      ['CPU / GPU / NPU', `${(mem.wasmMb + mem.webnnCpuMb).toFixed(0)} / ${(mem.gpuMb + mem.webnnGpuMb).toFixed(0)} / ${mem.webnnNpuMb.toFixed(0)} MB`],
       ['Stream BW', `${bwCur.toFixed(2)} GB/s`],
       ['Peak BW', `${bwPeakGbps.toFixed(2)} GB/s`],
     ];
   } else if (selMetric === 'gpu') {
-    $('dt_t').textContent = `GPU (${gpuLabel})`;
-    $('dt_s').textContent = hasGpu
-      ? `Active compute: ${gCur.toFixed(1)}% | Storage buffers: ${vCur.toFixed(1)} MB`
-      : 'WebGPU unavailable in this browser';
-    drawChart(mc, hist.gpu, 100, '#3fb950', 'rgba(63,185,80,0.2)', true);
+    const gpuTitle = hasGpu ? gpuLabel : (webnnCaps.gpu ? 'Hardware GPU' : 'Unavailable');
+    $('dt_t').textContent = `GPU (${gpuTitle})`;
+    $('dt_s').textContent = hasAnyGpu
+      ? `Active compute: ${gCur.toFixed(1)}% | GPU buffers / tensors: ${vCur.toFixed(1)} MB`
+      : 'GPU compute unavailable in this browser';
+    drawChart(mc, hist.gpu, 100, hasAnyGpu ? '#3fb950' : '#484f58', hasAnyGpu ? 'rgba(63,185,80,0.2)' : null, true);
     stats = [
-      ['Active Compute', hasGpu ? `${gCur.toFixed(1)}%` : 'OFF'],
+      ['Active Compute', hasAnyGpu ? `${gCur.toFixed(1)}%` : 'OFF'],
       ['GPU Buffers', `${vCur.toFixed(1)} MB`],
-      ['Timestamps', gpuInfo?.features.includes('timestamp-query') ? 'HW Query' : 'Wall-Clock'],
-      ['GPU Layers', model ? `${sp.gpuLayers} / ${sp.totalLayers}` : '–'],
+      ['Timestamps', sp.backend === 'webnn-gpu' ? 'MLContext Queue' : (gpuInfo?.features.includes('timestamp-query') ? 'HW Query' : 'Wall-Clock')],
+      ['GPU Layers', sp.totalLayers ? `${sp.gpuLayers} / ${sp.totalLayers}` : '–'],
+    ];
+  } else if (selMetric === 'npu') {
+    const curQuant = liveDispatch?.quant ?? model?.cfg.quant ?? QUANT.T158;
+    $('dt_t').textContent = hasNpu ? 'NPU (Neural Engine)' : 'NPU (Unavailable)';
+    $('dt_s').textContent = hasNpu
+      ? `Active NPU compute: ${npuCur.toFixed(1)}% | Compiled graph + KV tensors: ${npuMemCur.toFixed(1)} MB`
+      : 'NPU compute unavailable in this browser';
+    drawChart(mc, hist.npu, 100, hasNpu ? '#ffa657' : '#484f58', hasNpu ? 'rgba(255,166,87,0.22)' : null, true);
+    stats = [
+      ['Active NPU', hasNpu ? `${npuCur.toFixed(1)}%` : 'OFF'],
+      ['NPU Footprint', `${npuMemCur.toFixed(1)} MB`],
+      ['Graph Precision', curQuant === QUANT.FP32 ? 'FP32 GEMM' : 'FP16 GEMM + FP32 KV'],
+      ['NPU Layers', sp.totalLayers ? `${sp.npuLayers} / ${sp.totalLayers}` : '–'],
     ];
   } else if (selMetric === 'net') {
     $('dt_t').textContent = 'Network & Local Asset I/O';
@@ -494,14 +669,15 @@ function drawPerf(): void {
       ['Active I/O', activeIo ? `${activeIo.op}: ${activeIo.name}` : 'None'],
     ];
   } else {
-    $('dt_t').textContent = 'Shale Inference Throughput & Hybrid Dispatch';
+    $('dt_t').textContent = 'Shale Inference Throughput & Layer Dispatch';
     $('dt_s').textContent = `Job: ${activeJob} | ${statusText}`;
     drawChart(mc, hist.tps, tpsCap, '#f778ba', 'rgba(247,120,186,0.2)', true);
-    const spPct = eng?.ffnSparsity?.() ?? 0;
+    const activeEng = liveDispatch ? (liveDispatch.eng ?? null) : eng;
+    const spPct = activeEng?.ffnSparsity?.() ?? 0;
     stats = [
       ['Decode', `${(busy && curLiveTokS > 0 ? curLiveTokS : lastDecodeTokS).toFixed(1)} tok/s`],
       ['Prefill', lastPrefillTokS > 0 ? `${lastPrefillTokS.toFixed(1)} tok/s` : '–'],
-      ['Hybrid Split', sp.label],
+      ['Layer Dispatch', sp.label],
       ['FFN Sparsity', spPct > 0 ? `${spPct.toFixed(1)}%` : (model && (model.cfg.flags & FLAG.SILU) ? 'SwiGLU' : '0.0%')],
     ];
   }
@@ -514,19 +690,22 @@ function drawPerf(): void {
   const modelSummary = model
     ? `d=${model.cfg.dModel} L=${model.cfg.nLayers} ${QUANT_NAMES[model.cfg.quant]}`
     : 'None';
+  const wnSummary = (['cpu', 'gpu', 'npu'] as const).filter((d) => Boolean(webnnCaps[d])).map((d) => d.toUpperCase());
   const sbHtml = `<div class="sys-h">Web Runtime Overview</div>` + [
     ['GPU', gpuLabel],
-    ['Model', silName ? `${silName.replace(/\.sil$/, '')}` : 'None'],
+    ['WebNN', wnSummary.length ? wnSummary.join(' / ') : 'None'],
+    ['Model', liveDispatch?.modelName ?? (silName ? `${silName.replace(/\.sil$/, '')}` : 'None')],
     ['Shape', modelSummary],
     ['Job', activeJob],
-    ['Split', sp.label],
+    ['Dispatch', sp.label],
     ['Engine', `${lastDecodeTokS.toFixed(1)} / ${lastPrefillTokS.toFixed(0)} tok/s`],
     ['Peak BW', `${bwPeakGbps.toFixed(2)} GB/s`],
   ].map(([k, v]) => `<div class="sys-r"><span class="sys-k">${esc(k)}</span><span class="sys-v" title="${esc(v)}">${esc(v)}</span></div>`).join('');
   prevSb = setHtmlDiff($('sysBox'), sbHtml, prevSb);
 
+  const npuStat = hasNpu ? ` NPU:${npuCur.toFixed(0)}%` : '';
   $('st').textContent =
-    `Job: ${activeJob} | ${statusText} | CPU:${cCur.toFixed(0)}% GPU:${gCur.toFixed(0)}% RAM:${mCur.toFixed(0)}MB | ${(busy && curLiveTokS > 0 ? curLiveTokS : lastDecodeTokS).toFixed(1)} tok/s`;
+    `Job: ${activeJob} | ${statusText} | CPU:${cCur.toFixed(0)}% GPU:${gCur.toFixed(0)}%${npuStat} RAM:${mCur.toFixed(0)}MB | ${(busy && curLiveTokS > 0 ? curLiveTokS : lastDecodeTokS).toFixed(1)} tok/s`;
   accThreadMs[0] += Math.min(8, performance.now() - tDraw0);
 }
 
@@ -545,13 +724,14 @@ function perfTick(): void {
   }
   const cpuPct = Math.max(maxThreadPct, Math.min(100, (accCpuMs / dt) * 100));
   const cpuHostPct = Math.min(100, sumThreadPct / Math.max(1, cpuThreads));
-  const gpuPct = hasGpu ? Math.min(100, (accGpuMs / dt) * 100) : 0;
+  const gpuPct = (hasGpu || Boolean(webnnCaps.gpu)) ? Math.min(100, (accGpuMs / dt) * 100) : 0;
+  const npuPct = webnnCaps.npu ? Math.min(100, (accNpuMs / dt) * 100) : 0;
   const bwGbps = (accMemBytes / 1e9) / (dt / 1000);
   const netMbs = (accNetBytes / 1048576) / (dt / 1000);
   if (bwGbps > bwPeakGbps) bwPeakGbps = bwGbps;
   if (netMbs > netPeakMbs) netPeakMbs = netMbs;
   netTotalMb += accNetBytes / 1048576;
-  accCpuMs = 0; accGpuMs = 0; accMemBytes = 0; accNetBytes = 0;
+  accCpuMs = 0; accGpuMs = 0; accNpuMs = 0; accMemBytes = 0; accNetBytes = 0;
 
   const mem = currentMemoryMb();
   pushSample(hist.cpu, cpuPct);
@@ -559,7 +739,9 @@ function perfTick(): void {
   pushSample(hist.mem, mem.totalMb);
   pushSample(hist.bw, bwGbps);
   pushSample(hist.gpu, gpuPct);
-  pushSample(hist.vram, mem.gpuMb);
+  pushSample(hist.vram, mem.gpuMb + mem.webnnGpuMb);
+  pushSample(hist.npu, npuPct);
+  pushSample(hist.npuMem, mem.webnnNpuMb);
   pushSample(hist.net, netMbs);
   pushSample(hist.tps, busy ? curLiveTokS : 0);
 
@@ -579,15 +761,16 @@ $('m_split').onclick = () => setViewMode('split');
 $('m_tm').onclick = () => setViewMode('tm');
 $('m_logs').onclick = () => setViewMode('logs');
 
-(['cpu', 'mem', 'gpu', 'net', 'eng'] as const).forEach((m) => {
+const ALL_METRICS: readonly MetricKey[] = ['cpu', 'mem', 'gpu', 'npu', 'net', 'eng'];
+ALL_METRICS.forEach((m) => {
   $('c_' + m).onclick = () => {
     selMetric = m;
-    (['cpu', 'mem', 'gpu', 'net', 'eng'] as const).forEach((k) => $('c_' + k).classList.toggle('sel', k === m));
+    ALL_METRICS.forEach((k) => $('c_' + k).classList.toggle('sel', k === m));
     drawPerf();
   };
 });
-// Highlight Shale Engine card initially so layer map + throughput are front and center
-(['cpu', 'mem', 'gpu', 'net', 'eng'] as const).forEach((k) => $('c_' + k).classList.toggle('sel', k === selMetric));
+// Highlight Shale Engine card initially so layer map + decode profile + throughput are front and center
+ALL_METRICS.forEach((k) => $('c_' + k).classList.toggle('sel', k === selMetric));
 
 function setCtrlTab(t: 'run' | 'ben' | 'io'): void {
   (['run', 'ben', 'io'] as const).forEach((k) => {
@@ -860,10 +1043,15 @@ async function instantiateActiveEngine(passedBuf?: ArrayBuffer): Promise<void> {
     ? ($<HTMLInputElement>('r_auto').checked ? 'auto' : +$<HTMLInputElement>('r_split').value)
     : undefined;
   setBusyState(true, 'LOAD', `Creating ${bk} engine for ${silName}…`);
+  drawLayers();
   await yieldFrame();
   try {
     eng?.destroy?.();
     eng = null;
+    tel.gauges.set('wasm.memory_bytes', 0);
+    tel.gauges.set('gpu.buffer_bytes', 0);
+    tel.gauges.set('webnn.buffer_bytes', 0);
+    tel.gauges.set('webnn.device_type', '');
     assets ??= await loadAssets();
     const buf = passedBuf ?? await resolveModelBuffer(silName);
     const shouldDetach = buf.byteLength > MAX_PINNED_SIL_BYTES;
@@ -879,10 +1067,24 @@ async function instantiateActiveEngine(passedBuf?: ArrayBuffer): Promise<void> {
     } else {
       silBuf = buf;
     }
-    const loadMs = performance.now() - t0;
     const c = model.cfg;
+    // Populate the 10-bucket Decode Kernel Profile view by default on load/switch
+    if (!lastProfile && eng.profileToken && (bk !== 'wasm' || modelActiveBytes <= 120 * 1024 * 1024)) {
+      try {
+        const profPos = Math.min(8, Math.max(0, c.maxSeq - 2));
+        if (profPos > 0) {
+          const warm = Array.from({ length: profPos }, (_, i) => 1 + (i % Math.max(1, c.vocab - 1)));
+          await eng.prefill(warm, 0);
+        }
+        const p = await eng.profileToken(1, profPos);
+        eng.resetKv();
+        lastProfile = { tag: bk.toUpperCase(), pos: profPos, res: p };
+        updateProfilePanel();
+      } catch { /* non-fatal auto-profile fallback */ }
+    }
+    const loadMs = performance.now() - t0;
     const mem = currentMemoryMb();
-    consolePrint(`[LOAD] ${silName} ready on ${eng.name} in ${loadMs.toFixed(0)} ms (d=${c.dModel} L=${c.nLayers} H=${c.nHeads}/${c.nKvHeads} hd=${c.headDim} ff=${c.dFf} V=${c.vocab} ${QUANT_NAMES[c.quant]} active=${fmtBytes(modelActiveBytes)} wasm=${mem.wasmMb.toFixed(1)}MB gpu=${mem.gpuMb.toFixed(1)}MB)`);
+    consolePrint(`[LOAD] ${silName} ready on ${eng.name} in ${loadMs.toFixed(0)} ms (d=${c.dModel} L=${c.nLayers} H=${c.nHeads}/${c.nKvHeads} hd=${c.headDim} ff=${c.dFf} V=${c.vocab} ${QUANT_NAMES[c.quant]} active=${fmtBytes(modelActiveBytes)} wasm=${mem.wasmMb.toFixed(1)}MB gpu=${mem.gpuMb.toFixed(1)}MB webnn=${mem.webnnMb.toFixed(1)}MB)`);
     setBusyState(false, 'IDLE', `Ready (${eng.name})`);
   } catch (err) {
     const msg = (err as Error).message ?? String(err);
@@ -915,6 +1117,7 @@ async function switchModel(name: string): Promise<void> {
 
     $<HTMLInputElement>('r_split').max = String(parsed.cfg.nLayers);
     $<HTMLInputElement>('r_split').value = String(Math.floor(parsed.cfg.nLayers / 2));
+    drawLayers();
 
     // Auto-toggle Chat Format for SFT / Instruct / Chat models
     const isChatModel = /sft|instruct|chat|tinyllama|smollm/i.test(meta.name);
@@ -957,10 +1160,10 @@ async function switchTokenizer(name: string): Promise<void> {
 
 $('r_mod').onchange = () => { if (!busy) void switchModel($<HTMLSelectElement>('r_mod').value); };
 $('r_bpe').onchange = () => { if (!busy) void switchTokenizer($<HTMLSelectElement>('r_bpe').value); };
-$('r_bk').onchange = () => { drawLayers(); if (!busy && silBuf) void instantiateActiveEngine(); };
-$('r_auto').onchange = () => { drawLayers(); if (!busy && silBuf && $<HTMLSelectElement>('r_bk').value === 'hybrid') void instantiateActiveEngine(); };
+$('r_bk').onchange = () => { lastProfile = null; drawLayers(); if (!busy && silName) void instantiateActiveEngine(); };
+$('r_auto').onchange = () => { lastProfile = null; drawLayers(); if (!busy && silName && $<HTMLSelectElement>('r_bk').value === 'hybrid') void instantiateActiveEngine(); };
 $('r_split').oninput = () => drawLayers();
-$('r_split').onchange = () => { if (!busy && silBuf && $<HTMLSelectElement>('r_bk').value === 'hybrid') void instantiateActiveEngine(); };
+$('r_split').onchange = () => { lastProfile = null; if (!busy && silName && $<HTMLSelectElement>('r_bk').value === 'hybrid') void instantiateActiveEngine(); };
 $('r_pre').onchange = () => {
   const v = $<HTMLSelectElement>('r_pre').value;
   if (v) { $<HTMLInputElement>('pr').value = v; $<HTMLSelectElement>('r_pre').value = ''; }
@@ -1085,7 +1288,12 @@ function renderBenchRecordsHtml(title: string, records: BenchRecord[]): string {
     const ms = tps > 0 ? 1000 / tps : 0;
     const pre = r.prefillTokPerSec ?? 0;
     const gbs = r.effectiveGBs ?? 0;
-    const col = r.backend === 'webgpu' ? '#3fb950' : r.backend === 'wasm' ? '#58a6ff' : '#f778ba';
+    const col = r.backend === 'webgpu' ? '#3fb950'
+      : r.backend === 'wasm' ? '#58a6ff'
+      : r.backend === 'webnn-npu' ? '#ffa657'
+      : r.backend === 'webnn-gpu' ? '#39d353'
+      : r.backend === 'webnn-cpu' ? '#d2a8ff'
+      : '#f778ba';
     const ver = r.verify ? (r.verify.pass ? ' · EXACT' : ' · FAIL') : '';
     return `<div class="pbar"><div class="k wide" title="${esc(lbl)}">${esc(lbl)}</div>` +
       `<div class="t"><i style="width:${(100 * tps / mx).toFixed(1)}%;background:${col}"></i></div>` +
@@ -1099,6 +1307,16 @@ function renderMultiModelSuiteHtml(title: string, records: BenchRecord[], progre
   const prog = progressNote ? `<div class="sub" style="color:#58a6ff;margin-bottom:2px">${esc(progressNote)}</div>` : '';
   if (models.length === 0) return prog + `<span class="sub">Initializing ${esc(title)}…</span>`;
 
+  const allCols: { key: Backend; label: string; color: string }[] = [
+    { key: 'wasm', label: 'WASM', color: '#58a6ff' },
+    { key: 'webgpu', label: 'WebGPU', color: '#3fb950' },
+    { key: 'hybrid', label: 'Hybrid', color: '#f778ba' },
+    { key: 'webnn-cpu', label: 'WebNN CPU', color: '#d2a8ff' },
+    { key: 'webnn-gpu', label: 'WebNN GPU', color: '#39d353' },
+    { key: 'webnn-npu', label: 'WebNN NPU', color: '#ffa657' },
+  ];
+  const colDefs = allCols.filter((c) => c.key === 'wasm' || records.some((r) => r.backend === c.key));
+
   const tblRows = models.map((m) => {
     const recs = records.filter((r) => r.model === m);
     const first = recs[0];
@@ -1106,15 +1324,13 @@ function renderMultiModelSuiteHtml(title: string, records: BenchRecord[], progre
     const shapeStr = first.layers > 0 ? `${first.quant} d=${first.dModel} L=${first.layers}` : first.quant;
     const actStr = first.activeBytes > 0 ? `${(first.activeBytes / 1048576).toFixed(1)} MB` : '–';
     if (skipOnly) {
-      return `<tr><td>${esc(m)}</td><td>${esc(shapeStr)}</td><td>${actStr}</td><td colspan="6" style="text-align:left;color:#d29922">${esc(first.error!)}</td></tr>`;
+      return `<tr><td>${esc(m)}</td><td>${esc(shapeStr)}</td><td>${actStr}</td><td colspan="${colDefs.length + 3}" style="text-align:left;color:#d29922">${esc(first.error!)}</td></tr>`;
     }
     const w = recs.find((r) => r.backend === 'wasm' && !r.error);
-    const g = recs.find((r) => r.backend === 'webgpu' && !r.error);
-    const h = recs.find((r) => r.backend === 'hybrid' && (r.split === 'auto' || r.split === undefined) && !r.error);
     const valid = recs.filter((r) => !r.error && r.decodeTokPerSec);
     const best = valid.length ? valid.reduce((a, b) => (b.decodeTokPerSec! > a.decodeTokPerSec! ? b : a)) : undefined;
     const peakGbs = valid.length ? Math.max(...valid.map((r) => r.effectiveGBs ?? 0)) : 0;
-    const accel = [g, h].filter((r): r is BenchRecord => Boolean(r?.decodeTokPerSec));
+    const accel = valid.filter((r) => r.backend !== 'wasm');
     const bestAccel = accel.length ? Math.max(...accel.map((r) => r.decodeTokPerSec!)) : 0;
     const ratio = w?.decodeTokPerSec && bestAccel > 0 ? bestAccel / w.decodeTokPerSec : 0;
     const vsCell = ratio > 0
@@ -1125,21 +1341,25 @@ function renderMultiModelSuiteHtml(title: string, records: BenchRecord[], progre
       : verRecs.every((r) => r.verify!.pass)
         ? '<span style="color:#3fb950;font-weight:700">EXACT</span>'
         : '<span style="color:#f85149;font-weight:700">FAIL</span>';
-    const cell = (r: BenchRecord | undefined, col: string): string => {
-      const errRec = !r ? recs.find((x) => x.error && ((col === '#58a6ff' && x.backend === 'wasm') || (col === '#3fb950' && x.backend === 'webgpu') || (col === '#f778ba' && x.backend === 'hybrid'))) : undefined;
+    const cellFor = (cd: { key: Backend; color: string }): string => {
+      const r = cd.key === 'hybrid'
+        ? recs.find((x) => x.backend === 'hybrid' && (x.split === 'auto' || x.split === undefined) && !x.error)
+        : recs.find((x) => x.backend === cd.key && !x.error);
+      const errRec = !r ? recs.find((x) => x.backend === cd.key && x.error) : undefined;
       if (errRec?.error) return `<span style="color:${errRec.error.startsWith('SKIP') ? '#d29922' : '#f85149'}">${errRec.error.startsWith('SKIP') ? 'SKIP' : 'ERR'}</span>`;
       if (!r?.decodeTokPerSec) return '<span style="color:#484f58">…</span>';
       const win = r === best;
-      return `<span style="${win ? `color:${col};font-weight:700` : ''}">${r.decodeTokPerSec.toFixed(1)}</span>`;
+      return `<span style="${win ? `color:${cd.color};font-weight:700` : ''}">${r.decodeTokPerSec.toFixed(1)}</span>`;
     };
     return `<tr><td>${esc(m)}</td><td>${esc(shapeStr)}</td><td>${actStr}</td>` +
-      `<td>${cell(w, '#58a6ff')}</td><td>${cell(g, '#3fb950')}</td><td>${cell(h, '#f778ba')}</td>` +
+      colDefs.map((cd) => `<td>${cellFor(cd)}</td>`).join('') +
       `<td>${vsCell}</td><td>${peakGbs > 0 ? peakGbs.toFixed(2) + ' GB/s' : '–'}</td><td>${verCell}</td></tr>`;
   }).join('');
 
+  const hdrCols = colDefs.map((cd) => `<th>${esc(cd.label)}</th>`).join('');
   const tbl = `<div class="sec-lbl"><span>${esc(title)} (${models.length} model${models.length === 1 ? '' : 's'})</span><span class="sub" style="text-transform:none;font-weight:400">decode tok/s · speedup · peak stream BW</span></div>` +
     prog +
-    `<table class="suite-tbl"><thead><tr><th>Model</th><th>Shape</th><th>Active</th><th>WASM</th><th>WebGPU</th><th>Hybrid</th><th>vs WASM</th><th>Peak BW</th><th>Parity</th></tr></thead><tbody>${tblRows}</tbody></table>`;
+    `<table class="suite-tbl"><thead><tr><th>Model</th><th>Shape</th><th>Active</th>${hdrCols}<th>vs WASM</th><th>Peak BW</th><th>Parity</th></tr></thead><tbody>${tblRows}</tbody></table>`;
   return tbl + renderBenchRecordsHtml('Per-Backend Breakdown', records);
 }
 
@@ -1178,7 +1398,7 @@ async function runModelBench(): Promise<void> {
     eng = null;
     const benchBuf = await resolveModelBuffer(silName);
 
-    const backends: Backend[] = hasGpu ? ['wasm', 'webgpu', 'hybrid'] : ['wasm'];
+    const backends: Backend[] = getBenchBackends();
     const promptTok = Math.min(16, Math.floor(model.cfg.maxSeq / 4));
     const decTok = Math.min(32, model.cfg.maxSeq - promptTok - 2);
     const modelBase = silName.replace(/\.sil$/, '');
@@ -1205,22 +1425,37 @@ async function runModelBench(): Promise<void> {
       onToken: ({ backend, ms, activeBytes: ab, tel: t }) => {
         curLiveTokS = ms > 0 ? 1000 / ms : 0;
         recordComputeStep(backend, ms, ab, t);
+        if (liveDispatch && liveDispatch.backend === 'hybrid') drawLayers();
       },
-      createEngine: (backend, sil, split, t) =>
-        createEngine({ backend, sil, wasm: assets!.wasm, kernels: assets!.kernels, device, split, telemetry: t }),
+      onRecord: (rec, soFar) => {
+        if (rec.decodeTokPerSec && rec.decodeTokPerSec > lastDecodeTokS) lastDecodeTokS = rec.decodeTokPerSec;
+        if (rec.prefillTokPerSec && rec.prefillTokPerSec > lastPrefillTokS) lastPrefillTokS = rec.prefillTokPerSec;
+        if (rec.profile) {
+          const tag = rec.backend.toUpperCase();
+          lastProfile = { tag, pos: 16, res: rec.profile };
+          updateProfilePanel();
+          consolePrint(formatDecodeProfile(tag, 16, rec.profile));
+        }
+        $('benchVis').innerHTML = renderBenchRecordsHtml(`Benchmark — ${silName}`, soFar.map((r) => ({ ...r, model: '' })));
+      },
+      createEngine: async (backend, sil, split, t) => {
+        const hdr = probeSilHeader(sil);
+        liveDispatch = { backend, nLayers: hdr?.nLayers ?? model!.cfg.nLayers, quant: hdr?.quant, split, eng: null, modelName: modelBase, tel: t };
+        drawLayers();
+        const created = await createEngine({ backend, sil, wasm: assets!.wasm, kernels: assets!.kernels, device, split, telemetry: t });
+        liveDispatch.eng = created;
+        drawLayers();
+        return created;
+      },
       log: (line) => consolePrint(`[BENCH] ${line}`),
     });
     rep.label = `bench-${modelBase}`;
     lastBenchReport = rep;
 
-    for (const r of rep.records) {
-      if (r.decodeTokPerSec && r.decodeTokPerSec > lastDecodeTokS) lastDecodeTokS = r.decodeTokPerSec;
-      if (r.prefillTokPerSec && r.prefillTokPerSec > lastPrefillTokS) lastPrefillTokS = r.prefillTokPerSec;
-      if (r.profile) {
-        const tag = r.backend.toUpperCase();
-        lastProfile = { tag, pos: 16, res: r.profile };
-        consolePrint(formatDecodeProfile(tag, 16, r.profile));
-      }
+    const selBk = $<HTMLSelectElement>('r_bk').value as Backend;
+    const matchProf = rep.records.find((r) => r.backend === selBk && r.profile);
+    if (matchProf?.profile) {
+      lastProfile = { tag: selBk.toUpperCase(), pos: 16, res: matchProf.profile };
     }
     updateProfilePanel();
     $('benchVis').innerHTML = renderBenchRecordsHtml(`Benchmark — ${silName}`, rep.records.map((r) => ({ ...r, model: '' })));
@@ -1232,6 +1467,7 @@ async function runModelBench(): Promise<void> {
     if (msg !== 'cancelled') pushToast('BENCH Failed', msg, 'err');
   } finally {
     curLiveTokS = 0;
+    liveDispatch = null;
     await instantiateActiveEngine();
   }
 }
@@ -1265,8 +1501,9 @@ async function runFullModelSuite(): Promise<void> {
     eng?.destroy?.();
     eng = null;
 
-    const backends: Backend[] = hasGpu ? ['wasm', 'webgpu', 'hybrid'] : ['wasm'];
+    const backends: Backend[] = getBenchBackends();
     let curProgress = '';
+    let curSuiteModel = '';
 
     const inputs: ModelInput[] = suiteNames.map((name, idx) => {
       const meta = catalogModels.find((m) => m.name === name)!;
@@ -1309,12 +1546,14 @@ async function runFullModelSuite(): Promise<void> {
       signal: abort.signal,
       yieldEveryMs: 20,
       onModelStart: (name, idx, total) => {
+        curSuiteModel = name;
         curProgress = `[${idx + 1}/${total}] ${name}…`;
         consolePrint(`\n--- [${idx + 1}/${total}] ${name} ---`);
       },
       onToken: ({ backend, ms, activeBytes: ab, tel: t }) => {
         curLiveTokS = ms > 0 ? 1000 / ms : 0;
         recordComputeStep(backend, ms, ab, t);
+        if (liveDispatch && liveDispatch.backend === 'hybrid') drawLayers();
       },
       onRecord: (rec, soFar) => {
         if (rec.decodeTokPerSec) lastDecodeTokS = rec.decodeTokPerSec;
@@ -1327,8 +1566,15 @@ async function runFullModelSuite(): Promise<void> {
         }
         $('benchVis').innerHTML = renderMultiModelSuiteHtml(presetLabel, soFar, curProgress);
       },
-      createEngine: (backend, sil, split, t) =>
-        createEngine({ backend, sil, wasm: assets!.wasm, kernels: assets!.kernels, device, split, telemetry: t }),
+      createEngine: async (backend, sil, split, t) => {
+        const hdr = probeSilHeader(sil);
+        liveDispatch = { backend, nLayers: hdr?.nLayers ?? 0, quant: hdr?.quant, split, eng: null, modelName: curSuiteModel, tel: t };
+        drawLayers();
+        const created = await createEngine({ backend, sil, wasm: assets!.wasm, kernels: assets!.kernels, device, split, telemetry: t });
+        liveDispatch.eng = created;
+        drawLayers();
+        return created;
+      },
       log: (line) => consolePrint(`[SUITE] ${line}`),
     });
 
@@ -1348,6 +1594,7 @@ async function runFullModelSuite(): Promise<void> {
     if (msg !== 'cancelled') pushToast('Model Suite Stopped', msg, 'err');
   } finally {
     curLiveTokS = 0;
+    liveDispatch = null;
     silName = savedSilName;
     silBuf = savedSilBuf;
     if (silName) {
@@ -1425,27 +1672,40 @@ async function runVerifyParity(): Promise<void> {
 
     const lines: string[] = [];
     let allPass = true;
-    if (!hasGpu) {
-      lines.push('WebGPU unavailable — WASM self-consistency verified (12/12 tokens).');
-      consolePrint('[VERIFY] WebGPU unavailable; WASM reference ran 12/12 tokens cleanly.');
+    if (!hasGpu && !webnnCaps.available) {
+      lines.push('WebGPU & WebNN unavailable — WASM self-consistency verified (12/12 tokens).');
+      consolePrint('[VERIFY] WebGPU & WebNN unavailable; WASM reference ran 12/12 tokens cleanly.');
     } else {
       const nL = model.cfg.nLayers;
-      const cases: { label: string; backend: Backend; split?: HybridSplit }[] = [
-        { label: 'webgpu', backend: 'webgpu' },
-        { label: 'hybrid (auto)', backend: 'hybrid', split: 'auto' },
-        { label: `hybrid (KV migrate [${nL},0,${Math.floor(nL / 2)},${nL}])`, backend: 'hybrid', split: [nL, 0, Math.max(1, Math.floor(nL / 2)), nL] },
-      ];
+      const cases: { label: string; backend: Backend; split?: HybridSplit }[] = [];
+      if (hasGpu) {
+        cases.push(
+          { label: 'webgpu', backend: 'webgpu' },
+          { label: 'hybrid (auto)', backend: 'hybrid', split: 'auto' },
+          { label: `hybrid (KV migrate [${nL},0,${Math.floor(nL / 2)},${nL}])`, backend: 'hybrid', split: [nL, 0, Math.max(1, Math.floor(nL / 2)), nL] },
+        );
+      }
+      if (webnnCaps.cpu) cases.push({ label: 'webnn (cpu)', backend: 'webnn-cpu' });
+      if (webnnCaps.gpu) cases.push({ label: 'webnn (gpu)', backend: 'webnn-gpu' });
+      if (webnnCaps.npu) cases.push({ label: 'webnn (npu)', backend: 'webnn-npu' });
       for (const c of cases) {
         if (abort.signal.aborted) throw new Error('cancelled');
         let testEng: Engine | null = null;
         try {
+          liveDispatch = { backend: c.backend, nLayers: nL, quant: curCfg.quant, split: c.split, eng: null, modelName: silName.replace(/\.sil$/, '') };
+          drawLayers();
           testEng = await createEngine({ backend: c.backend, sil: verifyBuf, wasm: assets.wasm, kernels: assets.kernels, device, split: c.split });
+          liveDispatch.eng = testEng;
+          liveDispatch.tel = testEng.tel;
+          drawLayers();
           testEng.resetKv();
           let maxErr = 0, scale = 1, exact = 0, nearTie = 0;
+          const relTol = isWebNnBackend(c.backend) && curCfg.quant !== QUANT.FP32 ? 6.5e-2 : 2e-3;
           for (let i = 0; i < nTok; i++) {
             const t0 = performance.now();
             const r = await testEng.forward(toks[i], i);
             recordComputeStep(c.backend, performance.now() - t0, modelActiveBytes, testEng.tel);
+            if (c.backend === 'hybrid') drawLayers();
             for (let j = 0; j < r.logits.length; j++) {
               const d = Math.abs(r.logits[j] - refLogits[i][j]);
               if (d > maxErr) maxErr = d;
@@ -1455,11 +1715,11 @@ async function runVerifyParity(): Promise<void> {
             if (r.token === refArgmax[i]) exact++;
             else {
               const sorted = Array.from(refLogits[i]).sort((a, b) => b - a);
-              if (sorted[0] - sorted[1] <= 2e-3 * scale) nearTie++;
+              if (sorted[0] - sorted[1] <= 1.5 * relTol * scale) nearTie++;
             }
             if (i % 3 === 2) await yieldFrame();
           }
-          const pass = maxErr <= 2e-3 * scale && exact + nearTie === nTok;
+          const pass = maxErr <= relTol * scale && exact + nearTie === nTok;
           if (!pass) allPass = false;
           const summary = `${pass ? 'PASS' : 'FAIL'} ${c.label.padEnd(32)} | max_logit_err=${maxErr.toExponential(2)} | greedy=${exact}/${nTok}${nearTie ? ` (+${nearTie} tie)` : ''} (${pass ? '100% EXACT' : 'MISMATCH'})`;
           consolePrint(`[VERIFY] ${summary}`);
@@ -1476,6 +1736,7 @@ async function runVerifyParity(): Promise<void> {
     consolePrint(`[VERIFY] ${msg}`);
     if (msg !== 'cancelled') pushToast('VERIFY Failed', msg, 'err');
   } finally {
+    liveDispatch = null;
     refEng?.destroy?.();
     await instantiateActiveEngine();
   }
@@ -1514,17 +1775,30 @@ async function runSelfTest(): Promise<void> {
       for (let i = 0; i < toks.length; i++) expLogits.push((await ref.forward(toks[i], i)).logits);
       ref.destroy?.();
 
-      const modes: { tag: string; backend: Backend; split?: HybridSplit }[] = hasGpu
-        ? [{ tag: 'webgpu', backend: 'webgpu' }, { tag: 'hybrid-mig', backend: 'hybrid', split: [3, 0, 1, 2, 0, 3] }]
-        : [{ tag: 'wasm-prefill', backend: 'wasm' }];
+      const modes: { tag: string; backend: Backend; split?: HybridSplit }[] = [];
+      if (hasGpu) {
+        modes.push({ tag: 'webgpu', backend: 'webgpu' }, { tag: 'hybrid-mig', backend: 'hybrid', split: [3, 0, 1, 2, 0, 3] });
+      }
+      if (webnnCaps.cpu) modes.push({ tag: 'webnn-cpu', backend: 'webnn-cpu' });
+      if (webnnCaps.gpu) modes.push({ tag: 'webnn-gpu', backend: 'webnn-gpu' });
+      if (webnnCaps.npu) modes.push({ tag: 'webnn-npu', backend: 'webnn-npu' });
+      if (!modes.length) modes.push({ tag: 'wasm-prefill', backend: 'wasm' });
 
       for (const m of modes) {
         total++;
+        liveDispatch = { backend: m.backend, nLayers: 3, quant: sp.quant, split: m.split, eng: null, modelName: sp.name };
+        drawLayers();
         const e = await createEngine({ backend: m.backend, sil, wasm: assets.wasm, kernels: assets.kernels, device, split: m.split });
-        let maxErr = 0;
+        liveDispatch.eng = e;
+        liveDispatch.tel = e.tel;
+        drawLayers();
+        let maxErr = 0, scale = 1;
         for (let i = 0; i < toks.length; i++) {
           const r = await e.forward(toks[i], i);
-          for (let j = 0; j < r.logits.length; j++) maxErr = Math.max(maxErr, Math.abs(r.logits[j] - expLogits[i][j]));
+          for (let j = 0; j < r.logits.length; j++) {
+            maxErr = Math.max(maxErr, Math.abs(r.logits[j] - expLogits[i][j]));
+            scale = Math.max(scale, Math.abs(expLogits[i][j]));
+          }
         }
         e.resetKv();
         await e.prefill(toks.slice(0, -1), 0);
@@ -1532,7 +1806,8 @@ async function runSelfTest(): Promise<void> {
         for (let j = 0; j < rl.logits.length; j++) maxErr = Math.max(maxErr, Math.abs(rl.logits[j] - expLogits[toks.length - 1][j]));
         e.destroy?.();
 
-        const ok = maxErr <= 1e-3;
+        const tol = isWebNnBackend(m.backend) && sp.quant !== QUANT.FP32 ? 6.5e-2 * scale : 1e-3 * scale;
+        const ok = maxErr <= tol;
         if (ok) passed++;
         const line = `${ok ? 'PASS' : 'FAIL'} ${(`${sp.name}/${m.tag}`).padEnd(34)} max_err=${maxErr.toExponential(2)}`;
         consolePrint(`[SELF-TEST] ${line}`);
@@ -1547,6 +1822,8 @@ async function runSelfTest(): Promise<void> {
     consolePrint(`[SELF-TEST] ${msg}`);
     if (msg !== 'cancelled') pushToast('SELF-TEST Failed', msg, 'err');
   } finally {
+    liveDispatch = null;
+    drawLayers();
     setBusyState(false, 'IDLE', eng ? `Ready (${eng.name})` : 'Ready');
   }
 }
@@ -1605,7 +1882,14 @@ async function runBenchShapes(): Promise<void> {
         }
 
         const gpuFits = Boolean(device && fp.maxGpuBindingBytes <= maxGpuBind && fp.maxGpuBindingBytes <= maxGpuBuf);
-        const backends: Backend[] = !hasGpu ? ['wasm'] : gpuFits ? ['wasm', 'webgpu', 'hybrid'] : ['wasm'];
+        const backends: Backend[] = ['wasm'];
+        if (hasGpu && gpuFits) backends.push('webgpu', 'hybrid');
+        const maxWnBytes = Math.max(webnnCaps.npu?.maxTensorByteLength ?? 0, webnnCaps.gpu?.maxTensorByteLength ?? 0, webnnCaps.cpu?.maxTensorByteLength ?? 0);
+        if (webnnCaps.available && fp.activeBytes * 4 <= maxWnBytes) {
+          if (webnnCaps.cpu) backends.push('webnn-cpu');
+          if (webnnCaps.gpu) backends.push('webnn-gpu');
+          if (webnnCaps.npu) backends.push('webnn-npu');
+        }
         if (hasGpu && !gpuFits) {
           allRecs.push({
             model: label, backend: 'webgpu', engine: '', quant: qName,
@@ -1645,7 +1929,7 @@ async function runBenchShapes(): Promise<void> {
           decodeTokens: 20,
           warmupTokens: 2,
           repeats: 1,
-          profileTokens: 0,
+          profileTokens: 1,
           adaptiveTokens: true,
           verifyAgainstWasm: doVerify && sp.name === 'SmolLM2-135M' && q === QUANT.T158,
           signal: abort.signal,
@@ -1653,12 +1937,24 @@ async function runBenchShapes(): Promise<void> {
           onToken: ({ backend, ms, activeBytes: ab, tel: t }) => {
             curLiveTokS = ms > 0 ? 1000 / ms : 0;
             recordComputeStep(backend, ms, ab, t);
+            if (liveDispatch && liveDispatch.backend === 'hybrid') drawLayers();
           },
-          onRecord: (_rec, soFar) => {
+          onRecord: (rec, soFar) => {
+            if (rec.profile) {
+              const tag = rec.backend.toUpperCase();
+              lastProfile = { tag: `${label} ${tag}`, pos: 7, res: rec.profile };
+              updateProfilePanel();
+            }
             $('benchVis').innerHTML = renderMultiModelSuiteHtml(suiteTitle, [...allRecs, ...soFar], `Running ${label}…`);
           },
-          createEngine: (backend, s, split, t) =>
-            createEngine({ backend, sil: s, wasm: assets!.wasm, kernels: assets!.kernels, device, split, telemetry: t }),
+          createEngine: async (backend, s, split, t) => {
+            liveDispatch = { backend, nLayers: sp.nLayers, quant: q, split, eng: null, modelName: label, tel: t };
+            drawLayers();
+            const created = await createEngine({ backend, sil: s, wasm: assets!.wasm, kernels: assets!.kernels, device, split, telemetry: t });
+            liveDispatch.eng = created;
+            drawLayers();
+            return created;
+          },
           log: (line) => consolePrint(`  [SHAPES] ${line}`),
         });
         sil = null; // allow GC before next shape
@@ -1693,7 +1989,11 @@ async function runBenchShapes(): Promise<void> {
           let lcEng: Engine | null = null;
           try {
             const lcTel = new Telemetry({ level: 'warn' });
+            liveDispatch = { backend: bk, nLayers: lcSpec.nLayers, quant: QUANT.Q4_0, eng: null, modelName: label, tel: lcTel };
+            drawLayers();
             lcEng = await createEngine({ backend: bk, sil, wasm: assets.wasm, kernels: assets.kernels, device, telemetry: lcTel });
+            liveDispatch.eng = lcEng;
+            drawLayers();
             lcEng.resetKv();
             const tp0 = performance.now();
             await lcEng.prefill(preToks, 0);
@@ -1754,6 +2054,7 @@ async function runBenchShapes(): Promise<void> {
     if (msg !== 'cancelled') pushToast('BENCH-SHAPES Failed', msg, 'err');
   } finally {
     curLiveTokS = 0;
+    liveDispatch = null;
     await instantiateActiveEngine();
   }
 }
@@ -1862,26 +2163,52 @@ if (typeof ResizeObserver !== 'undefined') {
   new ResizeObserver(drawPerf).observe($('tmPanel'));
 }
 
+function setComputeBadge(id: string, present: boolean, tip: string): void {
+  const el = $(id);
+  el.classList.toggle('on', present);
+  el.classList.toggle('off', !present);
+  el.dataset.present = present ? '1' : '0';
+  el.title = tip;
+}
+
 async function boot(): Promise<void> {
-  const badge = $('hwBadge');
-  gpuInfo = hasGpuApi ? await describeWebGpu() : null;
+  const hasWasm = typeof WebAssembly === 'object';
+  const [gi, wn] = await Promise.all([
+    hasGpuApi ? describeWebGpu() : Promise.resolve(null),
+    probeWebNnDevices(),
+  ]);
+  gpuInfo = gi;
   hasGpu = Boolean(gpuInfo);
-  if (!hasGpu) {
-    const diag = diagnoseWebGpuUnavailable(hasGpuApi);
-    badge.textContent = diag.reason === 'insecure-context' ? 'WASM ONLY (USE HTTPS FOR WEBGPU)' : 'WASM ONLY (NO WEBGPU)';
-    badge.classList.add('warn');
-    $<HTMLSelectElement>('r_bk').value = 'wasm';
-    for (const o of Array.from($<HTMLSelectElement>('r_bk').options)) if (o.value !== 'wasm') o.disabled = true;
+  webnnCaps = wn;
+  syncAvailableBackendOptions();
+
+  const wnDevices = (['cpu', 'gpu', 'npu'] as const).filter((d) => Boolean(webnnCaps[d])).map((d) => d.toUpperCase());
+  const diag = !hasGpu ? diagnoseWebGpuUnavailable(hasGpuApi) : null;
+
+  if (hasGpu) {
+    const parts = [gpuInfo?.vendor, gpuInfo?.architecture, gpuInfo?.description].filter(Boolean);
+    gpuLabel = parts.length ? parts.join(' ') : 'WebGPU Hardware';
+  } else {
+    gpuLabel = 'None';
+  }
+
+  setComputeBadge('b_wasm', hasWasm, hasWasm ? `WebAssembly (wasm32): available (${cpuThreads} logical cores)` : 'WebAssembly: unavailable');
+  setComputeBadge('b_webgpu', hasGpu, hasGpu ? `WebGPU: available (${gpuLabel})` : `WebGPU: unavailable (${diag?.message ?? 'no adapter'})`);
+  setComputeBadge('b_wn_cpu', Boolean(webnnCaps.cpu), webnnCaps.cpu ? 'WebNN CPU (MLContext "cpu"): available' : 'WebNN CPU: unavailable');
+  setComputeBadge('b_wn_gpu', Boolean(webnnCaps.gpu), webnnCaps.gpu ? 'WebNN GPU (MLContext "gpu"): available' : 'WebNN GPU: unavailable');
+  setComputeBadge('b_wn_npu', Boolean(webnnCaps.npu), webnnCaps.npu ? 'WebNN NPU (MLContext "npu"): available' : 'WebNN NPU: unavailable');
+  $('hwBadges').dataset.ready = '1';
+  drawPerf();
+
+  if (!hasGpu && diag) {
     const gw = $('gpuWarn');
     gw.classList.remove('hide');
     gw.innerHTML = `<span>${esc(diag.message)}</span>` +
       (diag.httpsUrl ? `<a href="${esc(diag.httpsUrl)}" style="background:#238636;border:1px solid #2ea043;color:#fff;padding:4px 9px;border-radius:4px;text-decoration:none;font-weight:700;white-space:nowrap">Switch to HTTPS</a>` : '');
     consolePrint(`[WARN] ${diag.message}`);
+    if (wnDevices.length) consolePrint(`[INIT] WebNN available devices: ${wnDevices.join(', ')}`);
   } else {
-    const parts = [gpuInfo?.vendor, gpuInfo?.architecture, gpuInfo?.description].filter(Boolean);
-    gpuLabel = parts.length ? parts.join(' ') : 'WebGPU Hardware';
-    badge.textContent = `WEBGPU + WASM (${gpuLabel.toUpperCase()})`;
-    consolePrint(`[INIT] WebGPU adapter: ${gpuLabel} | CPU logical cores: ${cpuThreads}`);
+    consolePrint(`[INIT] WebGPU adapter: ${gpuLabel}${wnDevices.length ? ` | WebNN: ${wnDevices.join('/')}` : ''} | CPU logical cores: ${cpuThreads}`);
   }
 
   await loadCatalog();

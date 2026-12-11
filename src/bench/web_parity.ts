@@ -1,8 +1,8 @@
 // Parity harness: compares web engines against logits produced by the native portable
 // scalar backend (scripts/web/gen_reference.c). Platform-agnostic: the host supplies engines
 // (Node: wasm only; browser with WebGPU: wasm + webgpu + hybrid).
-import { parseSil } from '../core/web_silicon_format.js';
-import type { Backend, Engine, EngineFactory, HybridSplit } from '../backends/web_backend.js';
+import { parseSil, QUANT } from '../core/web_silicon_format.js';
+import { isWebNnBackend, type Backend, type Engine, type EngineFactory, type HybridSplit } from '../backends/web_backend.js';
 import { Telemetry } from '../runtime/web_telemetry.js';
 
 export const CASES = ['fp32', 'q4', 't158', 't158_subln', 'q4_silu', 't158_odd'];
@@ -26,8 +26,10 @@ export async function runParity(o: ParityOptions): Promise<ParityResult[]> {
     const sil = await load(`${name}.sil`, 'buffer');
     const ref = await load(`${name}.ref.json`, 'json');
     let fullGpuBytes = 0;
+    const parsedCfg = parseSil(sil).cfg;
     for (const backend of backends) {
-      const nL = parseSil(sil).cfg.nLayers;
+      const nL = parsedCfg.nLayers;
+      const effTol = isWebNnBackend(backend) && parsedCfg.quant !== QUANT.FP32 ? Math.max(tol, 6.5e-2) : tol;
       // fixed splits, the live load balancer, and deterministic schedules that force KV migration both ways
       const splits: (HybridSplit | undefined)[] = backend === 'hybrid'
         ? [1, 2].filter((s) => s < nL).concat(['auto' as never], [[nL, 0, 1, nL - 1, 0, nL, 1] as never, [0, nL, 0, nL] as never]) : [undefined];
@@ -61,10 +63,10 @@ export async function runParity(o: ParityOptions): Promise<ParityResult[]> {
             else {
               // tolerate flips only when the reference top-2 gap is below the error bound
               const s = [...exp].sort((a, b) => b - a);
-              if (s[0] - s[1] <= 2 * tol * Math.max(1, scale)) flips++;
+              if (s[0] - s[1] <= 2 * effTol * Math.max(1, scale)) flips++;
             }
           }
-          const ok = memOk && maxErr <= tol * Math.max(1, scale) && argmaxOk + flips === ref.tokens.length;
+          const ok = memOk && maxErr <= effTol * Math.max(1, scale) && argmaxOk + flips === ref.tokens.length;
           // prefill path must leave the same KV state: prefill n-1 tokens then forward last
           eng.resetKv();
           await eng.prefill(ref.tokens.slice(0, -1), 0);
@@ -72,7 +74,7 @@ export async function runParity(o: ParityOptions): Promise<ParityResult[]> {
           const r2 = await eng.forward(ref.tokens[last], last);
           let e2 = 0;
           for (let j = 0; j < r2.logits.length; j++) e2 = Math.max(e2, Math.abs(r2.logits[j] - ref.logits[last][j]));
-          const pass = ok && e2 <= tol * Math.max(1, scale);
+          const pass = ok && e2 <= effTol * Math.max(1, scale);
           log(`${pass ? 'PASS' : 'FAIL'} ${label}  max|dlogit|=${maxErr.toExponential(2)} prefill=${e2.toExponential(2)} argmax=${argmaxOk}/${ref.tokens.length}${flips ? ` (+${flips} near-tie)` : ''}`);
           results.push({ label, pass });
         } catch (e) {

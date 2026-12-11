@@ -2,7 +2,7 @@ name: Shale CI
 
 on:
   push:
-    branches: [ main, xbox-one, wasm-webgpu ]
+    branches: [ main, xbox-one, web ]
   pull_request:
 
 concurrency:
@@ -126,12 +126,23 @@ jobs:
           retention-days: 14
 
   linux-web:
-    name: Linux Web (WASM + TypeScript + Headless Chrome WebGPU/Hybrid)
+    name: Linux Web (Node + Headless Chrome, Firefox & Ladybird)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Install Clang, LLD (wasm-ld), & Mesa Vulkan Software WebGPU Drivers
-        run: sudo apt-get update && sudo apt-get install -y clang lld libvulkan1 mesa-vulkan-drivers
+      - name: Install Clang, LLD (wasm-ld), Mesa Vulkan Drivers, Firefox & Ladybird
+        run: |
+          sudo mkdir -p /etc/apt/keyrings
+          sudo wget -qO /etc/apt/keyrings/ladybird.asc 'https://apt.ladybird.org/ladybird.asc'
+          CODENAME="$(. /etc/os-release && echo "${VERSION_CODENAME:-noble}")"
+          if ! sudo wget -qO /etc/apt/sources.list.d/ladybird.sources "https://apt.ladybird.org/ladybird-${CODENAME}.sources"; then
+            sudo wget -qO /etc/apt/sources.list.d/ladybird.sources 'https://apt.ladybird.org/ladybird-noble.sources'
+          fi
+          sudo apt-get update
+          sudo apt-get install -y clang lld libvulkan1 mesa-vulkan-drivers ladybird
+          if ! command -v firefox >/dev/null 2>&1; then
+            sudo apt-get install -y firefox-esr || sudo apt-get install -y firefox
+          fi
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -146,8 +157,41 @@ jobs:
           node build/web/js/scripts/web/web_tokenizer_cli.js build/web/tokenizer_fixtures build/web/tokenizer_refs
           node build/web/js/scripts/web/web_bench_cli.js --models build/web/fixtures/t158.sil,build/web/fixtures/q4_silu.sil --repeats 1 --prompt 4 --decode 6 --refs build/web/fixtures --label ci-smoke --out build/web/results/ci-smoke.json
           node build/web/js/scripts/web/web_analyze_cli.js build/web/results/ci-smoke.json > /dev/null
-      - name: Run Headless Chrome WebGPU + Hybrid KV-Migration 40-Check Parity Suite
-        run: node build/web/js/scripts/web/web_browser_parity_runner.js
+      - name: Run Headless Chrome Parity & UI Capability Audit (WASM + WebGPU + Hybrid)
+        run: node build/web/js/scripts/web/web_browser_parity_runner.js --browser chrome
+      - name: Run Headless Firefox Parity & UI Capability Audit (WASM + Tokenizer)
+        run: node build/web/js/scripts/web/web_browser_parity_runner.js --browser firefox
+      - name: Run Headless Ladybird Parity & UI Capability Audit (WASM + Tokenizer)
+        run: node build/web/js/scripts/web/web_browser_parity_runner.js --browser ladybird
+
+  macos-web:
+    name: macOS ARM64 Web (Headless Chrome Metal/WebNN + Firefox)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install LLVM & LLD (wasm-ld)
+        run: brew install llvm lld
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+      - name: Build WASM (-Werror), compile TypeScript & fixtures
+        run: |
+          export PATH="$(brew --prefix llvm)/bin:$(brew --prefix lld)/bin:$PATH"
+          ./scripts/web/build_wasm.sh
+          npm ci --no-audit --no-fund
+          npx tsc -p .
+          make web-fixtures web-tok-refs
+      - name: Run Headless Chrome Parity & UI Audit (Metal WebGPU + Hybrid + WebNN CoreML)
+        run: node build/web/js/scripts/web/web_browser_parity_runner.js --browser chrome
+      - name: Run Headless Firefox Parity & UI Audit on macOS ARM64
+        run: |
+          if [ -x "/Applications/Firefox.app/Contents/MacOS/firefox" ] || command -v firefox >/dev/null 2>&1; then
+            node build/web/js/scripts/web/web_browser_parity_runner.js --browser firefox
+          else
+            brew install --cask firefox
+            node build/web/js/scripts/web/web_browser_parity_runner.js --browser firefox
+          fi
 
   docs-lint:
     name: Mermaid Chart Syntax Lint

@@ -19,19 +19,31 @@ export function renderReport(rep: BenchReport, baseline?: BenchReport, threshold
   const base = new Map((baseline?.records ?? []).map((r) => [key(r), r]));
 
   if (models.length > 1) {
+    const hasWnCpu = rep.records.some((r) => r.backend === 'webnn-cpu');
+    const hasWnGpu = rep.records.some((r) => r.backend === 'webnn-gpu');
+    const hasWnNpu = rep.records.some((r) => r.backend === 'webnn-npu');
+    const extraHdr = [
+      hasWnCpu ? 'webnn-cpu tok/s' : '',
+      hasWnGpu ? 'webnn-gpu tok/s' : '',
+      hasWnNpu ? 'webnn-npu tok/s' : '',
+    ].filter(Boolean);
+    const extraSep = extraHdr.map(() => '--:');
     out.push('## Multi-Model Suite Summary', '');
-    out.push('| model | quant & shape | streamed/tok | wasm tok/s | webgpu tok/s | hybrid (auto) tok/s | vs wasm | peak GB/s | verify |');
-    out.push('|:--|:--|--:|--:|--:|--:|--:|--:|:--:|');
+    out.push(`| model | quant & shape | streamed/tok | wasm tok/s | webgpu tok/s | hybrid (auto) tok/s |${extraHdr.length ? ' ' + extraHdr.join(' | ') + ' |' : ''} vs wasm | peak GB/s | verify |`);
+    out.push(`|:--|:--|--:|--:|--:|--:|${extraSep.length ? extraSep.join('|') + '|' : ''}--:|--:|:--:|`);
     for (const m of models) {
       const recs = rep.records.filter((r) => r.model === m);
       const first = recs[0];
       const w = recs.find((r) => r.backend === 'wasm' && !r.error);
       const g = recs.find((r) => r.backend === 'webgpu' && !r.error);
       const h = recs.find((r) => r.backend === 'hybrid' && (r.split === 'auto' || r.split === undefined) && !r.error);
+      const wc = recs.find((r) => r.backend === 'webnn-cpu' && !r.error);
+      const wg = recs.find((r) => r.backend === 'webnn-gpu' && !r.error);
+      const wn = recs.find((r) => r.backend === 'webnn-npu' && !r.error);
       const valid = recs.filter((r) => !r.error && r.decodeTokPerSec);
       const best = valid.length ? valid.reduce((a, b) => (b.decodeTokPerSec! > a.decodeTokPerSec! ? b : a)) : undefined;
       const peakGbs = valid.length ? Math.max(...valid.map((r) => r.effectiveGBs ?? 0)) : undefined;
-      const nonWasm = [g, h].filter((r): r is BenchRecord => Boolean(r && r.decodeTokPerSec));
+      const nonWasm = [g, h, wc, wg, wn].filter((r): r is BenchRecord => Boolean(r && r.decodeTokPerSec));
       const bestAccel = nonWasm.length ? Math.max(...nonWasm.map((r) => r.decodeTokPerSec!)) : undefined;
       const vs = w?.decodeTokPerSec && bestAccel ? `${f(bestAccel / w.decodeTokPerSec, 2)}×` : '–';
       const verRecs = recs.filter((r) => r.verify);
@@ -41,7 +53,12 @@ export function renderReport(rep: BenchReport, baseline?: BenchReport, threshold
           : '❌ FAIL';
       const fmtCell = (r: BenchRecord | undefined): string =>
         !r ? '–' : (r === best ? `**${f(r.decodeTokPerSec)}**` : f(r.decodeTokPerSec));
-      out.push(`| **${m}** | ${first.quant} (L=${first.layers}, d=${first.dModel}, V=${first.vocab}) | ${(first.activeBytes / 1048576).toFixed(2)} MiB | ${fmtCell(w)} | ${fmtCell(g)} | ${fmtCell(h)} | ${vs} | ${f(peakGbs, 2)} | ${ver} |`);
+      const extraCells = [
+        hasWnCpu ? fmtCell(wc) : '',
+        hasWnGpu ? fmtCell(wg) : '',
+        hasWnNpu ? fmtCell(wn) : '',
+      ].filter(Boolean);
+      out.push(`| **${m}** | ${first.quant} (L=${first.layers}, d=${first.dModel}, V=${first.vocab}) | ${(first.activeBytes / 1048576).toFixed(2)} MiB | ${fmtCell(w)} | ${fmtCell(g)} | ${fmtCell(h)} |${extraCells.length ? ' ' + extraCells.join(' | ') + ' |' : ''} ${vs} | ${f(peakGbs, 2)} | ${ver} |`);
     }
     out.push('');
   }
@@ -81,12 +98,16 @@ export function renderReport(rep: BenchReport, baseline?: BenchReport, threshold
       const hist = Object.entries(sc.histogram).map(([k, v]) => `${k}:${v}`).join(' ');
       out.push(`**Load balancer — ${label(r)}**: ended at split ${sc.split}/${r.layers}, ${sc.switches} switches, steps per split {${hist}}; ${sc.model}`, '');
     }
-    const memRecs = recs.filter((x) => !x.error && (x.wasmMemoryBytes !== undefined || x.gpuBufferBytes !== undefined));
+    const memRecs = recs.filter((x) => !x.error && (x.wasmMemoryBytes !== undefined || x.gpuBufferBytes !== undefined || x.webnnBufferBytes !== undefined));
     if (memRecs.length) {
       const parts = memRecs.map((r) => {
         const wMb = (r.wasmMemoryBytes ?? 0) / 1048576;
         const gMb = (r.gpuBufferBytes ?? 0) / 1048576;
-        return `${label(r)}: ${(wMb + gMb).toFixed(1)} MiB (wasm ${wMb.toFixed(1)} + gpu ${gMb.toFixed(1)})`;
+        const nMb = (r.webnnBufferBytes ?? 0) / 1048576;
+        const tot = wMb + gMb + nMb;
+        return nMb > 0
+          ? `${label(r)}: ${tot.toFixed(1)} MiB (webnn ${nMb.toFixed(1)})`
+          : `${label(r)}: ${tot.toFixed(1)} MiB (wasm ${wMb.toFixed(1)} + gpu ${gMb.toFixed(1)})`;
       });
       out.push(`**Device memory** — ${parts.join(' · ')}`, '');
     }

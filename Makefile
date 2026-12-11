@@ -76,8 +76,17 @@ web-fixtures:
 web-test: web-wasm web-fixtures web-ts
 	node build/web/js/scripts/web/web_parity_cli.js build/web/fixtures
 
-web-test-browser: web-wasm web-fixtures web-ts
-	node build/web/js/scripts/web/web_browser_parity_runner.js
+web-test-browser: web-wasm web-fixtures web-tok-refs web-ts
+	node build/web/js/scripts/web/web_browser_parity_runner.js --browser chrome
+
+web-test-firefox: web-wasm web-fixtures web-tok-refs web-ts
+	node build/web/js/scripts/web/web_browser_parity_runner.js --browser firefox
+
+web-test-ladybird: web-wasm web-fixtures web-tok-refs web-ts
+	node build/web/js/scripts/web/web_browser_parity_runner.js --browser ladybird
+
+web-test-browsers: web-wasm web-fixtures web-tok-refs web-ts
+	node build/web/js/scripts/web/web_browser_parity_runner.js --browser all
 
 web-tok-refs:
 	./scripts/web/make_tokenizer_refs.sh
@@ -105,10 +114,10 @@ web-bench: web-wasm web-ts web-refs
 	node build/web/js/scripts/web/web_bench_cli.js --models $(WEB_MODELS) --label node-wasm
 
 web-bench-browser: web-wasm web-ts web-refs
-	node build/web/js/scripts/web/web_browser_runner.js --models $(WEB_MODEL_NAMES) --backends wasm,webgpu,hybrid --label browser
+	node build/web/js/scripts/web/web_browser_runner.js --models $(WEB_MODEL_NAMES) --backends auto --label browser
 
 web-bench-suite: web-wasm web-ts web-refs
-	node build/web/js/scripts/web/web_browser_runner.js --suite --backends wasm,webgpu,hybrid --md-out docs/ports/web/BENCHMARKS.md
+	node build/web/js/scripts/web/web_browser_runner.js --suite --backends auto --md-out docs/ports/web/BENCHMARKS.md
 
 web-bench-node-suite: web-wasm web-ts web-refs
 	node build/web/js/scripts/web/web_bench_cli.js --suite
@@ -119,4 +128,4 @@ web-analyze:
 web-clean:
 	rm -rf build/web
 
-.PHONY: all portable test clean web-wasm web-ts web-fixtures web-test web-test-browser web-tok-refs web-tok-test web-ci web-serve web-models web-external-models web-refs web-bench web-bench-browser web-bench-suite web-bench-node-suite web-analyze web-clean
+.PHONY: all portable test clean web-wasm web-ts web-fixtures web-test web-test-browser web-test-firefox web-test-ladybird web-test-browsers web-tok-refs web-tok-test web-ci web-serve web-models web-external-models web-refs web-bench web-bench-browser web-bench-suite web-bench-node-suite web-analyze web-clean

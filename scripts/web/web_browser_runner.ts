@@ -1,25 +1,29 @@
-// Automated browser benchmark: serves the repo, launches Chrome with WebGPU, runs src/ui/web/bench.html and
-// saves the JSON report (+ Markdown).   node build/web/js/scripts/web/web_browser_runner.js [options]
-//   --suite             run canonical multi-model suite (2M -> 1.1B) with adaptive token budgets
-//   --models a,b|suite|shale|all   model names under models/ (default shale_13m_15k_best_t158)
-//   --backends wasm,webgpu,hybrid   --splits auto|sweep|1,2,3   --prompt 32 --decode 64 --repeats 3 --adaptive 1
-//   --label name   --chrome /path/to/chrome   --headed   --out file.json   --md-out docs/ports/web/BENCHMARKS.md   --port 8137
+// Automated cross-browser benchmark runner: serves the repo, launches Chrome / Firefox / Ladybird headlessly,
+// runs `src/ui/web/bench.html`, and saves the JSON report (+ optional Markdown).
+//   node build/web/js/scripts/web/web_browser_runner.js [options]
+//   --browser chrome|firefox|ladybird   (default: chrome)
+//   --suite                             run canonical multi-model suite (2M -> 1.1B) with adaptive token budgets
+//   --models a,b|suite|shale|all        model names under models/ (default shale_13m_15k_best_t158)
+//   --backends auto|wasm,webgpu,hybrid,webnn-cpu,webnn-gpu,webnn-npu
+//   --splits auto|sweep|1,2,3   --prompt 32 --decode 64 --repeats 3 --adaptive 1
+//   --label name   --chrome / --executable /path/to/bin   --headed   --out file.json   --md-out docs/ports/web/BENCHMARKS.md
 import http from 'node:http';
 import { createReadStream, existsSync, mkdirSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import puppeteer from 'puppeteer-core';
 import type { BenchReport } from '../../src/bench/web_bench.js';
 import { renderReport } from '../../src/bench/web_report.js';
+import { launchBrowserSession, type BrowserKind } from './web_browser_driver.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const root = path.resolve(here, '../../../../..'); // build/web/js/scripts/web -> repo root
+const root = path.resolve(here, '../../../../..');
 const args = new Map<string, string>();
 const argv = process.argv.slice(2);
 for (let i = 0; i < argv.length; i++) {
   if (!argv[i].startsWith('--')) continue;
   const k = argv[i].slice(2), v = argv[i + 1];
-  if (v === undefined || v.startsWith('--')) args.set(k, '1'); else { args.set(k, v); i++; }
+  if (v === undefined || v.startsWith('--')) args.set(k, '1');
+  else { args.set(k, v); i++; }
 }
 
 const MIME: Record<string, string> = {
@@ -48,26 +52,19 @@ const port = Number(args.get('port') ?? 0);
 await new Promise<void>((r) => server.listen(port, '127.0.0.1', r));
 const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
 
-const candidates = [args.get('chrome'), process.env.CHROME_PATH, '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-  '/usr/bin/google-chrome', '/usr/bin/chromium', 'C:/Program Files/Google/Chrome/Application/chrome.exe'];
-const exe = candidates.find((c) => c && existsSync(c));
-if (!exe) { console.error('Chrome not found; pass --chrome or set CHROME_PATH'); process.exit(2); }
+const browserKind = (args.get('browser') ?? 'chrome').toLowerCase() as BrowserKind;
+const extraArgs: string[] = [];
+if (browserKind === 'chrome' && process.platform === 'darwin') extraArgs.push('--use-angle=metal');
 
-const chromeArgs = [
-  '--enable-unsafe-webgpu', '--enable-features=WebGPU',
-  '--enable-dawn-features=allow_unsafe_apis,disable_timestamp_query_conversion',
-  '--ignore-gpu-blocklist', '--no-first-run',
-];
-if (process.platform === 'darwin') chromeArgs.push('--use-angle=metal');
-const browser = await puppeteer.launch({
-  executablePath: exe, headless: !args.has('headed'),
-  args: chromeArgs,
+const sess = await launchBrowserSession({
+  browser: browserKind,
+  executablePath: args.get('executable') ?? args.get('chrome'),
+  headless: !args.has('headed'),
+  extraArgs,
 });
+
 let code = 0;
 try {
-  const page = await browser.newPage();
-  page.on('console', (m) => { if (m.type() === 'error') console.error('[page]', m.text()); });
-  page.on('pageerror', (e) => console.error('[pageerror]', String(e)));
   const q = new URLSearchParams({ auto: '1' });
   if (args.has('suite')) {
     if (!args.has('models')) args.set('models', 'suite');
@@ -77,21 +74,35 @@ try {
     if (!args.has('prompt')) args.set('prompt', '16');
     if (!args.has('label')) args.set('label', 'suite');
   }
-  for (const k of ['models', 'backends', 'splits', 'prompt', 'decode', 'repeats', 'adaptive', 'label']) { const v = args.get(k); if (v) q.set(k, v); }
-  await page.goto(`${base}/src/ui/web/bench.html?${q}`);
+  if (!args.has('backends')) args.set('backends', 'auto');
+  for (const k of ['models', 'backends', 'splits', 'prompt', 'decode', 'repeats', 'adaptive', 'label']) {
+    const v = args.get(k);
+    if (v) q.set(k, v);
+  }
+  await sess.goto(`${base}/src/ui/web/bench.html?${q}`);
   let seen = 0;
   const timeoutMs = Number(args.get('timeout') ?? 900) * 1000, t0 = Date.now();
   for (;;) {
-    const st = await page.evaluate(() => ({ done: window.__BENCH_DONE__ === true, log: document.getElementById('log')?.textContent ?? '' }));
+    const st = await sess.evalSync(
+      () => ({ done: window.__BENCH_DONE__ === true, log: document.getElementById('log')?.textContent ?? '' }),
+      'return { done: window.__BENCH_DONE__ === true, log: (document.getElementById("log") && document.getElementById("log").textContent) || "" };',
+    );
     const lines = st.log.split('\n');
     for (; seen < lines.length; seen++) if (lines[seen]) console.log(lines[seen]);
     if (st.done) break;
-    if (Date.now() - t0 > timeoutMs) throw new Error('benchmark timed out');
+    if (Date.now() - t0 > timeoutMs) throw new Error(`${browserKind} benchmark timed out`);
     await new Promise((r) => setTimeout(r, 500));
   }
-  const err = await page.evaluate(() => window.__BENCH_ERROR__);
+  const err = await sess.evalSync(
+    () => window.__BENCH_ERROR__ ?? null,
+    'return window.__BENCH_ERROR__ || null;',
+  );
   if (err) throw new Error(err);
-  const rep = await page.evaluate(() => window.__BENCH_RESULT__) as BenchReport;
+  const repJson = await sess.evalSync(
+    () => JSON.stringify(window.__BENCH_RESULT__),
+    'return JSON.stringify(window.__BENCH_RESULT__);',
+  );
+  const rep = JSON.parse(repJson) as BenchReport;
   const stamp = rep.timestamp.replace(/[:.]/g, '-');
   const out = args.get('out') ?? path.join(root, 'build/web/results', `${stamp}-${rep.label}.json`);
   mkdirSync(path.dirname(out), { recursive: true });
@@ -106,8 +117,10 @@ try {
   console.log(`wrote ${out}`);
   if (failures.length) { console.error(failures.join('\n')); code = 1; }
 } catch (e) {
-  console.error(e instanceof Error ? e.message : e); code = 1;
+  console.error(e instanceof Error ? e.message : e);
+  code = 1;
 } finally {
-  await browser.close(); server.close();
+  await sess.close();
+  server.close();
 }
 process.exit(code);

@@ -6,7 +6,7 @@
 <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
 <meta http-equiv="Pragma" content="no-cache">
 <meta http-equiv="Expires" content="0">
-<title>Shale // Web (WASM + WebGPU + Hybrid)</title>
+<title>Shale // Web (WASM + WebGPU + Hybrid + WebNN)</title>
 <style>
   *{box-sizing:border-box}
   html,body{height:100%;margin:0;overflow:hidden}
@@ -16,8 +16,12 @@
   .top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding:9px 14px;background:#161b22;border-bottom:1px solid #2d3542;flex-shrink:0}
   .brand-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
   .brand{font-size:15px;font-weight:700;color:#58a6ff}
-  .badge{font-size:11px;font-weight:700;padding:2px 8px;border-radius:4px;border:1px solid #2ea043;background:#112d1d;color:#3fb950}
-  .badge.warn{border-color:#d29922;background:#2d220e;color:#d29922}
+  .hw-badges{display:flex;align-items:center;gap:5px;flex-wrap:wrap}
+  .badge{font-size:11px;font-weight:700;padding:2px 8px;border-radius:4px;border:1px solid #30363d;background:#161b22;color:#6e7681;display:inline-flex;align-items:center;gap:5px;user-select:none}
+  .badge::before{content:"";width:6px;height:6px;border-radius:50%;background:#484f58;flex-shrink:0}
+  .badge.on{border-color:#2ea043;background:#112d1d;color:#3fb950}
+  .badge.on::before{background:#3fb950}
+  .badge.off{border-color:#30363d;background:#161b22;color:#6e7681}
   .sub{color:#8b949e;font-size:12px}
   .tabs{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
   button,input,select{background:#1c232d;color:#e6edf3;border:1px solid #30363d;border-radius:4px;padding:5px 9px;font-family:inherit;font-size:12px}
@@ -31,10 +35,14 @@
   select.err{border-color:#f85149;color:#f85149}
   .wrap{width:100%;flex:1;min-height:0;padding:10px 12px;display:grid;grid-template-columns:minmax(500px,1.28fr) minmax(400px,1fr);gap:10px}
   .tm{display:grid;grid-template-columns:220px 1fr;gap:10px;background:#161b22;border:1px solid #2d3542;border-radius:6px;padding:10px;min-height:0;overflow:hidden}
-  .cards{display:flex;flex-direction:column;gap:6px;min-height:0;height:100%}
-  .card{flex:0 0 auto;min-height:54px;display:flex;align-items:center;justify-content:space-between;gap:6px;padding:7px 9px;background:#0e1117;border:1px solid #2d3542;border-radius:5px;cursor:pointer}
+  .cards{display:flex;flex-direction:column;gap:6px;min-height:0;height:100%;overflow-y:auto}
+  .card{flex:0 0 auto;min-height:48px;display:flex;align-items:center;justify-content:space-between;gap:6px;padding:6px 9px;background:#0e1117;border:1px solid #2d3542;border-radius:5px;cursor:pointer}
   .card:hover{border-color:#445063}
   .card.sel{border-color:#58a6ff;background:#132032}
+  .card.off{background:#12161c;border-color:#262c36;color:#6e7681;opacity:.58}
+  .card.off .card-t,.card.off .card-s{color:#6e7681}
+  .card.off:hover{border-color:#30363d}
+  .card.off.sel{border-color:#484f58;background:#161b22;opacity:.8}
   .card-t{font-weight:700;font-size:12px}
   .card-s{font-size:11px;color:#8b949e;margin-top:2px}
   .spark{width:66px;height:34px;flex-shrink:0}
@@ -109,7 +117,13 @@
   <div>
     <div class="brand-row">
       <span class="brand">Shale // Web Control &amp; Task Manager</span>
-      <span class="badge" id="hwBadge">Checking WebGPU…</span>
+      <div class="hw-badges" id="hwBadges" data-ready="0">
+        <span class="badge off" id="b_wasm" title="Checking WebAssembly…">WASM</span>
+        <span class="badge off" id="b_webgpu" title="Checking WebGPU…">WebGPU</span>
+        <span class="badge off" id="b_wn_cpu" title="Checking WebNN CPU…">WebNN CPU</span>
+        <span class="badge off" id="b_wn_gpu" title="Checking WebNN GPU…">WebNN GPU</span>
+        <span class="badge off" id="b_wn_npu" title="Checking WebNN NPU…">WebNN NPU</span>
+      </div>
     </div>
     <div class="sub" id="st">Initializing WebAssembly &amp; WebGPU runtime…</div>
   </div>
@@ -123,9 +137,10 @@
 <div class="wrap" id="wrap">
   <div class="tm" id="tmPanel">
     <div class="cards" id="cards">
-      <div class="card sel" id="c_cpu"><div><div class="card-t">CPU (WASM)</div><div class="card-s" id="cs_cpu">0.0%</div></div><canvas class="spark" id="sp_cpu"></canvas></div>
+      <div class="card sel" id="c_cpu"><div><div class="card-t">CPU</div><div class="card-s" id="cs_cpu">0.0%</div></div><canvas class="spark" id="sp_cpu"></canvas></div>
       <div class="card" id="c_mem"><div><div class="card-t">Memory &amp; Stream BW</div><div class="card-s" id="cs_mem">0 MB | 0.0 GB/s</div></div><canvas class="spark" id="sp_mem"></canvas></div>
-      <div class="card" id="c_gpu"><div><div class="card-t">GPU (WebGPU)</div><div class="card-s" id="cs_gpu">0.0% | 0 MB</div></div><canvas class="spark" id="sp_gpu"></canvas></div>
+      <div class="card off" id="c_gpu"><div><div class="card-t">GPU</div><div class="card-s" id="cs_gpu">Unavailable</div></div><canvas class="spark" id="sp_gpu"></canvas></div>
+      <div class="card off" id="c_npu"><div><div class="card-t">NPU</div><div class="card-s" id="cs_npu">Unavailable</div></div><canvas class="spark" id="sp_npu"></canvas></div>
       <div class="card" id="c_net"><div><div class="card-t">Network &amp; I/O</div><div class="card-s" id="cs_net">0.0 MB/s</div></div><canvas class="spark" id="sp_net"></canvas></div>
       <div class="card" id="c_eng"><div><div class="card-t">Shale Engine</div><div class="card-s" id="cs_eng">Idle</div></div><canvas class="spark" id="sp_eng"></canvas></div>
       <div class="sys-box" id="sysBox"></div>
@@ -140,8 +155,8 @@
       <div class="det-extra" id="detExtra">
         <div id="layerSec">
           <div class="sec-lbl">
-            <span id="layerHdr">Hybrid Layer Dispatch</span>
-            <span style="font-weight:400;text-transform:none;color:#8b949e"><span style="color:#3fb950">■</span> WebGPU &nbsp;<span style="color:#58a6ff">■</span> WASM CPU</span>
+            <span id="layerHdr">Layer Dispatch</span>
+            <span style="font-weight:400;text-transform:none;color:#8b949e"><span style="color:#58a6ff">■</span> WASM &nbsp;<span style="color:#3fb950">■</span> WebGPU &nbsp;<span style="color:#d2a8ff">■</span> WebNN CPU &nbsp;<span style="color:#39d353">■</span> WebNN GPU &nbsp;<span style="color:#ffa657">■</span> WebNN NPU</span>
           </div>
           <div class="layers" id="layers" style="margin-top:5px"></div>
           <div class="sub" id="schedInfo" style="font-size:11px;margin-top:4px"></div>
@@ -149,9 +164,9 @@
         <div id="profSec">
           <div class="sec-lbl">
             <span id="profHdr">Decode Kernel Profile (ms/tok)</span>
-            <button id="btnInlineProf" style="padding:2px 7px;font-size:10px">Run Decode Profile</button>
+            <button id="btnInlineProf" style="padding:2px 7px;font-size:10px">Refresh Profile</button>
           </div>
-          <div id="profBars" style="margin-top:4px;color:#8b949e;font-size:11px">Click Profile or Bench to capture per-kernel Emb/RMS/Wqkv/RoPE/Attn/Wo/FFN/W2/LMH/Arg timings.</div>
+          <div id="profBars" style="margin-top:4px;color:#8b949e;font-size:11px">Initializing decode kernel profile…</div>
         </div>
         <div id="ioSec" class="hide">
           <div class="sec-lbl"><span>Active &amp; Recent Asset Transfers</span></div>
@@ -180,10 +195,8 @@
         <div class="row">
           <select id="r_mod" style="flex:1.4;min-width:140px" title="Active .sil model"></select>
           <select id="r_bpe" style="flex:1;min-width:115px" title="Active .silbpe tokenizer"></select>
-          <select id="r_bk" title="Inference backend">
-            <option value="hybrid" selected>hybrid</option>
-            <option value="webgpu">webgpu</option>
-            <option value="wasm">wasm</option>
+          <select id="r_bk" title="Inference backend (only backends supported by this browser/device are shown)">
+            <option value="wasm" selected>wasm</option>
           </select>
           <span class="row" id="hybWrap">
             <label class="sub" style="display:flex;align-items:center;gap:4px;cursor:pointer" title="Dynamic runtime CPU+GPU load balancer"><input type="checkbox" id="r_auto" checked> Auto</label>

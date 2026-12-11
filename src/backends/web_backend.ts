@@ -1,7 +1,16 @@
 import type { SilConfig } from '../core/web_silicon_format.js';
 import type { Telemetry } from '../runtime/web_telemetry.js';
 
-export type Backend = 'wasm' | 'webgpu' | 'hybrid';
+export type WebNnBackend = 'webnn-cpu' | 'webnn-gpu' | 'webnn-npu';
+export type Backend = 'wasm' | 'webgpu' | 'hybrid' | WebNnBackend;
+
+export function isWebNnBackend(b: string): b is WebNnBackend {
+  return b === 'webnn-cpu' || b === 'webnn-gpu' || b === 'webnn-npu';
+}
+
+export function webNnDeviceType(b: WebNnBackend): 'cpu' | 'gpu' | 'npu' {
+  return b === 'webnn-cpu' ? 'cpu' : b === 'webnn-gpu' ? 'gpu' : 'npu';
+}
 
 /** Hybrid dispatch: 'auto' = runtime load balancer; number = fixed GPU layer count; number[] = per-position schedule (tests). */
 export type HybridSplit = number | 'auto' | number[];
@@ -31,9 +40,11 @@ export function fmtProfileMs(ms: number): string {
 /** Format a single-line decode profile (`[<TAG>-DECODE-PROF] pos=32 GPU=1.124ms | Emb=0.002 | ...`). */
 export function formatDecodeProfile(tag: string, pos: number, p: ProfileResult): string {
   const parts = DECODE_PROF_KEYS.map((k) => `${k}=${fmtProfileMs(p.byKind[k]?.ms ?? 0)}`);
-  const devSummary = p.gpuMs !== undefined && p.cpuMs !== undefined && p.gpuMs > 0 && p.cpuMs > 0
+  const up = tag.toUpperCase();
+  const unitLbl = up.includes('WEBNN-NPU') ? 'NPU' : up.includes('WASM') || up.includes('WEBNN-CPU') ? 'CPU' : 'GPU';
+  const devSummary = p.gpuMs !== undefined && p.cpuMs !== undefined && p.gpuMs > 0 && p.cpuMs > 0 && !up.includes('WEBNN')
     ? `total=${fmtProfileMs(p.totalMs)}ms (GPU=${fmtProfileMs(p.gpuMs)} CPU=${fmtProfileMs(p.cpuMs)})`
-    : `${tag.includes('WASM') ? 'CPU' : 'GPU'}=${fmtProfileMs(p.totalMs)}ms`;
+    : `${unitLbl}=${fmtProfileMs(p.totalMs)}ms`;
   return `[${tag}-DECODE-PROF] pos=${pos} ${devSummary} | ${parts.join(' | ')}`;
 }
 

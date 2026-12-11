@@ -5,6 +5,7 @@ import {
 import { renderReport } from '../../bench/web_report.js';
 import type { Backend } from '../../backends/web_backend.js';
 import { describeWebGpuEnv } from '../../backends/webgpu/webgpu_device.js';
+import { probeWebNnDevices } from '../../backends/webnn/webnn_device.js';
 import { browserEngineFactory, loadAssets, requestDevice, URLS } from './web_host.js';
 
 declare global { interface Window { __BENCH_RESULT__?: BenchReport; __BENCH_DONE__?: boolean; __BENCH_ERROR__?: string } }
@@ -16,7 +17,7 @@ const log = (l: string): void => { lines.push(l); $('log').textContent = lines.j
 
 const defaults = {
   models: q.get('models') ?? 'shale_13m_15k_best_t158',
-  backends: q.get('backends') ?? 'wasm,webgpu,hybrid',
+  backends: q.get('backends') ?? 'auto',
   prompt: q.get('prompt') ?? '32',
   decode: q.get('decode') ?? '64',
   repeats: q.get('repeats') ?? '3',
@@ -49,8 +50,24 @@ async function run(): Promise<void> {
   const val = (id: string): string => $<HTMLInputElement>(id).value;
   try {
     const assets = await loadAssets();
-    const backends = val('backends').split(',').filter(Boolean) as Backend[];
-    const device = backends.some((b) => b !== 'wasm') ? await requestDevice() : null;
+    const rawBk = val('backends').trim();
+    const wn = await probeWebNnDevices();
+    let device: GPUDevice | null = null;
+    let backends: Backend[];
+    if (!rawBk || rawBk === 'auto') {
+      try { device = await requestDevice(); } catch { device = null; }
+      backends = ['wasm'];
+      if (device) backends.push('webgpu', 'hybrid');
+      if (wn.cpu) backends.push('webnn-cpu');
+      if (wn.gpu) backends.push('webnn-gpu');
+      if (wn.npu) backends.push('webnn-npu');
+    } else {
+      backends = rawBk.split(',').map((s) => s.trim()).filter(Boolean) as Backend[];
+      if (backends.some((b) => b === 'webgpu' || b === 'hybrid')) {
+        device = await requestDevice();
+      }
+    }
+    log(`active backends (${backends.length}): ${backends.join(', ')}`);
     const names = await resolveModelList(val('models'));
     log(`suite models (${names.length}): ${names.join(', ')}`);
 
@@ -73,7 +90,10 @@ async function run(): Promise<void> {
       models,
       backends,
       createEngine: browserEngineFactory(assets, device),
-      env: await describeWebGpuEnv(device),
+      env: {
+        ...(await describeWebGpuEnv(device)),
+        webnn: { available: wn.available, cpu: Boolean(wn.cpu), gpu: Boolean(wn.gpu), npu: Boolean(wn.npu) },
+      },
       hybridSplits: sp === 'auto' || sp === 'sweep' ? sp : sp.split(',').map((x) => (x === 'auto' ? 'auto' : Number(x))),
       promptTokens: +val('prompt'),
       decodeTokens: +val('decode'),
