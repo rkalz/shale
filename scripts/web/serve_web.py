@@ -74,6 +74,9 @@ class ShaleRequestHandler(http.server.SimpleHTTPRequestHandler):
     extensions_map = {**http.server.SimpleHTTPRequestHandler.extensions_map, **MIME_OVERRIDES}
 
     def end_headers(self) -> None:
+        self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+        self.send_header("Cross-Origin-Embedder-Policy", "require-corp")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
         path_only = self.path.split("?", 1)[0]
         if path_only.endswith((".html", ".js", ".wgsl", ".wasm")) or path_only.endswith("/manifest.json"):
             self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")

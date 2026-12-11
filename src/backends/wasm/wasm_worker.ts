@@ -15,7 +15,7 @@ interface WasmExports {
   shale_ffn_sparsity(): number;
   shale_forward(token: number, pos: number): number;
   shale_prefill(tokens: number, n: number, start: number): number;
-  shale_profile_step(token: number, pos: number, l0: number, l1: number, doEmb: number, doHead: number, outCats: number, outLayers: number): number;
+  shale_profile_step(token: number, pos: number, l0: number, l1: number, doEmb: number, doHead: number, reps: number, outCats: number, outLayers: number): number;
 }
 
 let x: WasmExports | null = null;
@@ -140,9 +140,11 @@ scope.onmessage = async (ev: MessageEvent) => {
     if (cmd === 'profile') {
       if (!x || !cfg) throw new Error('wasm worker: not ready');
       const nL = cfg.nLayers;
+      const approxWeights = nL * (2 * cfg.dModel * cfg.qDim + 2 * cfg.dModel * cfg.kvDim + 3 * cfg.dModel * cfg.dFf) + cfg.dModel * cfg.vocab;
+      const reps = Math.max(1, Math.min(128, Math.round(60_000_000 / Math.max(1, approxWeights))));
       const ptr = x.shale_alloc((10 + Math.max(1, nL)) * 8) >>> 0;
       if (!ptr) throw new Error('wasm worker: out of memory in profile');
-      x.shale_profile_step(msg.token as number, msg.pos as number, 0, nL, 1, 1, ptr, ptr + 80);
+      x.shale_profile_step(msg.token as number, msg.pos as number, 0, nL, 1, 1, reps, ptr, ptr + 80);
       const cats = new Float64Array(x.memory.buffer, ptr, 10);
       const perLayer = Array.from(new Float64Array(x.memory.buffer, ptr + 80, nL));
       const counts = [1, nL * (2 + (cfg.subln ? 2 : 0)) + 1, nL * 3, nL, nL, nL, nL, nL, 1, 1];
@@ -153,7 +155,8 @@ scope.onmessage = async (ev: MessageEvent) => {
         total += cats[i];
       });
       x.shale_heap_release();
-      const res: ProfileResult = { method: 'cpu-wallclock', byKind, perLayer, totalMs: total, cpuMs: total, gpuMs: 0 };
+      const method = reps > 1 ? `cpu-wallclock(${reps}x)` : 'cpu-wallclock';
+      const res: ProfileResult = { method, byKind, perLayer, totalMs: total, cpuMs: total, gpuMs: 0 };
       scope.postMessage({ id, ok: true, profile: res });
       return;
     }

@@ -20,7 +20,7 @@ interface WasmExports {
   shale_head(): number;
   shale_forward(token: number, pos: number): number;
   shale_prefill(tokens: number, n: number, start: number): number;
-  shale_profile_step(token: number, pos: number, l0: number, l1: number, doEmb: number, doHead: number, outCats: number, outLayers: number): number;
+  shale_profile_step(token: number, pos: number, l0: number, l1: number, doEmb: number, doHead: number, reps: number, outCats: number, outLayers: number): number;
 }
 
 export class WasmEngine implements Engine {
@@ -103,12 +103,14 @@ export class WasmEngine implements Engine {
   /** Profile layers [l0, l1) (+ optional embed / head); used standalone and by HybridEngine. */
   async profileSegment(token: number, pos: number, l0: number, l1: number, doEmb: boolean, doHead: boolean): Promise<ProfileResult> {
     const nL = Math.max(0, l1 - l0);
+    const c = this.cfg;
+    const approxWeights = nL * (2 * c.dModel * c.qDim + 2 * c.dModel * c.kvDim + 3 * c.dModel * c.dFf) + (doHead ? c.dModel * c.vocab : 0);
+    const reps = Math.max(1, Math.min(128, Math.round(60_000_000 / Math.max(1, approxWeights))));
     const ptr = this.x.shale_alloc((10 + Math.max(1, nL)) * 8) >>> 0;
     if (!ptr) throw new Error('wasm: out of memory profiling step');
-    this.x.shale_profile_step(token, pos, l0, l1, doEmb ? 1 : 0, doHead ? 1 : 0, ptr, ptr + 80);
+    this.x.shale_profile_step(token, pos, l0, l1, doEmb ? 1 : 0, doHead ? 1 : 0, reps, ptr, ptr + 80);
     const cats = new Float64Array(this.x.memory.buffer, ptr, 10);
     const perLayer = Array.from(new Float64Array(this.x.memory.buffer, ptr + 80, nL));
-    const c = this.cfg;
     const counts = [
       doEmb ? 1 : 0,
       nL * (2 + (c.subln ? 2 : 0)) + (doHead ? 1 : 0),
@@ -128,7 +130,8 @@ export class WasmEngine implements Engine {
       total += cats[i];
     });
     this.x.shale_heap_release();
-    return { method: 'cpu-wallclock', byKind, perLayer, totalMs: total, cpuMs: total, gpuMs: 0 };
+    const method = reps > 1 ? `cpu-wallclock(${reps}x)` : 'cpu-wallclock';
+    return { method, byKind, perLayer, totalMs: total, cpuMs: total, gpuMs: 0 };
   }
 
   async forward(token: number, pos: number): Promise<ForwardResult> {

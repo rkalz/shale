@@ -6,7 +6,7 @@ import {
   describeWebGpu, describeWebGpuEnv, diagnoseWebGpuUnavailable, requestDevice, type WebGpuInfo,
 } from '../../backends/webgpu/webgpu_device.js';
 import {
-  DECODE_PROF_KEYS, formatDecodeProfile,
+  DECODE_PROF_KEYS, fmtProfileMs, formatDecodeProfile,
   type Engine, type Backend, type HybridSplit, type ProfileResult,
 } from '../../backends/web_backend.js';
 import {
@@ -328,12 +328,13 @@ function renderProfileBars(prof: { tag: string; pos: number; res: ProfileResult 
   if (!prof) return '<span class="sub">Click <b>Run Decode Profile</b> or <b>Bench</b> to measure per-kernel Emb / RMS / Wqkv / RoPE / Attn / Wo / FFN / W2 / LMH / Arg latency.</span>';
   const p = prof.res;
   const vals = DECODE_PROF_KEYS.map((k) => [k, p.byKind[k]?.ms ?? 0] as const);
-  const mx = Math.max(1e-4, ...vals.map(([, v]) => v));
-  const hdr = `<div class="sub" style="margin-bottom:3px">${esc(prof.tag)} @ pos=${prof.pos} (${esc(p.method)}, total ${p.totalMs.toFixed(2)} ms/tok)</div>`;
+  const mx = Math.max(1e-5, ...vals.map(([, v]) => v));
+  const hdr = `<div class="sub" style="margin-bottom:3px">${esc(prof.tag)} @ pos=${prof.pos} (${esc(p.method)}, total ${fmtProfileMs(p.totalMs)} ms/tok)</div>`;
   const bars = vals.map(([k, ms]) => {
     const pct = p.totalMs > 0 ? (100 * ms / p.totalMs) : 0;
+    const pctStr = pct > 0 && pct < 1 ? pct.toFixed(1) : pct.toFixed(0);
     const col = k === 'Attn' || k === 'RoPE' ? '#58a6ff' : k === 'FFN' || k === 'W2' ? '#3fb950' : k === 'LMH' ? '#f778ba' : '#a371f7';
-    return `<div class="pbar"><div class="k">${k}</div><div class="t"><i style="width:${(100 * ms / mx).toFixed(1)}%;background:${col}"></i></div><div class="v">${ms.toFixed(2)}ms (${pct.toFixed(0)}%)</div></div>`;
+    return `<div class="pbar"><div class="k">${k}</div><div class="t"><i style="width:${(100 * ms / mx).toFixed(1)}%;background:${col}"></i></div><div class="v">${fmtProfileMs(ms)}ms (${pctStr}%)</div></div>`;
   }).join('');
   return hdr + bars;
 }
@@ -1276,7 +1277,7 @@ async function runDecodeProfile(): Promise<void> {
     lastProfile = { tag, pos, res: p };
     updateProfilePanel();
     $('benchVis').innerHTML = renderProfileBars(lastProfile);
-    pushToast('Decode Profile Captured', `${tag} @ pos=${pos}: ${p.totalMs.toFixed(2)} ms/tok`, 'ok');
+    pushToast('Decode Profile Captured', `${tag} @ pos=${pos}: ${fmtProfileMs(p.totalMs)} ms/tok`, 'ok');
   } catch (err) {
     const msg = (err as Error).message ?? String(err);
     consolePrint(`[ERROR] Profile failed: ${msg}`);

@@ -35,7 +35,13 @@ const server = http.createServer((req, res) => {
   if (urlPath === '/favicon.ico') { res.writeHead(204); res.end(); return; }
   const p = path.join(root, urlPath);
   if (!p.startsWith(root) || !existsSync(p) || !statSync(p).isFile()) { res.writeHead(404); res.end(); return; }
-  res.writeHead(200, { 'content-type': MIME[path.extname(p)] ?? 'application/octet-stream', 'content-length': statSync(p).size });
+  res.writeHead(200, {
+    'content-type': MIME[path.extname(p)] ?? 'application/octet-stream',
+    'content-length': statSync(p).size,
+    'cross-origin-opener-policy': 'same-origin',
+    'cross-origin-embedder-policy': 'require-corp',
+    'cross-origin-resource-policy': 'same-origin',
+  });
   createReadStream(p).pipe(res);
 });
 const port = Number(args.get('port') ?? 0);

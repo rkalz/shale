@@ -23,12 +23,17 @@ export interface ProfileResult {
   split?: number;
 }
 
-/** Format a single-line decode profile (`[<TAG>-DECODE-PROF] pos=32 GPU=1.12ms | Emb=...`). */
+/** Format a millisecond duration with 0.001 ms (1 µs) precision for sub-10 ms steps. */
+export function fmtProfileMs(ms: number): string {
+  return ms < 10 ? ms.toFixed(3) : ms.toFixed(2);
+}
+
+/** Format a single-line decode profile (`[<TAG>-DECODE-PROF] pos=32 GPU=1.124ms | Emb=0.002 | ...`). */
 export function formatDecodeProfile(tag: string, pos: number, p: ProfileResult): string {
-  const parts = DECODE_PROF_KEYS.map((k) => `${k}=${(p.byKind[k]?.ms ?? 0).toFixed(2)}`);
+  const parts = DECODE_PROF_KEYS.map((k) => `${k}=${fmtProfileMs(p.byKind[k]?.ms ?? 0)}`);
   const devSummary = p.gpuMs !== undefined && p.cpuMs !== undefined && p.gpuMs > 0 && p.cpuMs > 0
-    ? `total=${p.totalMs.toFixed(2)}ms (GPU=${p.gpuMs.toFixed(2)} CPU=${p.cpuMs.toFixed(2)})`
-    : `${tag.includes('WASM') ? 'CPU' : 'GPU'}=${p.totalMs.toFixed(2)}ms`;
+    ? `total=${fmtProfileMs(p.totalMs)}ms (GPU=${fmtProfileMs(p.gpuMs)} CPU=${fmtProfileMs(p.cpuMs)})`
+    : `${tag.includes('WASM') ? 'CPU' : 'GPU'}=${fmtProfileMs(p.totalMs)}ms`;
   return `[${tag}-DECODE-PROF] pos=${pos} ${devSummary} | ${parts.join(' | ')}`;
 }
 

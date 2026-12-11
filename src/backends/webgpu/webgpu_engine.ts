@@ -266,54 +266,151 @@ export class WebGpuEngine implements Engine {
   }
 
   async profileSegment(o: { x: Float32Array; pos: number; l0: number; l1: number; head: boolean }): Promise<ProfileResult> {
-    const dev = this.device;
+    const dev = this.device, c = this.cfg;
+    const vres = !!(c.flags & FLAG.VRES);
     const from = this.layerStart[o.l0], to = o.head ? this.ops.length : this.layerStart[o.l1];
     const slice = this.ops.slice(from, to), n = slice.length;
+    const nL = Math.max(0, o.l1 - o.l0);
+    const approxWeights = nL * (2 * c.dModel * c.qDim + 2 * c.dModel * c.kvDim + 3 * c.dModel * c.dFf) + (o.head ? c.dModel * c.vocab : 0);
+
+    const embReps = Math.max(1, Math.min(64, Math.round(2_000_000 / Math.max(256, c.dModel))));
+    const dynWord = new Uint32Array([Math.min(Math.max(o.pos, 0), c.maxSeq - 1), 0, 0, 0]);
     const tEmb0 = performance.now();
-    this.setX(o.x);
-    dev.queue.writeBuffer(this.dyn, 0, new Uint32Array([Math.min(Math.max(o.pos, 0), this.cfg.maxSeq - 1), 0, 0, 0]));
-    const embMs = performance.now() - tEmb0;
+    for (let r = 0; r < embReps; r++) {
+      this.setX(o.x);
+      dev.queue.writeBuffer(this.dyn, 0, dynWord);
+    }
+    const embMs = (performance.now() - tEmb0) / embReps;
+
+    // Save initial hidden state x (+ v0) so multi-pass replay at fixed `pos` is 100% state-idempotent.
+    const xBytes = c.dModel * 4, v0Bytes = c.kvDim * 4;
+    const xSave = dev.createBuffer({ size: Math.max(16, xBytes), usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+    const v0Save = vres ? dev.createBuffer({ size: Math.max(16, v0Bytes), usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST }) : null;
+    {
+      const encInit = dev.createCommandEncoder();
+      encInit.copyBufferToBuffer(this.b.x, 0, xSave, 0, xBytes);
+      if (v0Save) encInit.copyBufferToBuffer(this.b.v0, 0, v0Save, 0, v0Bytes);
+      dev.queue.submit([encInit.finish()]);
+    }
 
     const ms = new Float64Array(n);
     let method: string;
     if (n > 0 && dev.features.has('timestamp-query') && 2 * n <= 4096) {
-      method = 'gpu-timestamp';
-      const qs = dev.createQuerySet({ type: 'timestamp', count: 2 * n });
-      const resolve = dev.createBuffer({ size: 16 * n, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
-      const out = dev.createBuffer({ size: 16 * n, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+      const maxSlotsR = Math.max(1, Math.floor(4096 / (2 * n)));
+      const reps = Math.max(1, Math.min(32, maxSlotsR, Math.round(60_000_000 / Math.max(1, approxWeights))));
+      const qCount = 2 * n * reps;
+      method = reps > 1 ? `gpu-timestamp(${reps}x)` : 'gpu-timestamp';
+      const qs = dev.createQuerySet({ type: 'timestamp', count: qCount });
+      const resolve = dev.createBuffer({ size: 8 * qCount, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
+      const out = dev.createBuffer({ size: 8 * qCount, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
       const enc = dev.createCommandEncoder();
-      slice.forEach((op, i) => {
-        const pass = enc.beginComputePass({ timestampWrites: { querySet: qs, beginningOfPassWriteIndex: 2 * i, endOfPassWriteIndex: 2 * i + 1 } });
-        pass.setPipeline(op.pipeline); pass.setBindGroup(0, op.bind); pass.dispatchWorkgroups(...op.groups); pass.end();
-      });
-      enc.resolveQuerySet(qs, 0, 2 * n, resolve, 0);
-      enc.copyBufferToBuffer(resolve, 0, out, 0, 16 * n);
-      if (o.head) enc.copyBufferToBuffer(this.b.logits, 0, this.readback, 0, this.cfg.vocab * 4);
+      for (let r = 0; r < reps; r++) {
+        if (r > 0) {
+          enc.copyBufferToBuffer(xSave, 0, this.b.x, 0, xBytes);
+          if (v0Save) enc.copyBufferToBuffer(v0Save, 0, this.b.v0, 0, v0Bytes);
+        }
+        const base = 2 * r * n;
+        slice.forEach((op, i) => {
+          const pass = enc.beginComputePass({ timestampWrites: { querySet: qs, beginningOfPassWriteIndex: base + 2 * i, endOfPassWriteIndex: base + 2 * i + 1 } });
+          pass.setPipeline(op.pipeline); pass.setBindGroup(0, op.bind); pass.dispatchWorkgroups(...op.groups); pass.end();
+        });
+      }
+      enc.resolveQuerySet(qs, 0, qCount, resolve, 0);
+      enc.copyBufferToBuffer(resolve, 0, out, 0, 8 * qCount);
+      if (o.head) enc.copyBufferToBuffer(this.b.logits, 0, this.readback, 0, c.vocab * 4);
       dev.queue.submit([enc.finish()]);
       await out.mapAsync(GPUMapMode.READ);
       const t = new BigUint64Array(out.getMappedRange().slice(0));
       out.unmap();
-      for (let i = 0; i < n; i++) ms[i] = t[2 * i + 1] >= t[2 * i] ? Number(t[2 * i + 1] - t[2 * i]) / 1e6 : 0;
+      for (let r = 0; r < reps; r++) {
+        const base = 2 * r * n;
+        for (let i = 0; i < n; i++) {
+          const dt = t[base + 2 * i + 1] >= t[base + 2 * i] ? Number(t[base + 2 * i + 1] - t[base + 2 * i]) / 1e6 : 0;
+          ms[i] += dt / reps;
+        }
+      }
       qs.destroy(); resolve.destroy(); out.destroy();
-    } else {
-      method = 'gpu-wallclock';
-      for (let i = 0; i < n; i++) {
-        const op = slice[i], enc = dev.createCommandEncoder(), pass = enc.beginComputePass();
-        pass.setPipeline(op.pipeline); pass.setBindGroup(0, op.bind); pass.dispatchWorkgroups(...op.groups); pass.end();
-        if (o.head && i === n - 1) enc.copyBufferToBuffer(this.b.logits, 0, this.readback, 0, this.cfg.vocab * 4);
+    } else if (n > 0) {
+      // Batched per-bucket wall-clock timing (for browsers without timestamp-query, e.g. iOS Safari):
+      // only 8 GPU fence waits total instead of N per-op waits, repeated `reps` times with fence-overhead subtraction.
+      const reps = Math.max(1, Math.min(64, Math.round(80_000_000 / Math.max(1, approxWeights))));
+      method = `gpu-wallclock(${reps}x)`;
+
+      // 1. Prime intermediate activation buffers with one clean pass
+      {
+        const encWarm = dev.createCommandEncoder();
+        const pass = encWarm.beginComputePass();
+        for (const op of slice) { pass.setPipeline(op.pipeline); pass.setBindGroup(0, op.bind); pass.dispatchWorkgroups(...op.groups); }
+        pass.end();
+        dev.queue.submit([encWarm.finish()]);
+        await dev.queue.onSubmittedWorkDone();
+      }
+
+      // 2. Measure single-submit empty fence latency baseline
+      let fenceMs = 0;
+      const fenceTrials = 4;
+      const f0 = performance.now();
+      for (let f = 0; f < fenceTrials; f++) {
+        const ef = dev.createCommandEncoder();
+        ef.copyBufferToBuffer(xSave, 0, this.b.x, 0, 16);
+        dev.queue.submit([ef.finish()]);
+        await dev.queue.onSubmittedWorkDone();
+      }
+      fenceMs = (performance.now() - f0) / fenceTrials;
+
+      // 3. Time each distinct kernel bucket across `reps` batched replays in one submit
+      const byBucket = new Map<string, number[]>();
+      slice.forEach((op, idx) => {
+        let arr = byBucket.get(op.kind);
+        if (!arr) { arr = []; byBucket.set(op.kind, arr); }
+        arr.push(idx);
+      });
+      for (const [, indices] of byBucket) {
+        const enc = dev.createCommandEncoder();
+        const pass = enc.beginComputePass();
+        for (let r = 0; r < reps; r++) {
+          for (const idx of indices) {
+            const op = slice[idx];
+            pass.setPipeline(op.pipeline); pass.setBindGroup(0, op.bind); pass.dispatchWorkgroups(...op.groups);
+          }
+        }
+        pass.end();
         const s = performance.now();
         dev.queue.submit([enc.finish()]);
         await dev.queue.onSubmittedWorkDone();
-        ms[i] = performance.now() - s;
+        const bucketMs = Math.max(0, (performance.now() - s - fenceMs) / reps);
+        const perOp = bucketMs / indices.length;
+        for (const idx of indices) ms[idx] = perOp;
       }
+
+      // 4. Restore exact post-step state (x, v0, kc[pos], vc[pos], logits) with one clean forward pass
+      const encClean = dev.createCommandEncoder();
+      encClean.copyBufferToBuffer(xSave, 0, this.b.x, 0, xBytes);
+      if (v0Save) encClean.copyBufferToBuffer(v0Save, 0, this.b.v0, 0, v0Bytes);
+      const passClean = encClean.beginComputePass();
+      for (const op of slice) { passClean.setPipeline(op.pipeline); passClean.setBindGroup(0, op.bind); passClean.dispatchWorkgroups(...op.groups); }
+      passClean.end();
+      if (o.head) encClean.copyBufferToBuffer(this.b.logits, 0, this.readback, 0, c.vocab * 4);
+      dev.queue.submit([encClean.finish()]);
+      await dev.queue.onSubmittedWorkDone();
+    } else {
+      method = 'gpu-wallclock';
     }
+    xSave.destroy();
+    v0Save?.destroy();
 
     let argMs = 0;
     if (o.head) {
+      const tRead0 = performance.now();
+      const logits = await this.read(c.vocab * 4);
+      const readMs = performance.now() - tRead0;
+      const argReps = Math.max(1, Math.min(32, Math.round(1_000_000 / Math.max(256, c.vocab))));
+      const needCopy = !!(c.flags & FLAG.SOFTCAP) && argReps > 1;
       const tArg0 = performance.now();
-      const logits = await this.read(this.cfg.vocab * 4);
-      softcapAndArgmax(logits, this.cfg);
-      argMs = performance.now() - tArg0;
+      for (let r = 0; r < argReps; r++) {
+        softcapAndArgmax(needCopy && r + 1 < argReps ? logits.slice() : logits, c);
+      }
+      argMs = readMs + (performance.now() - tArg0) / argReps;
     }
 
     const byKind: Record<string, { ms: number; count: number }> = {};
