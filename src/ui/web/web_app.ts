@@ -4,12 +4,13 @@ import { Telemetry } from '../../runtime/web_telemetry.js';
 import { describeWebGpu } from '../../backends/webgpu/webgpu_device.js';
 import type { Engine, Backend } from '../../backends/web_backend.js';
 import { loadAssets, URLS, type Assets } from './web_host.js';
+import { WebTokenizer } from '../../backends/wasm/wasm_tokenizer.js';
 import { QUANT_NAMES, parseSil, type SilModel } from '../../core/web_silicon_format.js';
 import type { LogLevel, LogEntry } from '../../runtime/web_telemetry.js';
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string): T => document.getElementById(id) as T;
 const tel = new Telemetry({ level: 'debug' });
-let silBuf: ArrayBuffer | null = null, model: SilModel | null = null, eng: Engine | null = null;
+let silBuf: ArrayBuffer | null = null, model: SilModel | null = null, eng: Engine | null = null, tok: WebTokenizer | null = null;
 let abort: AbortController | null = null, assets: Assets | null = null;
 
 // ---- log panel
@@ -90,13 +91,30 @@ async function loadCatalog(): Promise<string[]> {
   tel.warn('models/manifest.json missing (run scripts/fetch_models.sh); using the known release list');
   return KNOWN_MODELS;
 }
+async function loadTokenizerFor(name: string): Promise<void> {
+  assets ??= await loadAssets();
+  const candidates = [
+    `${URLS.models}${name}.silbpe`,
+    name.includes('8k') || name.includes('v3') ? `${URLS.models}tokenizer_organic_v3_8k.silbpe` : `${URLS.models}tokenizer.silbpe`,
+  ];
+  for (const url of candidates) {
+    try {
+      const r = await fetch(url);
+      if (r.ok) { tok = await WebTokenizer.create(assets.bpeWasm, await r.arrayBuffer(), tel); return; }
+    } catch { /* try next */ }
+  }
+  tok = null;
+  tel.warn('no matching .silbpe found; falling back to raw-byte mode');
+}
 async function fetchModel(name: string): Promise<boolean> {
   const sel = $<HTMLSelectElement>('modelsel');
   sel.disabled = true;
   try {
     const r = await fetch(`${URLS.models}${name}.sil`);
     if (!r.ok) { tel.error(`cannot fetch ${name}.sil (HTTP ${r.status}); run scripts/fetch_models.sh and serve the repo root`); return false; }
-    return await selectModel(await r.arrayBuffer(), name + '.sil');
+    const ok = await selectModel(await r.arrayBuffer(), name + '.sil');
+    if (ok) await loadTokenizerFor(name);
+    return ok;
   } finally { sel.disabled = false; }
 }
 $('modelsel').onchange = async () => { if (await fetchModel($<HTMLSelectElement>('modelsel').value)) $('load').click(); };
@@ -125,19 +143,25 @@ $('load').onclick = async () => {
 const decode = (ids: number[]): string => String.fromCharCode(...ids.map((t) => (t >= 1 && t <= 256 ? t - 1 : 63)));
 $('go').onclick = async () => {
   if (!eng) return;
-  const c = eng.cfg, text = $<HTMLTextAreaElement>('prompt').value, bytesMode = $<HTMLSelectElement>('mode').value === 'bytes';
-  const prompt = bytesMode ? [...new TextEncoder().encode(text)].map((b) => b + 1) : text.split(/[\s,]+/).filter(Boolean).map(Number);
+  const c = eng.cfg, text = $<HTMLTextAreaElement>('prompt').value, mode = $<HTMLSelectElement>('mode').value;
+  const useTok = mode === 'bytes' && tok !== null;
+  const prompt = useTok ? tok!.encode(text) : mode === 'bytes' ? [...new TextEncoder().encode(text)].map((b) => b + 1) : text.split(/[\s,]+/).filter(Boolean).map(Number);
   if (!prompt.length || prompt.some((t) => !(t >= 0 && t < c.vocab))) { tel.error('prompt empty or has ids outside vocab'); return; }
   abort = new AbortController();
   $<HTMLButtonElement>('go').disabled = true; $<HTMLButtonElement>('stop').disabled = false; tel.reset();
   const gen: number[] = []; $('out').textContent = '';
+  const stream = useTok ? tok!.stream() : null;
+  let outText = '';
   const t0 = performance.now();
   try {
     for await (const s of generate(eng, prompt, { maxNew: +$<HTMLInputElement>('maxnew').value, temperature: +$<HTMLInputElement>('temp').value, signal: abort.signal })) {
+      if (useTok && tok!.isStop(s.token)) break;
       gen.push(s.token);
-      $('out').textContent = bytesMode ? text + '▸' + decode(gen) : prompt.join(' ') + ' ▸ ' + gen.join(' ');
+      if (stream) { outText += stream.push(s.token); $('out').textContent = text + outText; }
+      else $('out').textContent = mode === 'bytes' ? text + '▸' + decode(gen) : prompt.join(' ') + ' ▸ ' + gen.join(' ');
       showTopK(s.logits); refresh();
     }
+    if (stream) { outText += stream.flush(); $('out').textContent = text + outText; }
   } catch (err) { tel.error('generation failed: ' + ((err as Error).stack ?? String(err))); }
   tel.info(`generated ${gen.length} tokens in ${((performance.now() - t0) / 1000).toFixed(2)} s`);
   $<HTMLButtonElement>('go').disabled = false; $<HTMLButtonElement>('stop').disabled = true;
