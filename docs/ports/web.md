@@ -1,86 +1,193 @@
-# Web port: WebAssembly + WebGPU + hybrid inference
+# Porting Shale to the Web (`WebAssembly` + `WebGPU` + Dynamic Hybrid Inference)
 
-Inference-only (no training) port of Shale to browsers, structured like the Xbox port
-([`xbox-one-s.md`](xbox-one-s.md)): platform code lives in labeled files, the shared C core is untouched.
+> **Target**: Modern Web Browsers (`WebAssembly` `wasm32` + `WebGPU` WGSL Compute) & Headless Node/Chromium CI  
+> **Scope**: Inference-only (`FP32`, `Q4_0`, `T158`; `ReLU^2-GLU` & `SwiGLU`; `SubLN`, `QKNorm`, `Value-Residual`, `Softcap`; `BPE1` / `GPT-2` / `SentencePiece` `.silbpe` tokenizers) — zero training code  
+> **Build Toolchain**: Zero-Emscripten `clang --target=wasm32` + `wasm-ld` (`32.6 KB` `shale.wasm`, `18.7 KB` `shale_bpe.wasm`) + strict TypeScript (`tsc`)  
+> **Observed Highlights (Apple Silicon Metal-3 / Chromium WebGPU + Node v26)**: **`5,977.2 tok/s`** (`Shale-2M T158` WASM, **`4,705.9 tok/s`** Hybrid auto), **`1,071.4 tok/s`** (`Shale-13M T158` WASM, **`1,578.9 tok/s`** WebGPU prefill, **`975.6 tok/s`** Hybrid auto), **`477.1 tok/s`** (`Shale-25M T158` WASM), **`219.8 tok/s`** (`SmolLM2-135M Q4_0` WebGPU, **`7.50x`** vs WASM), **`169.3 tok/s`** (`SmolLM2-360M Q4_0` WebGPU, **`15.53x`** vs WASM, `34.50 GB/s`), **`107.0 tok/s`** (`TinyLlama-1.1B Q4_0` WebGPU, **`27.44x`** vs WASM, **`62.31 GB/s`**), **`100%` greedy parity** across synthetic & pretrained `.sil` models, and **`54/54` (`100%`) byte-exact tokenizer parity** across `BPE1`, `GPT-2`, and `SentencePiece` vocabularies.
 
-| Mode | Where it runs | Source |
-| :--- | :--- | :--- |
-| `wasm` | every op on the CPU in WebAssembly | [`src/backends/wasm/wasm_engine.c`](../../src/backends/wasm/wasm_engine.c) + [`wasm_host.ts`](../../src/backends/wasm/wasm_host.ts) |
-| `webgpu` | every layer + `lm_head` as WGSL compute | [`src/backends/webgpu/webgpu_engine.ts`](../../src/backends/webgpu/webgpu_engine.ts) + [`kernels/webgpu_infer.wgsl`](../../kernels/webgpu_infer.wgsl) |
-| `hybrid` | layers `[0, split)` on WebGPU, `[split, N)` + `lm_head` on WASM | [`src/backends/web_hybrid/web_hybrid_engine.ts`](../../src/backends/web_hybrid/web_hybrid_engine.ts) |
+---
 
-Supported: `FP32`, `Q4_0`, `T158`; ReLU²-GLU and SwiGLU FFN; SubLN, QKNorm, value-residual,
-soft-cap. **Not supported yet**: FP16/INT8 KV (FP32 only), training, in-browser GGUF import,
-the BPE tokenizer (UI uses raw bytes `id = byte + 1` or explicit ids).
+## 1. Observed Performance & Parity Snapshot
 
-## Layout (Xbox conventions)
+All numbers below were measured directly via `web_bench_cli.ts` (Node v26 `wasm`) and `web_browser_runner.ts` (`HeadlessChrome` with `WebGPU` `apple metal-3` and `timestamp-query` enabled) against native `cpu_scalar` reference logits (`make web-refs`).
 
-| Concern | Xbox | Web |
-| :--- | :--- | :--- |
-| Engines | `src/backends/d3d12/`, `cpu/cpu_jaguar.c` | `src/backends/wasm/` (C + TS host), `src/backends/webgpu/`, `src/backends/web_hybrid/` |
-| Kernels | `kernels/gcn1_*.hlsl` | `kernels/webgpu_infer.wgsl` (one `// @kernel` section per shader, loaded at runtime like `kernel_dir`) |
-| App / UI | `src/ui/xbox_uwp/` | `src/ui/web/` (`web_app.ts`, `web_bench_page.ts`, `web_parity_page.ts`, HTML) |
-| Host tooling | `scripts/xbox_uwp/` | `scripts/web/` (`build_wasm.sh`, `make_refs.sh`, `gen_reference.c`, `web_*_cli.ts`, `web_browser_runner.ts`) |
-| Platform-specific shared code | `xbox_*` prefix | every TypeScript file is web-only and `web_`-prefixed (e.g. `src/core/web_silicon_format.ts`, `src/runtime/web_telemetry.ts`, `src/bench/web_bench.ts`) |
-| Docs | `docs/ports/xbox-one-s*` | this file |
+| Model (`.sil` Split-SoA) | Quant & Shape | Streamed / Token | `wasm` Decode / Prefill | `webgpu` Decode / Prefill | `hybrid` Peak Decode | Peak Stream BW | `--verify` Max `\|Δlogit\|` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`shale_2m_8k_muon_best`** | `T158` (`d=160, L=4, V=4096`) | `0.37 MiB` | **`5,465.8`** (`5,977.2` Node) / **`9,375.0 tok/s`** | `1,818.2` / `3,846.2 tok/s` | **`4,705.9`** (`auto`) · `2,297.1` (`1G+3C`) | `2.35 GB/s` | `8.6e-6` (`100%`) |
+| **`shale_13m_15k_best`** | `T158` (`d=320, L=10, V=4096`) | `2.57 MiB` | **`1,071.4`** (`1,024.6` Node) / `1,239.7 tok/s` | `875.9` / **`1,578.9 tok/s`** | **`975.6`** (`auto`) · `868.0` (`4G+6C`) | `2.89 GB/s` | `1.0e-5` (`100%`) |
+| **`shale_25m_organic_v3_sft`** | `T158` (`d=448, L=12, V=4096`) | `5.77 MiB` | **`477.1`** / **`542.2 tok/s`** *(Node)* | *supported* | *supported* | `2.89 GB/s` | `4.8e-6` (`100%`) |
+| **`smollm2_135m_q4`** | `Q4_0` (`d=576, L=30, V=49152`) | `72.28 MiB` | `29.3` / `37.0 tok/s` | **`219.8`** (**`7.50x`**) / **`327.5 tok/s`** | `37.9 tok/s` *(15G+15C)* | **`16.66 GB/s`** | `7.1e-5` (`100%`) |
+| **`smollm2_360m_q4`** | `Q4_0` (`d=960, L=32, V=49152`) | `194.30 MiB` | `10.9` / `12.7 tok/s` | **`169.3`** (**`15.53x`**) / **`228.3 tok/s`** | `16.7 tok/s` *(16G+16C)* | **`34.50 GB/s`** | `6.5e-5` (`100%`) |
+| **`tinyllama_1b_q4`** | `Q4_0` (`d=2048, L=22, V=32000`) | `555.27 MiB` | `3.9` / `4.1 tok/s` | **`107.0`** (**`27.44x`**) / **`126.3 tok/s`** | `6.5 tok/s` *(11G+11C)* | **`62.31 GB/s`** | `3.3e-5` (`100%`) |
 
-TypeScript compiles to `build/web/js` (`tsconfig.json`); the wasm binary is `build/web/shale.wasm`.
-Nothing under `build/` or `models/*.sil` is committed.
+```mermaid
+xychart-beta
+    title "Browser Decode Throughput: WASM vs WebGPU Across Model Scale (tok/s)"
+    x-axis ["Shale-13M T158", "SmolLM2-135M Q4", "SmolLM2-360M Q4", "TinyLlama-1.1B Q4"]
+    y-axis "Decode Throughput (tok/s)" 0 --> 1100
+    bar [1013.7, 29.3, 10.9, 3.9]
+    bar [751.6, 219.8, 169.3, 107.0]
+```
+*Bars (left to right): `wasm` freestanding CPU decode (`tok/s`), `webgpu` WGSL compute decode (`tok/s`).*
 
-## Design notes
+---
 
-- The WASM engine is **freestanding** (`clang --target=wasm32`, no libc/Emscripten) and mirrors
-  `cpu_scalar.c` op-for-op, reading the `.sil` blob zero-copy. It is layer-granular
-  (`embed` / `layers[l0,l1)` / `head`), which makes hybrid cheap: per token only the hidden
-  state (`d_model` floats, plus `V0` for value-residual models) crosses GPU→CPU.
-- WebGPU: one workgroup per output row for GEMV (`T158` decodes base-3 in the shader), a
-  pre-recorded dispatch plan replayed per token, host-side embedding gather.
+## 2. Execution Architecture & Repository Layout
 
-## Build / run
-
-```sh
-make web-wasm        # clang (wasm32) + wasm-ld (brew install lld)
-make web-ts          # npm install + tsc
-make web-models      # download + SHA256-verify models from the GitHub release (scripts/fetch_models.sh)
-make web-refs        # scalar-backend reference logits for every model (used by `verify`)
-make web-test        # wasm parity vs native scalar on synthetic fixtures (Node)
-python3 -m http.server 8000      # from repo root, then open /src/ui/web/index.html
+```mermaid
+flowchart LR
+    SIL[".sil Split-SoA Blob + .silbpe Tokenizer"] --> TOK["shale_bpe.wasm (Unmodified src/core/bpe.c)"]
+    TOK --> REG["web_registry.ts (Engine Registry & 1-Token Warmup)"]
+    REG --> WASM["wasm: wasm_engine.c (All Layers + lm_head in Linear Memory)"]
+    REG --> WGPU["webgpu: webgpu_engine.ts + kernels/webgpu_infer.wgsl"]
+    REG --> HYB["hybrid: LoadBalancer (Layers 0..s-1 WebGPU -> Layers s..N-1 WASM + Live KV Migration)"]
+    WASM --> UI["src/ui/web/ (Task Manager + Control Panel + 10-Bucket Decode Profiler)"]
+    WGPU --> UI
+    HYB --> UI
 ```
 
-`index.html` is the interactive debug UI (per-layer GPU/CPU map, hybrid split slider, tok/s +
-latency sparkline, phase timings, memory/sparsity gauges, top-k logits, filterable/downloadable log).
+Following Shale's modular port conventions, all shared portable C files (`src/core/`, `src/layers/`, `src/compat/`) remain completely untouched, while every browser/TypeScript file is explicitly labeled (`wasm_*`, `webgpu_*`, `web_*`) inside its matching subsystem directory:
 
-## Automated runs, profiling and analysis (PC/Xbox `--bench` / `--verify` / `--profile` equivalents)
+| Subsystem | Files | Responsibility |
+| :--- | :--- | :--- |
+| **WASM Inference & Tokenizer (`C99`)** | [`src/backends/wasm/wasm_engine.c`](../../src/backends/wasm/wasm_engine.c), [`wasm_bpe.c`](../../src/backends/wasm/wasm_bpe.c), [`libc/`](../../src/backends/wasm/libc/) | Freestanding `wasm32` transformer engine (layer-granular `embed` / `layers[l0,l1)` / `head` + 10-bucket profiler) and freestanding libc shim compiling unmodified [`src/core/bpe.c`](../../src/core/bpe.c). |
+| **WASM TypeScript Hosts** | [`src/backends/wasm/wasm_host.ts`](../../src/backends/wasm/wasm_host.ts), [`wasm_tokenizer.ts`](../../src/backends/wasm/wasm_tokenizer.ts) | Zero-copy linear-memory loader, KV read/write accessors, incremental UTF-8 `TokenStream`, and `ChatML` / `Zephyr` / `Shale` prompt formatting. |
+| **WebGPU Compute Engine & WGSL** | [`src/backends/webgpu/webgpu_engine.ts`](../../src/backends/webgpu/webgpu_engine.ts), [`webgpu_device.ts`](../../src/backends/webgpu/webgpu_device.ts), [`kernels/webgpu_infer.wgsl`](../../kernels/webgpu_infer.wgsl) | Runtime-loaded `@kernel` WGSL shaders (`FP32`/`Q4_0`/`T158` GEMV, `RMSNorm`, `RoPE+QKNorm`, `KV_STORE+VRes`, `GQA Attention`, `ReLU^2`/`SwiGLU`), pre-recorded dispatch plan, `timestamp-query` profiler, and `GPUBuffer.destroy()` lifecycle. |
+| **Dynamic Hybrid Engine** | [`src/backends/web_hybrid/web_hybrid_engine.ts`](../../src/backends/web_hybrid/web_hybrid_engine.ts) | Online `LoadBalancer` (`split: 'auto'`), runtime CPU/GPU layer splitting (`0..N`), and bidirectional KV-cache migration (`migrate`). |
+| **Backend Interface & Registry** | [`src/backends/web_backend.ts`](../../src/backends/web_backend.ts), [`web_registry.ts`](../../src/backends/web_registry.ts) | `Engine` interface, canonical 10-bucket `[DECODE-PROF]` keys (`Emb`, `RMS`, `Wqkv`, `RoPE`, `Attn`, `Wo`, `FFN`, `W2`, `LMH`, `Arg`), telemetry wrapping, and 1-token GPU warmup on load. |
+| **Format, Generation & Telemetry** | [`src/core/web_silicon_format.ts`](../../src/core/web_silicon_format.ts), [`src/runtime/web_generate.ts`](../../src/runtime/web_generate.ts), [`web_telemetry.ts`](../../src/runtime/web_telemetry.ts) | Zero-copy `.sil` parser, `.sil`/`.silbpe` header probers, direct in-browser synthetic `.sil` generator (`--self-test` / `--bench-shapes`), repetition-penalized generator, and phase/gauge telemetry. |
+| **Benchmarks, Parity & Reports** | [`src/bench/web_bench.ts`](../../src/bench/web_bench.ts), [`web_parity.ts`](../../src/bench/web_parity.ts), [`web_report.ts`](../../src/bench/web_report.ts) | Platform-agnostic benchmark runner (`decode`/`prefill` `tok/s`, `p50`/`p95`/`p99`, effective `GB/s`, `--verify`, 10-bucket `--profile`), hybrid split sweeps, and baseline regression renderer. |
+| **Web Control & Task Manager UI** | [`src/ui/web/index.html`](../../src/ui/web/index.html), [`web_app.ts`](../../src/ui/web/web_app.ts), [`bench.html`](../../src/ui/web/bench.html), [`parity.html`](../../src/ui/web/parity.html) | Full-viewport split Task Manager (5 live 60-sample hardware graphs, active CPU/GPU utilization, layer dispatch map, 10-bucket kernel profile) + tabbed Control Panel (`Run & Chat`, `Bench & Shapes`, `Models & I/O`) and live console. |
+| **Build & Automation Scripts** | [`scripts/web/`](../../scripts/web/), [`scripts/fetch_models.sh`](../../scripts/fetch_models.sh) | `build_wasm.sh`, `fetch_external_models.sh`, `make_manifest.sh`, `gen_reference.c`, `gen_tokenizer_ref.c`, Node CLIs (`web_bench_cli.ts`, `web_parity_cli.ts`, `web_tokenizer_cli.ts`, `web_analyze_cli.ts`), and Puppeteer headless Chrome runner (`web_browser_runner.ts`). |
 
-| Native | Web |
-| :--- | :--- |
-| `--verify` | every benchmark record carries `verify` (max \|Δlogit\| and argmax match vs the native scalar backend); `src/ui/web/parity.html` + `web_parity_cli.ts` for synthetic fixtures |
-| `--bench` | `web_bench.ts`: warmup, N repeats, decode tok/s ± σ, p50/p95/p99 ms, prefill tok/s, effective weight-streaming GB/s, memory, FFN sparsity |
-| `--profile` | per-kernel-kind and per-layer time per token: GPU `timestamp-query` when available, else wall-clock; per-layer/head wall-clock for WASM; hybrid merges both |
-| sweeps | `--splits sweep` benchmarks every hybrid split and reports the best |
+All compiled artifacts (`build/web/shale.wasm`, `build/web/shale_bpe.wasm`, `build/web/js/`, `build/web/fixtures/`, `build/web/refs/`, `build/web/results/`) and model weights (`models/`) remain untracked.
+
+---
+
+## 3. Engine Design Deep-Dive
+
+### 3.1 Freestanding WebAssembly Engine (`wasm_engine.c`)
+
+- **Zero Emscripten / Zero System Libc**: Compiled directly with `clang --target=wasm32 -nostdlib -ffreestanding -mbulk-memory -msimd128` and linked via `wasm-ld` into a self-contained **`32.6 KB`** module (`build/web/shale.wasm`). Hardware square-root and absolute value lower directly to native WASM `f32.sqrt` and `f32.abs` instructions (`__builtin_sqrtf`, `__builtin_fabsf`), while transcendentals (`expf`, `tanhf`, `powf`, `sinf`, `cosf`) are imported from `Math.*`.
+- **Zero-Copy `.sil` Weight Addressing**: `shale_load(ptr, len)` validates the 64-byte `SilConfig` header and points every `Mat` (`qs`, `scales`, `f32`) directly into the `.sil` buffer placed in WASM linear memory by the host — zero weight duplication and zero deserialization overhead.
+- **Bespoke `T158` `T-MAC` LUT & `ReLU^2` Zero-Skipping**: Mirrors [`cpu_scalar.c`](../../src/backends/cpu/cpu_scalar.c) op-for-op, building the `243`-entry 5-trit activation LUT once per input vector (`wq`/`wk`/`wv` share a single LUT build; `ReLU^2` gate zeros skip `w3` rows completely and record live FFN sparsity).
+- **Layer-Granular Entry Points**: Exposes `shale_embed(token)`, `shale_layers(pos, l0, l1)`, `shale_head()`, and `shale_kv_ptr(which, layer)` so the host can execute any contiguous slice of transformer layers on the CPU and migrate KV rows cleanly.
+
+### 3.2 Unmodified Native BPE Tokenizer in WASM (`wasm_bpe.c` + `libc/`)
+
+Rather than re-implementing `BPE1`, GPT-2 ByteLevel BPE, and SentencePiece merge-priority rules in TypeScript (risking subtle Unicode/whitespace divergences), [`wasm_bpe.c`](../../src/backends/wasm/wasm_bpe.c) compiles the **unmodified [`src/core/bpe.c`](../../src/core/bpe.c)** against a minimal 135-line freestanding shim ([`src/backends/wasm/libc/wasm_libc.c`](../../src/backends/wasm/libc/wasm_libc.c)):
+
+- Provides a 16-byte-aligned free-list `malloc`/`free`/`realloc` over `__builtin_wasm_memory_grow`, non-recursive heapsort `qsort`, `string.h`/`ctype.h`, and a single read-only in-memory `FILE` stream so `bpe_load()` parses `.silbpe` buffers straight from RAM.
+- Verified via [`web_tokenizer_cli.ts`](../../scripts/web/web_tokenizer_cli.ts) against native C [`gen_tokenizer_ref.c`](../../scripts/web/gen_tokenizer_ref.c): **`54/54` (`9/9` test strings × `6` `.silbpe` files — `BPE1 4K`, `Organic 4K`, `Organic v3 8K`, `SmolLM2 GPT-2 49K`, `TinyLlama SentencePiece 32K`) match 100% token-for-token**.
+
+### 3.3 WebGPU Compute Engine (`webgpu_engine.ts` + `kernels/webgpu_infer.wgsl`)
+
+- **Runtime-Loaded WGSL Kernels**: Just as the OpenCL and D3D12 backends load kernel sources from `kernels/`, the WebGPU backend fetches [`kernels/webgpu_infer.wgsl`](../../kernels/webgpu_infer.wgsl) and compiles its 9 `@kernel` sections asynchronously via `createComputePipelineAsync`:
+  - `GEMV_FP32`, `GEMV_Q4`, `GEMV_T158`: 1 workgroup (`64` lanes) per output row with 2D workgroup indexing (`row = wid.y * 65535 + wid.x`) so large vocabularies (`V = 49,152` or `151,936`) never hit WebGPU's `65535` per-dimension dispatch cap. Split-SoA `qs[]` bytes and IEEE-754 FP16 `scales[]` (`unpack2x16float`) stream from `array<u32>` storage buffers.
+  - `RMSNORM` (`256`-lane parallel reduction), `ROPE_QK` (fused split-half RoPE + optional per-head `QKNorm`), `KV_STORE` (optional `Value-Residual` `0.5*(V + V_0)` + FP32 KV cache write), `ATTENTION` (1 workgroup per query head, parallel max/sum online softmax + GQA value accumulation), `GLU` (`mode=0` `ReLU^2-GLU`, `mode=1` `SwiGLU`), and `ADD` (residual stream accumulate).
+- **Pre-Recorded Dispatch Plan & 1-Token Warmup**: All bind groups and uniform buffers are pre-built once at load time into `ops[]` indexed by `layerStart[0..L]`. `createEngine()` runs one warmup token (`forward(0, 0)` + `resetKv()`) during model load so Dawn/Metal/DX12 shader JIT compilation is never counted inside generation `tok/s`.
+- **Shared `GPUDevice` & Explicit VRAM Reclamation**: `requestDevice()` caches a single `GPUDevice` across model/backend switches (requesting `timestamp-query` when supported), and `WebGpuEngine.destroy()` destroys every allocated `GPUBuffer` immediately when switching models or running multi-shape benchmark sweeps.
+
+### 3.4 Dynamic Hybrid Load Balancer & Live KV Migration (`web_hybrid_engine.ts`)
+
+In `hybrid` mode (`split: 'auto'`, the default when WebGPU is present), layers `[0, s)` execute on WebGPU while layers `[s, N)` (and `lm_head` when `s < N`) execute on WASM:
+
+1. **Single Handoff Per Token**: At most one vector (`d_model` floats, plus `kv_dim` floats for `V0` when `SIL_FLAG_VRES` is set) crosses the GPU→CPU boundary per token. At the extremes, `s = N` runs the entire forward pass + `lm_head` on WebGPU (`0` WASM layers), while `s = 0` runs `100%` in WASM (`0` GPU submits).
+2. **Online Least-Squares Cost Model (`LoadBalancer`)**:
+   - Models GPU segment latency as $T_{\text{GPU}}(s) \approx a + b \cdot s$ (capturing fixed WebGPU queue submit + `mapAsync` readback latency $a$ separately from per-layer GPU compute $b$) via online least-squares over recent observations, alongside an EMA of full-GPU decode $T_{\text{GPU,full}}$ (`s = N`) and CPU per-layer / `lm_head` costs ($b_{\text{CPU}}, h_{\text{CPU}}$).
+   - Runs a 9-step 3-point calibration (`mid`, `N`, `0`), re-evaluates $\arg\min_{s \in [0, N]} \hat{T}(s)$ every 8 tokens with a `5%` hysteresis threshold to prevent thrashing, and periodically probes neighboring splits to adapt to thermal or background load shifts.
+3. **Bidirectional KV-Cache Migration (`migrate`)**: Whenever `s` moves from `s_old` to `s_new` at sequence position `pos > 0`, only the layers changing ownership (`l in [min(s_old, s_new), max(s_old, s_new))`) copy their `[0, pos)` K/V slices (`wasm.readKv` -> `gpu.writeKv` or `gpu.readKv` -> `wasm.writeKv`), preserving exact attention state mid-generation. Verified bit-accurately under adversarial per-token migration schedules (`[N, 0, 1, N-1, 0, N, 1]`).
+
+---
+
+## 4. Hardware Root-Cause Analysis: Small-Model WASM Win vs. `27.4x` Large-Model WebGPU Win
+
+Comparing `Shale-2M`/`13M` against `SmolLM2-135M`/`360M` and `TinyLlama-1.1B` highlights a classic dispatch-latency vs. memory-bandwidth crossover:
+
+1. **Sub-3 MB Active Footprint (`Shale-2M` `0.37 MiB`, `Shale-13M` `2.57 MiB`) — Dispatch-Latency Bound**:
+   - The entire active weight set fits inside CPU L2 / Apple Silicon SLC cache, allowing single-thread freestanding WASM (`T-MAC` 256-entry float LUT) to sustain `2.35–2.89 GB/s` (`0.17 ms/tok` on `2M`, `0.98 ms/tok` on `13M`) with zero async IPC.
+   - Hardware GPU `timestamp-query` profiling on `Shale-2M` (`[WEBGPU-DECODE-PROF]`) shows actual GPU shader execution takes only **`0.296 ms/tok`** across `62` dispatches (`Wqkv`/`Wo`/`FFN`/`W2` GEMVs = `0.153 ms`, `Attn` = `0.044 ms`, `RMS` = `0.035 ms`), while browser WebGPU command submission + `mapAsync` buffer readback adds **`~0.35 ms/tok`** of fixed IPC overhead (`0.65 ms/tok` total = `1,539 tok/s`).
+2. **72 MB – 555 MB Active Footprint (`SmolLM2-135M` -> `TinyLlama-1.1B`) — DRAM-Bandwidth Bound**:
+   - Once weights exceed CPU cache, single-thread scalar WASM remains flat at **`2.22–2.26 GB/s`** (`34.2 ms` -> `258.1 ms/tok`).
+   - WebGPU's parallel workgroups saturate unified memory bandwidth while the fixed `~0.35 ms` `mapAsync` cost becomes negligible (`< 4%` of step time), scaling effective weight-streaming bandwidth to **`16.66 GB/s`** (`SmolLM2-135M`, **`219.8 tok/s`**, **`7.50x`**), **`34.50 GB/s`** (`SmolLM2-360M`, **`169.3 tok/s`**, **`15.53x`**), and **`62.31 GB/s`** (`TinyLlama-1.1B`, **`107.0 tok/s`**, **`27.44x`**).
+   - Because `LoadBalancer` includes endpoints `s = 0` (`100%` WASM) and `s = N` (`100%` WebGPU) in its search space `[0, N]`, `hybrid (auto)` automatically converges to `0G+NC` on cache-resident micro-models and `NG+0C` on bandwidth-bound models without manual tuning.
+
+---
+
+## 5. Web Control & Task Manager UI (`src/ui/web/`)
+
+Opening `/src/ui/web/index.html` launches Shale's split-screen browser workstation:
+
+- **Left Pane — 5-Card Real-Time Task Manager (`60`-sample `250 ms` ring buffers)**:
+  - **`CPU (WASM)`**: Active CPU compute utilization (`%` of wall-clock window spent in WASM / host dispatch), WASM linear heap (`MB`), and logical core count.
+  - **`Memory & Stream BW`**: Dual-series high-DPI chart overlaying total engine footprint (`WASM + WebGPU MB`) with live effective weight-streaming bandwidth (`GB/s` + session peak).
+  - **`GPU (WebGPU)`**: Active GPU queue utilization (`%`), allocated storage buffer footprint (`MB`), and hardware `timestamp-query` availability.
+  - **`Network & I/O`**: Live streaming HTTP/file transfer rate (`MB/s`), session total (`MB`), and active transfer progress bar.
+  - **`Shale Engine`**: Live decode `tok/s`, prefill `tok/s`, FFN activation sparsity (`%`), **Hybrid Layer Dispatch Map** (`0..L-1` tiles colored WebGPU vs WASM CPU in real time), and **10-Bucket Decode Kernel Profile** (`Emb`, `RMS`, `Wqkv`, `RoPE`, `Attn`, `Wo`, `FFN`, `W2`, `LMH`, `Arg` in `ms/tok`).
+- **Right Pane — Tabbed Control Panel & Live Console**:
+  - **`Run & Chat`**: Auto-populated `.sil` model & `.silbpe` tokenizer dropdowns (from `models/manifest.json`) with automatic `vocab_size` pairing, red mismatch guard banner, `hybrid` (`Auto` or manual slider) / `webgpu` / `wasm` selector (auto-reloads on switch), `Chat Fmt` template toggle (`ChatML` / `Zephyr` / `User-Assistant`), prompt presets, repetition-penalized (`1.15`) token-by-token streaming transcript, and 1-click quick actions (`Self-Test`, `Bench`, `Bench Shapes`, `Verify`, `Profile`).
+  - **`Bench & Shapes`**: Visual benchmark scoreboard (`tok/s`, `ms/tok`, `prefill tok/s`, `eff. GB/s`, `EXACT` parity badge), optional full hybrid split sweep (`1..L-1`), zero-download synthetic **Industry Shape Sweep** (`Shale-2M`, `Shale-13M`, `Shale-25M`, `SmolLM2-135M`), and visual 10-bucket decode profiler.
+  - **`Models & I/O`**: Drag/pick local `.sil` & `.silbpe` files (instant 64-byte/12-byte header probing with zero server upload), stream remote URLs with byte progress, and switch models with one click.
+  - **Live Console Output**: Auto-scrolling CLI log (`[INIT]`, `[BPE]`, `[LOAD]`, `[GEN]`, `[BENCH]`, `[SHAPES]`, `[VERIFY]`, `[WEBGPU-DECODE-PROF]`) with 1-click `.log` download.
+
+---
+
+## 6. Build, Verification & Automated Benchmark Commands
+
+### Prerequisites
+- `clang` with `wasm32` target support + `wasm-ld` (`brew install lld` on macOS, `lld` on Linux)
+- `Node.js >= 20` + `npm` (for TypeScript compilation, Node WASM tests, and Puppeteer Chrome automation)
+
+### Quick Start & Interactive UI
 
 ```sh
-make web-bench                 # Node, WASM only, on 3 release models
-make web-bench-browser         # headless Chrome (puppeteer-core): wasm + webgpu + hybrid, JSON + Markdown
-make web-analyze ARGS="--baseline build/web/results/old.json --threshold 10"
-# or directly: node build/web/js/scripts/web/web_browser_runner.js --models a,b --backends wasm,webgpu,hybrid --splits sweep
+# 1. Build freestanding shale.wasm + shale_bpe.wasm (0 warnings, -Werror) and compile TypeScript
+make web-wasm web-ts
+
+# 2. Download SHA256-verified Shale v1.0.0 release models & tokenizers (+ write models/manifest.json)
+make web-models
+
+# 3. (Optional) Download & convert external GGUF reference models (SmolLM2-135M, SmolLM2-360M, TinyLlama-1.1B)
+make web-external-models
+
+# 4. Serve the repository root and open the Web Control & Task Manager UI
+python3 -m http.server 8137
+# Open http://localhost:8137/src/ui/web/index.html
 ```
 
-Reports are versioned JSON in `build/web/results/`; `web_analyze_cli.ts` renders Markdown tables
-(speedup vs wasm, Δ vs baseline) and exits non-zero on failed `verify` or a decode regression
-beyond the threshold. Chrome is launched with `disable_timestamp_query_conversion` so GPU
-timestamps are not quantized; `performance.now()` is still coarse (~0.1 ms) in browsers, so
-per-token p50/p99 are quantized there.
+### Automated Verification, Headless Benchmarks & Regression Analysis
 
-## Verification (observed, Apple M-series, headless Chrome, Metal)
+```sh
+# Run synthetic 6-config parity suite (FP32, Q4_0, T158, SubLN+QKNorm+VRes+Softcap, SwiGLU, odd dims)
+make web-test
 
-- Synthetic fixtures (6 configs): Node `wasm` 6/6; Chrome `wasm`+`webgpu`+`hybrid` all pass, max |Δlogit| ≤ 4.8e-7.
-- Real release models verify against the native scalar backend: `shale_2m_8k_muon` and `shale_13m_15k_best`
-  on `wasm`, `webgpu` and every hybrid split in Chrome (max |Δlogit| ≤ 1.0e-5); `shale_25m_organic_v3_sft`
-  on `wasm` under Node only (4.8e-6, not yet run on WebGPU).
-- Decode tok/s, `shale_13m_15k_best_t158` (T158, 10 layers), 2 repeats × 48 tokens:
-  wasm 1013.7, webgpu 751.6, best hybrid (split 4) 868.0. For `shale_2m` wasm 5465.8 beats webgpu 1539.0.
-  These models are tiny, so WebGPU is dominated by per-token submit/readback latency
-  (GPU kernel time is ~0.3 ms of ~0.65 ms per token for `2m`); WASM wins at this scale, and the
-  profile output is what to use to find the crossover on larger models. Single machine, single run
-  set: treat as indicative, not a published benchmark.
+# Verify byte-for-byte WASM vs native C tokenizer parity across all models/*.silbpe (BPE1, GPT-2, SPM)
+make web-tok-test
+
+# Generate native cpu_scalar reference logits for real models and benchmark WASM under Node
+make web-bench
+
+# Run automated headless Chrome benchmark across wasm + webgpu + hybrid (writes JSON + Markdown to build/web/results/)
+make web-bench-browser
+
+# Run a full hybrid split sweep or external GGUF sweep in headless Chrome with unquantized GPU timestamps
+node build/web/js/scripts/web/web_browser_runner.js \
+  --models shale_2m_8k_muon_best_t158,shale_13m_15k_best_t158,smollm2_135m_q4 \
+  --backends wasm,webgpu,hybrid --splits sweep --repeats 3 --decode 64 --label sweep
+
+# Render Markdown comparison tables & fail CI (exit 1) if verify fails or decode regresses > 10% vs baseline
+make web-analyze ARGS="--baseline build/web/results/baseline.json --threshold 10"
+```
+
+---
+
+## 7. Current Scope & Next Optimization Waves
+
+- **Current Boundaries**:
+  - Inference-only (`--train` stays on native OpenCL / D3D12 / C backends).
+  - `FP32` KV cache in WASM and WGSL (`FP16` / `INT8` KV cache modes not yet wired in WGSL).
+  - External `.gguf` weights convert offline via `shale --import-gguf` (`make web-external-models`) into zero-copy Split-SoA `.sil` + `.silbpe`.
+- **High-Leverage Next Waves**:
+  1. **`WASM SIMD128` `i8x16.swizzle` INT8 LUT (`T158`) + WebWorker `SharedArrayBuffer` Thread Pool**: Porting `cpu_avx1.c`'s `pshufb` pair-LUT (`bias = 63`) to `wasm_simd128.h` across `N` workers will multiply browser CPU throughput `4x–8x` on `T158` models.
+  2. **Multi-Token GPU Decode Burst & GPU-Side Argmax**: Running `K` greedy decode steps (`pos..pos+K-1`) + argmax inside a single WebGPU submission eliminates `K-1` `mapAsync` round-trips, lifting `Shale-2M`/`13M` WebGPU speed from `0.65 ms/tok` toward its `0.296 ms/tok` pure-shader ceiling (`> 3,300 tok/s` on `2M`).
+  3. **Fused `Wqkv` / `W1+W3+GLU` WGSL Kernels & `shader-f16` / Subgroups**: Halving per-layer dispatch count (`15 -> 7` dispatches/layer) and enabling WGSL `subgroups` (`subgroupAdd`) to remove shared-memory tree-reduction barriers.

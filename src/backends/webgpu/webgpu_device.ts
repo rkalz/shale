@@ -22,14 +22,20 @@ export async function describeWebGpu(): Promise<WebGpuInfo | null> {
   };
 }
 
+let cachedDevice: GPUDevice | null = null;
+
 export async function requestDevice(): Promise<GPUDevice> {
+  if (cachedDevice) return cachedDevice;
   if (typeof navigator === 'undefined' || !navigator.gpu) throw new Error('WebGPU is not available in this environment');
   const adapter = await navigator.gpu.requestAdapter();
   if (!adapter) throw new Error('No WebGPU adapter found');
   const l = adapter.limits;
   const requiredFeatures: GPUFeatureName[] = adapter.features.has('timestamp-query') ? ['timestamp-query'] : [];
-  return adapter.requestDevice({ requiredFeatures, requiredLimits: {
+  const dev = await adapter.requestDevice({ requiredFeatures, requiredLimits: {
     maxStorageBufferBindingSize: l.maxStorageBufferBindingSize, maxBufferSize: l.maxBufferSize } });
+  cachedDevice = dev;
+  void dev.lost.then(() => { if (cachedDevice === dev) cachedDevice = null; });
+  return dev;
 }
 
 /** Environment description for benchmark reports (browser UA, adapter info, device features). */

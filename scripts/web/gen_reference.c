@@ -64,6 +64,12 @@ static int ref_for_model(const char* model_path, const char* out_path, int n) {
     fprintf(f, "]}\n");
     fclose(f);
     printf("wrote %s (%d tokens, vocab %d)\n", out_path, n, c->vocab_size);
+    sil_free_aligned(all);
+    sil_free_aligned(am);
+    sil_free_aligned(toks);
+    sil_free_aligned(logits);
+    cpu_scalar_free(st);
+    sil_model_free(m);
     return 0;
 }
 

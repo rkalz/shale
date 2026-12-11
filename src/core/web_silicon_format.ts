@@ -117,3 +117,214 @@ export function ropeTables(cfg: SilConfig): { cos: Float32Array; sin: Float32Arr
   }
   return { cos, sin };
 }
+
+export const BPE_MAGIC = 0x31455042;  // "BPE1"
+export const BPE2_MAGIC = 0x32455042; // "BPE2"
+
+/** Lightweight 64-byte .sil header probe (probe_sil_header). */
+export function probeSilHeader(buf: ArrayBuffer): SilConfig | null {
+  if (buf.byteLength < 64) return null;
+  const dv = new DataView(buf);
+  const magic = dv.getUint32(0, true), version = dv.getUint32(4, true);
+  if (magic !== SIL_MAGIC || version !== 1) return null;
+  const i32 = (o: number): number => dv.getInt32(o, true);
+  const nHeads = i32(20), nKvHeads = i32(24), headDim = i32(28);
+  if (nKvHeads <= 0 || nHeads % nKvHeads !== 0) return null;
+  return {
+    magic, version,
+    vocab: i32(8), dModel: i32(12), nLayers: i32(16), nHeads, nKvHeads,
+    headDim, dFf: i32(32), maxSeq: i32(36),
+    ropeTheta: dv.getFloat32(40, true), rmsEps: dv.getFloat32(44, true),
+    quant: i32(48), tied: i32(52), subln: i32(56), flags: dv.getUint32(60, true),
+    qDim: nHeads * headDim, kvDim: nKvHeads * headDim,
+  };
+}
+
+/** Lightweight 12-byte .silbpe header probe (probe_bpe_header). */
+export function probeBpeHeader(buf: ArrayBuffer): { vocab: number; version: 1 | 2 } | null {
+  if (buf.byteLength < 12) return null;
+  const dv = new DataView(buf);
+  const magic = dv.getUint32(0, true);
+  if (magic === BPE_MAGIC) {
+    const vs = dv.getInt32(4, true);
+    return vs > 0 ? { vocab: vs, version: 1 } : null;
+  }
+  if (magic === BPE2_MAGIC) {
+    const vs = dv.getInt32(8, true);
+    return vs > 0 ? { vocab: vs, version: 2 } : null;
+  }
+  return null;
+}
+
+function fp32ToFp16(val: number): number {
+  const f32 = new Float32Array(1);
+  const u32 = new Uint32Array(f32.buffer);
+  f32[0] = val;
+  const x = u32[0];
+  const sign = (x >>> 16) & 0x8000;
+  let exp = ((x >>> 23) & 0xff) - 127 + 15;
+  const mant = x & 0x7fffff;
+  if (exp <= 0) return sign;
+  if (exp >= 31) return sign | 0x7c00;
+  return sign | (exp << 10) | (mant >>> 13);
+}
+
+export interface SyntheticSilSpec {
+  vocab: number;
+  dModel: number;
+  nLayers: number;
+  nHeads: number;
+  nKvHeads: number;
+  headDim: number;
+  dFf: number;
+  maxSeq?: number;
+  quant: number;
+  subln?: number;
+  flags?: number;
+  seed?: number;
+}
+
+/**
+ * Direct in-browser synthetic .sil generator matching sil_model_create_synthetic_direct() in silicon_format.c.
+ * Used for zero-download Self-Test (`--self-test`) and Industry Shape Sweep (`--bench-shapes`).
+ */
+export function createSyntheticSil(spec: SyntheticSilSpec): ArrayBuffer {
+  const maxSeq = spec.maxSeq ?? 64;
+  const subln = spec.subln ?? 0;
+  const flags = spec.flags ?? 0;
+  const qt = spec.quant;
+  const qDim = spec.nHeads * spec.headDim;
+  const kvDim = spec.nKvHeads * spec.headDim;
+
+  const matBytes = (rows: number, cols: number): { pcols: number; qb: number; sc: number; bytes: number } => {
+    if (qt === QUANT.FP32) {
+      const b = rows * cols * 4;
+      return { pcols: cols, qb: b, sc: 0, bytes: b };
+    }
+    if (qt === QUANT.Q4_0) {
+      const pcols = alignUp(cols, 32);
+      const qb = alignUp(rows * (pcols / 2), 128);
+      const sc = alignUp(rows * (pcols / 32), 64);
+      return { pcols, qb, sc, bytes: qb + sc * 2 };
+    }
+    const pcols = Math.ceil(cols / 80) * 80;
+    const qb = alignUp(rows * (pcols / 5), 128);
+    const sc = alignUp(rows, 64);
+    return { pcols, qb, sc, bytes: qb + sc * 2 };
+  };
+
+  let total = 64 + (spec.vocab * spec.dModel + spec.dModel) * 4 + matBytes(spec.vocab, spec.dModel).bytes;
+  const perLayerNorm = (2 * spec.dModel + (subln ? qDim + spec.dFf : 0)) * 4;
+  const perLayerMats =
+    matBytes(qDim, spec.dModel).bytes +
+    2 * matBytes(kvDim, spec.dModel).bytes +
+    matBytes(spec.dModel, qDim).bytes +
+    2 * matBytes(spec.dFf, spec.dModel).bytes +
+    matBytes(spec.dModel, spec.dFf).bytes;
+  total += spec.nLayers * (perLayerNorm + perLayerMats);
+
+  const buf = new ArrayBuffer(total);
+  const dv = new DataView(buf);
+  dv.setUint32(0, SIL_MAGIC, true);
+  dv.setUint32(4, 1, true);
+  dv.setInt32(8, spec.vocab, true);
+  dv.setInt32(12, spec.dModel, true);
+  dv.setInt32(16, spec.nLayers, true);
+  dv.setInt32(20, spec.nHeads, true);
+  dv.setInt32(24, spec.nKvHeads, true);
+  dv.setInt32(28, spec.headDim, true);
+  dv.setInt32(32, spec.dFf, true);
+  dv.setInt32(36, maxSeq, true);
+  dv.setFloat32(40, 10000.0, true);
+  dv.setFloat32(44, 1e-5, true);
+  dv.setInt32(48, qt, true);
+  dv.setInt32(52, 1, true);
+  dv.setInt32(56, subln, true);
+  dv.setUint32(60, flags, true);
+
+  let rng = (spec.seed ?? 1337) >>> 0 || 1337;
+  const nextU32 = (): number => {
+    rng ^= rng << 13; rng >>>= 0;
+    rng ^= rng >>> 17;
+    rng ^= rng << 5; rng >>>= 0;
+    return rng;
+  };
+  const nextSigned = (): number => ((nextU32() & 0xffff) / 32768.0) - 1.0;
+
+  let cur = 64;
+  const fillOnes = (n: number): void => {
+    const a = new Float32Array(buf, cur, n);
+    a.fill(1.0);
+    cur += n * 4;
+  };
+  const fillRandF32 = (n: number, scale: number): void => {
+    const a = new Float32Array(buf, cur, n);
+    for (let i = 0; i < n; i++) a[i] = nextSigned() * scale;
+    cur += n * 4;
+  };
+  const fillMat = (rows: number, cols: number, scale: number): void => {
+    const info = matBytes(rows, cols);
+    if (qt === QUANT.FP32) {
+      fillRandF32(rows * cols, scale);
+      return;
+    }
+    const qs = new Uint8Array(buf, cur, info.qb);
+    cur += info.qb;
+    const sc = new Uint16Array(buf, cur, info.sc);
+    cur += info.sc * 2;
+    const hScale = fp32ToFp16(scale);
+    if (qt === QUANT.Q4_0) {
+      const rowQb = info.pcols / 2, nb = info.pcols / 32;
+      const dH = fp32ToFp16(scale / 7.0);
+      for (let r = 0; r < rows; r++) {
+        for (let b = 0; b < nb; b++) sc[r * nb + b] = dH;
+        const base = r * rowQb;
+        for (let c = 0; c < rowQb; c++) {
+          const col0 = 2 * c, col1 = col0 + 1;
+          const u0 = col0 < cols ? (nextU32() & 15) : 8;
+          const u1 = col1 < cols ? (nextU32() & 15) : 8;
+          qs[base + c] = u0 | (u1 << 4);
+        }
+      }
+    } else {
+      const ng = info.pcols / 5;
+      for (let r = 0; r < rows; r++) {
+        sc[r] = hScale;
+        const base = r * ng;
+        for (let g = 0; g < ng; g++) {
+          const c0 = g * 5;
+          if (c0 + 4 < cols) {
+            qs[base + g] = nextU32() % 243;
+          } else {
+            let code = 0, p3 = 1;
+            for (let k = 0; k < 5; k++) {
+              const t = c0 + k < cols ? (nextU32() % 3) : 1;
+              code += t * p3;
+              p3 *= 3;
+            }
+            qs[base + g] = code;
+          }
+        }
+      }
+    }
+  };
+
+  fillRandF32(spec.vocab * spec.dModel, 0.04);
+  fillOnes(spec.dModel);
+  fillMat(spec.vocab, spec.dModel, 0.04);
+  const sc = 1.0 / Math.sqrt(spec.dModel);
+  const w2Sc = 0.5 / Math.sqrt(spec.dFf);
+  for (let l = 0; l < spec.nLayers; l++) {
+    fillOnes(spec.dModel);
+    fillOnes(spec.dModel);
+    if (subln) { fillOnes(qDim); fillOnes(spec.dFf); }
+    fillMat(qDim, spec.dModel, sc);
+    fillMat(kvDim, spec.dModel, sc);
+    fillMat(kvDim, spec.dModel, sc);
+    fillMat(spec.dModel, qDim, sc * 0.5);
+    fillMat(spec.dFf, spec.dModel, sc);
+    fillMat(spec.dFf, spec.dModel, sc);
+    fillMat(spec.dModel, spec.dFf, w2Sc);
+  }
+  return buf;
+}

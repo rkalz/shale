@@ -2,93 +2,264 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Shale Web — WASM / WebGPU / Hybrid</title>
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
 <meta http-equiv="Pragma" content="no-cache">
 <meta http-equiv="Expires" content="0">
+<title>Shale // Web (WASM + WebGPU + Hybrid)</title>
 <style>
-  :root { color-scheme: dark; --bg:#0f1115; --panel:#181b22; --line:#2a2f3a; --fg:#e6e8ee; --dim:#8b93a5; --gpu:#4fc3f7; --cpu:#ffb74d; --ok:#81c784; --bad:#e57373; }
-  * { box-sizing: border-box; }
-  body { margin:0; background:var(--bg); color:var(--fg); font:13px/1.45 ui-monospace,Menlo,Consolas,monospace; }
-  header { padding:10px 16px; border-bottom:1px solid var(--line); display:flex; gap:16px; align-items:baseline; }
-  header h1 { margin:0; font-size:16px; } header span { color:var(--dim); }
-  main { display:grid; grid-template-columns: 1fr 1fr; gap:12px; padding:12px; }
-  section { background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:10px 12px; min-width:0; }
-  section h2 { margin:0 0 8px; font-size:12px; text-transform:uppercase; letter-spacing:.08em; color:var(--dim); }
-  label { display:inline-flex; gap:6px; align-items:center; margin:2px 10px 2px 0; }
-  input, select, button, textarea { background:#0f1115; color:var(--fg); border:1px solid var(--line); border-radius:4px; padding:4px 8px; font:inherit; }
-  button { cursor:pointer; } button:hover { border-color:var(--gpu); } button:disabled { opacity:.4; cursor:default; }
-  textarea { width:100%; min-height:54px; resize:vertical; }
-  #out { white-space:pre-wrap; word-break:break-all; min-height:60px; max-height:160px; overflow:auto; background:#0f1115; padding:6px; border-radius:4px; border:1px solid var(--line); }
-  #big { font-size:34px; font-weight:700; } #big small { font-size:13px; color:var(--dim); font-weight:400; }
-  .kv { display:grid; grid-template-columns: auto 1fr; gap:2px 12px; } .kv div:nth-child(odd){ color:var(--dim); }
-  #layers { display:flex; gap:3px; flex-wrap:wrap; margin:6px 0; }
-  #layers div { width:26px; height:20px; border-radius:3px; text-align:center; font-size:10px; line-height:20px; color:#000; }
-  .bar { display:flex; align-items:center; gap:8px; margin:2px 0; } .bar .n { width:150px; color:var(--dim); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  .bar .t { flex:1; background:#0f1115; height:10px; border-radius:3px; overflow:hidden; } .bar .t i { display:block; height:100%; background:var(--gpu); }
-  .bar .v { width:90px; text-align:right; }
-  #log { height:230px; overflow:auto; background:#0f1115; border:1px solid var(--line); border-radius:4px; padding:4px 6px; font-size:12px; }
-  #log .debug{color:var(--dim)} #log .warn{color:var(--cpu)} #log .error{color:var(--bad)}
-  canvas { width:100%; height:70px; background:#0f1115; border:1px solid var(--line); border-radius:4px; }
-  .wide { grid-column: 1 / -1; }
-  .pill { padding:1px 8px; border-radius:10px; background:#0f1115; border:1px solid var(--line); }
+  *{box-sizing:border-box}
+  html,body{height:100%;margin:0;overflow:hidden}
+  body{display:flex;flex-direction:column;background:#0e1117;color:#e6edf3;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px}
+  @media(max-width:980px){html,body{height:auto;overflow:auto}.wrap{grid-template-columns:1fr!important;flex:none;height:auto}.tm{min-height:560px}}
+  .top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding:9px 14px;background:#161b22;border-bottom:1px solid #2d3542;flex-shrink:0}
+  .brand-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+  .brand{font-size:15px;font-weight:700;color:#58a6ff}
+  .badge{font-size:11px;font-weight:700;padding:2px 8px;border-radius:4px;border:1px solid #2ea043;background:#112d1d;color:#3fb950}
+  .badge.warn{border-color:#d29922;background:#2d220e;color:#d29922}
+  .sub{color:#8b949e;font-size:12px}
+  .tabs{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+  button,input,select{background:#1c232d;color:#e6edf3;border:1px solid #30363d;border-radius:4px;padding:5px 9px;font-family:inherit;font-size:12px}
+  button{cursor:pointer}
+  button:hover:not(:disabled){border-color:#58a6ff}
+  button:disabled,select:disabled,input:disabled{opacity:.45;cursor:default}
+  button.act{background:#1f6feb;border-color:#388bfd;color:#fff}
+  button.go{background:#238636;border-color:#2ea043;color:#fff}
+  button.go:hover:not(:disabled){border-color:#3fb950}
+  button.stop{background:#da3633;border-color:#f85149;color:#fff}
+  select.err{border-color:#f85149;color:#f85149}
+  .wrap{width:100%;flex:1;min-height:0;padding:10px 12px;display:grid;grid-template-columns:minmax(500px,1.28fr) minmax(400px,1fr);gap:10px}
+  .tm{display:grid;grid-template-columns:220px 1fr;gap:10px;background:#161b22;border:1px solid #2d3542;border-radius:6px;padding:10px;min-height:0;overflow:hidden}
+  @media(max-width:740px){.tm{grid-template-columns:1fr}}
+  .cards{display:flex;flex-direction:column;gap:6px;min-height:0;height:100%}
+  .card{flex:0 0 auto;min-height:54px;display:flex;align-items:center;justify-content:space-between;gap:6px;padding:7px 9px;background:#0e1117;border:1px solid #2d3542;border-radius:5px;cursor:pointer}
+  .card:hover{border-color:#445063}
+  .card.sel{border-color:#58a6ff;background:#132032}
+  .card-t{font-weight:700;font-size:12px}
+  .card-s{font-size:11px;color:#8b949e;margin-top:2px}
+  .spark{width:66px;height:34px;flex-shrink:0}
+  .sys-box{flex:1;min-height:110px;background:#0e1117;border:1px solid #2d3542;border-radius:5px;padding:8px 9px;display:flex;flex-direction:column;gap:4px;overflow-y:auto;font-size:11px}
+  .sys-h{font-weight:700;color:#8b949e;font-size:10px;text-transform:uppercase;letter-spacing:.4px;margin-bottom:2px}
+  .sys-r{display:flex;justify-content:space-between;gap:6px;border-bottom:1px solid #161b22;padding-bottom:3px}
+  .sys-k{color:#8b949e}.sys-v{color:#e6edf3;font-weight:600;text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .det{display:flex;flex-direction:column;gap:8px;min-width:0;min-height:0;height:100%}
+  .det-hdr{display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px;flex-shrink:0}
+  .det-title{font-size:15px;font-weight:700}
+  .det-sub{color:#8b949e;font-size:12px}
+  .cv-wrap{position:relative;flex:1.15;min-height:130px;background:#0b0f14;border:1px solid #2d3542;border-radius:4px;overflow:hidden}
+  .main-cv{position:absolute;inset:0;width:100%;height:100%;display:block}
+  .det-extra{flex:1;min-height:135px;background:#0b0f14;border:1px solid #2d3542;border-radius:4px;padding:8px 10px;overflow-y:auto;display:flex;flex-direction:column;gap:6px}
+  .sec-lbl{display:flex;justify-content:space-between;align-items:center;font-size:11px;font-weight:700;color:#58a6ff;text-transform:uppercase;letter-spacing:.4px}
+  .layers{display:flex;gap:3px;flex-wrap:wrap}
+  .lyr{min-width:22px;height:19px;padding:0 3px;border-radius:3px;text-align:center;font-size:10px;font-weight:700;line-height:19px;color:#081018}
+  .pbar{display:flex;align-items:center;gap:7px;font-size:11px;margin:1px 0}
+  .pbar .k{width:56px;color:#8b949e;flex-shrink:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .pbar .k.wide{width:138px}
+  .pbar .t{flex:1;height:9px;background:#161b22;border-radius:3px;overflow:hidden}
+  .pbar .t i{display:block;height:100%;background:#3fb950}
+  .pbar .v{width:76px;text-align:right;color:#c9d1d9;flex-shrink:0}
+  .pbar .v.wide{width:205px}
+  .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(122px,1fr));gap:6px;flex-shrink:0}
+  .stat{background:#0e1117;border:1px solid #2d3542;border-radius:4px;padding:6px 8px}
+  .stat-k{font-size:11px;color:#8b949e}
+  .stat-v{font-size:13px;font-weight:700;margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .right-col{display:flex;flex-direction:column;gap:8px;min-height:0}
+  .panel{background:#161b22;border:1px solid #2d3542;border-radius:6px;padding:9px 11px;display:flex;flex-direction:column;gap:7px}
+  .log-panel{flex:1;min-height:0}
+  .bar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;justify-content:space-between}
+  .row{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+  .ctabs{display:flex;flex-wrap:wrap;gap:5px;border-bottom:1px solid #2d3542;padding-bottom:6px;flex:1}
+  .ctab{padding:4px 9px;font-size:11px;background:#0e1117}
+  .ctab.act{background:#1f6feb;border-color:#388bfd;color:#fff}
+  .chat-box{background:#0b0f14;border:1px solid #2d3542;border-radius:4px;padding:7px 9px;min-height:84px;max-height:145px;overflow-y:auto;font-size:12px;line-height:1.42;color:#e6edf3;white-space:pre-wrap;word-break:break-word}
+  .chat-box.empty{color:#8b949e}
+  .bench-vis{background:#0b0f14;border:1px solid #2d3542;border-radius:4px;padding:8px 10px;max-height:190px;overflow-y:auto;display:flex;flex-direction:column;gap:4px;font-size:11px}
+  .io-box{background:#0b0f14;border:1px solid #2d3542;border-radius:4px;padding:7px 9px;font-size:11px;display:flex;flex-direction:column;gap:5px}
+  .prog{height:12px;background:#161b22;border:1px solid #2d3542;border-radius:3px;overflow:hidden}
+  .prog i{display:block;height:100%;background:#3fb950;transition:width .1s linear}
+  .lan-list{max-height:135px;overflow-y:auto;display:flex;flex-direction:column;gap:4px;background:#0b0f14;border:1px solid #2d3542;border-radius:4px;padding:6px}
+  .lan-it{display:flex;justify-content:space-between;align-items:center;gap:6px;font-size:11px;border-bottom:1px solid #161b22;padding-bottom:3px}
+  .warn-banner{background:#2d1215;border:1px solid #f85149;color:#ffa198;border-radius:4px;padding:5px 8px;font-size:11px}
+  pre#logs{margin:0;background:#0b0f14;border:1px solid #2d3542;border-radius:4px;padding:9px;flex:1;min-height:160px;overflow-y:auto;white-space:pre-wrap;word-break:break-word;font-size:12px;line-height:1.38;color:#c9d1d9}
+  .toast-wrap{position:fixed;top:56px;right:16px;z-index:9000;display:flex;flex-direction:column;gap:8px;pointer-events:none}
+  .toast{width:330px;background:#161b22;border:1px solid #30363d;border-left:4px solid #58a6ff;border-radius:5px;padding:8px 11px;box-shadow:0 8px 24px rgba(0,0,0,.5)}
+  .toast.ok{border-left-color:#3fb950}.toast.err{border-left-color:#f85149}
+  .toast-t{font-weight:700;font-size:12px;margin-bottom:2px}
+  .toast-d{font-size:11px;color:#8b949e}
+  .hide{display:none!important}
 </style>
 </head>
 <body>
-<header><h1>Shale Web</h1><span>inference on WASM · WebGPU · hybrid</span><span id="status" class="pill">Ready</span><span id="env" class="pill"></span></header>
-<main>
-  <section>
-    <h2>Model &amp; backend</h2>
-    <div><label>Model <select id="modelsel"></select></label> <label>or local file <input type="file" id="file" accept=".sil"></label></div>
-    <div>
-      <label>Backend
-        <select id="backend"><option>wasm</option><option>webgpu</option><option selected>hybrid</option></select>
-      </label>
-      <label id="splitWrap"><input type="checkbox" id="autosplit" checked> auto &nbsp; GPU layers <input type="range" id="split" min="1" max="1" value="1" disabled><b id="splitv">auto</b></label>
-      <button id="load" disabled>Load</button>
+<div class="toast-wrap" id="toastWrap"></div>
+
+<div class="top">
+  <div>
+    <div class="brand-row">
+      <span class="brand">Shale // Web Control &amp; Task Manager</span>
+      <span class="badge" id="hwBadge">Checking WebGPU…</span>
     </div>
-    <div id="layers"></div>
-    <div style="color:var(--dim)"><span style="color:var(--gpu)">■</span> WebGPU &nbsp; <span style="color:var(--cpu)">■</span> WASM (CPU)</div>
-    <div class="kv" id="modelinfo" style="margin-top:8px"></div>
-  </section>
+    <div class="sub" id="st">Initializing WebAssembly &amp; WebGPU runtime…</div>
+  </div>
+  <div class="tabs">
+    <button id="m_split" class="act">Split (TM + Controls)</button>
+    <button id="m_tm">Task Manager</button>
+    <button id="m_logs">Controls &amp; Logs</button>
+  </div>
+</div>
 
-  <section>
-    <h2>Generate</h2>
-    <textarea id="prompt">Hello</textarea>
-    <div style="margin-top:4px">
-      <label>max new <input id="maxnew" type="number" value="48" style="width:64px"></label>
-      <label>temp <input id="temp" type="number" value="0" step="0.1" style="width:56px"></label>
-      <button id="go" disabled>Generate</button><button id="stop" disabled>Stop</button>
-      <button id="benchbtn" disabled>Benchmark</button>
+<div class="wrap" id="wrap">
+  <div class="tm" id="tmPanel">
+    <div class="cards" id="cards">
+      <div class="card sel" id="c_cpu"><div><div class="card-t">CPU (WASM)</div><div class="card-s" id="cs_cpu">0.0%</div></div><canvas class="spark" id="sp_cpu"></canvas></div>
+      <div class="card" id="c_mem"><div><div class="card-t">Memory &amp; Stream BW</div><div class="card-s" id="cs_mem">0 MB | 0.0 GB/s</div></div><canvas class="spark" id="sp_mem"></canvas></div>
+      <div class="card" id="c_gpu"><div><div class="card-t">GPU (WebGPU)</div><div class="card-s" id="cs_gpu">0.0% | 0 MB</div></div><canvas class="spark" id="sp_gpu"></canvas></div>
+      <div class="card" id="c_net"><div><div class="card-t">Network &amp; I/O</div><div class="card-s" id="cs_net">0.0 MB/s</div></div><canvas class="spark" id="sp_net"></canvas></div>
+      <div class="card" id="c_eng"><div><div class="card-t">Shale Engine</div><div class="card-s" id="cs_eng">Idle</div></div><canvas class="spark" id="sp_eng"></canvas></div>
+      <div class="sys-box" id="sysBox"></div>
     </div>
-    <div id="out"></div>
-  </section>
+    <div class="det">
+      <div class="det-hdr">
+        <div class="det-title" id="dt_t">CPU (WebAssembly)</div>
+        <div class="det-sub" id="dt_s">Active utilization &amp; layer dispatch</div>
+      </div>
+      <div class="cv-wrap"><canvas class="main-cv" id="mainCv"></canvas></div>
+      <div class="det-extra" id="detExtra">
+        <div id="layerSec">
+          <div class="sec-lbl">
+            <span id="layerHdr">Hybrid Layer Dispatch</span>
+            <span style="font-weight:400;text-transform:none;color:#8b949e"><span style="color:#3fb950">■</span> WebGPU &nbsp;<span style="color:#58a6ff">■</span> WASM CPU</span>
+          </div>
+          <div class="layers" id="layers" style="margin-top:5px"></div>
+          <div class="sub" id="schedInfo" style="font-size:11px;margin-top:4px"></div>
+        </div>
+        <div id="profSec">
+          <div class="sec-lbl">
+            <span id="profHdr">Decode Kernel Profile (ms/tok)</span>
+            <button id="btnInlineProf" style="padding:2px 7px;font-size:10px">Run Decode Profile</button>
+          </div>
+          <div id="profBars" style="margin-top:4px;color:#8b949e;font-size:11px">Click Profile or Bench to capture per-kernel Emb/RMS/Wqkv/RoPE/Attn/Wo/FFN/W2/LMH/Arg timings.</div>
+        </div>
+        <div id="ioSec" class="hide">
+          <div class="sec-lbl"><span>Active &amp; Recent Asset Transfers</span></div>
+          <div id="tmIoList" style="margin-top:4px;font-size:11px;color:#8b949e">No active transfers.</div>
+        </div>
+      </div>
+      <div class="stats" id="statsGrid"></div>
+    </div>
+  </div>
 
-  <section>
-    <h2>Throughput &amp; utilization</h2>
-    <div id="big">0.0 <small>tok/s</small></div>
-    <div id="util" style="margin:6px 0"></div>
-    <canvas id="spark" width="600" height="70"></canvas>
-    <div class="kv" id="gauges" style="margin-top:6px"></div>
-  </section>
+  <div class="right-col" id="rightCol">
+    <div class="panel" id="ctrlPanel">
+      <div class="bar">
+        <div class="ctabs">
+          <button class="ctab act" id="ct_run">Run &amp; Chat</button>
+          <button class="ctab" id="ct_ben">Bench &amp; Shapes</button>
+          <button class="ctab" id="ct_io">Models &amp; I/O</button>
+        </div>
+        <div class="row">
+          <button class="stop" id="btnStop" disabled>Stop</button>
+        </div>
+      </div>
 
-  <section>
-    <h2>Profile (ms/tok)</h2>
-    <div id="phases" style="color:var(--dim)">Run Generate or Benchmark to see kernel profile.</div>
-    <h2 style="margin-top:10px">Benchmark</h2>
-    <div id="benchout" style="color:var(--dim)">Click Benchmark to compare backends on the current model.</div>
-  </section>
+      <div id="cp_run" class="panel" style="padding:0;border:0;background:transparent">
+        <div class="row">
+          <select id="r_mod" style="flex:1.4;min-width:140px" title="Active .sil model"></select>
+          <select id="r_bpe" style="flex:1;min-width:115px" title="Active .silbpe tokenizer"></select>
+          <select id="r_bk" title="Inference backend">
+            <option value="hybrid" selected>hybrid</option>
+            <option value="webgpu">webgpu</option>
+            <option value="wasm">wasm</option>
+          </select>
+          <span class="row" id="hybWrap">
+            <label class="sub" style="display:flex;align-items:center;gap:4px;cursor:pointer" title="Dynamic runtime CPU+GPU load balancer"><input type="checkbox" id="r_auto" checked> Auto</label>
+            <input type="range" id="r_split" min="0" max="10" value="5" disabled style="width:70px;padding:0" title="Manual GPU layer count">
+            <span class="sub" id="r_splitv" style="min-width:46px">auto</span>
+          </span>
+        </div>
+        <div class="warn-banner hide" id="bpeWarn"></div>
+        <div class="row">
+          <label class="sub">Tok <input id="r_tok" type="number" value="80" min="8" max="512" style="width:58px"></label>
+          <label class="sub">Temp
+            <select id="r_tmp">
+              <option value="0">0.0 (Greedy)</option>
+              <option value="0.4">0.4</option>
+              <option value="0.7">0.7</option>
+              <option value="1.0">1.0</option>
+            </select>
+          </label>
+          <label class="sub" style="display:flex;align-items:center;gap:4px;cursor:pointer" title="Apply ChatML / Zephyr / User-Assistant prompt template"><input type="checkbox" id="r_chat"> Chat Fmt</label>
+          <span style="flex:1"></span>
+          <button class="go" id="qSelfTest">Self-Test</button>
+          <button id="qBench">Bench</button>
+          <button id="qShapes">Bench Shapes</button>
+          <button id="qVerify">Verify</button>
+          <button id="qProf">Profile</button>
+        </div>
+        <div class="row">
+          <select id="r_pre" style="max-width:132px" title="Prompt presets">
+            <option value="">Presets…</option>
+            <option value="Once upon a time, there was a little ">TinyStories</option>
+            <option value="What is 2 + 2?">Math Q&amp;A</option>
+            <option value="Tell me a short story about a robot.">Robot Story</option>
+            <option value="Explain in two sentences why GPUs are good at matrix multiplication.">GPU Matmul</option>
+            <option value="The quick brown fox jumps over "> Pangram</option>
+          </select>
+          <input id="pr" style="flex:1;min-width:160px" value="Once upon a time, there was a little ">
+          <button class="go" id="btnGen" disabled>Generate</button>
+          <button id="btnClrChat">Clear</button>
+        </div>
+        <div class="chat-box empty" id="chatBox">(Output will stream here token-by-token…)</div>
+      </div>
 
-  <section class="wide">
-    <h2>Log
-      <select id="lvl"><option>debug</option><option selected>info</option><option>warn</option><option>error</option></select>
-      <button id="dl">Download</button><button id="clr">Clear</button>
-      <button id="sysinfo">Print WebGPU info</button>
-    </h2>
-    <div id="log"></div>
-  </section>
-</main>
+      <div id="cp_ben" class="panel hide" style="padding:0;border:0;background:transparent">
+        <div class="row">
+          <button class="go" id="bRunBench">Bench Selected Model</button>
+          <label class="sub" style="display:flex;align-items:center;gap:4px;cursor:pointer"><input type="checkbox" id="bSweep"> Sweep Splits</label>
+          <button id="bRunShapes">Bench Shapes</button>
+          <button id="bRunVerify">Verify Parity</button>
+          <button id="bRunProf">Decode Profile</button>
+          <button id="bRunSelf">Self-Test</button>
+        </div>
+        <div class="bench-vis" id="benchVis">
+          <span class="sub">Run <b>Bench</b> (`--bench`), <b>Bench Shapes</b> (`--bench-shapes`), <b>Verify</b> (`--verify`), or <b>Profile</b> (`--profile`) to visualize decode/prefill tok/s, memory bandwidth, and per-kernel timings.</span>
+        </div>
+      </div>
+
+      <div id="cp_io" class="panel hide" style="padding:0;border:0;background:transparent">
+        <div class="row">
+          <label class="sub">Load local `.sil` / `.silbpe`: <input type="file" id="uf" accept=".sil,.silbpe" multiple></label>
+          <button id="btnRefreshCat">Refresh Catalog</button>
+        </div>
+        <div class="row">
+          <input id="fetchUrl" style="flex:1;min-width:180px" placeholder="Fetch URL (.sil or .silbpe, e.g. /models/shale_2m_8k_muon_best_t158.sil)">
+          <button class="go" id="btnFetchUrl">Fetch URL</button>
+        </div>
+        <div class="io-box" id="ioActiveBox">
+          <div class="sub">Idle — no active network fetch or local file read.</div>
+        </div>
+        <div class="lan-list" id="catList"></div>
+      </div>
+    </div>
+
+    <div class="panel log-panel" id="logPanel">
+      <div class="bar">
+        <div class="row">
+          <strong>Live Console Output</strong>
+          <span class="sub" id="logInfo">seq=0</span>
+        </div>
+        <div class="row">
+          <label class="sub" style="display:flex;align-items:center;gap:4px;cursor:pointer"><input type="checkbox" id="autoScr" checked> Auto-scroll</label>
+          <button id="btnLogBot">Bottom</button>
+          <button id="btnLogGpu">GPU Info</button>
+          <button id="btnLogDl">Download</button>
+          <button id="btnLogClr">Clear</button>
+        </div>
+      </div>
+      <pre id="logs"></pre>
+    </div>
+  </div>
+</div>
+
 <script type="module">import('/build/web/js/src/ui/web/web_app.js?v=' + Date.now());</script>
 </body>
 </html>

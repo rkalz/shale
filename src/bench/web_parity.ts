@@ -2,7 +2,7 @@
 // scalar backend (scripts/web/gen_reference.c). Platform-agnostic: the host supplies engines
 // (Node: wasm only; browser with WebGPU: wasm + webgpu + hybrid).
 import { parseSil } from '../core/web_silicon_format.js';
-import type { Backend, EngineFactory, HybridSplit } from '../backends/web_backend.js';
+import type { Backend, Engine, EngineFactory, HybridSplit } from '../backends/web_backend.js';
 import { Telemetry } from '../runtime/web_telemetry.js';
 
 export const CASES = ['fp32', 'q4', 't158', 't158_subln', 'q4_silu', 't158_odd'];
@@ -32,8 +32,9 @@ export async function runParity(o: ParityOptions): Promise<ParityResult[]> {
         ? [1, 2].filter((s) => s < nL).concat(['auto' as never], [[nL, 0, 1, nL - 1, 0, nL, 1] as never, [0, nL, 0, nL] as never]) : [undefined];
       for (const split of splits) {
         const label = `${name}/${backend}${split === undefined ? '' : '@' + (Array.isArray(split) ? 'sched[' + split.join(',') + ']' : String(split))}`;
+        let eng: Engine | null = null;
         try {
-          const eng = await createEngine(backend, sil, split, new Telemetry({ level: 'warn' }));
+          eng = await createEngine(backend, sil, split, new Telemetry({ level: 'warn' }));
           let maxErr = 0, scale = 0, argmaxOk = 0, flips = 0;
           eng.resetKv();
           for (let i = 0; i < ref.tokens.length; i++) {
@@ -64,6 +65,8 @@ export async function runParity(o: ParityOptions): Promise<ParityResult[]> {
         } catch (e) {
           log(`FAIL ${label}  ${e instanceof Error ? e.stack : String(e)}`);
           results.push({ label, pass: false });
+        } finally {
+          eng?.destroy?.();
         }
       }
     }

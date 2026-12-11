@@ -1,5 +1,5 @@
 #!/bin/sh
-# Download the open-source GGUF reference models used by the PC/Xbox ports and convert them to .sil
+# Download the open-source GGUF reference models (EXTERNAL-MODELS.md) and convert them to .sil
 # (Q4_0 Split-SoA + BPE2 tokenizer) with the native importer.  See EXTERNAL-MODELS.md.
 #   scripts/web/fetch_external_models.sh [models_dir=models]
 # Needs a native build: make PORTABLE=1  (build/shale_portable) or SHALE=/path/to/shale

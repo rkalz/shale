@@ -21,9 +21,18 @@ for (let i = 0; i < argv.length; i++) {
   if (v === undefined || v.startsWith('--')) args.set(k, '1'); else { args.set(k, v); i++; }
 }
 
-const MIME: Record<string, string> = { '.html': 'text/html', '.js': 'text/javascript', '.wasm': 'application/wasm', '.json': 'application/json', '.map': 'application/json' };
+const MIME: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.wgsl': 'text/plain; charset=utf-8',
+  '.wasm': 'application/wasm',
+  '.json': 'application/json; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
+};
 const server = http.createServer((req, res) => {
-  const p = path.join(root, decodeURIComponent((req.url ?? '/').split('?')[0]));
+  const urlPath = decodeURIComponent((req.url ?? '/').split('?')[0]);
+  if (urlPath === '/favicon.ico') { res.writeHead(204); res.end(); return; }
+  const p = path.join(root, urlPath);
   if (!p.startsWith(root) || !existsSync(p) || !statSync(p).isFile()) { res.writeHead(404); res.end(); return; }
   res.writeHead(200, { 'content-type': MIME[path.extname(p)] ?? 'application/octet-stream', 'content-length': statSync(p).size });
   createReadStream(p).pipe(res);
@@ -37,10 +46,15 @@ const candidates = [args.get('chrome'), process.env.CHROME_PATH, '/Applications/
 const exe = candidates.find((c) => c && existsSync(c));
 if (!exe) { console.error('Chrome not found; pass --chrome or set CHROME_PATH'); process.exit(2); }
 
+const chromeArgs = [
+  '--enable-unsafe-webgpu', '--enable-features=WebGPU',
+  '--enable-dawn-features=allow_unsafe_apis,disable_timestamp_query_conversion',
+  '--ignore-gpu-blocklist', '--no-first-run',
+];
+if (process.platform === 'darwin') chromeArgs.push('--use-angle=metal');
 const browser = await puppeteer.launch({
   executablePath: exe, headless: !args.has('headed'),
-  args: ['--enable-unsafe-webgpu', '--enable-features=WebGPU', '--use-angle=metal',
-    '--enable-dawn-features=allow_unsafe_apis,disable_timestamp_query_conversion', '--ignore-gpu-blocklist', '--no-first-run'],
+  args: chromeArgs,
 });
 let code = 0;
 try {

@@ -27,6 +27,10 @@ export interface BenchOptions {
   /** host/environment description recorded in the report (browser UA + GPU, node version, ...) */
   env?: Record<string, unknown>;
   log?: (line: string) => void;
+  signal?: AbortSignal;
+  /** when > 0, yield between timed tokens every N ms so browser UIs stay responsive */
+  yieldEveryMs?: number;
+  onToken?: (info: { backend: Backend; ms: number; activeBytes: number; tel: Telemetry }) => void;
 }
 
 export interface Dist { mean: number; stdev: number; min: number; max: number; p50: number; p95: number; p99: number }
@@ -122,10 +126,11 @@ export async function runBench(o: BenchOptions): Promise<BenchReport> {
         modelBytes: mi.sil.byteLength, activeBytes: activeBytes(model),
       };
       const tag = `${mi.name} / ${job.backend}${job.split !== undefined ? '@' + String(job.split) : ''}`;
+      let eng: Engine | null = null;
       try {
         const tel = new Telemetry({ level: 'warn' });
         const t0 = performance.now();
-        const eng = await o.createEngine(job.backend, mi.sil, job.split, tel);
+        eng = await o.createEngine(job.backend, mi.sil, job.split, tel);
         rec.loadMs = performance.now() - t0; rec.engine = eng.name;
         const prompt = tokens(promptTokens, c.vocab, 1234);
         const maxPos = c.maxSeq - 1;
@@ -138,17 +143,28 @@ export async function runBench(o: BenchOptions): Promise<BenchReport> {
         for (let i = 0; i < warmupTokens && promptTokens + i < maxPos; i++) await eng.forward(prompt[i % prompt.length], i);
 
         const rates: number[] = [], prefillRates: number[] = [], allMs: number[] = [];
+        let lastYield = performance.now();
         for (let r = 0; r < repeats; r++) {
+          if (o.signal?.aborted) throw new Error('cancelled');
           eng.resetKv();
           let s = performance.now();
           await eng.prefill(prompt.slice(0, -1), 0);
-          prefillRates.push(1000 * (promptTokens - 1) / (performance.now() - s));
+          const preMs = performance.now() - s;
+          prefillRates.push(1000 * (promptTokens - 1) / preMs);
+          o.onToken?.({ backend: job.backend, ms: preMs, activeBytes: rec.activeBytes * (promptTokens - 1), tel });
           let tok = prompt[promptTokens - 1], pos = promptTokens - 1;
           const ms: number[] = [];
           for (let i = 0; i < nDec; i++) {
+            if (o.signal?.aborted) throw new Error('cancelled');
+            if (o.yieldEveryMs && performance.now() - lastYield >= o.yieldEveryMs) {
+              await new Promise((res) => setTimeout(res, 0));
+              lastYield = performance.now();
+            }
             s = performance.now();
             const res = await eng.forward(tok, pos);
-            ms.push(performance.now() - s);
+            const stepMs = performance.now() - s;
+            ms.push(stepMs);
+            o.onToken?.({ backend: job.backend, ms: stepMs, activeBytes: rec.activeBytes, tel });
             tok = res.token; pos++;
           }
           rates.push(1000 * ms.length / ms.reduce((a, b) => a + b, 0));
@@ -175,12 +191,19 @@ export async function runBench(o: BenchOptions): Promise<BenchReport> {
             if (!acc) acc = p;
             else {
               acc.totalMs += p.totalMs;
-              for (const [k, v] of Object.entries(p.byKind)) { acc.byKind[k].ms += v.ms; }
-              p.perLayer.forEach((v, j) => { acc!.perLayer[j] += v; });
+              if (acc.gpuMs !== undefined && p.gpuMs !== undefined) acc.gpuMs += p.gpuMs;
+              if (acc.cpuMs !== undefined && p.cpuMs !== undefined) acc.cpuMs += p.cpuMs;
+              for (const [k, v] of Object.entries(p.byKind)) {
+                const dst = (acc.byKind[k] ??= { ms: 0, count: v.count });
+                dst.ms += v.ms;
+              }
+              p.perLayer.forEach((v, j) => { acc!.perLayer[j] = (acc!.perLayer[j] ?? 0) + v; });
             }
           }
           if (acc) { // mean per token
             acc.totalMs /= profileTokens;
+            if (acc.gpuMs !== undefined) acc.gpuMs /= profileTokens;
+            if (acc.cpuMs !== undefined) acc.cpuMs /= profileTokens;
             for (const v of Object.values(acc.byKind)) v.ms /= profileTokens;
             acc.perLayer = acc.perLayer.map((v) => v / profileTokens);
             rec.profile = acc;
@@ -191,6 +214,8 @@ export async function runBench(o: BenchOptions): Promise<BenchReport> {
       } catch (e) {
         rec.error = e instanceof Error ? e.message : String(e);
         log(`${tag}: ERROR ${rec.error}`);
+      } finally {
+        eng?.destroy?.();
       }
       records.push(rec);
     }

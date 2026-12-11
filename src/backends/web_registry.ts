@@ -8,7 +8,7 @@ import { requestDevice } from './webgpu/webgpu_device.js';
 import { Telemetry, silent } from '../runtime/web_telemetry.js';
 import type { Engine, Backend, HybridSplit } from './web_backend.js';
 
-export { HybridEngine };
+const hookedDevices = new WeakSet<GPUDevice>();
 
 export interface CreateEngineOptions {
   backend: Backend;
@@ -34,8 +34,11 @@ export async function createEngine(o: CreateEngineOptions): Promise<Engine> {
     eng = await WasmEngine.create(o.wasm, o.sil);
   } else {
     const device = o.device ?? await requestDevice();
-    device.addEventListener('uncapturederror', (e) => tel.error('WebGPU uncaptured error: ' + (e as GPUUncapturedErrorEvent).error.message));
-    void device.lost.then((i) => tel.error('WebGPU device lost: ' + i.message));
+    if (!hookedDevices.has(device)) {
+      hookedDevices.add(device);
+      device.addEventListener('uncapturederror', (e) => tel.error('WebGPU uncaptured error: ' + (e as GPUUncapturedErrorEvent).error.message));
+      void device.lost.then((i) => tel.error('WebGPU device lost: ' + i.message));
+    }
     if (o.backend === 'webgpu') eng = await WebGpuEngine.create(device, model, { kernels: o.kernels });
     else if (o.backend === 'hybrid') eng = await HybridEngine.create(o.wasm, device, o.sil, { split: o.split, telemetry: tel, kernels: o.kernels });
     else throw new Error('unknown backend ' + String(o.backend));

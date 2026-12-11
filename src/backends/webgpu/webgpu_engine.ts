@@ -2,7 +2,7 @@
 // as WGSL compute dispatches. Embedding gather happens on the host (token_emb never
 // leaves system memory). FP32 KV cache.
 import { parseSil, ropeTables, softcapAndArgmax, FLAG, QUANT, type SilConfig, type SilMatrix, type SilModel } from '../../core/web_silicon_format.js';
-import type { Engine, ForwardResult, ProfileResult } from '../web_backend.js';
+import { DECODE_PROF_KEYS, type Engine, type ForwardResult, type ProfileResult } from '../web_backend.js';
 
 const USAGE_STORAGE = 0x80 | 0x08 | 0x04; // STORAGE | COPY_DST | COPY_SRC
 const USAGE_UNIFORM = 0x40 | 0x08;        // UNIFORM | COPY_DST
@@ -42,6 +42,7 @@ export class WebGpuEngine implements Engine {
   private curLayer = -1;
   /** op index where each layer starts (+ one past the last layer); the lm_head ops follow */
   private layerStart: number[] = [];
+  private allocatedBuffers: GPUBuffer[] = [];
   private dyn!: GPUBuffer;
   private readback!: GPUBuffer;
 
@@ -63,7 +64,9 @@ export class WebGpuEngine implements Engine {
   private buf(sizeBytes: number, usage: number = USAGE_STORAGE, label = ''): GPUBuffer {
     const size = Math.max(16, Math.ceil(sizeBytes / 4) * 4);
     this.gpuBytes += size;
-    return this.device.createBuffer({ size, usage, label });
+    const b = this.device.createBuffer({ size, usage, label });
+    this.allocatedBuffers.push(b);
+    return b;
   }
   private upload(typed: ArrayBufferView, label = 'w'): GPUBuffer {
     const b = this.buf(typed.byteLength, USAGE_STORAGE, label);
@@ -93,7 +96,8 @@ export class WebGpuEngine implements Engine {
     };
     this.b = b;
     const maxRead = Math.max(cfg.dModel + cfg.kvDim, this.withHead ? cfg.vocab : 0);
-    this.readback = this.device.createBuffer({ size: maxRead * 4, usage: 0x01 | 0x08, label: 'readback' }); // MAP_READ | COPY_DST
+    this.readback = this.device.createBuffer({ size: Math.max(16, maxRead * 4), usage: 0x01 | 0x08, label: 'readback' }); // MAP_READ | COPY_DST
+    this.allocatedBuffers.push(this.readback);
     if (this.withHead) b.logits = this.buf(cfg.vocab * 4, USAGE_STORAGE, 'logits');
     this.dyn = this.buf(16, USAGE_UNIFORM, 'dyn');
     const rt = ropeTables(cfg);
@@ -135,16 +139,16 @@ export class WebGpuEngine implements Engine {
     });
     this.ops.push({ pipeline, bind, groups, kind, layer: this.curLayer });
   }
-  private gemv(m: SilMatrix, wb: MatBufs, xBuf: GPUBuffer, yBuf: GPUBuffer): void {
+  private gemv(kind: string, m: SilMatrix, wb: MatBufs, xBuf: GPUBuffer, yBuf: GPUBuffer): void {
     const u = this.uniform([m.rows, m.cols, m.pcols, 0]);
     const entries = m.qt === QUANT.FP32 ? [u, xBuf, wb.w!, yBuf] : [u, xBuf, wb.qs!, wb.sc!, yBuf];
-    this.op('gemv', this.P[m.qt], entries, [Math.min(m.rows, 65535), Math.ceil(m.rows / 65535), 1]);
+    this.op(kind, this.P[m.qt], entries, [Math.min(m.rows, 65535), Math.ceil(m.rows / 65535), 1]);
   }
-  private rms(n: number, xBuf: GPUBuffer, wBuf: GPUBuffer, oBuf: GPUBuffer): void {
-    this.op('rmsnorm', this.P.rms, [this.uniform([n, { f: this.cfg.rmsEps }, 0, 0]), xBuf, wBuf, oBuf], [1, 1, 1]);
+  private rms(xBuf: GPUBuffer, wBuf: GPUBuffer, oBuf: GPUBuffer, n: number): void {
+    this.op('RMS', this.P.rms, [this.uniform([n, { f: this.cfg.rmsEps }, 0, 0]), xBuf, wBuf, oBuf], [1, 1, 1]);
   }
-  private add(n: number, xBuf: GPUBuffer, dBuf: GPUBuffer): void {
-    this.op('add', this.P.add, [this.uniform([n]), xBuf, dBuf], [Math.ceil(n / 64), 1, 1]);
+  private add(kind: string, n: number, xBuf: GPUBuffer, dBuf: GPUBuffer): void {
+    this.op(kind, this.P.add, [this.uniform([n]), xBuf, dBuf], [Math.ceil(n / 64), 1, 1]);
   }
 
   private buildPlan(): void {
@@ -155,39 +159,39 @@ export class WebGpuEngine implements Engine {
       this.curLayer = l;
       this.layerStart.push(this.ops.length);
       const W = this.W.layers[l], M = this.model.layers[l], layerOff = l * cfg.maxSeq * cfg.kvDim;
-      this.rms(cfg.dModel, b.x, W.rmsAtt, b.xn);
-      this.gemv(M.wq, W.wq, b.xn, b.q);
-      this.gemv(M.wk, W.wk, b.xn, b.k);
-      this.gemv(M.wv, W.wv, b.xn, b.v);
-      this.op('rope', this.P.rope, [
+      this.rms(b.x, W.rmsAtt, b.xn, cfg.dModel);
+      this.gemv('Wqkv', M.wq, W.wq, b.xn, b.q);
+      this.gemv('Wqkv', M.wk, W.wk, b.xn, b.k);
+      this.gemv('Wqkv', M.wv, W.wv, b.xn, b.v);
+      this.op('RoPE', this.P.rope, [
         this.uniform([cfg.nHeads, cfg.nKvHeads, cfg.headDim, (cfg.flags & FLAG.QKNORM) ? 1 : 0, { f: cfg.rmsEps }, 0, 0, 0]),
         this.dyn, b.q, b.k, b.rcos, b.rsin], [Math.ceil((cfg.nHeads + cfg.nKvHeads) / 64), 1, 1]);
       const vres = (cfg.flags & FLAG.VRES) ? (l === 0 ? 1 : 2) : 0;
-      this.op('kv_store', this.P.kv, [this.uniform([cfg.kvDim, cfg.maxSeq, layerOff, vres]), this.dyn, b.k, b.v, b.v0, b.kc, b.vc],
+      this.op('RoPE', this.P.kv, [this.uniform([cfg.kvDim, cfg.maxSeq, layerOff, vres]), this.dyn, b.k, b.v, b.v0, b.kc, b.vc],
         [Math.ceil(cfg.kvDim / 64), 1, 1]);
-      this.op('attention', this.P.att, [
+      this.op('Attn', this.P.att, [
         this.uniform([cfg.nHeads, cfg.nKvHeads, cfg.headDim, cfg.maxSeq, layerOff, { f: 1 / Math.fround(Math.sqrt(cfg.headDim)) }, 0, 0]),
         this.dyn, b.q, b.kc, b.vc, b.att, b.ao], [cfg.nHeads, 1, 1]);
       let woIn = b.ao;
-      if (cfg.subln) { this.rms(cfg.qDim, b.ao, W.rmsSubAtt!, b.ao2); woIn = b.ao2; }
-      this.gemv(M.wo, W.wo, woIn, b.o);
-      this.add(cfg.dModel, b.x, b.o);
+      if (cfg.subln) { this.rms(b.ao, W.rmsSubAtt!, b.ao2, cfg.qDim); woIn = b.ao2; }
+      this.gemv('Wo', M.wo, W.wo, woIn, b.o);
+      this.add('Wo', cfg.dModel, b.x, b.o);
 
-      this.rms(cfg.dModel, b.x, W.rmsFfn, b.xn);
-      this.gemv(M.w1, W.w1, b.xn, b.h1);
-      this.gemv(M.w3, W.w3, b.xn, b.h2);
-      this.op('glu', this.P.glu, [this.uniform([cfg.dFf, (cfg.flags & FLAG.SILU) ? 1 : 0, 0, 0]), b.h1, b.h2], [Math.ceil(cfg.dFf / 64), 1, 1]);
+      this.rms(b.x, W.rmsFfn, b.xn, cfg.dModel);
+      this.gemv('FFN', M.w1, W.w1, b.xn, b.h1);
+      this.gemv('FFN', M.w3, W.w3, b.xn, b.h2);
+      this.op('FFN', this.P.glu, [this.uniform([cfg.dFf, (cfg.flags & FLAG.SILU) ? 1 : 0, 0, 0]), b.h1, b.h2], [Math.ceil(cfg.dFf / 64), 1, 1]);
       let w2In = b.h1;
-      if (cfg.subln) { this.rms(cfg.dFf, b.h1, W.rmsSubFfn!, b.h2); w2In = b.h2; }
-      this.gemv(M.w2, W.w2, w2In, b.o);
-      this.add(cfg.dModel, b.x, b.o);
+      if (cfg.subln) { this.rms(b.h1, W.rmsSubFfn!, b.h2, cfg.dFf); w2In = b.h2; }
+      this.gemv('W2', M.w2, W.w2, w2In, b.o);
+      this.add('W2', cfg.dModel, b.x, b.o);
     }
     this.layerOps = this.ops.length;
     this.layerStart.push(this.layerOps);
     this.curLayer = -1;
     if (this.withHead) {
-      this.rms(cfg.dModel, b.x, this.W.rmsFinal!, b.xn);
-      this.gemv(this.model.head, this.W.head!, b.xn, b.logits);
+      this.rms(b.x, this.W.rmsFinal!, b.xn, cfg.dModel);
+      this.gemv('LMH', this.model.head, this.W.head!, b.xn, b.logits);
     }
   }
 
@@ -202,6 +206,14 @@ export class WebGpuEngine implements Engine {
     const enc = this.device.createCommandEncoder();
     enc.clearBuffer(this.b.kc); enc.clearBuffer(this.b.vc); enc.clearBuffer(this.b.v0);
     this.device.queue.submit([enc.finish()]);
+  }
+
+  destroy(): void {
+    for (const b of this.allocatedBuffers) {
+      try { b.destroy(); } catch { /* ignore */ }
+    }
+    this.allocatedBuffers.length = 0;
+    this.ops.length = 0;
   }
 
   private submit(pos: number, from: number, upTo: number, readSpec: ReadSpec[] | null): void {
@@ -243,54 +255,78 @@ export class WebGpuEngine implements Engine {
   }
 
   /**
-   * Time every dispatch of one token individually. Uses GPU timestamp queries when the device has
-   * the `timestamp-query` feature (Chrome quantizes them unless launched with
-   * --enable-dawn-features=disable_timestamp_query_conversion), else submit+wait wall-clock per op.
+   * 10-bucket Shale decode profile (`Emb`, `RMS`, `Wqkv`, `RoPE`, `Attn`, `Wo`, `FFN`, `W2`, `LMH`, `Arg`).
+   * Uses GPU `timestamp-query` when available (and `2 * nOps <= 4096`), else submit+wait wall-clock per op.
    */
   async profileToken(token: number, pos: number): Promise<ProfileResult> {
-    const dev = this.device, n = this.ops.length;
-    this.setX(this.embed(token));
-    dev.queue.writeBuffer(this.dyn, 0, new Uint32Array([Math.min(Math.max(pos, 0), this.cfg.maxSeq - 1), 0, 0, 0]));
+    return this.profileSegment({ x: this.embed(token), pos, l0: 0, l1: this.nLayers, head: this.withHead });
+  }
+
+  async profileSegment(o: { x: Float32Array; pos: number; l0: number; l1: number; head: boolean }): Promise<ProfileResult> {
+    const dev = this.device;
+    const from = this.layerStart[o.l0], to = o.head ? this.ops.length : this.layerStart[o.l1];
+    const slice = this.ops.slice(from, to), n = slice.length;
+    const tEmb0 = performance.now();
+    this.setX(o.x);
+    dev.queue.writeBuffer(this.dyn, 0, new Uint32Array([Math.min(Math.max(o.pos, 0), this.cfg.maxSeq - 1), 0, 0, 0]));
+    const embMs = performance.now() - tEmb0;
+
     const ms = new Float64Array(n);
     let method: string;
-    if (dev.features.has('timestamp-query')) {
+    if (n > 0 && dev.features.has('timestamp-query') && 2 * n <= 4096) {
       method = 'gpu-timestamp';
       const qs = dev.createQuerySet({ type: 'timestamp', count: 2 * n });
       const resolve = dev.createBuffer({ size: 16 * n, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
       const out = dev.createBuffer({ size: 16 * n, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
       const enc = dev.createCommandEncoder();
-      this.ops.forEach((op, i) => {
+      slice.forEach((op, i) => {
         const pass = enc.beginComputePass({ timestampWrites: { querySet: qs, beginningOfPassWriteIndex: 2 * i, endOfPassWriteIndex: 2 * i + 1 } });
         pass.setPipeline(op.pipeline); pass.setBindGroup(0, op.bind); pass.dispatchWorkgroups(...op.groups); pass.end();
       });
       enc.resolveQuerySet(qs, 0, 2 * n, resolve, 0);
       enc.copyBufferToBuffer(resolve, 0, out, 0, 16 * n);
+      if (o.head) enc.copyBufferToBuffer(this.b.logits, 0, this.readback, 0, this.cfg.vocab * 4);
       dev.queue.submit([enc.finish()]);
       await out.mapAsync(GPUMapMode.READ);
       const t = new BigUint64Array(out.getMappedRange().slice(0));
       out.unmap();
-      for (let i = 0; i < n; i++) ms[i] = Number(t[2 * i + 1] - t[2 * i]) / 1e6;
+      for (let i = 0; i < n; i++) ms[i] = t[2 * i + 1] >= t[2 * i] ? Number(t[2 * i + 1] - t[2 * i]) / 1e6 : 0;
       qs.destroy(); resolve.destroy(); out.destroy();
     } else {
       method = 'gpu-wallclock';
       for (let i = 0; i < n; i++) {
-        const op = this.ops[i], enc = dev.createCommandEncoder(), pass = enc.beginComputePass();
+        const op = slice[i], enc = dev.createCommandEncoder(), pass = enc.beginComputePass();
         pass.setPipeline(op.pipeline); pass.setBindGroup(0, op.bind); pass.dispatchWorkgroups(...op.groups); pass.end();
+        if (o.head && i === n - 1) enc.copyBufferToBuffer(this.b.logits, 0, this.readback, 0, this.cfg.vocab * 4);
         const s = performance.now();
         dev.queue.submit([enc.finish()]);
         await dev.queue.onSubmittedWorkDone();
         ms[i] = performance.now() - s;
       }
     }
+
+    let argMs = 0;
+    if (o.head) {
+      const tArg0 = performance.now();
+      const logits = await this.read(this.cfg.vocab * 4);
+      softcapAndArgmax(logits, this.cfg);
+      argMs = performance.now() - tArg0;
+    }
+
     const byKind: Record<string, { ms: number; count: number }> = {};
-    const perLayer: number[] = new Array(this.nLayers).fill(0);
-    let total = 0;
-    this.ops.forEach((op, i) => {
+    for (const k of DECODE_PROF_KEYS) byKind[k] = { ms: 0, count: 0 };
+    byKind.Emb = { ms: embMs, count: 1 };
+    if (o.head) byKind.Arg = { ms: argMs, count: 1 };
+
+    const perLayer: number[] = new Array(Math.max(0, o.l1 - o.l0)).fill(0);
+    let gpuTotal = 0;
+    slice.forEach((op, i) => {
       const k = (byKind[op.kind] ??= { ms: 0, count: 0 });
-      k.ms += ms[i]; k.count++; total += ms[i];
-      if (op.layer >= 0) perLayer[op.layer] += ms[i];
+      k.ms += ms[i]; k.count++; gpuTotal += ms[i];
+      if (op.layer >= o.l0 && op.layer < o.l1) perLayer[op.layer - o.l0] += ms[i];
     });
-    return { method, byKind, perLayer, totalMs: total };
+    const total = embMs + gpuTotal + argMs;
+    return { method, byKind, perLayer, totalMs: total, gpuMs: gpuTotal, cpuMs: embMs + argMs };
   }
 
   /** Read the hidden state (and V0) currently in GPU memory, e.g. after profileToken. */

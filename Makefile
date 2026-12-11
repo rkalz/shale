@@ -52,7 +52,7 @@ test: $(OUT)
 clean:
 	rm -rf build/shale build/shale.exe build/shale_portable build/shale_portable.exe
 
-# ---- Web: WASM / WebGPU / hybrid (see docs/ports/web.md). TypeScript is web-only and web_-prefixed, like the xbox_ files ----
+# ---- Web: WASM / WebGPU / hybrid (see docs/ports/web.md). Platform-specific TS files are web_-prefixed ----
 # web-wasm: build/web/shale.wasm        web-ts: compile TS -> build/web/js
 # web-fixtures: synthetic .sil + scalar reference logits    web-test: wasm parity vs native scalar (Node)
 # web-models: download release models   web-refs: scalar reference logits for real models
@@ -76,8 +76,17 @@ web-fixtures:
 web-test: web-wasm web-fixtures web-ts
 	node build/web/js/scripts/web/web_parity_cli.js build/web/fixtures
 
+web-tok-refs:
+	./scripts/web/make_tokenizer_refs.sh
+
+web-tok-test: web-wasm web-ts web-tok-refs
+	node build/web/js/scripts/web/web_tokenizer_cli.js
+
 web-models:
 	./scripts/fetch_models.sh
+
+web-external-models: portable
+	./scripts/web/fetch_external_models.sh
 
 web-refs: web-fixtures
 	./scripts/web/make_refs.sh
@@ -91,4 +100,7 @@ web-bench-browser: web-wasm web-ts web-refs
 web-analyze:
 	node build/web/js/scripts/web/web_analyze_cli.js $(ARGS) $(wildcard build/web/results/*.json)
 
-.PHONY: all portable test clean web-wasm web-ts web-fixtures web-test web-models web-refs web-bench web-bench-browser web-analyze
+web-clean:
+	rm -rf build/web
+
+.PHONY: all portable test clean web-wasm web-ts web-fixtures web-test web-tok-refs web-tok-test web-models web-external-models web-refs web-bench web-bench-browser web-analyze web-clean

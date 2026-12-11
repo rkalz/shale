@@ -56,7 +56,7 @@
 
 ## 3. Target Porting Logs (`docs/ports/`)
 
-- [Web (`WebAssembly` + `WebGPU` + hybrid)](ports/web.md) — Inference-only browser port: freestanding `wasm_engine.c`, `kernels/webgpu_infer.wgsl`, layer-split hybrid, `web_`-prefixed TypeScript host/UI, automated headless-Chrome benchmarks, `timestamp-query` profiling, and baseline-regression analysis
+- [Web (`WebAssembly` + `WebGPU` + Dynamic Hybrid)](ports/web.md) — Zero-Emscripten freestanding `wasm_engine.c` + unmodified `bpe.c` (`shale_bpe.wasm`, `54/54` parity), runtime WGSL compute (`kernels/webgpu_infer.wgsl`), online `LoadBalancer` hybrid with live KV-cache migration, split-screen Task Manager & Control UI, `timestamp-query` 10-bucket `[DECODE-PROF]`, and headless Chrome benchmark/regression suite (**`5,977.2 tok/s`** `2M` WASM, **`1,024.6 tok/s`** `13M` WASM, **`219.8 tok/s`** `SmolLM2-135M`, **`169.3 tok/s`** `SmolLM2-360M`, **`107.0 tok/s` / `62.31 GB/s`** `TinyLlama-1.1B` WebGPU — **`27.44x`** vs WASM)
 
 - [Xbox One S (`UWP` — AMD Jaguar `6C` + GCN 1.1 `D3D12`)](ports/xbox-one-s.md) — Zero-Windows macOS cross-compile & `makemsix` pipeline, UWP Game Mode (`5120 MB`), `cpu_jaguar` + `gcn1_{infer,train}.hlsl`, and verified hardware peaks (**`807.22 tok/s`** `13M` Jaguar INT8, **`727.65 tok/s`** `13M` `d3d12_burst`, **`115.28 tok/s`** `SmolLM2-135M`, **`352.40–372.90 GFLOP/s`** `SGEMM`, **`2,281.0 tok/s`** on-console `QAT`)
   - [01 — Wave 0: UWP Bring-Up, macOS Cross-Compile Pipeline & Baselines](ports/xbox-one-s/01-uwp-bringup-and-baselines.md) — Hardware profile, `clang-cl -march=btver2` + `makemsix`, `9` UWP/AppContainer/`Q4_0`/Async Compute fixes, & baselines

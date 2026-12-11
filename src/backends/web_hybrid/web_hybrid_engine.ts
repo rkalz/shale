@@ -12,7 +12,7 @@ import { parseSil, softcapAndArgmax, type SilConfig, type SilModel } from '../..
 import { WasmEngine } from '../wasm/wasm_host.js';
 import { WebGpuEngine } from '../webgpu/webgpu_engine.js';
 import { Telemetry, silent } from '../../runtime/web_telemetry.js';
-import type { Engine, ForwardResult, HybridSplit, ProfileResult } from '../web_backend.js';
+import { DECODE_PROF_KEYS, type Engine, type ForwardResult, type HybridSplit, type ProfileResult } from '../web_backend.js';
 
 interface GpuSample { n: number; ms: number }
 
@@ -131,6 +131,7 @@ export class HybridEngine implements Engine {
   }
 
   resetKv(): void { this.gpu.resetKv(); this.wasm.resetKv(); }
+  destroy(): void { this.gpu.destroy(); }
   ffnSparsity(): number { return this.wasm.ffnSparsity(); }
   schedulerStats(): { mode: string; split: number; switches: number; histogram: Record<number, number>; model: string } {
     return { mode: this.mode, split: this.split, switches: this.switches, histogram: Object.fromEntries(this.splitHistogram), model: this.balancer.describe() };
@@ -225,9 +226,36 @@ export class HybridEngine implements Engine {
   }
 
   async profileToken(token: number, pos: number): Promise<ProfileResult> {
-    await this.forward(token, pos);
-    const byKind = { ...this.last };
-    return { method: 'hybrid-wallclock', byKind, perLayer: [], totalMs: Object.values(byKind).reduce((a, b) => a + b.ms, 0) };
+    const N = this.cfg.nLayers, s = this.split;
+    if (s === 0) {
+      const w = await this.wasm.profileToken(token, pos);
+      return { ...w, split: 0 };
+    }
+    if (s === N) {
+      const g = await this.gpu.profileToken(token, pos);
+      return { ...g, split: N };
+    }
+    const g = await this.gpu.profileSegment({ x: this.embed(token), pos, l0: 0, l1: s, head: false });
+    const h = await this.gpu.readHidden();
+    this.wasm.setHidden(h.x, h.v0);
+    const w = await this.wasm.profileSegment(token, pos, s, N, false, true);
+    const byKind: ProfileResult['byKind'] = {};
+    for (const k of DECODE_PROF_KEYS) {
+      const gm = g.byKind[k]?.ms ?? 0, gc = g.byKind[k]?.count ?? 0;
+      const wm = w.byKind[k]?.ms ?? 0, wc = w.byKind[k]?.count ?? 0;
+      byKind[k] = { ms: gm + wm, count: gc + wc };
+    }
+    const gpuMs = g.gpuMs ?? g.totalMs;
+    const cpuMs = (g.cpuMs ?? 0) + (w.cpuMs ?? w.totalMs);
+    return {
+      method: `${g.method}+${w.method}`,
+      byKind,
+      perLayer: [...g.perLayer, ...w.perLayer],
+      totalMs: g.totalMs + w.totalMs,
+      gpuMs,
+      cpuMs,
+      split: s,
+    };
   }
 }
 

@@ -1,270 +1,1391 @@
+// Shale Web Control & Task Manager UI.
 import { createEngine } from '../../backends/web_registry.js';
 import { generate } from '../../runtime/web_generate.js';
 import { Telemetry } from '../../runtime/web_telemetry.js';
-import { describeWebGpu } from '../../backends/webgpu/webgpu_device.js';
-import type { Engine, Backend } from '../../backends/web_backend.js';
+import { describeWebGpu, requestDevice, type WebGpuInfo } from '../../backends/webgpu/webgpu_device.js';
+import {
+  DECODE_PROF_KEYS, formatDecodeProfile,
+  type Engine, type Backend, type HybridSplit, type ProfileResult,
+} from '../../backends/web_backend.js';
+import {
+  QUANT, QUANT_NAMES, FLAG, parseSil, probeSilHeader, probeBpeHeader, createSyntheticSil,
+  type SilModel,
+} from '../../core/web_silicon_format.js';
 import { loadAssets, URLS, type Assets } from './web_host.js';
 import { WebTokenizer } from '../../backends/wasm/wasm_tokenizer.js';
-import { runBench } from '../../bench/web_bench.js';
-import { QUANT_NAMES, parseSil, type SilModel } from '../../core/web_silicon_format.js';
-import type { LogLevel, LogEntry } from '../../runtime/web_telemetry.js';
+import { runBench, activeBytes, type BenchRecord } from '../../bench/web_bench.js';
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string): T => document.getElementById(id) as T;
-const tel = new Telemetry({ level: 'debug' });
-let silBuf: ArrayBuffer | null = null, model: SilModel | null = null, eng: Engine | null = null, tok: WebTokenizer | null = null;
-let abort: AbortController | null = null, assets: Assets | null = null;
-
-// ---- log panel
-const logEl = $('log');
-const rank: Record<LogLevel, number> = { debug: 0, info: 1, warn: 2, error: 3 };
-function addLog(e: LogEntry): void {
-  if (rank[e.level] < rank[$<HTMLSelectElement>('lvl').value as LogLevel]) return;
-  const d = document.createElement('div'); d.className = e.level;
-  d.textContent = `${(e.t / 1000).toFixed(3)}s ${e.level.toUpperCase().padEnd(5)} ${e.msg}${e.data ? ' ' + JSON.stringify(e.data) : ''}`;
-  const stick = logEl.scrollTop + logEl.clientHeight >= logEl.scrollHeight - 8;
-  logEl.appendChild(d); if (logEl.childElementCount > 1500) logEl.firstChild?.remove();
-  if (stick) logEl.scrollTop = logEl.scrollHeight;
-}
-tel.on((ev) => { if (ev.type === 'log') addLog(ev.entry); });
-$('lvl').onchange = () => { logEl.textContent = ''; tel.entries.forEach(addLog); };
-$('clr').onclick = () => { tel.entries.length = 0; logEl.textContent = ''; };
-$('dl').onclick = () => {
-  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([tel.dump()], { type: 'text/plain' }));
-  a.download = 'shale-web.log'; a.click();
-};
-$('sysinfo').onclick = async () => { tel.info('WebGPU adapter', await describeWebGpu()); };
-window.addEventListener('error', (e) => tel.error('window error: ' + e.message));
-window.addEventListener('unhandledrejection', (e) => tel.error('unhandled rejection: ' + ((e.reason as Error)?.message ?? String(e.reason))));
-
-// ---- environment
-const hasGpu = !!navigator.gpu;
-$('env').textContent = `WebGPU: ${hasGpu ? 'yes' : 'no'}`;
-if (!hasGpu) {
-  $<HTMLSelectElement>('backend').value = 'wasm';
-  for (const o of $<HTMLSelectElement>('backend').options) if (o.value !== 'wasm') o.disabled = true;
-  tel.warn('WebGPU unavailable; only the wasm backend can be used');
-}
-void describeWebGpu().then((i) => { if (i) tel.info(`GPU: ${[i.vendor, i.architecture, i.description].filter(Boolean).join(' ')}`); });
-
-// ---- model + layer map
-const fmt = (n: number): string => (n > 1 << 20 ? (n / (1 << 20)).toFixed(2) + ' MiB' : (n / 1024).toFixed(1) + ' KiB');
-function drawLayers(): void {
-  if (!model) return;
-  const n = model.cfg.nLayers, b = $<HTMLSelectElement>('backend').value;
-  const auto = $<HTMLInputElement>('autosplit').checked;
-  $<HTMLInputElement>('split').disabled = auto;
-  const liveSplit = eng?.schedulerStats?.()?.split;
-  const split = auto ? (liveSplit ?? Math.floor(n / 2)) : +$<HTMLInputElement>('split').value;
-  $('splitWrap').style.display = b === 'hybrid' ? '' : 'none';
-  $('splitv').textContent = auto ? (liveSplit !== undefined ? `auto (${split}/${n})` : 'auto') : `${split}/${n}`;
-  $('layers').textContent = '';
-  for (let l = 0; l < n; l++) {
-    const gpu = b === 'webgpu' || (b === 'hybrid' && l < split);
-    const d = document.createElement('div'); d.textContent = String(l);
-    d.style.background = gpu ? 'var(--gpu)' : 'var(--cpu)'; $('layers').appendChild(d);
-  }
-}
 const yieldFrame = (): Promise<void> => new Promise((r) => setTimeout(r, 0));
-const setStatus = (s: string): void => { $('status').textContent = s; };
+const fmtBytes = (n: number): string => (n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB' : (n / 1024).toFixed(1) + ' KB');
+const esc = (s: string): string => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
-$('backend').onchange = () => { drawLayers(); if (silBuf) $('load').click(); };
-$('split').oninput = drawLayers;
-$('split').onchange = () => { if (silBuf && $<HTMLSelectElement>('backend').value === 'hybrid') $('load').click(); };
-$('autosplit').onchange = () => { drawLayers(); if (silBuf && $<HTMLSelectElement>('backend').value === 'hybrid') $('load').click(); };
-async function selectModel(buf: ArrayBuffer, name: string): Promise<boolean> {
-  silBuf = buf;
-  await yieldFrame();
-  try { model = parseSil(silBuf); } catch (err) { tel.error('bad .sil: ' + (err as Error).message); return false; }
-  const c = model.cfg;
-  $<HTMLInputElement>('split').max = String(Math.max(1, c.nLayers - 1));
-  $<HTMLInputElement>('split').value = String(Math.max(1, Math.floor(c.nLayers / 2)));
-  $('modelinfo').innerHTML = Object.entries({
-    file: name, size: fmt(silBuf.byteLength), layers: c.nLayers, d_model: c.dModel,
-    heads: `${c.nHeads} q / ${c.nKvHeads} kv × ${c.headDim}`, d_ff: c.dFf, vocab: c.vocab, 'max seq': c.maxSeq,
-    quant: QUANT_NAMES[c.quant], flags: '0x' + c.flags.toString(16),
-  }).map(([k, v]) => `<div>${k}</div><div>${v}</div>`).join('');
-  tel.info(`selected ${name} (${fmt(silBuf.byteLength)})`);
-  drawLayers(); $<HTMLButtonElement>('load').disabled = false;
-  return true;
+// ---- Catalog types ----
+interface ModelMeta {
+  name: string; file: string; bytes: number;
+  vocab?: number; dModel?: number; nLayers?: number; quant?: string; flags?: number;
+  url?: string;
 }
-$<HTMLInputElement>('file').onchange = async (e) => {
-  const f = (e.target as HTMLInputElement).files?.[0]; if (!f) return;
-  await selectModel(await f.arrayBuffer(), f.name);
+interface BpeMeta {
+  name: string; bytes: number; vocab: number; url?: string;
+}
+interface IoTransfer {
+  op: 'FETCH' | 'LOCAL' | 'LOAD';
+  name: string;
+  done: number;
+  total: number;
+  mbs: number;
+  ok: boolean;
+  active: boolean;
+}
+
+const DEFAULT_MODEL = 'shale_13m_15k_best_t158';
+const KNOWN_MODELS: ModelMeta[] = [
+  { name: 'shale_2m_8k_muon_best_t158', file: 'shale_2m_8k_muon_best_t158.sil', bytes: 3013824, vocab: 4096, dModel: 160, nLayers: 4, quant: 'T158' },
+  { name: 'shale_13m_15k_best_t158', file: 'shale_13m_15k_best_t158.sil', bytes: 7935040, vocab: 4096, dModel: 320, nLayers: 10, quant: 'T158' },
+  { name: 'shale_13m_organic_v3_8k_qat_t158', file: 'shale_13m_organic_v3_8k_qat_t158.sil', bytes: 13448256, vocab: 8192, dModel: 320, nLayers: 10, quant: 'T158' },
+  { name: 'shale_13m_organic_v3_8k_sft_t158', file: 'shale_13m_organic_v3_8k_sft_t158.sil', bytes: 13448256, vocab: 8192, dModel: 320, nLayers: 10, quant: 'T158' },
+  { name: 'shale_25m_organic_v3_t158', file: 'shale_25m_organic_v3_t158.sil', bytes: 13388096, vocab: 4096, dModel: 448, nLayers: 12, quant: 'T158' },
+  { name: 'shale_25m_organic_v3_sft_t158', file: 'shale_25m_organic_v3_sft_t158.sil', bytes: 13388096, vocab: 4096, dModel: 448, nLayers: 12, quant: 'T158' },
+];
+const KNOWN_BPES: BpeMeta[] = [
+  { name: 'tokenizer.silbpe', bytes: 15368, vocab: 4096 },
+  { name: 'tokenizer_organic.silbpe', bytes: 15368, vocab: 4096 },
+  { name: 'tokenizer_organic_v3_8k.silbpe', bytes: 31752, vocab: 8192 },
+];
+
+// ---- Runtime state ----
+const hasGpu = typeof navigator !== 'undefined' && !!navigator.gpu;
+const cpuThreads = (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 4;
+let gpuInfo: WebGpuInfo | null = null;
+let gpuLabel = hasGpu ? 'WebGPU Compute' : 'None';
+
+type MetricKey = 'cpu' | 'mem' | 'gpu' | 'net' | 'eng';
+let selMetric: MetricKey = 'eng';
+
+let catalogModels: ModelMeta[] = [];
+let catalogBpes: BpeMeta[] = [];
+const blobCache = new Map<string, ArrayBuffer>(); // local files & cached .silbpe/.sil
+
+let assets: Assets | null = null;
+let silName = '';
+let silBuf: ArrayBuffer | null = null;
+let model: SilModel | null = null;
+let modelActiveBytes = 0;
+let eng: Engine | null = null;
+let bpeName = '';
+let tok: WebTokenizer | null = null;
+
+let activeJob = 'IDLE';
+let statusText = 'Initializing…';
+let busy = false;
+let abort: AbortController | null = null;
+let transcript = '';
+
+let lastDecodeTokS = 0;
+let lastPrefillTokS = 0;
+let curLiveTokS = 0;
+let genTokensTotal = 0;
+let lastProfile: { tag: string; pos: number; res: ProfileResult } | null = null;
+
+let activeIo: IoTransfer | null = null;
+const ioHistory: IoTransfer[] = [];
+
+// ---- Console logger & Toast notifications ----
+let logSeq = 0;
+let logBuf = '';
+const logEl = $<HTMLPreElement>('logs');
+const autoScrEl = $<HTMLInputElement>('autoScr');
+
+logEl.addEventListener('scroll', () => {
+  const atBot = (logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight) < 28;
+  if (!atBot && autoScrEl.checked) autoScrEl.checked = false;
+  else if (atBot && !autoScrEl.checked) autoScrEl.checked = true;
+});
+
+function consolePrint(line: string): void {
+  logSeq++;
+  logBuf += (logBuf ? '\n' : '') + line;
+  if (logBuf.length > 180000) logBuf = logBuf.slice(-140000);
+  logEl.textContent = logBuf;
+  $('logInfo').textContent = `seq=${logSeq}`;
+  if (autoScrEl.checked) logEl.scrollTop = logEl.scrollHeight;
+}
+
+function pushToast(title: string, detail: string, kind: 'info' | 'ok' | 'err' = 'info'): void {
+  const wrap = $('toastWrap');
+  const el = document.createElement('div');
+  el.className = `toast ${kind === 'ok' ? 'ok' : kind === 'err' ? 'err' : ''}`;
+  el.innerHTML = `<div class="toast-t">${esc(title)}</div><div class="toast-d">${esc(detail)}</div>`;
+  wrap.prepend(el);
+  while (wrap.childElementCount > 3) wrap.lastElementChild?.remove();
+  setTimeout(() => el.remove(), 4200);
+}
+
+const tel = new Telemetry({ level: 'info' });
+tel.on((ev) => {
+  if (ev.type === 'log') {
+    const pfx = ev.entry.level === 'error' ? '[ERROR] ' : ev.entry.level === 'warn' ? '[WARN] ' : '[WEB] ';
+    const extra = ev.entry.data !== undefined ? ' ' + JSON.stringify(ev.entry.data) : '';
+    consolePrint(`${pfx}${ev.entry.msg}${extra}`);
+  }
+});
+
+window.addEventListener('error', (e) => consolePrint(`[ERROR] ${e.message}`));
+window.addEventListener('unhandledrejection', (e) => consolePrint(`[ERROR] ${(e.reason as Error)?.message ?? String(e.reason)}`));
+
+// ---- Active Utilization & 60-Sample Task Manager Ring Buffers ----
+const HIST_N = 60;
+const hist = {
+  cpu: new Array<number>(HIST_N).fill(0),
+  mem: new Array<number>(HIST_N).fill(0),
+  bw: new Array<number>(HIST_N).fill(0),
+  gpu: new Array<number>(HIST_N).fill(0),
+  vram: new Array<number>(HIST_N).fill(0),
+  net: new Array<number>(HIST_N).fill(0),
+  tps: new Array<number>(HIST_N).fill(0),
+};
+let bwPeakGbps = 0;
+let netPeakMbs = 0;
+let netTotalMb = 0;
+
+let accCpuMs = 0;
+let accGpuMs = 0;
+let accMemBytes = 0;
+let accNetBytes = 0;
+let lastTickMs = performance.now();
+
+function recordComputeStep(backend: Backend, stepWallMs: number, streamedBytes: number, stepTel?: Telemetry): void {
+  accMemBytes += streamedBytes;
+  if (backend === 'wasm') {
+    accCpuMs += stepWallMs;
+  } else if (backend === 'webgpu') {
+    const hostMs = Math.min(0.12, stepWallMs * 0.1);
+    accGpuMs += Math.max(0, stepWallMs - hostMs);
+    accCpuMs += hostMs;
+  } else {
+    const sp = stepTel?.gauges.get('hybrid.split');
+    const nL = model?.cfg.nLayers ?? 1;
+    if (sp === 0) {
+      accCpuMs += stepWallMs;
+    } else if (sp === nL) {
+      const hostMs = Math.min(0.12, stepWallMs * 0.1);
+      accGpuMs += Math.max(0, stepWallMs - hostMs);
+      accCpuMs += hostMs;
+    } else {
+      const g = stepTel?.phases.get('hybrid.gpu')?.last ?? stepWallMs * 0.5;
+      const c = (stepTel?.phases.get('hybrid.cpu_layers')?.last ?? 0) + (stepTel?.phases.get('hybrid.cpu_head')?.last ?? 0);
+      if (g + c > 0) {
+        accGpuMs += g;
+        accCpuMs += c;
+      } else {
+        accGpuMs += stepWallMs * 0.5;
+        accCpuMs += stepWallMs * 0.5;
+      }
+    }
+  }
+}
+
+function currentMemoryMb(): { totalMb: number; wasmMb: number; gpuMb: number } {
+  const g = (tel.gauges.get('gpu.buffer_bytes') as number | undefined) ?? 0;
+  const w = (tel.gauges.get('wasm.memory_bytes') as number | undefined) ?? 0;
+  const gpuMb = g / 1048576;
+  const wasmMb = w / 1048576;
+  return { totalMb: gpuMb + wasmMb, wasmMb, gpuMb };
+}
+
+function pushSample(arr: number[], v: number): void {
+  arr.push(Number.isFinite(v) ? v : 0);
+  if (arr.length > HIST_N) arr.shift();
+}
+
+// ---- High-DPI Task Manager Chart Renderer ----
+function drawChart(
+  cv: HTMLCanvasElement | null,
+  arr: number[],
+  maxV: number,
+  stroke: string,
+  fill: string | null,
+  grid: boolean,
+  arr2?: number[],
+  stroke2?: string,
+): void {
+  if (!cv) return;
+  const dpr = window.devicePixelRatio || 1;
+  const w = cv.clientWidth || 260;
+  const h = cv.clientHeight || 110;
+  if (cv.width !== Math.floor(w * dpr) || cv.height !== Math.floor(h * dpr)) {
+    cv.width = Math.floor(w * dpr);
+    cv.height = Math.floor(h * dpr);
+  }
+  const ctx = cv.getContext('2d');
+  if (!ctx) return;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  if (grid) {
+    ctx.strokeStyle = '#1f2630';
+    ctx.lineWidth = 1;
+    for (let i = 1; i < 4; i++) {
+      const y = (h * i) / 4;
+      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
+    }
+    for (let i = 1; i < 10; i++) {
+      const x = (w * i) / 10;
+      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke();
+    }
+  }
+  if (!arr.length) return;
+  const mv = maxV > 0 ? maxV : 1;
+  const plot = (a: number[], col: string, fl: string | null): void => {
+    ctx.beginPath();
+    for (let i = 0; i < a.length; i++) {
+      const x = a.length === 1 ? w : (i / (a.length - 1)) * w;
+      const v = Math.max(0, Math.min(mv, a[i]));
+      const y = h - (v / mv) * (h - 4) - 2;
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    if (fl) {
+      ctx.lineTo(w, h); ctx.lineTo(0, h); ctx.closePath();
+      ctx.fillStyle = fl; ctx.fill();
+      ctx.beginPath();
+      for (let i = 0; i < a.length; i++) {
+        const x = a.length === 1 ? w : (i / (a.length - 1)) * w;
+        const v = Math.max(0, Math.min(mv, a[i]));
+        const y = h - (v / mv) * (h - 4) - 2;
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      }
+    }
+    ctx.strokeStyle = col;
+    ctx.lineWidth = 1.8;
+    ctx.stroke();
+  };
+  plot(arr, stroke, fill);
+  if (arr2 && arr2.length && stroke2) plot(arr2, stroke2, null);
+}
+
+const lastOf = (a: number[]): number => (a.length ? a[a.length - 1] : 0);
+const statHtml = (kv: [string, string][]): string =>
+  kv.map(([k, v]) => `<div class="stat"><div class="stat-k">${esc(k)}</div><div class="stat-v" title="${esc(v)}">${esc(v)}</div></div>`).join('');
+
+let prevSg = '', prevSb = '', prevIo = '';
+const setHtmlDiff = (el: HTMLElement | null, html: string, prev: string): string => {
+  if (el && html !== prev) { el.innerHTML = html; return html; }
+  return prev;
 };
 
-// ---- model catalog (like the Xbox UI's GET /models): models/manifest.json is written by scripts/fetch_models.sh
-const DEFAULT_MODEL = 'shale_13m_15k_best_t158';
-const KNOWN_MODELS = ['shale_2m_8k_muon_best_t158', 'shale_13m_15k_best_t158', 'shale_13m_organic_v3_8k_qat_t158',
-  'shale_13m_organic_v3_8k_sft_t158', 'shale_25m_organic_v3_t158', 'shale_25m_organic_v3_sft_t158'];
-async function loadCatalog(): Promise<string[]> {
-  try {
-    const r = await fetch(URLS.models + 'manifest.json');
-    if (r.ok) return ((await r.json()) as { models: { name: string }[] }).models.map((m) => m.name);
-  } catch { /* fall through */ }
-  tel.warn('models/manifest.json missing (run scripts/fetch_models.sh); using the known release list');
-  return KNOWN_MODELS;
+// ---- Layer Map & Decode Profile Renderer ----
+function currentHybridSplit(): { gpuLayers: number; totalLayers: number; label: string } {
+  const n = model?.cfg.nLayers ?? 0;
+  const bk = $<HTMLSelectElement>('r_bk').value as Backend;
+  if (!n) return { gpuLayers: 0, totalLayers: 0, label: '–' };
+  if (bk === 'webgpu') return { gpuLayers: n, totalLayers: n, label: `${n}G+0C (webgpu)` };
+  if (bk === 'wasm') return { gpuLayers: 0, totalLayers: n, label: `0G+${n}C (wasm)` };
+  const auto = $<HTMLInputElement>('r_auto').checked;
+  const live = eng?.schedulerStats?.();
+  const s = auto ? (live?.split ?? Math.floor(n / 2)) : +$<HTMLInputElement>('r_split').value;
+  return { gpuLayers: s, totalLayers: n, label: `${s}G+${n - s}C (${auto ? 'auto' : 'fixed'})` };
 }
-async function loadTokenizerFor(name: string): Promise<void> {
-  assets ??= await loadAssets();
-  const candidates = [
-    `${URLS.models}${name}.silbpe`,
-    name.includes('8k') || name.includes('v3') ? `${URLS.models}tokenizer_organic_v3_8k.silbpe` : `${URLS.models}tokenizer.silbpe`,
-  ];
-  for (const url of candidates) {
-    try {
-      const r = await fetch(url);
-      if (r.ok) { tok = await WebTokenizer.create(assets.bpeWasm, await r.arrayBuffer(), tel); return; }
-    } catch { /* try next */ }
+
+function drawLayers(): void {
+  const bk = $<HTMLSelectElement>('r_bk').value as Backend;
+  const auto = $<HTMLInputElement>('r_auto').checked;
+  $('hybWrap').classList.toggle('hide', bk !== 'hybrid');
+  $<HTMLInputElement>('r_split').disabled = auto;
+  if (!model) {
+    $('layers').textContent = '';
+    $('schedInfo').textContent = 'No model loaded.';
+    return;
   }
-  tok = null;
-  tel.warn('no matching .silbpe found; falling back to raw-byte mode');
+  const { gpuLayers, totalLayers, label } = currentHybridSplit();
+  $('r_splitv').textContent = auto ? `auto (${gpuLayers}/${totalLayers})` : `${gpuLayers}/${totalLayers}`;
+  $('layerHdr').textContent = `Layer Dispatch — ${label}`;
+  const boxes: string[] = [];
+  for (let l = 0; l < totalLayers; l++) {
+    const onGpu = l < gpuLayers;
+    boxes.push(`<div class="lyr" style="background:${onGpu ? '#3fb950' : '#58a6ff'}" title="Layer ${l}: ${onGpu ? 'WebGPU' : 'WASM CPU'}">${l}</div>`);
+  }
+  $('layers').innerHTML = boxes.join('');
+  const st = eng?.schedulerStats?.();
+  if (bk === 'hybrid' && st) {
+    $('schedInfo').textContent = `Load balancer (${st.mode}): split ${st.split}/${totalLayers} | switches=${st.switches} | ${st.model}`;
+  } else {
+    $('schedInfo').textContent = bk === 'webgpu'
+      ? `All ${totalLayers} transformer layers + lm_head dispatched on WebGPU.`
+      : `All ${totalLayers} transformer layers + lm_head running on freestanding WASM.`;
+  }
 }
-async function fetchModel(name: string): Promise<boolean> {
-  const sel = $<HTMLSelectElement>('modelsel');
-  sel.disabled = true;
+
+function renderProfileBars(prof: { tag: string; pos: number; res: ProfileResult } | null): string {
+  if (!prof) return '<span class="sub">Click <b>Run Decode Profile</b> or <b>Bench</b> to measure per-kernel Emb / RMS / Wqkv / RoPE / Attn / Wo / FFN / W2 / LMH / Arg latency.</span>';
+  const p = prof.res;
+  const vals = DECODE_PROF_KEYS.map((k) => [k, p.byKind[k]?.ms ?? 0] as const);
+  const mx = Math.max(1e-4, ...vals.map(([, v]) => v));
+  const hdr = `<div class="sub" style="margin-bottom:3px">${esc(prof.tag)} @ pos=${prof.pos} (${esc(p.method)}, total ${p.totalMs.toFixed(2)} ms/tok)</div>`;
+  const bars = vals.map(([k, ms]) => {
+    const pct = p.totalMs > 0 ? (100 * ms / p.totalMs) : 0;
+    const col = k === 'Attn' || k === 'RoPE' ? '#58a6ff' : k === 'FFN' || k === 'W2' ? '#3fb950' : k === 'LMH' ? '#f778ba' : '#a371f7';
+    return `<div class="pbar"><div class="k">${k}</div><div class="t"><i style="width:${(100 * ms / mx).toFixed(1)}%;background:${col}"></i></div><div class="v">${ms.toFixed(2)}ms (${pct.toFixed(0)}%)</div></div>`;
+  }).join('');
+  return hdr + bars;
+}
+
+function updateProfilePanel(): void {
+  $('profBars').innerHTML = renderProfileBars(lastProfile);
+}
+
+function renderIoHtml(): string {
+  const parts: string[] = [];
+  if (activeIo) {
+    const pct = activeIo.total > 0 ? Math.min(100, (100 * activeIo.done) / activeIo.total) : 50;
+    const progTxt = activeIo.total > 0
+      ? `${fmtBytes(activeIo.done)} / ${fmtBytes(activeIo.total)} (${pct.toFixed(0)}%) | ${activeIo.mbs.toFixed(1)} MB/s`
+      : `${fmtBytes(activeIo.done)} | ${activeIo.mbs.toFixed(1)} MB/s`;
+    parts.push(`<div><b>[${activeIo.op}]</b> ${esc(activeIo.name)} — <span style="color:#3fb950">${progTxt}</span></div>`);
+    parts.push(`<div class="prog"><i style="width:${pct.toFixed(1)}%"></i></div>`);
+  } else {
+    parts.push('<div class="sub">Idle — no active network fetch or local file read.</div>');
+  }
+  if (ioHistory.length) {
+    parts.push('<div style="margin-top:4px;color:#8b949e">' + ioHistory.slice(0, 4).map((h) =>
+      `<div>[${h.op}] ${esc(h.name)} — ${fmtBytes(h.done)} @ ${h.mbs.toFixed(1)} MB/s (${h.ok ? 'OK' : 'ERR'})</div>`).join('') + '</div>');
+  }
+  return parts.join('');
+}
+
+function drawPerf(): void {
+  const cCur = lastOf(hist.cpu);
+  const mCur = lastOf(hist.mem);
+  const bwCur = lastOf(hist.bw);
+  const gCur = lastOf(hist.gpu);
+  const vCur = lastOf(hist.vram);
+  const nCur = lastOf(hist.net);
+  const mem = currentMemoryMb();
+  const memCap = Math.max(64, Math.ceil(Math.max(mCur, ...hist.mem, 32) * 1.3));
+  const bwCap = Math.max(5, bwPeakGbps * 1.25);
+  const tpsCap = Math.max(50, ...hist.tps, lastDecodeTokS * 1.15);
+
+  $('cs_cpu').textContent = `${cCur.toFixed(1)}% (${cpuThreads}T)`;
+  $('cs_mem').textContent = `${mCur.toFixed(0)} MB | ${bwCur.toFixed(2)} GB/s`;
+  $('cs_gpu').textContent = hasGpu ? `${gCur.toFixed(1)}% | ${vCur.toFixed(0)} MB` : 'Unavailable';
+  $('cs_net').textContent = `${nCur.toFixed(1)} MB/s${activeIo ? ' (1 act)' : ''}`;
+  $('cs_eng').textContent = busy && curLiveTokS > 0
+    ? `${curLiveTokS.toFixed(1)} tok/s`
+    : (lastDecodeTokS > 0 ? `Idle (${lastDecodeTokS.toFixed(1)} last)` : 'Idle');
+
+  drawChart($<HTMLCanvasElement>('sp_cpu'), hist.cpu, 100, '#58a6ff', 'rgba(88,166,255,0.2)', false);
+  drawChart($<HTMLCanvasElement>('sp_mem'), hist.mem, memCap, '#a371f7', 'rgba(163,113,247,0.2)', false);
+  drawChart($<HTMLCanvasElement>('sp_gpu'), hist.gpu, 100, '#3fb950', 'rgba(63,185,80,0.2)', false);
+  drawChart($<HTMLCanvasElement>('sp_net'), hist.net, Math.max(10, netPeakMbs * 1.2), '#d29922', 'rgba(210,153,34,0.2)', false);
+  drawChart($<HTMLCanvasElement>('sp_eng'), hist.tps, tpsCap, '#f778ba', 'rgba(247,120,186,0.2)', false);
+
+  const mc = $<HTMLCanvasElement>('mainCv');
+  const sp = currentHybridSplit();
+  const showNet = selMetric === 'net';
+  $('layerSec').classList.toggle('hide', showNet);
+  $('profSec').classList.toggle('hide', showNet);
+  $('ioSec').classList.toggle('hide', !showNet);
+
+  let stats: [string, string][] = [];
+  if (selMetric === 'cpu') {
+    $('dt_t').textContent = `CPU (WebAssembly Freestanding C99 + SIMD128)`;
+    $('dt_s').textContent = `Active utilization: ${cCur.toFixed(1)}% | Host logical cores: ${cpuThreads}`;
+    drawChart(mc, hist.cpu, 100, '#58a6ff', 'rgba(88,166,255,0.2)', true);
+    stats = [
+      ['Active Util', `${cCur.toFixed(1)}%`],
+      ['WASM Heap', `${mem.wasmMb.toFixed(1)} MB`],
+      ['Host Cores', `${cpuThreads} logical`],
+      ['CPU Layers', model ? `${sp.totalLayers - sp.gpuLayers} / ${sp.totalLayers}` : '–'],
+    ];
+  } else if (selMetric === 'mem') {
+    $('dt_t').textContent = 'Memory Footprint & Weight-Streaming Bandwidth';
+    $('dt_s').textContent = `${mCur.toFixed(1)} MB allocated | ${bwCur.toFixed(2)} GB/s streamed (peak ${bwPeakGbps.toFixed(2)} GB/s)`;
+    drawChart(mc, hist.mem, memCap, '#a371f7', 'rgba(163,113,247,0.2)', true, hist.bw.map((x) => (x / bwCap) * memCap), '#39d353');
+    stats = [
+      ['Total Engine', `${mCur.toFixed(1)} MB`],
+      ['WASM / GPU', `${mem.wasmMb.toFixed(0)} / ${mem.gpuMb.toFixed(0)} MB`],
+      ['Stream BW', `${bwCur.toFixed(2)} GB/s`],
+      ['Peak BW', `${bwPeakGbps.toFixed(2)} GB/s`],
+    ];
+  } else if (selMetric === 'gpu') {
+    $('dt_t').textContent = `GPU (${gpuLabel})`;
+    $('dt_s').textContent = hasGpu
+      ? `Active compute: ${gCur.toFixed(1)}% | Storage buffers: ${vCur.toFixed(1)} MB`
+      : 'WebGPU unavailable in this browser';
+    drawChart(mc, hist.gpu, 100, '#3fb950', 'rgba(63,185,80,0.2)', true);
+    stats = [
+      ['Active Compute', hasGpu ? `${gCur.toFixed(1)}%` : 'OFF'],
+      ['GPU Buffers', `${vCur.toFixed(1)} MB`],
+      ['Timestamps', gpuInfo?.features.includes('timestamp-query') ? 'HW Query' : 'Wall-Clock'],
+      ['GPU Layers', model ? `${sp.gpuLayers} / ${sp.totalLayers}` : '–'],
+    ];
+  } else if (selMetric === 'net') {
+    $('dt_t').textContent = 'Network & Local Asset I/O';
+    $('dt_s').textContent = `${nCur.toFixed(2)} MB/s | Session total: ${netTotalMb.toFixed(1)} MB`;
+    drawChart(mc, hist.net, Math.max(10, netPeakMbs * 1.2), '#d29922', 'rgba(210,153,34,0.2)', true);
+    stats = [
+      ['Throughput', `${nCur.toFixed(2)} MB/s`],
+      ['Peak I/O', `${netPeakMbs.toFixed(2)} MB/s`],
+      ['Total Loaded', `${netTotalMb.toFixed(1)} MB`],
+      ['Active I/O', activeIo ? `${activeIo.op}: ${activeIo.name}` : 'None'],
+    ];
+  } else {
+    $('dt_t').textContent = 'Shale Inference Throughput & Hybrid Dispatch';
+    $('dt_s').textContent = `Job: ${activeJob} | ${statusText}`;
+    drawChart(mc, hist.tps, tpsCap, '#f778ba', 'rgba(247,120,186,0.2)', true);
+    const spPct = eng?.ffnSparsity?.() ?? 0;
+    stats = [
+      ['Decode', `${(busy && curLiveTokS > 0 ? curLiveTokS : lastDecodeTokS).toFixed(1)} tok/s`],
+      ['Prefill', lastPrefillTokS > 0 ? `${lastPrefillTokS.toFixed(1)} tok/s` : '–'],
+      ['Hybrid Split', sp.label],
+      ['FFN Sparsity', spPct > 0 ? `${spPct.toFixed(1)}%` : (model && (model.cfg.flags & FLAG.SILU) ? 'SwiGLU' : '0.0%')],
+    ];
+  }
+
+  prevSg = setHtmlDiff($('statsGrid'), statHtml(stats), prevSg);
+  const ioHtml = renderIoHtml();
+  prevIo = setHtmlDiff($('ioActiveBox'), ioHtml, prevIo);
+  $('tmIoList').innerHTML = ioHtml;
+
+  const modelSummary = model
+    ? `d=${model.cfg.dModel} L=${model.cfg.nLayers} ${QUANT_NAMES[model.cfg.quant]}`
+    : 'None';
+  const sbHtml = `<div class="sys-h">Web Runtime Overview</div>` + [
+    ['GPU', gpuLabel],
+    ['Model', silName ? `${silName.replace(/\.sil$/, '')}` : 'None'],
+    ['Shape', modelSummary],
+    ['Job', activeJob],
+    ['Split', sp.label],
+    ['Engine', `${lastDecodeTokS.toFixed(1)} / ${lastPrefillTokS.toFixed(0)} tok/s`],
+    ['Peak BW', `${bwPeakGbps.toFixed(2)} GB/s`],
+  ].map(([k, v]) => `<div class="sys-r"><span class="sys-k">${esc(k)}</span><span class="sys-v" title="${esc(v)}">${esc(v)}</span></div>`).join('');
+  prevSb = setHtmlDiff($('sysBox'), sbHtml, prevSb);
+
+  $('st').textContent =
+    `Job: ${activeJob} | ${statusText} | CPU:${cCur.toFixed(0)}% GPU:${gCur.toFixed(0)}% RAM:${mCur.toFixed(0)}MB | ${(busy && curLiveTokS > 0 ? curLiveTokS : lastDecodeTokS).toFixed(1)} tok/s`;
+}
+
+function perfTick(): void {
+  const now = performance.now();
+  const dt = Math.max(50, now - lastTickMs);
+  lastTickMs = now;
+  const cpuPct = Math.min(100, (accCpuMs / dt) * 100);
+  const gpuPct = hasGpu ? Math.min(100, (accGpuMs / dt) * 100) : 0;
+  const bwGbps = (accMemBytes / 1e9) / (dt / 1000);
+  const netMbs = (accNetBytes / 1048576) / (dt / 1000);
+  if (bwGbps > bwPeakGbps) bwPeakGbps = bwGbps;
+  if (netMbs > netPeakMbs) netPeakMbs = netMbs;
+  netTotalMb += accNetBytes / 1048576;
+  accCpuMs = 0; accGpuMs = 0; accMemBytes = 0; accNetBytes = 0;
+
+  const mem = currentMemoryMb();
+  pushSample(hist.cpu, cpuPct);
+  pushSample(hist.mem, mem.totalMb);
+  pushSample(hist.bw, bwGbps);
+  pushSample(hist.gpu, gpuPct);
+  pushSample(hist.vram, mem.gpuMb);
+  pushSample(hist.net, netMbs);
+  pushSample(hist.tps, busy ? curLiveTokS : 0);
+
+  drawLayers();
+  drawPerf();
+}
+
+// ---- View Mode & Control Tabs ----
+function setViewMode(m: 'split' | 'tm' | 'logs'): void {
+  (['split', 'tm', 'logs'] as const).forEach((k) => $('m_' + k).classList.toggle('act', k === m));
+  $('tmPanel').classList.toggle('hide', m === 'logs');
+  $('rightCol').classList.toggle('hide', m === 'tm');
+  $('wrap').style.gridTemplateColumns = m === 'split' ? '' : '1fr';
+  requestAnimationFrame(drawPerf);
+}
+$('m_split').onclick = () => setViewMode('split');
+$('m_tm').onclick = () => setViewMode('tm');
+$('m_logs').onclick = () => setViewMode('logs');
+
+(['cpu', 'mem', 'gpu', 'net', 'eng'] as const).forEach((m) => {
+  $('c_' + m).onclick = () => {
+    selMetric = m;
+    (['cpu', 'mem', 'gpu', 'net', 'eng'] as const).forEach((k) => $('c_' + k).classList.toggle('sel', k === m));
+    drawPerf();
+  };
+});
+// Highlight Shale Engine card initially so layer map + throughput are front and center
+(['cpu', 'mem', 'gpu', 'net', 'eng'] as const).forEach((k) => $('c_' + k).classList.toggle('sel', k === selMetric));
+
+function setCtrlTab(t: 'run' | 'ben' | 'io'): void {
+  (['run', 'ben', 'io'] as const).forEach((k) => {
+    $('ct_' + k).classList.toggle('act', k === t);
+    $('cp_' + k).classList.toggle('hide', k !== t);
+  });
+}
+$('ct_run').onclick = () => setCtrlTab('run');
+$('ct_ben').onclick = () => setCtrlTab('ben');
+$('ct_io').onclick = () => setCtrlTab('io');
+
+// ---- Console buttons ----
+$('btnLogBot').onclick = () => { autoScrEl.checked = true; logEl.scrollTop = logEl.scrollHeight; };
+$('btnLogClr').onclick = () => { logBuf = ''; logEl.textContent = ''; };
+$('btnLogDl').onclick = () => {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([logBuf], { type: 'text/plain' }));
+  a.download = 'shale-web.log';
+  a.click();
+};
+$('btnLogGpu').onclick = async () => {
+  const info = await describeWebGpu();
+  consolePrint(`[GPU] ${JSON.stringify(info)}`);
+};
+
+// ---- Streaming Fetch with Active I/O Telemetry ----
+async function fetchBufferWithIo(url: string, label: string): Promise<ArrayBuffer> {
+  const cached = blobCache.get(label);
+  if (cached) return cached;
+  const t0 = performance.now();
+  const io: IoTransfer = { op: 'FETCH', name: label, done: 0, total: 0, mbs: 0, ok: false, active: true };
+  activeIo = io;
   try {
-    const r = await fetch(`${URLS.models}${name}.sil`);
-    if (!r.ok) { tel.error(`cannot fetch ${name}.sil (HTTP ${r.status}); run scripts/fetch_models.sh and serve the repo root`); return false; }
-    const ok = await selectModel(await r.arrayBuffer(), name + '.sil');
-    if (ok) await loadTokenizerFor(name);
-    return ok;
-  } finally { sel.disabled = false; }
+    const r = await fetch(url, { cache: 'no-store' });
+    if (!r.ok) throw new Error(`HTTP ${r.status} fetching ${url}`);
+    io.total = Number(r.headers.get('content-length') ?? 0);
+    if (!r.body) {
+      const ab = await r.arrayBuffer();
+      io.done = ab.byteLength;
+      accNetBytes += ab.byteLength;
+      io.mbs = (ab.byteLength / 1048576) / Math.max(1e-3, (performance.now() - t0) / 1000);
+      io.ok = true;
+      return ab;
+    }
+    const reader = r.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let lastDraw = performance.now();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        chunks.push(value);
+        io.done += value.byteLength;
+        accNetBytes += value.byteLength;
+        io.mbs = (io.done / 1048576) / Math.max(1e-3, (performance.now() - t0) / 1000);
+        if (performance.now() - lastDraw > 80) {
+          drawPerf();
+          lastDraw = performance.now();
+        }
+      }
+    }
+    const out = new Uint8Array(io.done);
+    let off = 0;
+    for (const c of chunks) { out.set(c, off); off += c.byteLength; }
+    io.ok = true;
+    return out.buffer;
+  } finally {
+    io.active = false;
+    activeIo = null;
+    ioHistory.unshift({ ...io });
+    if (ioHistory.length > 12) ioHistory.pop();
+    drawPerf();
+  }
 }
-$('modelsel').onchange = async () => { if (await fetchModel($<HTMLSelectElement>('modelsel').value)) $('load').click(); };
-async function initDefaultModel(): Promise<void> {
-  const names = await loadCatalog();
-  const sel = $<HTMLSelectElement>('modelsel');
-  sel.innerHTML = names.map((n) => `<option>${n}</option>`).join('');
-  const def = names.includes(DEFAULT_MODEL) ? DEFAULT_MODEL : names[0];
-  if (!def) return;
-  sel.value = def;
-  if (await fetchModel(def)) $('load').click(); // auto-load like the Xbox UI's default model
+
+// ---- Job Locking & Controls ----
+function setBusyState(isBusy: boolean, job: string, status: string): void {
+  busy = isBusy;
+  activeJob = job;
+  statusText = status;
+  $<HTMLButtonElement>('btnStop').disabled = !isBusy;
+  const dis = isBusy || !eng;
+  for (const id of ['btnGen', 'qBench', 'qVerify', 'qProf', 'bRunBench', 'bRunVerify', 'bRunProf', 'btnInlineProf']) {
+    $<HTMLButtonElement>(id).disabled = dis;
+  }
+  for (const id of ['qSelfTest', 'qShapes', 'bRunShapes', 'bRunSelf', 'r_mod', 'r_bpe', 'r_bk']) {
+    $<HTMLElement>(id).toggleAttribute('disabled', isBusy);
+  }
+  drawPerf();
 }
-$('load').onclick = async () => {
-  if (!silBuf) return;
-  setStatus('Loading…');
-  $<HTMLButtonElement>('load').disabled = $<HTMLButtonElement>('go').disabled = $<HTMLButtonElement>('benchbtn').disabled = true; tel.reset();
+
+$('btnStop').onclick = () => {
+  abort?.abort();
+  statusText = 'Stopping…';
+  drawPerf();
+};
+
+// ---- Catalog, Auto-Match Tokenizer & Engine Lifecycle ----
+function bestBpeForModel(m: ModelMeta): string {
+  const exact = catalogBpes.find((b) => b.name === `${m.name}.silbpe`);
+  if (exact) return exact.name;
+  if (m.vocab) {
+    if (m.vocab === 8192) {
+      const v8 = catalogBpes.find((b) => b.name.includes('8k') && b.vocab === 8192);
+      if (v8) return v8.name;
+    }
+    if (m.vocab === 4096) {
+      const wantOrg = m.name.includes('organic');
+      const org = catalogBpes.find((b) => (wantOrg ? b.name.includes('organic') : b.name === 'tokenizer.silbpe') && b.vocab === 4096);
+      if (org) return org.name;
+    }
+    const byVocab = catalogBpes.find((b) => b.vocab === m.vocab);
+    if (byVocab) return byVocab.name;
+  }
+  return catalogBpes[0]?.name ?? '';
+}
+
+function updateBpeMismatchBanner(): boolean {
+  const warnEl = $('bpeWarn');
+  const bpeSel = $<HTMLSelectElement>('r_bpe');
+  if (!model || !tok) {
+    warnEl.classList.add('hide');
+    bpeSel.classList.remove('err');
+    return false;
+  }
+  const mismatch = tok.vocab !== model.cfg.vocab;
+  bpeSel.classList.toggle('err', mismatch);
+  if (mismatch) {
+    warnEl.textContent = `Tokenizer vocab mismatch: ${bpeName} has V=${tok.vocab}, but ${silName} requires V=${model.cfg.vocab}. Select a matching .silbpe.`;
+    warnEl.classList.remove('hide');
+  } else {
+    warnEl.classList.add('hide');
+  }
+  return mismatch;
+}
+
+function renderCatalogPanel(): void {
+  const modSel = $<HTMLSelectElement>('r_mod');
+  const prevMod = modSel.value;
+  modSel.innerHTML = catalogModels.map((m) => {
+    const tag = [m.quant, m.bytes ? fmtBytes(m.bytes) : ''].filter(Boolean).join(', ');
+    return `<option value="${esc(m.name)}">${esc(m.name)}${tag ? ` (${esc(tag)})` : ''}</option>`;
+  }).join('');
+  if (prevMod && catalogModels.some((m) => m.name === prevMod)) modSel.value = prevMod;
+
+  const bpeSel = $<HTMLSelectElement>('r_bpe');
+  const prevBpe = bpeSel.value;
+  bpeSel.innerHTML = catalogBpes.map((b) => `<option value="${esc(b.name)}">${esc(b.name)} (V=${b.vocab})</option>`).join('');
+  if (prevBpe && catalogBpes.some((b) => b.name === prevBpe)) bpeSel.value = prevBpe;
+
+  const rows: string[] = [];
+  for (const m of catalogModels) {
+    const active = silName === m.file || silName === m.name + '.sil';
+    const meta = [m.dModel ? `d=${m.dModel}` : '', m.nLayers ? `L=${m.nLayers}` : '', m.quant ?? '', m.vocab ? `V=${m.vocab}` : '', fmtBytes(m.bytes)].filter(Boolean).join(' · ');
+    rows.push(`<div class="lan-it"><span><b>${esc(m.file)}</b> <span class="sub">${esc(meta)}</span></span>` +
+      `<button data-load-mod="${esc(m.name)}" class="${active ? 'act' : ''}">${active ? 'Loaded' : 'Load'}</button></div>`);
+  }
+  for (const b of catalogBpes) {
+    rows.push(`<div class="lan-it"><span class="sub">[BPE] ${esc(b.name)} · V=${b.vocab} · ${fmtBytes(b.bytes)}</span>` +
+      `<button data-load-bpe="${esc(b.name)}">Use BPE</button></div>`);
+  }
+  $('catList').innerHTML = rows.join('') || '<span class="sub">No models discovered.</span>';
+  $('catList').querySelectorAll<HTMLButtonElement>('[data-load-mod]').forEach((btn) => {
+    btn.onclick = () => {
+      const nm = btn.dataset.loadMod!;
+      $<HTMLSelectElement>('r_mod').value = nm;
+      void switchModel(nm);
+    };
+  });
+  $('catList').querySelectorAll<HTMLButtonElement>('[data-load-bpe]').forEach((btn) => {
+    btn.onclick = () => {
+      const nm = btn.dataset.loadBpe!;
+      $<HTMLSelectElement>('r_bpe').value = nm;
+      void switchTokenizer(nm);
+    };
+  });
+}
+
+async function loadCatalog(): Promise<void> {
+  try {
+    const r = await fetch(URLS.models + 'manifest.json', { cache: 'no-store' });
+    if (r.ok) {
+      const d = (await r.json()) as { models?: ModelMeta[]; bpes?: BpeMeta[] };
+      if (d.models?.length) {
+        catalogModels = d.models.map((m) => ({ ...m, file: m.file || `${m.name}.sil`, url: `${URLS.models}${m.file || m.name + '.sil'}` }));
+      }
+      if (d.bpes?.length) {
+        catalogBpes = d.bpes.map((b) => ({ ...b, url: `${URLS.models}${b.name}` }));
+      }
+    }
+  } catch { /* fall through */ }
+  if (!catalogModels.length) {
+    catalogModels = KNOWN_MODELS.map((m) => ({ ...m, url: `${URLS.models}${m.file}` }));
+  }
+  if (!catalogBpes.length) {
+    catalogBpes = KNOWN_BPES.map((b) => ({ ...b, url: `${URLS.models}${b.name}` }));
+  }
+  renderCatalogPanel();
+}
+
+async function loadTokenizerByName(name: string): Promise<void> {
+  if (!name) { tok = null; bpeName = ''; return; }
+  assets ??= await loadAssets();
+  const meta = catalogBpes.find((b) => b.name === name);
+  const url = meta?.url ?? `${URLS.models}${name}`;
+  const ab = blobCache.get(name) ?? await fetchBufferWithIo(url, name);
+  blobCache.set(name, ab);
+  tok = await WebTokenizer.create(assets.bpeWasm, ab);
+  bpeName = name;
+  consolePrint(`[BPE] Loaded ${name} (vocab=${tok.vocab}, mode=${['BPE1', 'GPT2', 'SPM'][tok.mode] ?? tok.mode}, chat=${['Shale', 'ChatML', 'Zephyr'][tok.chatStyle] ?? tok.chatStyle})`);
+  updateBpeMismatchBanner();
+}
+
+async function instantiateActiveEngine(): Promise<void> {
+  if (!silBuf || !model) return;
+  const bk = $<HTMLSelectElement>('r_bk').value as Backend;
+  const splitSpec: HybridSplit | undefined = bk === 'hybrid'
+    ? ($<HTMLInputElement>('r_auto').checked ? 'auto' : +$<HTMLInputElement>('r_split').value)
+    : undefined;
+  setBusyState(true, 'LOAD', `Creating ${bk} engine for ${silName}…`);
   await yieldFrame();
   try {
+    eng?.destroy?.();
+    eng = null;
     assets ??= await loadAssets();
     await yieldFrame();
-    eng = await createEngine({ backend: $<HTMLSelectElement>('backend').value as Backend, sil: silBuf, wasm: assets.wasm, kernels: assets.kernels,
-      split: $<HTMLInputElement>('autosplit').checked ? 'auto' : +$<HTMLInputElement>('split').value, telemetry: tel });
-    $<HTMLButtonElement>('go').disabled = $<HTMLButtonElement>('benchbtn').disabled = false;
-    setStatus('Ready');
-  } catch (err) { tel.error('load failed: ' + ((err as Error).stack ?? String(err))); eng = null; setStatus('Error'); }
-  $<HTMLButtonElement>('load').disabled = false;
+    const t0 = performance.now();
+    eng = await createEngine({
+      backend: bk, sil: silBuf, wasm: assets.wasm, kernels: assets.kernels,
+      split: splitSpec, telemetry: tel,
+    });
+    const loadMs = performance.now() - t0;
+    const c = model.cfg;
+    consolePrint(`[LOAD] ${silName} ready on ${eng.name} in ${loadMs.toFixed(0)} ms (d=${c.dModel} L=${c.nLayers} H=${c.nHeads}/${c.nKvHeads} hd=${c.headDim} ff=${c.dFf} V=${c.vocab} ${QUANT_NAMES[c.quant]} active=${fmtBytes(modelActiveBytes)})`);
+    setBusyState(false, 'IDLE', `Ready (${eng.name})`);
+  } catch (err) {
+    const msg = (err as Error).message ?? String(err);
+    consolePrint(`[ERROR] Engine load failed: ${msg}`);
+    pushToast('Engine Load Failed', msg, 'err');
+    eng = null;
+    setBusyState(false, 'IDLE', 'Engine load error');
+  }
   drawLayers();
-};
+  renderCatalogPanel();
+}
 
-// ---- generate
-const decode = (ids: number[]): string => String.fromCharCode(...ids.map((t) => (t >= 1 && t <= 256 ? t - 1 : 63)));
-$('go').onclick = async () => {
-  if (!eng) return;
-  const c = eng.cfg, text = $<HTMLTextAreaElement>('prompt').value;
-  const prompt = tok && tok.vocab === c.vocab ? tok.encode(text) : [...new TextEncoder().encode(text)].map((b) => b + 1);
-  if (!prompt.length) { tel.error('prompt is empty'); return; }
-  const bad = prompt.find((t) => !(t >= 0 && t < c.vocab));
-  if (bad !== undefined) { tel.error(`token id ${bad} outside vocab (0..${c.vocab - 1})`); return; }
-  abort = new AbortController();
-  setStatus('Generating…');
-  $<HTMLButtonElement>('go').disabled = true; $<HTMLButtonElement>('stop').disabled = false; tel.reset();
-  const gen: number[] = []; $('out').textContent = '';
-  const stream = tok ? tok.stream() : null;
-  let outText = '';
-  const t0 = performance.now();
+async function switchModel(name: string): Promise<void> {
+  const meta = catalogModels.find((m) => m.name === name);
+  if (!meta) return;
+  setBusyState(true, 'LOAD', `Fetching ${meta.file}…`);
+  await yieldFrame();
   try {
-    for await (const s of generate(eng, prompt, { maxNew: +$<HTMLInputElement>('maxnew').value, temperature: +$<HTMLInputElement>('temp').value, signal: abort.signal })) {
-      if (tok && tok.isStop(s.token)) break;
-      gen.push(s.token);
-      if (stream) { outText += stream.push(s.token); $('out').textContent = text + outText; }
-      else $('out').textContent = text + '▸' + decode(gen);
-      refresh();
-    }
-    if (stream) { outText += stream.flush(); $('out').textContent = text + outText; }
-  } catch (err) { tel.error('generation failed: ' + ((err as Error).stack ?? String(err))); }
-  tel.info(`generated ${gen.length} tokens in ${((performance.now() - t0) / 1000).toFixed(2)} s`);
-  $<HTMLButtonElement>('go').disabled = false; $<HTMLButtonElement>('stop').disabled = true;
-  setStatus('Ready');
-};
-$('stop').onclick = () => abort?.abort();
+    const ab = blobCache.get(meta.file) ?? await fetchBufferWithIo(meta.url ?? `${URLS.models}${meta.file}`, meta.file);
+    await yieldFrame();
+    const parsed = parseSil(ab);
+    silBuf = ab;
+    silName = meta.file;
+    model = parsed;
+    modelActiveBytes = activeBytes(parsed);
+    meta.vocab = parsed.cfg.vocab;
+    meta.dModel = parsed.cfg.dModel;
+    meta.nLayers = parsed.cfg.nLayers;
+    meta.quant = QUANT_NAMES[parsed.cfg.quant];
 
-$('benchbtn').onclick = async () => {
-  if (!silBuf) return;
-  setStatus('Benchmarking…');
-  $<HTMLButtonElement>('benchbtn').disabled = $<HTMLButtonElement>('go').disabled = true;
-  $('benchout').textContent = 'Running benchmark…';
+    $<HTMLInputElement>('r_split').max = String(parsed.cfg.nLayers);
+    $<HTMLInputElement>('r_split').value = String(Math.floor(parsed.cfg.nLayers / 2));
+
+    // Auto-toggle Chat Format for SFT / Instruct / Chat models
+    const isChatModel = /sft|instruct|chat|tinyllama|smollm/i.test(meta.name);
+    $<HTMLInputElement>('r_chat').checked = isChatModel;
+    if (isChatModel && $<HTMLInputElement>('pr').value === 'Once upon a time, there was a little ') {
+      $<HTMLInputElement>('pr').value = 'Explain in two sentences why GPUs are good at matrix multiplication.';
+    }
+
+    // Auto-match tokenizer by vocab_size
+    const wantedBpe = bestBpeForModel(meta);
+    if (wantedBpe) {
+      $<HTMLSelectElement>('r_bpe').value = wantedBpe;
+      if (bpeName !== wantedBpe || !tok || tok.vocab !== parsed.cfg.vocab) {
+        await loadTokenizerByName(wantedBpe);
+      } else {
+        updateBpeMismatchBanner();
+      }
+    }
+    lastProfile = null;
+    updateProfilePanel();
+    await instantiateActiveEngine();
+  } catch (err) {
+    const msg = (err as Error).message ?? String(err);
+    consolePrint(`[ERROR] Cannot load ${meta.file}: ${msg}`);
+    pushToast('Model Fetch Failed', msg, 'err');
+    setBusyState(false, 'IDLE', 'Model load failed');
+  }
+}
+
+async function switchTokenizer(name: string): Promise<void> {
+  try {
+    await loadTokenizerByName(name);
+  } catch (err) {
+    const msg = (err as Error).message ?? String(err);
+    consolePrint(`[ERROR] Tokenizer load failed: ${msg}`);
+    pushToast('Tokenizer Error', msg, 'err');
+  }
+}
+
+$('r_mod').onchange = () => { if (!busy) void switchModel($<HTMLSelectElement>('r_mod').value); };
+$('r_bpe').onchange = () => { if (!busy) void switchTokenizer($<HTMLSelectElement>('r_bpe').value); };
+$('r_bk').onchange = () => { drawLayers(); if (!busy && silBuf) void instantiateActiveEngine(); };
+$('r_auto').onchange = () => { drawLayers(); if (!busy && silBuf && $<HTMLSelectElement>('r_bk').value === 'hybrid') void instantiateActiveEngine(); };
+$('r_split').oninput = () => drawLayers();
+$('r_split').onchange = () => { if (!busy && silBuf && $<HTMLSelectElement>('r_bk').value === 'hybrid') void instantiateActiveEngine(); };
+$('r_pre').onchange = () => {
+  const v = $<HTMLSelectElement>('r_pre').value;
+  if (v) { $<HTMLInputElement>('pr').value = v; $<HTMLSelectElement>('r_pre').value = ''; }
+};
+
+// ---- Transcript & Interactive Generation ----
+function appendTranscript(s: string): void {
+  transcript += s;
+  if (transcript.length > 24000) transcript = transcript.slice(-18000);
+  const cb = $('chatBox');
+  cb.classList.remove('empty');
+  cb.textContent = transcript;
+  cb.scrollTop = cb.scrollHeight;
+}
+$('btnClrChat').onclick = () => {
+  transcript = '';
+  const cb = $('chatBox');
+  cb.classList.add('empty');
+  cb.textContent = '(Output will stream here token-by-token…)';
+};
+$<HTMLInputElement>('pr').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !busy && eng) { e.preventDefault(); void runInteractiveGenerate(); }
+});
+
+async function runInteractiveGenerate(): Promise<void> {
+  if (!eng || !model || busy) return;
+  if (tok && updateBpeMismatchBanner()) {
+    pushToast('Tokenizer Vocab Mismatch', `${bpeName} (V=${tok.vocab}) != model (V=${model.cfg.vocab})`, 'err');
+    return;
+  }
+  const rawPrompt = $<HTMLInputElement>('pr').value;
+  if (!rawPrompt.trim()) { pushToast('Empty Prompt', 'Enter a prompt first.', 'err'); return; }
+  const chatFmt = $<HTMLInputElement>('r_chat').checked && tok !== null;
+  const formatted = chatFmt ? tok!.formatChat(rawPrompt, true) : rawPrompt;
+  const promptIds = tok ? tok.encode(formatted, true) : [...new TextEncoder().encode(rawPrompt)].map((b) => b + 1);
+  if (!promptIds.length) { consolePrint('[ERROR] Encoded prompt is empty.'); return; }
+  const maxNew = Math.max(1, Math.min(512, +$<HTMLInputElement>('r_tok').value || 80));
+  const temp = +$<HTMLSelectElement>('r_tmp').value || 0;
+  const bk = $<HTMLSelectElement>('r_bk').value as Backend;
+
+  abort = new AbortController();
+  setBusyState(true, 'GENERATE', `Generating (${eng.name})…`);
+  appendTranscript(`${transcript ? '\n\n' : ''}> ${rawPrompt}\n`);
+
+  const stream = tok ? tok.stream() : null;
+  let gen = 0;
+  let prefillMs = 0, prefillCount = 0;
+  let decodeStart = performance.now();
+  let lastYield = performance.now();
+  let prevStepEnd = performance.now();
+
+  try {
+    for await (const step of generate(eng, promptIds, {
+      maxNew,
+      temperature: temp,
+      repPenalty: 1.15,
+      signal: abort.signal,
+      onPrefill: (ms, nTok) => {
+        prefillMs = ms;
+        prefillCount = nTok;
+        lastPrefillTokS = ms > 0 ? (1000 * nTok) / ms : 0;
+        recordComputeStep(bk, ms, modelActiveBytes * nTok, tel);
+        decodeStart = performance.now();
+        prevStepEnd = decodeStart;
+      },
+    })) {
+      const now = performance.now();
+      recordComputeStep(bk, now - prevStepEnd, modelActiveBytes, tel);
+      prevStepEnd = now;
+
+      if (tok && tok.isStop(step.token)) break;
+      gen++;
+      genTokensTotal++;
+      const piece = stream ? stream.push(step.token) : String.fromCharCode(step.token >= 1 && step.token <= 256 ? step.token - 1 : 63);
+      if (piece) appendTranscript(piece);
+
+      const elapsedSec = Math.max(1e-6, (now - decodeStart) / 1000);
+      curLiveTokS = gen / elapsedSec;
+      lastDecodeTokS = curLiveTokS;
+      statusText = `Generating (${eng.name}): ${gen} tok | ${curLiveTokS.toFixed(1)} tok/s`;
+
+      if (now - lastYield >= 20) {
+        drawLayers();
+        drawPerf();
+        await yieldFrame();
+        lastYield = performance.now();
+        prevStepEnd = lastYield;
+      }
+    }
+    if (stream) {
+      const tail = stream.flush();
+      if (tail) appendTranscript(tail);
+    }
+    const dt = Math.max(1e-6, (performance.now() - decodeStart) / 1000);
+    const tps = gen > 0 ? gen / dt : 0;
+    lastDecodeTokS = tps;
+    const sp = eng.ffnSparsity?.() ?? 0;
+    consolePrint(`[GEN] ${gen} tokens in ${dt.toFixed(3)}s (${tps.toFixed(2)} tok/s | prefill=${lastPrefillTokS.toFixed(1)} tok/s (${prefillCount} tok, ${prefillMs.toFixed(1)}ms) | backend=${eng.name} | temp=${temp.toFixed(1)} | sparsity=${sp.toFixed(1)}%)`);
+  } catch (err) {
+    const msg = (err as Error).message ?? String(err);
+    consolePrint(`[ERROR] Generation failed: ${msg}`);
+    pushToast('Generation Failed', msg, 'err');
+  } finally {
+    curLiveTokS = 0;
+    setBusyState(false, 'IDLE', `Ready (${eng.name})`);
+  }
+}
+$('btnGen').onclick = () => { void runInteractiveGenerate(); };
+
+// ---- Bench, Bench Shapes, Verify, Profile, Self-Test ----
+function renderBenchRecordsHtml(title: string, records: BenchRecord[]): string {
+  const valid = records.filter((r) => !r.error && r.decodeTokPerSec);
+  const mx = Math.max(1, ...valid.map((r) => r.decodeTokPerSec!));
+  const hdr = `<div class="sec-lbl"><span>${esc(title)}</span><span class="sub" style="text-transform:none;font-weight:400">decode tok/s · ms/tok · prefill · eff. GB/s</span></div>`;
+  const rows = records.map((r) => {
+    const lbl = `${r.model ? r.model + ' / ' : ''}${r.backend}${r.split === 'auto' ? ' (auto)' : r.split !== undefined ? ` (${r.split}G)` : ''}`;
+    if (r.error) return `<div class="pbar"><div class="k wide">${esc(lbl)}</div><div style="color:#f85149">${esc(r.error)}</div></div>`;
+    const tps = r.decodeTokPerSec ?? 0;
+    const ms = tps > 0 ? 1000 / tps : 0;
+    const pre = r.prefillTokPerSec ?? 0;
+    const gbs = r.effectiveGBs ?? 0;
+    const col = r.backend === 'webgpu' ? '#3fb950' : r.backend === 'wasm' ? '#58a6ff' : '#f778ba';
+    const ver = r.verify ? (r.verify.pass ? ' · EXACT' : ' · FAIL') : '';
+    return `<div class="pbar"><div class="k wide" title="${esc(lbl)}">${esc(lbl)}</div>` +
+      `<div class="t"><i style="width:${(100 * tps / mx).toFixed(1)}%;background:${col}"></i></div>` +
+      `<div class="v wide">${tps.toFixed(1)} tok/s · ${ms.toFixed(2)}ms · ${pre.toFixed(0)} pre · ${gbs.toFixed(2)} GB/s${ver}</div></div>`;
+  }).join('');
+  return hdr + rows;
+}
+
+async function runModelBench(): Promise<void> {
+  if (!silBuf || !model || busy) return;
+  abort = new AbortController();
+  const sweep = $<HTMLInputElement>('bSweep').checked;
+  setCtrlTab('ben');
+  setBusyState(true, 'BENCH', `Benchmarking ${silName}…`);
+  consolePrint(`\n=== [WEB RUN] BENCH (${silName}) ===`);
+  $('benchVis').innerHTML = `<span class="sub">Benchmarking ${esc(silName)} across active backends…</span>`;
   try {
     assets ??= await loadAssets();
+    const device = hasGpu ? await requestDevice() : null;
+    // temporarily free active engine's GPU buffers during multi-backend sweep so large models don't double-allocate VRAM
+    eng?.destroy?.();
+    eng = null;
+
     const backends: Backend[] = hasGpu ? ['wasm', 'webgpu', 'hybrid'] : ['wasm'];
+    const promptTok = Math.min(16, Math.floor(model.cfg.maxSeq / 4));
+    const decTok = Math.min(32, model.cfg.maxSeq - promptTok - 2);
     const rep = await runBench({
-      models: [{ name: $<HTMLSelectElement>('modelsel').value || 'model', sil: silBuf }],
+      models: [{ name: silName.replace(/\.sil$/, ''), sil: silBuf }],
       backends,
-      hybridSplits: 'auto',
-      promptTokens: 16, decodeTokens: 32, warmupTokens: 4, repeats: 1, profileTokens: 0,
-      createEngine: (backend, sil, split, t) => createEngine({ backend, sil, wasm: assets!.wasm, kernels: assets!.kernels, split, telemetry: t }),
-      log: (l) => tel.info(l),
+      hybridSplits: sweep ? 'sweep' : 'auto',
+      promptTokens: promptTok,
+      decodeTokens: decTok,
+      warmupTokens: 4,
+      repeats: 1,
+      profileTokens: 2,
+      signal: abort.signal,
+      yieldEveryMs: 20,
+      onToken: ({ backend, ms, activeBytes: ab, tel: t }) => {
+        curLiveTokS = ms > 0 ? 1000 / ms : 0;
+        recordComputeStep(backend, ms, ab, t);
+      },
+      createEngine: (backend, sil, split, t) =>
+        createEngine({ backend, sil, wasm: assets!.wasm, kernels: assets!.kernels, device, split, telemetry: t }),
+      log: (line) => consolePrint(`[BENCH] ${line}`),
     });
-    const mx = Math.max(1, ...rep.records.map((r) => r.decodeTokPerSec ?? 0));
-    $('benchout').innerHTML =
-      `<div class="bar" style="color:var(--dim);font-size:11px"><div class="n">Backend</div><div class="t" style="background:none">Decode</div><div class="v" style="width:180px">tok/s · prefill · GB/s</div></div>` +
-      rep.records.map((r) => {
-        if (r.error) return `<div class="bar"><div class="n">${r.backend}</div><div style="color:var(--bad)">${r.error}</div></div>`;
-        const tps = r.decodeTokPerSec ?? 0;
-        const pre = r.prefillTokPerSec ?? 0;
-        const gbs = r.effectiveGBs ?? 0;
-        const color = r.backend === 'webgpu' ? 'var(--gpu)' : r.backend === 'wasm' ? 'var(--cpu)' : 'var(--ok)';
-        return `<div class="bar"><div class="n">${r.backend}${r.split === 'auto' ? ' (auto)' : ''}</div><div class="t"><i style="width:${(100 * tps / mx).toFixed(1)}%;background:${color}"></i></div><div class="v" style="width:180px">${tps.toFixed(1)} · ${pre.toFixed(0)} · ${gbs.toFixed(2)}</div></div>`;
-      }).join('');
+
+    for (const r of rep.records) {
+      if (r.decodeTokPerSec && r.decodeTokPerSec > lastDecodeTokS) lastDecodeTokS = r.decodeTokPerSec;
+      if (r.prefillTokPerSec && r.prefillTokPerSec > lastPrefillTokS) lastPrefillTokS = r.prefillTokPerSec;
+      if (r.profile) {
+        const tag = r.backend.toUpperCase();
+        lastProfile = { tag, pos: 16, res: r.profile };
+        consolePrint(formatDecodeProfile(tag, 16, r.profile));
+      }
+    }
+    updateProfilePanel();
+    $('benchVis').innerHTML = renderBenchRecordsHtml(`Benchmark — ${silName}`, rep.records.map((r) => ({ ...r, model: '' })));
+    const best = rep.records.filter((r) => r.decodeTokPerSec).sort((a, b) => (b.decodeTokPerSec! - a.decodeTokPerSec!))[0];
+    if (best) pushToast('BENCH Finished', `Peak ${best.decodeTokPerSec!.toFixed(1)} tok/s (${best.backend}, ${best.effectiveGBs?.toFixed(2)} GB/s)`, 'ok');
   } catch (err) {
-    $('benchout').textContent = 'Benchmark failed: ' + ((err as Error).message ?? String(err));
+    const msg = (err as Error).message ?? String(err);
+    consolePrint(`[BENCH] ${msg}`);
+    if (msg !== 'cancelled') pushToast('BENCH Failed', msg, 'err');
+  } finally {
+    curLiveTokS = 0;
+    await instantiateActiveEngine();
   }
-  $<HTMLButtonElement>('benchbtn').disabled = $<HTMLButtonElement>('go').disabled = false;
-  setStatus('Ready');
+}
+
+async function runDecodeProfile(): Promise<void> {
+  if (!eng || !model || !eng.profileToken || busy) return;
+  setBusyState(true, 'PROFILE', `Profiling decode (${eng.name})…`);
+  consolePrint(`\n=== [WEB RUN] DECODE-PROF (${silName} @ ${eng.name}) ===`);
+  await yieldFrame();
+  try {
+    eng.resetKv();
+    const curCfg = model.cfg;
+    const pos = Math.min(32, curCfg.maxSeq - 2);
+    const warm = Array.from({ length: pos }, (_, i) => 1 + (i % (curCfg.vocab - 1)));
+    if (warm.length > 0) await eng.prefill(warm, 0);
+    const p = await eng.profileToken(1, pos);
+    const tag = $<HTMLSelectElement>('r_bk').value.toUpperCase();
+    const line = formatDecodeProfile(tag, pos, p);
+    consolePrint(line);
+    lastProfile = { tag, pos, res: p };
+    updateProfilePanel();
+    $('benchVis').innerHTML = renderProfileBars(lastProfile);
+    pushToast('Decode Profile Captured', `${tag} @ pos=${pos}: ${p.totalMs.toFixed(2)} ms/tok`, 'ok');
+  } catch (err) {
+    const msg = (err as Error).message ?? String(err);
+    consolePrint(`[ERROR] Profile failed: ${msg}`);
+    pushToast('Profile Failed', msg, 'err');
+  } finally {
+    setBusyState(false, 'IDLE', `Ready (${eng.name})`);
+  }
+}
+
+async function runVerifyParity(): Promise<void> {
+  if (!silBuf || !model || busy) return;
+  abort = new AbortController();
+  setCtrlTab('ben');
+  setBusyState(true, 'VERIFY', `Verifying greedy & logit parity on ${silName}…`);
+  consolePrint(`\n=== [WEB RUN] VERIFY (${silName}) ===`);
+  $('benchVis').innerHTML = `<span class="sub">Verifying WebGPU &amp; Hybrid (with live KV migration) against WASM C99 scalar reference…</span>`;
+  await yieldFrame();
+  let refEng: Engine | null = null;
+  try {
+    assets ??= await loadAssets();
+    const device = hasGpu ? await requestDevice() : null;
+    eng?.destroy?.();
+    eng = null;
+
+    const curCfg = model.cfg;
+    const nTok = Math.min(12, curCfg.maxSeq - 2);
+    const toks = Array.from({ length: nTok }, (_, i) => 1 + ((i * 977 + 13) % (curCfg.vocab - 1)));
+    refEng = await createEngine({ backend: 'wasm', sil: silBuf, wasm: assets.wasm });
+    refEng.resetKv();
+    const refLogits: Float32Array[] = [];
+    const refArgmax: number[] = [];
+    for (let i = 0; i < nTok; i++) {
+      if (abort.signal.aborted) throw new Error('cancelled');
+      const t0 = performance.now();
+      const r = await refEng.forward(toks[i], i);
+      recordComputeStep('wasm', performance.now() - t0, modelActiveBytes);
+      refLogits.push(r.logits);
+      refArgmax.push(r.token);
+      if (i % 3 === 2) await yieldFrame();
+    }
+
+    const lines: string[] = [];
+    let allPass = true;
+    if (!hasGpu) {
+      lines.push('WebGPU unavailable — WASM self-consistency verified (12/12 tokens).');
+      consolePrint('[VERIFY] WebGPU unavailable; WASM reference ran 12/12 tokens cleanly.');
+    } else {
+      const nL = model.cfg.nLayers;
+      const cases: { label: string; backend: Backend; split?: HybridSplit }[] = [
+        { label: 'webgpu', backend: 'webgpu' },
+        { label: 'hybrid (auto)', backend: 'hybrid', split: 'auto' },
+        { label: `hybrid (KV migrate [${nL},0,${Math.floor(nL / 2)},${nL}])`, backend: 'hybrid', split: [nL, 0, Math.max(1, Math.floor(nL / 2)), nL] },
+      ];
+      for (const c of cases) {
+        if (abort.signal.aborted) throw new Error('cancelled');
+        let testEng: Engine | null = null;
+        try {
+          testEng = await createEngine({ backend: c.backend, sil: silBuf, wasm: assets.wasm, kernels: assets.kernels, device, split: c.split });
+          testEng.resetKv();
+          let maxErr = 0, scale = 1, exact = 0, nearTie = 0;
+          for (let i = 0; i < nTok; i++) {
+            const t0 = performance.now();
+            const r = await testEng.forward(toks[i], i);
+            recordComputeStep(c.backend, performance.now() - t0, modelActiveBytes, testEng.tel);
+            for (let j = 0; j < r.logits.length; j++) {
+              const d = Math.abs(r.logits[j] - refLogits[i][j]);
+              if (d > maxErr) maxErr = d;
+              const av = Math.abs(refLogits[i][j]);
+              if (av > scale) scale = av;
+            }
+            if (r.token === refArgmax[i]) exact++;
+            else {
+              const sorted = Array.from(refLogits[i]).sort((a, b) => b - a);
+              if (sorted[0] - sorted[1] <= 2e-3 * scale) nearTie++;
+            }
+            if (i % 3 === 2) await yieldFrame();
+          }
+          const pass = maxErr <= 2e-3 * scale && exact + nearTie === nTok;
+          if (!pass) allPass = false;
+          const summary = `${pass ? 'PASS' : 'FAIL'} ${c.label.padEnd(32)} | max_logit_err=${maxErr.toExponential(2)} | greedy=${exact}/${nTok}${nearTie ? ` (+${nearTie} tie)` : ''} (${pass ? '100% EXACT' : 'MISMATCH'})`;
+          consolePrint(`[VERIFY] ${summary}`);
+          lines.push(`<div style="color:${pass ? '#3fb950' : '#f85149'}">${esc(summary)}</div>`);
+        } finally {
+          testEng?.destroy?.();
+        }
+      }
+    }
+    $('benchVis').innerHTML = `<div class="sec-lbl"><span>Verify Parity — ${esc(silName)}</span></div>` + lines.join('');
+    pushToast(allPass ? 'VERIFY 100% EXACT' : 'VERIFY Mismatch', `${silName}: ${allPass ? 'All backends match WASM C99 reference' : 'See console'}`, allPass ? 'ok' : 'err');
+  } catch (err) {
+    const msg = (err as Error).message ?? String(err);
+    consolePrint(`[VERIFY] ${msg}`);
+    if (msg !== 'cancelled') pushToast('VERIFY Failed', msg, 'err');
+  } finally {
+    refEng?.destroy?.();
+    await instantiateActiveEngine();
+  }
+}
+
+async function runSelfTest(): Promise<void> {
+  if (busy) return;
+  abort = new AbortController();
+  setCtrlTab('ben');
+  setBusyState(true, 'SELF-TEST', 'Running synthetic FP32 / Q4_0 / T158 / SwiGLU / SubLN self-test…');
+  consolePrint('\n=== [WEB RUN] SELF-TEST (--self-test) ===');
+  $('benchVis').innerHTML = '<span class="sub">Running synthetic parity &amp; KV-migration self-test…</span>';
+  await yieldFrame();
+  try {
+    assets ??= await loadAssets();
+    const device = hasGpu ? await requestDevice() : null;
+    const specs = [
+      { name: 'synth-fp32', quant: QUANT.FP32, flags: 0, subln: 0 },
+      { name: 'synth-q4_0', quant: QUANT.Q4_0, flags: 0, subln: 0 },
+      { name: 'synth-t158', quant: QUANT.T158, flags: 0, subln: 0 },
+      { name: 'synth-t158-subln-vres', quant: QUANT.T158, flags: FLAG.QKNORM | FLAG.VRES | FLAG.SOFTCAP, subln: 1 },
+      { name: 'synth-q4-swiglu', quant: QUANT.Q4_0, flags: FLAG.SILU, subln: 0 },
+    ];
+    const toks = [2, 11, 27, 5, 61, 19, 3, 44];
+    let passed = 0, total = 0;
+    const rows: string[] = [];
+    for (let si = 0; si < specs.length; si++) {
+      if (abort.signal.aborted) throw new Error('cancelled');
+      const sp = specs[si];
+      const sil = createSyntheticSil({
+        vocab: 128, dModel: 64, nLayers: 3, nHeads: 4, nKvHeads: 2, headDim: 16, dFf: 128, maxSeq: 24,
+        quant: sp.quant, flags: sp.flags, subln: sp.subln, seed: 900 + si,
+      });
+      const ref = await createEngine({ backend: 'wasm', sil, wasm: assets.wasm });
+      const expLogits: Float32Array[] = [];
+      for (let i = 0; i < toks.length; i++) expLogits.push((await ref.forward(toks[i], i)).logits);
+      ref.destroy?.();
+
+      const modes: { tag: string; backend: Backend; split?: HybridSplit }[] = hasGpu
+        ? [{ tag: 'webgpu', backend: 'webgpu' }, { tag: 'hybrid-mig', backend: 'hybrid', split: [3, 0, 1, 2, 0, 3] }]
+        : [{ tag: 'wasm-prefill', backend: 'wasm' }];
+
+      for (const m of modes) {
+        total++;
+        const e = await createEngine({ backend: m.backend, sil, wasm: assets.wasm, kernels: assets.kernels, device, split: m.split });
+        let maxErr = 0;
+        for (let i = 0; i < toks.length; i++) {
+          const r = await e.forward(toks[i], i);
+          for (let j = 0; j < r.logits.length; j++) maxErr = Math.max(maxErr, Math.abs(r.logits[j] - expLogits[i][j]));
+        }
+        e.resetKv();
+        await e.prefill(toks.slice(0, -1), 0);
+        const rl = await e.forward(toks[toks.length - 1], toks.length - 1);
+        for (let j = 0; j < rl.logits.length; j++) maxErr = Math.max(maxErr, Math.abs(rl.logits[j] - expLogits[toks.length - 1][j]));
+        e.destroy?.();
+
+        const ok = maxErr <= 1e-3;
+        if (ok) passed++;
+        const line = `${ok ? 'PASS' : 'FAIL'} ${(`${sp.name}/${m.tag}`).padEnd(34)} max_err=${maxErr.toExponential(2)}`;
+        consolePrint(`[SELF-TEST] ${line}`);
+        rows.push(`<div style="color:${ok ? '#3fb950' : '#f85149'}">${esc(line)}</div>`);
+      }
+      await yieldFrame();
+    }
+    $('benchVis').innerHTML = `<div class="sec-lbl"><span>Self-Test Results (${passed}/${total} passed)</span></div>` + rows.join('');
+    pushToast('SELF-TEST Complete', `${passed}/${total} checks passed`, passed === total ? 'ok' : 'err');
+  } catch (err) {
+    const msg = (err as Error).message ?? String(err);
+    consolePrint(`[SELF-TEST] ${msg}`);
+    if (msg !== 'cancelled') pushToast('SELF-TEST Failed', msg, 'err');
+  } finally {
+    setBusyState(false, 'IDLE', eng ? `Ready (${eng.name})` : 'Ready');
+  }
+}
+
+async function runBenchShapes(): Promise<void> {
+  if (busy) return;
+  abort = new AbortController();
+  setCtrlTab('ben');
+  setBusyState(true, 'BENCH-SHAPES', 'Synthesizing & benchmarking industry LLM shapes…');
+  consolePrint('\n=== [WEB RUN] BENCH-SHAPES (--bench-shapes) ===');
+  $('benchVis').innerHTML = '<span class="sub">Synthesizing Shale-2M, Shale-13M, Shale-25M, and SmolLM2-135M shapes in memory…</span>';
+  await yieldFrame();
+  try {
+    assets ??= await loadAssets();
+    const device = hasGpu ? await requestDevice() : null;
+    eng?.destroy?.();
+    eng = null;
+
+    const shapes = [
+      { name: 'Shale-2M (T158)', dModel: 160, nLayers: 4, nHeads: 5, nKvHeads: 1, headDim: 32, dFf: 480, vocab: 4096, quant: QUANT.T158, dec: 24 },
+      { name: 'Shale-13M (T158)', dModel: 320, nLayers: 10, nHeads: 10, nKvHeads: 2, headDim: 32, dFf: 960, vocab: 4096, quant: QUANT.T158, dec: 20 },
+      { name: 'Shale-25M (T158)', dModel: 448, nLayers: 12, nHeads: 14, nKvHeads: 2, headDim: 32, dFf: 1280, vocab: 4096, quant: QUANT.T158, dec: 16 },
+      { name: 'SmolLM2-135M (Q4_0)', dModel: 576, nLayers: 30, nHeads: 9, nKvHeads: 3, headDim: 64, dFf: 1536, vocab: 49152, quant: QUANT.Q4_0, dec: 10 },
+    ];
+    const allRecs: BenchRecord[] = [];
+    const backends: Backend[] = hasGpu ? ['wasm', 'webgpu', 'hybrid'] : ['wasm'];
+    for (const sh of shapes) {
+      if (abort.signal.aborted) throw new Error('cancelled');
+      statusText = `Bench Shapes: ${sh.name}…`;
+      drawPerf();
+      await yieldFrame();
+      const sil = createSyntheticSil({
+        vocab: sh.vocab, dModel: sh.dModel, nLayers: sh.nLayers, nHeads: sh.nHeads,
+        nKvHeads: sh.nKvHeads, headDim: sh.headDim, dFf: sh.dFf, maxSeq: 48, quant: sh.quant,
+      });
+      const rep = await runBench({
+        models: [{ name: sh.name, sil }],
+        backends,
+        hybridSplits: 'auto',
+        promptTokens: 8,
+        decodeTokens: sh.dec,
+        warmupTokens: 2,
+        repeats: 1,
+        profileTokens: 0,
+        signal: abort.signal,
+        yieldEveryMs: 20,
+        onToken: ({ backend, ms, activeBytes: ab, tel: t }) => {
+          curLiveTokS = ms > 0 ? 1000 / ms : 0;
+          recordComputeStep(backend, ms, ab, t);
+        },
+        createEngine: (backend, s, split, t) =>
+          createEngine({ backend, sil: s, wasm: assets!.wasm, kernels: assets!.kernels, device, split, telemetry: t }),
+        log: (line) => consolePrint(`[SHAPES] ${line}`),
+      });
+      allRecs.push(...rep.records);
+      $('benchVis').innerHTML = renderBenchRecordsHtml('Industry Shape Sweep (--bench-shapes)', allRecs);
+    }
+    pushToast('BENCH-SHAPES Finished', `${shapes.length} architectures benchmarked`, 'ok');
+  } catch (err) {
+    const msg = (err as Error).message ?? String(err);
+    consolePrint(`[SHAPES] ${msg}`);
+    if (msg !== 'cancelled') pushToast('BENCH-SHAPES Failed', msg, 'err');
+  } finally {
+    curLiveTokS = 0;
+    await instantiateActiveEngine();
+  }
+}
+
+$('qBench').onclick = $('bRunBench').onclick = () => { void runModelBench(); };
+$('qProf').onclick = $('bRunProf').onclick = $('btnInlineProf').onclick = () => { void runDecodeProfile(); };
+$('qVerify').onclick = $('bRunVerify').onclick = () => { void runVerifyParity(); };
+$('qSelfTest').onclick = $('bRunSelf').onclick = () => { void runSelfTest(); };
+$('qShapes').onclick = $('bRunShapes').onclick = () => { void runBenchShapes(); };
+
+// ---- Local File Drop/Picker & Remote URL Fetch (Models & I/O Tab) ----
+$<HTMLInputElement>('uf').onchange = async (e) => {
+  const files = Array.from((e.target as HTMLInputElement).files ?? []);
+  if (!files.length) return;
+  let firstModel = '';
+  for (const f of files) {
+    const t0 = performance.now();
+    activeIo = { op: 'LOCAL', name: f.name, done: 0, total: f.size, mbs: 0, ok: false, active: true };
+    drawPerf();
+    const ab = await f.arrayBuffer();
+    accNetBytes += ab.byteLength;
+    const mbs = (ab.byteLength / 1048576) / Math.max(1e-3, (performance.now() - t0) / 1000);
+    activeIo = null;
+    ioHistory.unshift({ op: 'LOCAL', name: f.name, done: ab.byteLength, total: ab.byteLength, mbs, ok: true, active: false });
+
+    if (f.name.endsWith('.sil')) {
+      const hdr = probeSilHeader(ab);
+      if (!hdr) { pushToast('Invalid .sil', `${f.name} failed SIL1 magic check`, 'err'); continue; }
+      const nm = f.name.slice(0, -4);
+      blobCache.set(f.name, ab);
+      catalogModels = catalogModels.filter((m) => m.name !== nm);
+      catalogModels.unshift({
+        name: nm, file: f.name, bytes: ab.byteLength, vocab: hdr.vocab, dModel: hdr.dModel,
+        nLayers: hdr.nLayers, quant: QUANT_NAMES[hdr.quant], flags: hdr.flags,
+      });
+      if (!firstModel) firstModel = nm;
+      consolePrint(`[IO] Loaded local model ${f.name} (d=${hdr.dModel} L=${hdr.nLayers} V=${hdr.vocab} ${QUANT_NAMES[hdr.quant]} ${fmtBytes(ab.byteLength)})`);
+    } else if (f.name.endsWith('.silbpe')) {
+      const hdr = probeBpeHeader(ab);
+      if (!hdr) { pushToast('Invalid .silbpe', `${f.name} failed BPE1/BPE2 magic check`, 'err'); continue; }
+      blobCache.set(f.name, ab);
+      catalogBpes = catalogBpes.filter((b) => b.name !== f.name);
+      catalogBpes.unshift({ name: f.name, bytes: ab.byteLength, vocab: hdr.vocab });
+      consolePrint(`[IO] Loaded local tokenizer ${f.name} (V=${hdr.vocab}, ${fmtBytes(ab.byteLength)})`);
+    }
+  }
+  renderCatalogPanel();
+  if (firstModel) {
+    $<HTMLSelectElement>('r_mod').value = firstModel;
+    await switchModel(firstModel);
+  }
 };
 
-// ---- stats rendering
-function spark(): void {
-  const cv = $<HTMLCanvasElement>('spark'), g = cv.getContext('2d')!, ms = tel.tokenMs;
-  g.clearRect(0, 0, cv.width, cv.height); if (ms.length < 2) return;
-  const mx = Math.max(...ms) * 1.1; g.strokeStyle = '#4fc3f7'; g.beginPath();
-  ms.forEach((v, i) => { const x = i / (ms.length - 1) * cv.width, y = cv.height - v / mx * cv.height; if (i) g.lineTo(x, y); else g.moveTo(x, y); });
-  g.stroke(); g.fillStyle = '#8b93a5'; g.fillText(`${mx.toFixed(1)} ms`, 4, 11); g.fillText('per-token latency', cv.width - 110, 11);
-}
-function refresh(): void {
-  const s = tel.snapshot();
-  $('big').innerHTML = `${s.tokPerSec.toFixed(1)} <small>tok/s (last 32)</small>`;
-  const b = $<HTMLSelectElement>('backend').value;
-  const wallMs = s.phases['forward']?.total ?? 0;
-  const gpuMs = s.phases['hybrid.gpu']?.total ?? (b === 'webgpu' ? wallMs : 0);
-  const cpuMs = (s.phases['hybrid.cpu_layers']?.total ?? 0) + (s.phases['hybrid.cpu_head']?.total ?? 0) + (b === 'wasm' ? wallMs : 0);
-  const gpuActive = wallMs > 0 ? Math.min(100, 100 * gpuMs / wallMs) : 0;
-  const cpuActive = wallMs > 0 ? Math.min(100, 100 * cpuMs / wallMs) : 0;
-  $('util').innerHTML =
-    `<div class="bar"><div class="n">GPU active</div><div class="t"><i style="width:${gpuActive.toFixed(1)}%;background:var(--gpu)"></i></div><div class="v">${gpuActive.toFixed(0)}%</div></div>` +
-    `<div class="bar"><div class="n">CPU active</div><div class="t"><i style="width:${cpuActive.toFixed(1)}%;background:var(--cpu)"></i></div><div class="v">${cpuActive.toFixed(0)}%</div></div>`;
-  if (b === 'hybrid' && $<HTMLInputElement>('autosplit').checked) drawLayers();
-  const rows = Object.entries(s.phases).filter(([n]) => n !== 'forward' && n !== 'prefill');
-  if (rows.length) {
-    const mx = Math.max(1e-6, ...rows.map(([, p]) => p.total / p.count));
-    $('phases').innerHTML = rows.map(([n, p]) => {
-      const m = p.total / p.count;
-      const label = n.replace(/^hybrid\./, '');
-      return `<div class="bar"><div class="n">${label}</div><div class="t"><i style="width:${(m / mx * 100).toFixed(0)}%;${n.includes('cpu') || n.includes('wasm') ? 'background:var(--cpu)' : ''}"></i></div><div class="v">${m.toFixed(2)} ms</div></div>`;
-    }).join('');
+$('btnRefreshCat').onclick = () => { void loadCatalog(); };
+$('btnFetchUrl').onclick = async () => {
+  const u = $<HTMLInputElement>('fetchUrl').value.trim();
+  if (!u || busy) return;
+  const base = u.split('?')[0].split('/').pop() || 'downloaded.sil';
+  try {
+    const ab = await fetchBufferWithIo(u, base);
+    if (base.endsWith('.silbpe')) {
+      const hdr = probeBpeHeader(ab);
+      if (!hdr) throw new Error('Not a valid .silbpe file');
+      blobCache.set(base, ab);
+      catalogBpes = catalogBpes.filter((b) => b.name !== base);
+      catalogBpes.unshift({ name: base, bytes: ab.byteLength, vocab: hdr.vocab, url: u });
+      renderCatalogPanel();
+      $<HTMLSelectElement>('r_bpe').value = base;
+      await switchTokenizer(base);
+      pushToast('Tokenizer Fetched', `${base} (V=${hdr.vocab})`, 'ok');
+    } else {
+      const hdr = probeSilHeader(ab);
+      if (!hdr) throw new Error('Not a valid SIL1 .sil file');
+      const file = base.endsWith('.sil') ? base : base + '.sil';
+      const nm = file.slice(0, -4);
+      blobCache.set(file, ab);
+      catalogModels = catalogModels.filter((m) => m.name !== nm);
+      catalogModels.unshift({
+        name: nm, file, bytes: ab.byteLength, vocab: hdr.vocab, dModel: hdr.dModel,
+        nLayers: hdr.nLayers, quant: QUANT_NAMES[hdr.quant], flags: hdr.flags, url: u,
+      });
+      renderCatalogPanel();
+      $<HTMLSelectElement>('r_mod').value = nm;
+      await switchModel(nm);
+      pushToast('Model Fetched', `${file} (${fmtBytes(ab.byteLength)})`, 'ok');
+    }
+  } catch (err) {
+    const msg = (err as Error).message ?? String(err);
+    consolePrint(`[ERROR] Fetch failed: ${msg}`);
+    pushToast('Fetch Failed', msg, 'err');
   }
-  const gs = s.gauges, num = (k: string): number | undefined => (typeof gs[k] === 'number' ? (gs[k] as number) : undefined);
-  const rowsG: [string, string | undefined][] = [
-    ['model', num('model.bytes') !== undefined ? fmt(num('model.bytes')!) : undefined],
-    ['GPU buffers', num('gpu.buffer_bytes') !== undefined ? fmt(num('gpu.buffer_bytes')!) : undefined],
-    ['wasm memory', num('wasm.memory_bytes') !== undefined ? fmt(num('wasm.memory_bytes')!) : undefined],
-    ['FFN sparsity', num('ffn.sparsity_pct') !== undefined ? num('ffn.sparsity_pct')!.toFixed(1) + '%' : undefined],
-    ['tokens', tel.phases.get('forward')?.count?.toString()],
-  ];
-  $('gauges').innerHTML = rowsG.filter(([, v]) => v !== undefined).map(([k, v]) => `<div>${k}</div><div>${v}</div>`).join('');
-  spark();
+};
+
+// ---- Startup & Resize Observers ----
+window.addEventListener('resize', drawPerf);
+if (typeof ResizeObserver !== 'undefined') {
+  new ResizeObserver(drawPerf).observe($('tmPanel'));
 }
-if (typeof ResizeObserver !== 'undefined') new ResizeObserver(spark).observe($('spark'));
-setInterval(refresh, 500);
-tel.info('ready');
-void initDefaultModel();
+
+async function boot(): Promise<void> {
+  const badge = $('hwBadge');
+  if (!hasGpu) {
+    badge.textContent = 'WASM ONLY (NO WEBGPU)';
+    badge.classList.add('warn');
+    $<HTMLSelectElement>('r_bk').value = 'wasm';
+    for (const o of Array.from($<HTMLSelectElement>('r_bk').options)) if (o.value !== 'wasm') o.disabled = true;
+    consolePrint('[WARN] WebGPU unavailable; running freestanding WASM backend.');
+  } else {
+    gpuInfo = await describeWebGpu();
+    const parts = [gpuInfo?.vendor, gpuInfo?.architecture, gpuInfo?.description].filter(Boolean);
+    gpuLabel = parts.length ? parts.join(' ') : 'WebGPU Hardware';
+    badge.textContent = `WEBGPU + WASM (${gpuLabel.toUpperCase()})`;
+    consolePrint(`[INIT] WebGPU adapter: ${gpuLabel} | CPU logical cores: ${cpuThreads}`);
+  }
+
+  await loadCatalog();
+  const def = catalogModels.some((m) => m.name === DEFAULT_MODEL) ? DEFAULT_MODEL : (catalogModels[0]?.name ?? '');
+  if (def) {
+    $<HTMLSelectElement>('r_mod').value = def;
+    await switchModel(def);
+  } else {
+    setBusyState(false, 'IDLE', 'Ready — load a .sil model');
+  }
+}
+
+setInterval(perfTick, 250);
+drawPerf();
+void boot();

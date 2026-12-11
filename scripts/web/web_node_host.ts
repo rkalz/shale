@@ -1,6 +1,7 @@
 // Node-specific host glue shared by the bench/parity CLIs: locates repo paths and builds engines.
 // Only the WASM backend can run under Node (no WebGPU); GPU modes go through browser_runner.ts.
 import { readFileSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createEngine } from '../../src/backends/web_registry.js';
@@ -17,7 +18,8 @@ export function nodeEngineFactory(): EngineFactory {
 }
 
 export function nodeEnv(): Record<string, unknown> {
-  return { userAgent: `node ${process.version}`, platform: process.platform, arch: process.arch, hardwareConcurrency: undefined };
+  const threads = typeof os.availableParallelism === 'function' ? os.availableParallelism() : os.cpus().length;
+  return { userAgent: `node ${process.version}`, platform: process.platform, arch: process.arch, hardwareConcurrency: threads };
 }
 
 export function readArrayBuffer(p: string): ArrayBuffer {

@@ -23,8 +23,9 @@
 IMPORT("expf")  extern float js_expf(float);
 IMPORT("tanhf") extern float js_tanhf(float);
 IMPORT("powf")  extern float js_powf(float, float);
-IMPORT("sinf")  extern float js_sinf(float);
-IMPORT("cosf")  extern float js_cosf(float);
+IMPORT("sinf")   extern float  js_sinf(float);
+IMPORT("cosf")   extern float  js_cosf(float);
+IMPORT("now_ms") extern double js_now_ms(void);
 
 #define SQRTF(x) __builtin_sqrtf(x)
 #define FABSF(x) __builtin_fabsf(x)
@@ -486,6 +487,158 @@ EXPORT int32_t shale_prefill(const int32_t* tokens, int32_t n, int32_t start) {
     for (int32_t i = 0; i < n; i++) {
         shale_embed(tokens[i]);
         if (shale_layers(start + i, g_first_layer, g_cfg.n_layers)) return -1;
+    }
+    return 0;
+}
+
+/* Decode profiler using Shale's 10-bucket keys:
+ *   0=Emb, 1=RMS, 2=Wqkv, 3=RoPE, 4=Attn, 5=Wo, 6=FFN, 7=W2, 8=LMH, 9=Arg
+ * Writes 10 doubles to out_cats and (l1 - l0) doubles to out_layers. Zero impact on normal forward. */
+EXPORT int32_t shale_profile_step(int32_t token, int32_t pos, int32_t l0, int32_t l1,
+                                  int32_t do_emb, int32_t do_head, double* out_cats, double* out_layers) {
+    const Cfg* c = &g_cfg;
+    if (l0 < g_first_layer || l1 > c->n_layers) return -1;
+    for (int i = 0; i < 10; i++) out_cats[i] = 0.0;
+    double t0;
+    if (do_emb) {
+        t0 = js_now_ms();
+        shale_embed(token);
+        out_cats[0] += js_now_ms() - t0;
+    }
+    pos = clamp_pos(pos);
+    int32_t d = c->d_model, hd = c->head_dim;
+    int32_t kvdim = c->n_kv_heads * hd, kv_mul = c->n_heads / c->n_kv_heads;
+    int32_t half = hd / 2;
+    float inv_sqrt_hd = 1.0f / SQRTF((float)hd);
+    const float* rc = g_rcos + (size_t)pos * half;
+    const float* rs = g_rsin + (size_t)pos * half;
+
+    for (int32_t l = l0; l < l1; l++) {
+        double tl0 = js_now_ms();
+        const Layer* L = &g_layers[l];
+        t0 = tl0;
+        rmsnorm(g_xb, g_x, L->rms_att, d, c->rms_eps);
+        out_cats[1] += js_now_ms() - t0;
+
+        t0 = js_now_ms();
+        if (L->wq.qt == QUANT_T158) {
+            build_lut(g_xb, d, g_lut);
+            for (int32_t r = 0; r < L->wq.rows; r++) g_q[r] = gemv_row(&L->wq, g_xb, g_lut, r);
+            for (int32_t r = 0; r < L->wk.rows; r++) g_k[r] = gemv_row(&L->wk, g_xb, g_lut, r);
+            for (int32_t r = 0; r < L->wv.rows; r++) g_v[r] = gemv_row(&L->wv, g_xb, g_lut, r);
+        } else {
+            gemv(&L->wq, g_xb, g_q); gemv(&L->wk, g_xb, g_k); gemv(&L->wv, g_xb, g_v);
+        }
+        out_cats[2] += js_now_ms() - t0;
+
+        t0 = js_now_ms();
+        rope(g_q, c->n_heads, hd, rc, rs);
+        rope(g_k, c->n_kv_heads, hd, rc, rs);
+        if (c->arch_flags & FLAG_QKNORM) {
+            qknorm(g_q, c->n_heads, hd, c->rms_eps);
+            qknorm(g_k, c->n_kv_heads, hd, c->rms_eps);
+        }
+        if (c->arch_flags & FLAG_VRES) {
+            if (l == 0) copyf(g_v0, g_v, (size_t)kvdim);
+            else for (int32_t i = 0; i < kvdim; i++) g_v[i] = 0.5f * (g_v[i] + g_v0[i]);
+        }
+        size_t layer_off = (size_t)(l - g_first_layer) * c->max_seq_len * kvdim;
+        copyf(g_kc + layer_off + (size_t)pos * kvdim, g_k, (size_t)kvdim);
+        copyf(g_vc + layer_off + (size_t)pos * kvdim, g_v, (size_t)kvdim);
+        out_cats[3] += js_now_ms() - t0;
+
+        t0 = js_now_ms();
+        for (int32_t h = 0; h < c->n_heads; h++) {
+            const float* qh = g_q + h * hd;
+            int32_t kvh = h / kv_mul;
+            float* ah = g_att + (size_t)h * c->max_seq_len;
+            float max_s = -1e30f;
+            for (int32_t t = 0; t <= pos; t++) {
+                const float* kh = g_kc + layer_off + (size_t)t * kvdim + (size_t)kvh * hd;
+                float dot = 0.0f;
+                for (int32_t i = 0; i < hd; i++) dot += qh[i] * kh[i];
+                dot *= inv_sqrt_hd;
+                ah[t] = dot;
+                if (dot > max_s) max_s = dot;
+            }
+            float sum_e = 0.0f;
+            for (int32_t t = 0; t <= pos; t++) { float e = js_expf(ah[t] - max_s); ah[t] = e; sum_e += e; }
+            float inv_se = 1.0f / sum_e;
+            for (int32_t t = 0; t <= pos; t++) ah[t] *= inv_se;
+            float* oh = g_xb2 + h * hd;
+            for (int32_t i = 0; i < hd; i++) oh[i] = 0.0f;
+            for (int32_t t = 0; t <= pos; t++) {
+                float a = ah[t];
+                const float* vh = g_vc + layer_off + (size_t)t * kvdim + (size_t)kvh * hd;
+                for (int32_t i = 0; i < hd; i++) oh[i] += a * vh[i];
+            }
+        }
+        out_cats[4] += js_now_ms() - t0;
+
+        if (c->use_subln) {
+            t0 = js_now_ms();
+            rmsnorm(g_xb2, g_xb2, L->rms_sub_att, c->n_heads * hd, c->rms_eps);
+            out_cats[1] += js_now_ms() - t0;
+        }
+        t0 = js_now_ms();
+        gemv(&L->wo, g_xb2, g_xb);
+        for (int32_t i = 0; i < d; i++) g_x[i] += g_xb[i];
+        out_cats[5] += js_now_ms() - t0;
+
+        t0 = js_now_ms();
+        rmsnorm(g_xb, g_x, L->rms_ffn, d, c->rms_eps);
+        out_cats[1] += js_now_ms() - t0;
+
+        t0 = js_now_ms();
+        gemv(&L->w1, g_xb, g_hb);
+        if (c->arch_flags & FLAG_SILU) {
+            gemv(&L->w3, g_xb, g_hb2);
+            for (int32_t i = 0; i < c->d_ff; i++) {
+                float g = g_hb[i];
+                g_hb[i] = (g / (1.0f + js_expf(-g))) * g_hb2[i];
+            }
+        } else {
+            uint64_t zeros = 0;
+            if (L->w3.qt == QUANT_T158) build_lut(g_xb, d, g_lut);
+            for (int32_t r = 0; r < c->d_ff; r++) {
+                float g = g_hb[r];
+                if (g <= 0.0f) { g_hb[r] = 0.0f; zeros++; }
+                else g_hb[r] = (g * g) * gemv_row(&L->w3, g_xb, g_lut, r);
+            }
+            g_ffn_zero += zeros;
+            g_ffn_total += (uint64_t)c->d_ff;
+        }
+        out_cats[6] += js_now_ms() - t0;
+
+        if (c->use_subln) {
+            t0 = js_now_ms();
+            rmsnorm(g_hb, g_hb, L->rms_sub_ffn, c->d_ff, c->rms_eps);
+            out_cats[1] += js_now_ms() - t0;
+        }
+        t0 = js_now_ms();
+        gemv(&L->w2, g_hb, g_xb);
+        for (int32_t i = 0; i < d; i++) g_x[i] += g_xb[i];
+        double tl1 = js_now_ms();
+        out_cats[7] += tl1 - t0;
+        if (out_layers) out_layers[l - l0] = tl1 - tl0;
+    }
+
+    if (do_head) {
+        t0 = js_now_ms();
+        rmsnorm(g_xb, g_x, g_rms_final, c->d_model, c->rms_eps);
+        out_cats[1] += js_now_ms() - t0;
+
+        t0 = js_now_ms();
+        gemv(&g_head, g_xb, g_logits);
+        out_cats[8] += js_now_ms() - t0;
+
+        t0 = js_now_ms();
+        if (c->arch_flags & FLAG_SOFTCAP)
+            for (int32_t i = 0; i < c->vocab_size; i++) g_logits[i] = 30.0f * js_tanhf(g_logits[i] / 30.0f);
+        int32_t best = 0; float bv = g_logits[0];
+        for (int32_t i = 1; i < c->vocab_size; i++) if (g_logits[i] > bv) { bv = g_logits[i]; best = i; }
+        out_cats[9] += js_now_ms() - t0;
+        return best;
     }
     return 0;
 }

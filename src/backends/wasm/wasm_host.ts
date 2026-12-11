@@ -1,6 +1,6 @@
 // WebAssembly CPU engine: thin host around build/web/shale.wasm (src/backends/wasm/wasm_engine.c).
 import { parseSil, type SilConfig } from '../../core/web_silicon_format.js';
-import type { Engine, ForwardResult, ProfileResult } from '../web_backend.js';
+import { DECODE_PROF_KEYS, type Engine, type ForwardResult, type ProfileResult } from '../web_backend.js';
 
 interface WasmExports {
   memory: WebAssembly.Memory;
@@ -20,6 +20,7 @@ interface WasmExports {
   shale_head(): number;
   shale_forward(token: number, pos: number): number;
   shale_prefill(tokens: number, n: number, start: number): number;
+  shale_profile_step(token: number, pos: number, l0: number, l1: number, doEmb: number, doHead: number, outCats: number, outLayers: number): number;
 }
 
 export class WasmEngine implements Engine {
@@ -42,6 +43,7 @@ export class WasmEngine implements Engine {
         powf: (a: number, b: number) => Math.fround(Math.pow(a, b)),
         sinf: (x: number) => Math.fround(Math.sin(x)),
         cosf: (x: number) => Math.fround(Math.cos(x)),
+        now_ms: () => performance.now(),
       },
     };
     const mod = wasm instanceof WebAssembly.Module ? wasm : await WebAssembly.compile(wasm);
@@ -86,30 +88,38 @@ export class WasmEngine implements Engine {
     return { token, logits: this.f32(this.x.shale_logits_ptr(), this.cfg.vocab).slice() };
   }
 
-  /** Per-layer + head wall-clock timing for one token (layers run one at a time). */
+  /** 10-bucket Shale decode profile (`Emb`, `RMS`, `Wqkv`, `RoPE`, `Attn`, `Wo`, `FFN`, `W2`, `LMH`, `Arg`). */
   async profileToken(token: number, pos: number): Promise<ProfileResult> {
-    const s = performance.now();
-    this.x.shale_embed(token);
-    return this.profileFromHidden(pos, performance.now() - s);
+    return this.profileSegment(token, pos, this.firstLayer, this.cfg.nLayers, true, true);
   }
-  /** Like profileToken but starts from the residual stream already in WASM memory (hybrid hand-off). */
-  async profileFromHidden(pos: number, embed = 0): Promise<ProfileResult> {
-    const perLayer: number[] = [];
-    let s: number;
-    for (let l = this.firstLayer; l < this.cfg.nLayers; l++) {
-      s = performance.now();
-      this.runLayers(pos, l, l + 1);
-      perLayer.push(performance.now() - s);
-    }
-    s = performance.now();
-    this.x.shale_head();
-    const head = performance.now() - s;
-    const layers = perLayer.reduce((a, b) => a + b, 0);
-    return {
-      method: 'cpu-wallclock',
-      byKind: { embed: { ms: embed, count: 1 }, layers: { ms: layers, count: perLayer.length }, head: { ms: head, count: 1 } },
-      perLayer, totalMs: embed + layers + head,
-    };
+  /** Profile layers [l0, l1) (+ optional embed / head); used standalone and by HybridEngine. */
+  async profileSegment(token: number, pos: number, l0: number, l1: number, doEmb: boolean, doHead: boolean): Promise<ProfileResult> {
+    const nL = Math.max(0, l1 - l0);
+    const ptr = this.x.shale_alloc((10 + Math.max(1, nL)) * 8);
+    this.x.shale_profile_step(token, pos, l0, l1, doEmb ? 1 : 0, doHead ? 1 : 0, ptr, ptr + 80);
+    const cats = new Float64Array(this.x.memory.buffer, ptr, 10);
+    const perLayer = Array.from(new Float64Array(this.x.memory.buffer, ptr + 80, nL));
+    const c = this.cfg;
+    const counts = [
+      doEmb ? 1 : 0,
+      nL * (2 + (c.subln ? 2 : 0)) + (doHead ? 1 : 0),
+      nL * 3,
+      nL,
+      nL,
+      nL,
+      nL,
+      nL,
+      doHead ? 1 : 0,
+      doHead ? 1 : 0,
+    ];
+    const byKind: ProfileResult['byKind'] = {};
+    let total = 0;
+    DECODE_PROF_KEYS.forEach((k, i) => {
+      if (counts[i] > 0 || cats[i] > 0) byKind[k] = { ms: cats[i], count: counts[i] };
+      total += cats[i];
+    });
+    this.x.shale_heap_release();
+    return { method: 'cpu-wallclock', byKind, perLayer, totalMs: total, cpuMs: total, gpuMs: 0 };
   }
 
   async forward(token: number, pos: number): Promise<ForwardResult> {
