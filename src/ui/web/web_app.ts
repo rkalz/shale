@@ -198,12 +198,16 @@ $('benchbtn').onclick = async () => {
       log: (l) => tel.info(l),
     });
     const mx = Math.max(1, ...rep.records.map((r) => r.decodeTokPerSec ?? 0));
-    $('benchout').innerHTML = rep.records.map((r) => {
-      if (r.error) return `<div class="bar"><div class="n">${r.backend}</div><div style="color:var(--bad)">${r.error}</div></div>`;
-      const tps = r.decodeTokPerSec ?? 0;
-      const color = r.backend === 'webgpu' ? 'var(--gpu)' : r.backend === 'wasm' ? 'var(--cpu)' : 'var(--ok)';
-      return `<div class="bar"><div class="n">${r.backend}${r.split === 'auto' ? ' (auto)' : ''}</div><div class="t"><i style="width:${(100 * tps / mx).toFixed(1)}%;background:${color}"></i></div><div class="v">${tps.toFixed(1)} tok/s</div></div>`;
-    }).join('');
+    $('benchout').innerHTML =
+      `<div class="bar" style="color:var(--dim);font-size:11px"><div class="n">Backend</div><div class="t" style="background:none">Decode</div><div class="v" style="width:180px">tok/s · prefill · GB/s</div></div>` +
+      rep.records.map((r) => {
+        if (r.error) return `<div class="bar"><div class="n">${r.backend}</div><div style="color:var(--bad)">${r.error}</div></div>`;
+        const tps = r.decodeTokPerSec ?? 0;
+        const pre = r.prefillTokPerSec ?? 0;
+        const gbs = r.effectiveGBs ?? 0;
+        const color = r.backend === 'webgpu' ? 'var(--gpu)' : r.backend === 'wasm' ? 'var(--cpu)' : 'var(--ok)';
+        return `<div class="bar"><div class="n">${r.backend}${r.split === 'auto' ? ' (auto)' : ''}</div><div class="t"><i style="width:${(100 * tps / mx).toFixed(1)}%;background:${color}"></i></div><div class="v" style="width:180px">${tps.toFixed(1)} · ${pre.toFixed(0)} · ${gbs.toFixed(2)}</div></div>`;
+      }).join('');
   } catch (err) {
     $('benchout').textContent = 'Benchmark failed: ' + ((err as Error).message ?? String(err));
   }
@@ -231,11 +235,15 @@ function refresh(): void {
     `<div class="bar"><div class="n">GPU active</div><div class="t"><i style="width:${gpuActive.toFixed(1)}%;background:var(--gpu)"></i></div><div class="v">${gpuActive.toFixed(0)}%</div></div>` +
     `<div class="bar"><div class="n">CPU active</div><div class="t"><i style="width:${cpuActive.toFixed(1)}%;background:var(--cpu)"></i></div><div class="v">${cpuActive.toFixed(0)}%</div></div>`;
   if (b === 'hybrid' && $<HTMLInputElement>('autosplit').checked) drawLayers();
-  const rows = Object.entries(s.phases), mx = Math.max(1e-6, ...rows.map(([, p]) => p.total / p.count));
-  $('phases').innerHTML = rows.map(([n, p]) => {
-    const m = p.total / p.count;
-    return `<div class="bar"><div class="n">${n}</div><div class="t"><i style="width:${(m / mx * 100).toFixed(0)}%;${n.includes('wasm') ? 'background:var(--cpu)' : ''}"></i></div><div class="v">${m.toFixed(2)} · ${p.last.toFixed(2)}</div></div>`;
-  }).join('');
+  const rows = Object.entries(s.phases).filter(([n]) => n !== 'forward' && n !== 'prefill');
+  if (rows.length) {
+    const mx = Math.max(1e-6, ...rows.map(([, p]) => p.total / p.count));
+    $('phases').innerHTML = rows.map(([n, p]) => {
+      const m = p.total / p.count;
+      const label = n.replace(/^hybrid\./, '');
+      return `<div class="bar"><div class="n">${label}</div><div class="t"><i style="width:${(m / mx * 100).toFixed(0)}%;${n.includes('cpu') || n.includes('wasm') ? 'background:var(--cpu)' : ''}"></i></div><div class="v">${m.toFixed(2)} ms</div></div>`;
+    }).join('');
+  }
   const gs = s.gauges, num = (k: string): number | undefined => (typeof gs[k] === 'number' ? (gs[k] as number) : undefined);
   const rowsG: [string, string | undefined][] = [
     ['model', num('model.bytes') !== undefined ? fmt(num('model.bytes')!) : undefined],
