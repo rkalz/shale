@@ -125,18 +125,18 @@ jobs:
           path: build/xbox/shale_xbox.msix
           retention-days: 14
 
-  web-wasm-ts:
-    name: Web (Freestanding WASM + TypeScript + Parity & Bench Smoke)
+  linux-web:
+    name: Linux Web (WASM + TypeScript + Headless Chrome WebGPU/Hybrid)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - name: Install Clang & LLD (wasm-ld)
-        run: sudo apt-get update && sudo apt-get install -y clang lld
+      - name: Install Clang, LLD (wasm-ld), & Mesa Vulkan Software WebGPU Drivers
+        run: sudo apt-get update && sudo apt-get install -y clang lld libvulkan1 mesa-vulkan-drivers
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
           cache: 'npm'
-      - name: Build WASM (-Werror), compile TypeScript, & run parity + tokenizer + bench CI suite
+      - name: Build WASM (-Werror), compile TypeScript, & run Node WASM parity + tokenizer + bench CI
         run: |
           ./scripts/web/build_wasm.sh
           npm ci --no-audit --no-fund
@@ -145,7 +145,9 @@ jobs:
           node build/web/js/scripts/web/web_parity_cli.js build/web/fixtures
           node build/web/js/scripts/web/web_tokenizer_cli.js build/web/tokenizer_fixtures build/web/tokenizer_refs
           node build/web/js/scripts/web/web_bench_cli.js --models build/web/fixtures/t158.sil,build/web/fixtures/q4_silu.sil --repeats 1 --prompt 4 --decode 6 --refs build/web/fixtures --label ci-smoke --out build/web/results/ci-smoke.json
-          node build/web/js/scripts/web/web_analyze_cli.js build/web/results/ci-smoke.json
+          node build/web/js/scripts/web/web_analyze_cli.js build/web/results/ci-smoke.json > /dev/null
+      - name: Run Headless Chrome WebGPU + Hybrid KV-Migration 40-Check Parity Suite
+        run: node build/web/js/scripts/web/web_browser_parity_runner.js
 
   docs-lint:
     name: Mermaid Chart Syntax Lint

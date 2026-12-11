@@ -86,7 +86,7 @@ Rather than re-implementing `BPE1`, GPT-2 ByteLevel BPE, and SentencePiece merge
   - `GEMV_FP32`, `GEMV_Q4`, `GEMV_T158`: 1 workgroup (`64` lanes) per output row with 2D workgroup indexing (`row = wid.y * 65535 + wid.x`) so large vocabularies (`V = 49,152` or `151,936`) never hit WebGPU's `65535` per-dimension dispatch cap. Split-SoA `qs[]` bytes and IEEE-754 FP16 `scales[]` (`unpack2x16float`) stream from `array<u32>` storage buffers.
   - `RMSNORM` (`256`-lane parallel reduction), `ROPE_QK` (fused split-half RoPE + optional per-head `QKNorm`), `KV_STORE` (optional `Value-Residual` `0.5*(V + V_0)` + FP32 KV cache write), `ATTENTION` (1 workgroup per query head, parallel max/sum online softmax + GQA value accumulation), `GLU` (`mode=0` `ReLU^2-GLU`, `mode=1` `SwiGLU`), and `ADD` (residual stream accumulate).
 - **Pre-Recorded Dispatch Plan & 1-Token Warmup**: All bind groups and uniform buffers are pre-built once at load time into `ops[]` indexed by `layerStart[0..L]`. `createEngine()` runs one warmup token (`forward(0, 0)` + `resetKv()`) during model load so Dawn/Metal/DX12 shader JIT compilation is never counted inside generation `tok/s`.
-- **Shared `GPUDevice` & Explicit VRAM Reclamation**: `requestDevice()` caches a single `GPUDevice` across model/backend switches (requesting `timestamp-query` when supported), and `WebGpuEngine.destroy()` destroys every allocated `GPUBuffer` immediately when switching models or running multi-shape benchmark sweeps.
+- **Shared `GPUDevice`, Firefox `POLL_TIME_MS = 100` Workaround & Explicit VRAM Reclamation**: `requestDevice()` caches a single `GPUDevice` across model/backend switches (with tiered limit fallbacks for iOS Safari), `awaitGpu()` works around Mozilla Bug 1870699 (`dom/webgpu/ipc/WebGPUParent.cpp`'s 100 ms / 10 Hz `mapAsync` polling timer) via a zero-cost `MessageChannel` `queue.submit([])` poll pump on Firefox (`10.0 tok/s -> 833.9 tok/s` on `Shale-2M`, `158.5 tok/s` on `SmolLM2-135M`), and `WebGpuEngine.destroy()` destroys every allocated `GPUBuffer` immediately when switching models or running multi-shape benchmark sweeps.
 
 ### 3.4 Dynamic Hybrid Load Balancer & Live KV Migration (`web_hybrid_engine.ts`)
 
@@ -167,6 +167,9 @@ make web-ci
 
 # Run synthetic 6-config parity suite (FP32, Q4_0, T158, SubLN+QKNorm+VRes+Softcap, SwiGLU, odd dims)
 make web-test
+
+# Run headless Chrome 40-check WebGPU + Hybrid KV-migration + WASM parity suite (also runs on Linux CI via Mesa Vulkan)
+make web-test-browser
 
 # Verify byte-for-byte WASM vs native C tokenizer parity across all models/*.silbpe (BPE1, GPT-2, SPM)
 make web-tok-test

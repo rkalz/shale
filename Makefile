@@ -76,6 +76,9 @@ web-fixtures:
 web-test: web-wasm web-fixtures web-ts
 	node build/web/js/scripts/web/web_parity_cli.js build/web/fixtures
 
+web-test-browser: web-wasm web-fixtures web-ts
+	node build/web/js/scripts/web/web_browser_parity_runner.js
+
 web-tok-refs:
 	./scripts/web/make_tokenizer_refs.sh
 
@@ -116,4 +119,4 @@ web-analyze:
 web-clean:
 	rm -rf build/web
 
-.PHONY: all portable test clean web-wasm web-ts web-fixtures web-test web-tok-refs web-tok-test web-ci web-serve web-models web-external-models web-refs web-bench web-bench-browser web-bench-suite web-bench-node-suite web-analyze web-clean
+.PHONY: all portable test clean web-wasm web-ts web-fixtures web-test web-test-browser web-tok-refs web-tok-test web-ci web-serve web-models web-external-models web-refs web-bench web-bench-browser web-bench-suite web-bench-node-suite web-analyze web-clean

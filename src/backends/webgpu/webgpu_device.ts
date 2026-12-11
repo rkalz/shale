@@ -60,6 +60,49 @@ export async function describeWebGpu(): Promise<WebGpuInfo | null> {
   };
 }
 
+const isFirefoxWebGpu = typeof navigator !== 'undefined' && /\bFirefox\//i.test(navigator.userAgent);
+const ffChannel: MessageChannel | null = isFirefoxWebGpu && typeof MessageChannel !== 'undefined' ? new MessageChannel() : null;
+
+/**
+ * Work around Firefox Bug 1870699 (`POLL_TIME_MS = 100` in `dom/webgpu/ipc/WebGPUParent.cpp`):
+ * Firefox resolves `mapAsync` and `onSubmittedWorkDone` on a 100 ms (10 Hz) timer unless a
+ * `queue.submit([])` IPC message triggers an immediate `wgpu` device poll.
+ * Uses `MessageChannel` (~0.3 ms) for the first 3 ms to avoid HTML5's 4 ms `setTimeout` clamp on
+ * sub-millisecond models, then `setTimeout(..., 1)` for longer dispatches. Zero cost on Chrome/Safari.
+ */
+export function awaitGpu<T>(device: GPUDevice, promise: Promise<T>): Promise<T> {
+  if (!isFirefoxWebGpu) return promise;
+  let done = false;
+  let timer = 0;
+  const tStart = performance.now();
+  let lastSubmit = tStart;
+  const poll = (): void => {
+    if (done) return;
+    const now = performance.now();
+    if (now - lastSubmit >= 0.3) {
+      lastSubmit = now;
+      try { device.queue.submit([]); } catch { return; }
+    }
+    if (ffChannel && now - tStart < 15.0) {
+      ffChannel.port1.onmessage = poll;
+      ffChannel.port2.postMessage(0);
+    } else {
+      timer = setTimeout(poll, 1) as unknown as number;
+    }
+  };
+  if (ffChannel) {
+    ffChannel.port1.onmessage = poll;
+    ffChannel.port2.postMessage(0);
+  } else {
+    timer = setTimeout(poll, 0) as unknown as number;
+  }
+  return promise.finally(() => {
+    done = true;
+    if (ffChannel && ffChannel.port1.onmessage === poll) ffChannel.port1.onmessage = null;
+    if (timer) clearTimeout(timer);
+  });
+}
+
 let cachedDevice: GPUDevice | null = null;
 
 export async function requestDevice(): Promise<GPUDevice> {

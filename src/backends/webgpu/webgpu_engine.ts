@@ -3,6 +3,7 @@
 // leaves system memory). FP32 KV cache.
 import { parseSil, ropeTables, softcapAndArgmax, FLAG, QUANT, type SilConfig, type SilMatrix, type SilModel } from '../../core/web_silicon_format.js';
 import { DECODE_PROF_KEYS, type Engine, type ForwardResult, type ProfileResult } from '../web_backend.js';
+import { awaitGpu } from './webgpu_device.js';
 
 const USAGE_STORAGE = 0x80 | 0x08 | 0x04; // STORAGE | COPY_DST | COPY_SRC
 const USAGE_UNIFORM = 0x40 | 0x08;        // UNIFORM | COPY_DST
@@ -233,7 +234,7 @@ export class WebGpuEngine implements Engine {
     q.submit([enc.finish()]);
   }
   private async read(bytes: number): Promise<Float32Array> {
-    await this.readback.mapAsync(GPUMapMode.READ, 0, bytes);
+    await awaitGpu(this.device, this.readback.mapAsync(GPUMapMode.READ, 0, bytes));
     const out = new Float32Array(this.readback.getMappedRange(0, bytes).slice(0));
     this.readback.unmap();
     return out;
@@ -319,7 +320,7 @@ export class WebGpuEngine implements Engine {
       enc.copyBufferToBuffer(resolve, 0, out, 0, 8 * qCount);
       if (o.head) enc.copyBufferToBuffer(this.b.logits, 0, this.readback, 0, c.vocab * 4);
       dev.queue.submit([enc.finish()]);
-      await out.mapAsync(GPUMapMode.READ);
+      await awaitGpu(dev, out.mapAsync(GPUMapMode.READ));
       const t = new BigUint64Array(out.getMappedRange().slice(0));
       out.unmap();
       for (let r = 0; r < reps; r++) {
@@ -343,7 +344,7 @@ export class WebGpuEngine implements Engine {
         for (const op of slice) { pass.setPipeline(op.pipeline); pass.setBindGroup(0, op.bind); pass.dispatchWorkgroups(...op.groups); }
         pass.end();
         dev.queue.submit([encWarm.finish()]);
-        await dev.queue.onSubmittedWorkDone();
+        await awaitGpu(dev, dev.queue.onSubmittedWorkDone());
       }
 
       // 2. Measure single-submit empty fence latency baseline
@@ -354,7 +355,7 @@ export class WebGpuEngine implements Engine {
         const ef = dev.createCommandEncoder();
         ef.copyBufferToBuffer(xSave, 0, this.b.x, 0, 16);
         dev.queue.submit([ef.finish()]);
-        await dev.queue.onSubmittedWorkDone();
+        await awaitGpu(dev, dev.queue.onSubmittedWorkDone());
       }
       fenceMs = (performance.now() - f0) / fenceTrials;
 
@@ -377,7 +378,7 @@ export class WebGpuEngine implements Engine {
         pass.end();
         const s = performance.now();
         dev.queue.submit([enc.finish()]);
-        await dev.queue.onSubmittedWorkDone();
+        await awaitGpu(dev, dev.queue.onSubmittedWorkDone());
         const bucketMs = Math.max(0, (performance.now() - s - fenceMs) / reps);
         const perOp = bucketMs / indices.length;
         for (const idx of indices) ms[idx] = perOp;
@@ -392,7 +393,7 @@ export class WebGpuEngine implements Engine {
       passClean.end();
       if (o.head) encClean.copyBufferToBuffer(this.b.logits, 0, this.readback, 0, c.vocab * 4);
       dev.queue.submit([encClean.finish()]);
-      await dev.queue.onSubmittedWorkDone();
+      await awaitGpu(dev, dev.queue.onSubmittedWorkDone());
     } else {
       method = 'gpu-wallclock';
     }
@@ -441,7 +442,7 @@ export class WebGpuEngine implements Engine {
   }
 
   /** Wait for all submitted GPU work. */
-  async idle(): Promise<void> { await this.device.queue.onSubmittedWorkDone(); }
+  async idle(): Promise<void> { await awaitGpu(this.device, this.device.queue.onSubmittedWorkDone()); }
 
   /**
    * Run layers [l0, l1) on hidden state `x` (optionally followed by final norm + lm_head when `head`).
@@ -478,7 +479,7 @@ export class WebGpuEngine implements Engine {
     enc.copyBufferToBuffer(this.b.kc, off, stage, 0, bytes);
     enc.copyBufferToBuffer(this.b.vc, off, stage, bytes, bytes);
     this.device.queue.submit([enc.finish()]);
-    await stage.mapAsync(GPUMapMode.READ);
+    await awaitGpu(this.device, stage.mapAsync(GPUMapMode.READ));
     const all = new Float32Array(stage.getMappedRange().slice(0));
     stage.unmap(); stage.destroy();
     return { k: all.subarray(0, n * c.kvDim), v: all.subarray(n * c.kvDim) };
@@ -500,7 +501,7 @@ export class WebGpuEngine implements Engine {
   async prefill(tokens: ArrayLike<number>, start = 0): Promise<void> {
     if (start + tokens.length > this.cfg.maxSeq) throw new Error('webgpu: prefill beyond max_seq_len');
     for (let i = 0; i < tokens.length; i++) { this.setX(this.embed(tokens[i])); this.submit(start + i, 0, this.layerOps, null); }
-    await this.device.queue.onSubmittedWorkDone();
+    await awaitGpu(this.device, this.device.queue.onSubmittedWorkDone());
   }
 }
 
