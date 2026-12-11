@@ -39,6 +39,7 @@ window.addEventListener('unhandledrejection', (e) => tel.error('unhandled reject
 const hasGpu = !!navigator.gpu;
 $('env').textContent = `WebGPU: ${hasGpu ? 'yes' : 'no'}`;
 if (!hasGpu) {
+  $<HTMLSelectElement>('backend').value = 'wasm';
   for (const o of $<HTMLSelectElement>('backend').options) if (o.value !== 'wasm') o.disabled = true;
   tel.warn('WebGPU unavailable; only the wasm backend can be used');
 }
@@ -48,9 +49,13 @@ void describeWebGpu().then((i) => { if (i) tel.info(`GPU: ${[i.vendor, i.archite
 const fmt = (n: number): string => (n > 1 << 20 ? (n / (1 << 20)).toFixed(2) + ' MiB' : (n / 1024).toFixed(1) + ' KiB');
 function drawLayers(): void {
   if (!model) return;
-  const n = model.cfg.nLayers, b = $<HTMLSelectElement>('backend').value, split = +$<HTMLInputElement>('split').value;
+  const n = model.cfg.nLayers, b = $<HTMLSelectElement>('backend').value;
+  const auto = $<HTMLInputElement>('autosplit').checked;
+  $<HTMLInputElement>('split').disabled = auto;
+  const liveSplit = eng?.schedulerStats?.()?.split;
+  const split = auto ? (liveSplit ?? Math.floor(n / 2)) : +$<HTMLInputElement>('split').value;
   $('splitWrap').style.display = b === 'hybrid' ? '' : 'none';
-  $('splitv').textContent = `${split}/${n}`;
+  $('splitv').textContent = auto ? (liveSplit !== undefined ? `auto (${split}/${n})` : 'auto') : `${split}/${n}`;
   $('layers').textContent = '';
   for (let l = 0; l < n; l++) {
     const gpu = b === 'webgpu' || (b === 'hybrid' && l < split);
@@ -58,7 +63,7 @@ function drawLayers(): void {
     d.style.background = gpu ? 'var(--gpu)' : 'var(--cpu)'; $('layers').appendChild(d);
   }
 }
-$('backend').onchange = drawLayers; $('split').oninput = drawLayers;
+$('backend').onchange = drawLayers; $('split').oninput = drawLayers; $('autosplit').onchange = drawLayers;
 async function selectModel(buf: ArrayBuffer, name: string): Promise<boolean> {
   silBuf = buf;
   try { model = parseSil(silBuf); } catch (err) { tel.error('bad .sil: ' + (err as Error).message); return false; }
@@ -133,7 +138,7 @@ $('load').onclick = async () => {
   try {
     assets ??= await loadAssets();
     eng = await createEngine({ backend: $<HTMLSelectElement>('backend').value as Backend, sil: silBuf, wasm: assets.wasm, kernels: assets.kernels,
-      split: +$<HTMLInputElement>('split').value, telemetry: tel });
+      split: $<HTMLInputElement>('autosplit').checked ? 'auto' : +$<HTMLInputElement>('split').value, telemetry: tel });
     $<HTMLButtonElement>('go').disabled = false;
   } catch (err) { tel.error('load failed: ' + ((err as Error).stack ?? String(err))); eng = null; }
   $<HTMLButtonElement>('load').disabled = false;

@@ -40,9 +40,9 @@
     <div><label>Model <select id="modelsel"></select></label> <label>or local file <input type="file" id="file" accept=".sil"></label></div>
     <div>
       <label>Backend
-        <select id="backend"><option>wasm</option><option>webgpu</option><option>hybrid</option></select>
+        <select id="backend"><option>wasm</option><option>webgpu</option><option selected>hybrid</option></select>
       </label>
-      <label id="splitWrap">GPU layers <input type="range" id="split" min="1" max="1" value="1"><b id="splitv"></b></label>
+      <label id="splitWrap"><input type="checkbox" id="autosplit" checked> auto &nbsp; GPU layers <input type="range" id="split" min="1" max="1" value="1" disabled><b id="splitv">auto</b></label>
       <button id="load" disabled>Load</button>
     </div>
     <div id="layers"></div>
