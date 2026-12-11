@@ -24,14 +24,18 @@ export interface WebGpuOptions {
   head?: boolean;
   /** contents of kernels/webgpu_infer.wgsl */
   kernels?: string;
+  /** optional pre-extracted `token_emb` table shared with HybridEngine */
+  tokEmb?: Float32Array;
+  /** copy `token_emb` into a standalone Float32Array so the full `.sil` ArrayBuffer can be GC'd */
+  detachHostBuffer?: boolean;
 }
 
 export class WebGpuEngine implements Engine {
   name = 'webgpu';
   gpuBytes = 0;
   device!: GPUDevice;
-  model!: SilModel;
   cfg!: SilConfig;
+  tokEmb!: Float32Array;
   nLayers = 0;
   withHead = false;
   layerOps = 0;
@@ -44,6 +48,10 @@ export class WebGpuEngine implements Engine {
   /** op index where each layer starts (+ one past the last layer); the lm_head ops follow */
   private layerStart: number[] = [];
   private allocatedBuffers: GPUBuffer[] = [];
+  private bufferSizes = new Map<GPUBuffer, number>();
+  private layerOwnedBuffers: GPUBuffer[][] = [];
+  private headOwnedBuffers: GPUBuffer[] = [];
+  private trackTarget: GPUBuffer[] | null = null;
   private dyn!: GPUBuffer;
   private readback!: GPUBuffer;
   private pipeCap = 0;
@@ -56,16 +64,18 @@ export class WebGpuEngine implements Engine {
   static async create(device: GPUDevice, sil: ArrayBuffer | SilModel, opts: WebGpuOptions = {}): Promise<WebGpuEngine> {
     const self = new WebGpuEngine();
     self.device = device;
-    self.model = 'cfg' in sil ? sil : parseSil(sil);
-    const cfg = self.cfg = self.model.cfg;
+    const model = 'cfg' in sil ? sil : parseSil(sil);
+    const cfg = self.cfg = model.cfg;
     self.nLayers = opts.nLayers ?? cfg.nLayers;
     self.withHead = opts.head ?? (self.nLayers === cfg.nLayers);
+    self.tokEmb = opts.tokEmb ?? model.tokEmb;
     if (!opts.kernels) throw new Error('webgpu: kernel source missing (pass the contents of kernels/webgpu_infer.wgsl)');
     self.kernels = parseKernels(opts.kernels);
     const pipePromise = self.buildPipelines();
-    await self.buildBuffers();
+    await self.buildBuffers(model);
     await pipePromise;
-    self.buildPlan();
+    self.buildPlan(model);
+    if (opts.detachHostBuffer) self.detachHostBuffer();
     return self;
   }
 
@@ -74,7 +84,18 @@ export class WebGpuEngine implements Engine {
     this.gpuBytes += size;
     const b = this.device.createBuffer({ size, usage, label });
     this.allocatedBuffers.push(b);
+    this.bufferSizes.set(b, size);
+    if (this.trackTarget) this.trackTarget.push(b);
     return b;
+  }
+  private freeBuffer(b: GPUBuffer | undefined): void {
+    if (!b) return;
+    const sz = this.bufferSizes.get(b);
+    if (sz !== undefined) {
+      this.bufferSizes.delete(b);
+      this.gpuBytes = Math.max(0, this.gpuBytes - sz);
+    }
+    try { b.destroy(); } catch { /* ignore */ }
   }
   private upload(typed: ArrayBufferView, label = 'w'): GPUBuffer {
     const b = this.buf(typed.byteLength, USAGE_STORAGE, label);
@@ -90,9 +111,10 @@ export class WebGpuEngine implements Engine {
     return b;
   }
 
-  private async buildBuffers(): Promise<void> {
-    const { cfg, model } = this;
+  private async buildBuffers(model: SilModel): Promise<void> {
+    const { cfg } = this;
     const nL = this.nLayers;
+    this.trackTarget = null;
     const b: Record<string, GPUBuffer> = {
       x: this.buf(cfg.dModel * 4, USAGE_STORAGE, 'x'),
       xn: this.buf(cfg.dModel * 4, USAGE_STORAGE, 'xn'),
@@ -104,9 +126,10 @@ export class WebGpuEngine implements Engine {
     };
     this.b = b;
     const maxRead = Math.max(cfg.dModel + cfg.kvDim, this.withHead ? cfg.vocab : 0);
-    this.readback = this.device.createBuffer({ size: Math.max(16, maxRead * 4), usage: 0x01 | 0x08, label: 'readback' }); // MAP_READ | COPY_DST
+    const rbSize = Math.max(16, maxRead * 4);
+    this.readback = this.device.createBuffer({ size: rbSize, usage: 0x01 | 0x08, label: 'readback' }); // MAP_READ | COPY_DST
     this.allocatedBuffers.push(this.readback);
-    if (this.withHead) b.logits = this.buf(cfg.vocab * 4, USAGE_STORAGE, 'logits');
+    this.bufferSizes.set(this.readback, rbSize);
     this.dyn = this.buf(16, USAGE_UNIFORM, 'dyn');
     const rt = ropeTables(cfg);
     b.rcos = this.upload(rt.cos, 'rope_cos');
@@ -115,8 +138,13 @@ export class WebGpuEngine implements Engine {
       ? { w: this.upload(m.f32!) }
       : { qs: this.upload(m.qs!), sc: this.upload(new Uint8Array(m.sc!.buffer, m.sc!.byteOffset, m.sc!.byteLength)) });
     this.W = { layers: [] };
+    this.layerOwnedBuffers = [];
+    this.headOwnedBuffers = [];
     const inBrowserMain = typeof document !== 'undefined';
     for (let l = 0; l < nL; l++) {
+      const owned: GPUBuffer[] = [];
+      this.layerOwnedBuffers.push(owned);
+      this.trackTarget = owned;
       const L = model.layers[l];
       const o: LayerBufs = {
         rmsAtt: this.upload(L.rmsAtt), rmsFfn: this.upload(L.rmsFfn),
@@ -126,7 +154,13 @@ export class WebGpuEngine implements Engine {
       this.W.layers.push(o);
       if (inBrowserMain && nL > 6 && (l & 3) === 3) await new Promise((r) => setTimeout(r, 0));
     }
-    if (this.withHead) { this.W.rmsFinal = this.upload(model.rmsFinal); this.W.head = wbuf(model.head); }
+    if (this.withHead) {
+      this.trackTarget = this.headOwnedBuffers;
+      b.logits = this.buf(cfg.vocab * 4, USAGE_STORAGE, 'logits');
+      this.W.rmsFinal = this.upload(model.rmsFinal);
+      this.W.head = wbuf(model.head);
+    }
+    this.trackTarget = null;
   }
 
   private async buildPipelines(): Promise<void> {
@@ -161,14 +195,15 @@ export class WebGpuEngine implements Engine {
     this.op(kind, this.P.add, [this.uniform([n]), xBuf, dBuf], [Math.ceil(n / 64), 1, 1]);
   }
 
-  private buildPlan(): void {
+  private buildPlan(model: SilModel): void {
     const { cfg, b } = this;
     this.ops = [];
     this.layerStart = [];
     for (let l = 0; l < this.nLayers; l++) {
       this.curLayer = l;
+      this.trackTarget = this.layerOwnedBuffers[l];
       this.layerStart.push(this.ops.length);
-      const W = this.W.layers[l], M = this.model.layers[l], layerOff = l * cfg.maxSeq * cfg.kvDim;
+      const W = this.W.layers[l], M = model.layers[l], layerOff = l * cfg.maxSeq * cfg.kvDim;
       this.rms(b.x, W.rmsAtt, b.xn, cfg.dModel);
       this.gemv('Wqkv', M.wq, W.wq, b.xn, b.q);
       this.gemv('Wqkv', M.wk, W.wk, b.xn, b.k);
@@ -200,9 +235,70 @@ export class WebGpuEngine implements Engine {
     this.layerStart.push(this.layerOps);
     this.curLayer = -1;
     if (this.withHead) {
+      this.trackTarget = this.headOwnedBuffers;
       this.rms(b.x, this.W.rmsFinal!, b.xn, cfg.dModel);
-      this.gemv('LMH', this.model.head, this.W.head!, b.xn, b.logits);
+      this.gemv('LMH', model.head, this.W.head!, b.xn, b.logits);
     }
+    this.trackTarget = null;
+  }
+
+  /** Copy `tokEmb` out of the raw `.sil` ArrayBuffer so all already-uploaded layer weight bytes can be GC'd. */
+  detachHostBuffer(sharedTokEmb?: Float32Array): Float32Array {
+    if (sharedTokEmb) {
+      this.tokEmb = sharedTokEmb;
+      return this.tokEmb;
+    }
+    if (this.tokEmb.byteOffset !== 0 || this.tokEmb.buffer.byteLength !== this.tokEmb.byteLength) {
+      this.tokEmb = this.tokEmb.slice();
+    }
+    return this.tokEmb;
+  }
+
+  /** Destroy GPU weight/uniform buffers for layers `[keepLayers, nLayers)` (and optional `lm_head`). */
+  trimLayers(keepLayers: number, keepHead: boolean): void {
+    const targetL = Math.max(0, Math.min(this.nLayers, keepLayers));
+    if (targetL === 0 && !keepHead) {
+      this.destroy();
+      this.nLayers = 0;
+      this.withHead = false;
+      this.layerOps = 0;
+      return;
+    }
+    for (let l = targetL; l < this.nLayers; l++) {
+      for (const b of this.layerOwnedBuffers[l]) this.freeBuffer(b);
+    }
+    this.layerOwnedBuffers.length = targetL;
+    this.W.layers.length = targetL;
+
+    const allowHead = keepHead && targetL === this.cfg.nLayers;
+    if (!allowHead && this.withHead) {
+      for (const b of this.headOwnedBuffers) this.freeBuffer(b);
+      this.headOwnedBuffers.length = 0;
+      this.W.rmsFinal = undefined;
+      this.W.head = undefined;
+      delete this.b.logits;
+      this.withHead = false;
+    }
+    if (targetL < this.nLayers) {
+      this.nLayers = targetL;
+      this.layerOps = this.layerStart[targetL] ?? 0;
+      this.layerStart.length = targetL + 1;
+    }
+    if (!this.withHead) {
+      this.ops.length = this.layerOps;
+    }
+    this.allocatedBuffers = this.allocatedBuffers.filter((b) => this.bufferSizes.has(b));
+  }
+
+  /** Warm compute pipelines once without requiring `withHead` (works for partial `[0, s)` engines too). */
+  async warm(): Promise<void> {
+    if (this.nLayers <= 0 && !this.withHead) return;
+    if (this.withHead && this.nLayers === this.cfg.nLayers) {
+      await this.forward(0, 0);
+    } else if (this.nLayers > 0) {
+      await this.runSegment({ x: this.embed(0), pos: 0, l0: 0, l1: this.nLayers, head: false, read: true });
+    }
+    this.resetKv();
   }
 
   /** Number of dispatches per token, by kind (for the debug UI). */
@@ -213,6 +309,7 @@ export class WebGpuEngine implements Engine {
   }
 
   resetKv(): void {
+    if (!this.b?.kc || !this.bufferSizes.has(this.b.kc)) return;
     const enc = this.device.createCommandEncoder();
     enc.clearBuffer(this.b.kc); enc.clearBuffer(this.b.vc); enc.clearBuffer(this.b.v0);
     this.device.queue.submit([enc.finish()]);
@@ -223,7 +320,11 @@ export class WebGpuEngine implements Engine {
       try { b.destroy(); } catch { /* ignore */ }
     }
     this.allocatedBuffers.length = 0;
+    this.bufferSizes.clear();
+    this.layerOwnedBuffers.length = 0;
+    this.headOwnedBuffers.length = 0;
     this.ops.length = 0;
+    this.gpuBytes = 0;
   }
 
   private submit(pos: number, from: number, upTo: number, readSpec: ReadSpec[] | null): void {
@@ -250,7 +351,7 @@ export class WebGpuEngine implements Engine {
   }
   private embed(token: number): Float32Array {
     const c = this.cfg; if (token < 0 || token >= c.vocab) token = 0;
-    return this.model.tokEmb.subarray(token * c.dModel, (token + 1) * c.dModel);
+    return this.tokEmb.subarray(token * c.dModel, (token + 1) * c.dModel);
   }
 
   /** Hybrid entry point: run the GPU layers on hidden state `x`; resolves to the new hidden state (+V0 for value-residual models). */
@@ -531,12 +632,14 @@ export class WebGpuEngine implements Engine {
     const strideFloats = c.dModel + (vres ? c.kvDim : 0);
     const outBytes = Math.max(16, cap * strideFloats * 4);
     for (const old of [this.pipeXIn, this.pipeDynIn, this.pipeOut[0], this.pipeOut[1]]) {
-      if (old) { try { old.destroy(); } catch { /* ignore */ } }
+      if (old) this.freeBuffer(old);
     }
     const mk = (size: number, usage: number, label: string): GPUBuffer => {
-      const b = this.device.createBuffer({ size: Math.max(16, size), usage, label });
+      const actual = Math.max(16, size);
+      const b = this.device.createBuffer({ size: actual, usage, label });
       this.allocatedBuffers.push(b);
-      this.gpuBytes += Math.max(16, size);
+      this.bufferSizes.set(b, actual);
+      this.gpuBytes += actual;
       return b;
     };
     this.pipeXIn = mk(cap * c.dModel * 4, GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST, 'pipe_xin');

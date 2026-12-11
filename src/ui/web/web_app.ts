@@ -11,7 +11,7 @@ import {
 } from '../../backends/web_backend.js';
 import {
   QUANT, QUANT_NAMES, FLAG, parseSil, probeSilHeader, probeBpeHeader, createSyntheticSil,
-  type SilModel,
+  type SilConfig,
 } from '../../core/web_silicon_format.js';
 import { loadAssets, URLS, type Assets } from './web_host.js';
 import { WebTokenizer } from '../../backends/wasm/wasm_tokenizer.js';
@@ -73,12 +73,15 @@ let selMetric: MetricKey = 'eng';
 
 let catalogModels: ModelMeta[] = [];
 let catalogBpes: BpeMeta[] = [];
-const blobCache = new Map<string, ArrayBuffer>(); // local files & cached .silbpe/.sil
+const blobCache = new Map<string, ArrayBuffer>(); // cached .silbpe and small (<= 64 MiB) .sil buffers
+const localFileCache = new Map<string, File>();   // zero-RAM disk-backed handles for large local .sil files
+/** Release raw `.sil` ArrayBuffer after engine upload above 64 MiB so 135M-1.1B+ models stay single-residency. */
+const MAX_PINNED_SIL_BYTES = 64 * 1024 * 1024;
 
 let assets: Assets | null = null;
 let silName = '';
 let silBuf: ArrayBuffer | null = null;
-let model: SilModel | null = null;
+let model: { cfg: SilConfig } | null = null;
 let modelActiveBytes = 0;
 let eng: Engine | null = null;
 let bpeName = '';
@@ -214,12 +217,14 @@ function recordComputeStep(backend: Backend, stepWallMs: number, streamedBytes: 
   }
 }
 
-function currentMemoryMb(): { totalMb: number; wasmMb: number; gpuMb: number } {
+function currentMemoryMb(): { totalMb: number; wasmMb: number; gpuMb: number; hostEmbMb: number } {
   const g = (tel.gauges.get('gpu.buffer_bytes') as number | undefined) ?? 0;
   const w = (tel.gauges.get('wasm.memory_bytes') as number | undefined) ?? 0;
+  const e = g > 0 ? ((tel.gauges.get('host.emb_bytes') as number | undefined) ?? 0) : 0;
   const gpuMb = g / 1048576;
   const wasmMb = w / 1048576;
-  return { totalMb: gpuMb + wasmMb, wasmMb, gpuMb };
+  const hostEmbMb = e / 1048576;
+  return { totalMb: gpuMb + wasmMb, wasmMb, gpuMb, hostEmbMb };
 }
 
 function pushSample(arr: number[], v: number): void {
@@ -461,8 +466,8 @@ function drawPerf(): void {
     $('dt_s').textContent = `${mCur.toFixed(1)} MB allocated | ${bwCur.toFixed(2)} GB/s streamed (peak ${bwPeakGbps.toFixed(2)} GB/s)`;
     drawChart(mc, hist.mem, memCap, '#a371f7', 'rgba(163,113,247,0.2)', true, hist.bw.map((x) => (x / bwCap) * memCap), '#39d353');
     stats = [
-      ['Total Engine', `${mCur.toFixed(1)} MB`],
-      ['WASM / GPU', `${mem.wasmMb.toFixed(0)} / ${mem.gpuMb.toFixed(0)} MB`],
+      ['Device Alloc', `${mCur.toFixed(1)} MB`],
+      ['WASM / GPU', `${mem.wasmMb.toFixed(0)} / ${mem.gpuMb.toFixed(0)} MB${mem.hostEmbMb >= 1 ? ` (+${mem.hostEmbMb.toFixed(0)} emb)` : ''}`],
       ['Stream BW', `${bwCur.toFixed(2)} GB/s`],
       ['Peak BW', `${bwPeakGbps.toFixed(2)} GB/s`],
     ];
@@ -825,8 +830,31 @@ async function loadTokenizerByName(name: string): Promise<void> {
   updateBpeMismatchBanner();
 }
 
-async function instantiateActiveEngine(): Promise<void> {
-  if (!silBuf || !model) return;
+async function readLocalFileWithIo(f: File): Promise<ArrayBuffer> {
+  const t0 = performance.now();
+  activeIo = { op: 'LOCAL', name: f.name, done: 0, total: f.size, mbs: 0, ok: false, active: true };
+  drawPerf();
+  const ab = await f.arrayBuffer();
+  accNetBytes += ab.byteLength;
+  const mbs = (ab.byteLength / 1048576) / Math.max(1e-3, (performance.now() - t0) / 1000);
+  activeIo = null;
+  ioHistory.unshift({ op: 'LOCAL', name: f.name, done: ab.byteLength, total: ab.byteLength, mbs, ok: true, active: false });
+  return ab;
+}
+
+async function resolveModelBuffer(fileOrName: string): Promise<ArrayBuffer> {
+  const meta = catalogModels.find((m) => m.file === fileOrName || m.name === fileOrName || `${m.name}.sil` === fileOrName);
+  const file = meta?.file ?? (fileOrName.endsWith('.sil') ? fileOrName : `${fileOrName}.sil`);
+  if (silBuf && silName === file) return silBuf;
+  const cached = blobCache.get(file);
+  if (cached) return cached;
+  const localFile = localFileCache.get(file);
+  if (localFile) return readLocalFileWithIo(localFile);
+  return fetchBufferWithIo(meta?.url ?? `${URLS.models}${file}`, file);
+}
+
+async function instantiateActiveEngine(passedBuf?: ArrayBuffer): Promise<void> {
+  if (!silName || !model) return;
   const bk = $<HTMLSelectElement>('r_bk').value as Backend;
   const splitSpec: HybridSplit | undefined = bk === 'hybrid'
     ? ($<HTMLInputElement>('r_auto').checked ? 'auto' : +$<HTMLInputElement>('r_split').value)
@@ -837,15 +865,24 @@ async function instantiateActiveEngine(): Promise<void> {
     eng?.destroy?.();
     eng = null;
     assets ??= await loadAssets();
+    const buf = passedBuf ?? await resolveModelBuffer(silName);
+    const shouldDetach = buf.byteLength > MAX_PINNED_SIL_BYTES;
     await yieldFrame();
     const t0 = performance.now();
     eng = await createEngine({
-      backend: bk, sil: silBuf, wasm: assets.wasm, kernels: assets.kernels,
-      split: splitSpec, telemetry: tel,
+      backend: bk, sil: buf, wasm: assets.wasm, kernels: assets.kernels,
+      split: splitSpec, telemetry: tel, detachHostBuffer: shouldDetach,
     });
+    if (shouldDetach) {
+      silBuf = null;
+      blobCache.delete(silName);
+    } else {
+      silBuf = buf;
+    }
     const loadMs = performance.now() - t0;
     const c = model.cfg;
-    consolePrint(`[LOAD] ${silName} ready on ${eng.name} in ${loadMs.toFixed(0)} ms (d=${c.dModel} L=${c.nLayers} H=${c.nHeads}/${c.nKvHeads} hd=${c.headDim} ff=${c.dFf} V=${c.vocab} ${QUANT_NAMES[c.quant]} active=${fmtBytes(modelActiveBytes)})`);
+    const mem = currentMemoryMb();
+    consolePrint(`[LOAD] ${silName} ready on ${eng.name} in ${loadMs.toFixed(0)} ms (d=${c.dModel} L=${c.nLayers} H=${c.nHeads}/${c.nKvHeads} hd=${c.headDim} ff=${c.dFf} V=${c.vocab} ${QUANT_NAMES[c.quant]} active=${fmtBytes(modelActiveBytes)} wasm=${mem.wasmMb.toFixed(1)}MB gpu=${mem.gpuMb.toFixed(1)}MB)`);
     setBusyState(false, 'IDLE', `Ready (${eng.name})`);
   } catch (err) {
     const msg = (err as Error).message ?? String(err);
@@ -864,13 +901,13 @@ async function switchModel(name: string): Promise<void> {
   setBusyState(true, 'LOAD', `Fetching ${meta.file}…`);
   await yieldFrame();
   try {
-    const ab = blobCache.get(meta.file) ?? await fetchBufferWithIo(meta.url ?? `${URLS.models}${meta.file}`, meta.file);
+    let ab: ArrayBuffer | null = await resolveModelBuffer(meta.file);
     await yieldFrame();
     const parsed = parseSil(ab);
-    silBuf = ab;
     silName = meta.file;
-    model = parsed;
+    model = { cfg: parsed.cfg };
     modelActiveBytes = activeBytes(parsed);
+    silBuf = ab.byteLength <= MAX_PINNED_SIL_BYTES ? ab : null;
     meta.vocab = parsed.cfg.vocab;
     meta.dModel = parsed.cfg.dModel;
     meta.nLayers = parsed.cfg.nLayers;
@@ -898,7 +935,8 @@ async function switchModel(name: string): Promise<void> {
     }
     lastProfile = null;
     updateProfilePanel();
-    await instantiateActiveEngine();
+    await instantiateActiveEngine(ab);
+    ab = null;
   } catch (err) {
     const msg = (err as Error).message ?? String(err);
     consolePrint(`[ERROR] Cannot load ${meta.file}: ${msg}`);
@@ -1125,7 +1163,7 @@ $('bDlSuiteJson').onclick = () => {
 };
 
 async function runModelBench(): Promise<void> {
-  if (!silBuf || !model || busy) return;
+  if (!silName || !model || busy) return;
   abort = new AbortController();
   const sweep = $<HTMLInputElement>('bSweep').checked;
   const doVerify = $<HTMLInputElement>('bVerifySuite').checked;
@@ -1138,6 +1176,7 @@ async function runModelBench(): Promise<void> {
     const device = hasGpu ? await requestDevice() : null;
     eng?.destroy?.();
     eng = null;
+    const benchBuf = await resolveModelBuffer(silName);
 
     const backends: Backend[] = hasGpu ? ['wasm', 'webgpu', 'hybrid'] : ['wasm'];
     const promptTok = Math.min(16, Math.floor(model.cfg.maxSeq / 4));
@@ -1151,7 +1190,7 @@ async function runModelBench(): Promise<void> {
       } catch { /* fall back to WASM C99 reference */ }
     }
     const rep = await runBench({
-      models: [{ name: modelBase, sil: silBuf, ref: extRef }],
+      models: [{ name: modelBase, sil: benchBuf, ref: extRef }],
       backends,
       hybridSplits: sweep ? 'sweep' : 'auto',
       promptTokens: promptTok,
@@ -1239,7 +1278,7 @@ async function runFullModelSuite(): Promise<void> {
           drawPerf();
           const buf = (savedSilBuf && (savedSilName === meta.file || savedSilName === `${name}.sil`))
             ? savedSilBuf
-            : (blobCache.get(meta.file) ?? await fetchBufferWithIo(meta.url ?? `${URLS.models}${meta.file}`, meta.file));
+            : await resolveModelBuffer(meta.file);
           let ref: Ref | undefined;
           if (doVerify) {
             try {
@@ -1311,10 +1350,12 @@ async function runFullModelSuite(): Promise<void> {
     curLiveTokS = 0;
     silName = savedSilName;
     silBuf = savedSilBuf;
-    if (silBuf) {
-      model = parseSil(silBuf);
-      modelActiveBytes = activeBytes(model);
-      await instantiateActiveEngine();
+    if (silName) {
+      const restoreBuf = silBuf ?? await resolveModelBuffer(silName);
+      const parsed = parseSil(restoreBuf);
+      model = { cfg: parsed.cfg };
+      modelActiveBytes = activeBytes(parsed);
+      await instantiateActiveEngine(restoreBuf);
     } else {
       setBusyState(false, 'IDLE', 'Ready');
     }
@@ -1350,7 +1391,7 @@ async function runDecodeProfile(): Promise<void> {
 }
 
 async function runVerifyParity(): Promise<void> {
-  if (!silBuf || !model || busy) return;
+  if (!silName || !model || busy) return;
   abort = new AbortController();
   setCtrlTab('ben');
   setBusyState(true, 'VERIFY', `Verifying greedy & logit parity on ${silName}…`);
@@ -1363,11 +1404,12 @@ async function runVerifyParity(): Promise<void> {
     const device = hasGpu ? await requestDevice() : null;
     eng?.destroy?.();
     eng = null;
+    const verifyBuf = await resolveModelBuffer(silName);
 
     const curCfg = model.cfg;
     const nTok = Math.min(12, curCfg.maxSeq - 2);
     const toks = Array.from({ length: nTok }, (_, i) => 1 + ((i * 977 + 13) % (curCfg.vocab - 1)));
-    refEng = await createEngine({ backend: 'wasm', sil: silBuf, wasm: assets.wasm });
+    refEng = await createEngine({ backend: 'wasm', sil: verifyBuf, wasm: assets.wasm });
     refEng.resetKv();
     const refLogits: Float32Array[] = [];
     const refArgmax: number[] = [];
@@ -1397,7 +1439,7 @@ async function runVerifyParity(): Promise<void> {
         if (abort.signal.aborted) throw new Error('cancelled');
         let testEng: Engine | null = null;
         try {
-          testEng = await createEngine({ backend: c.backend, sil: silBuf, wasm: assets.wasm, kernels: assets.kernels, device, split: c.split });
+          testEng = await createEngine({ backend: c.backend, sil: verifyBuf, wasm: assets.wasm, kernels: assets.kernels, device, split: c.split });
           testEng.resetKv();
           let maxErr = 0, scale = 1, exact = 0, nearTie = 0;
           for (let i = 0; i < nTok; i++) {
@@ -1729,28 +1771,29 @@ $<HTMLInputElement>('uf').onchange = async (e) => {
   if (!files.length) return;
   let firstModel = '';
   for (const f of files) {
-    const t0 = performance.now();
-    activeIo = { op: 'LOCAL', name: f.name, done: 0, total: f.size, mbs: 0, ok: false, active: true };
-    drawPerf();
-    const ab = await f.arrayBuffer();
-    accNetBytes += ab.byteLength;
-    const mbs = (ab.byteLength / 1048576) / Math.max(1e-3, (performance.now() - t0) / 1000);
-    activeIo = null;
-    ioHistory.unshift({ op: 'LOCAL', name: f.name, done: ab.byteLength, total: ab.byteLength, mbs, ok: true, active: false });
-
     if (f.name.endsWith('.sil')) {
-      const hdr = probeSilHeader(ab);
+      const hdrBuf = await f.slice(0, 64).arrayBuffer();
+      const hdr = probeSilHeader(hdrBuf);
       if (!hdr) { pushToast('Invalid .sil', `${f.name} failed SIL1 magic check`, 'err'); continue; }
       const nm = f.name.slice(0, -4);
-      blobCache.set(f.name, ab);
+      if (f.size <= MAX_PINNED_SIL_BYTES) {
+        const ab = await readLocalFileWithIo(f);
+        blobCache.set(f.name, ab);
+        localFileCache.delete(f.name);
+      } else {
+        // Keep zero-RAM disk-backed File reference; full bytes stream on demand & detach after upload
+        localFileCache.set(f.name, f);
+        blobCache.delete(f.name);
+      }
       catalogModels = catalogModels.filter((m) => m.name !== nm);
       catalogModels.unshift({
-        name: nm, file: f.name, bytes: ab.byteLength, vocab: hdr.vocab, dModel: hdr.dModel,
+        name: nm, file: f.name, bytes: f.size, vocab: hdr.vocab, dModel: hdr.dModel,
         nLayers: hdr.nLayers, quant: QUANT_NAMES[hdr.quant], flags: hdr.flags,
       });
       if (!firstModel) firstModel = nm;
-      consolePrint(`[IO] Loaded local model ${f.name} (d=${hdr.dModel} L=${hdr.nLayers} V=${hdr.vocab} ${QUANT_NAMES[hdr.quant]} ${fmtBytes(ab.byteLength)})`);
+      consolePrint(`[IO] Registered local model ${f.name} (d=${hdr.dModel} L=${hdr.nLayers} V=${hdr.vocab} ${QUANT_NAMES[hdr.quant]} ${fmtBytes(f.size)})`);
     } else if (f.name.endsWith('.silbpe')) {
+      const ab = await readLocalFileWithIo(f);
       const hdr = probeBpeHeader(ab);
       if (!hdr) { pushToast('Invalid .silbpe', `${f.name} failed BPE1/BPE2 magic check`, 'err'); continue; }
       blobCache.set(f.name, ab);
@@ -1784,20 +1827,27 @@ $('btnFetchUrl').onclick = async () => {
       await switchTokenizer(base);
       pushToast('Tokenizer Fetched', `${base} (V=${hdr.vocab})`, 'ok');
     } else {
+      let ab: ArrayBuffer | null = await fetchBufferWithIo(u, base);
       const hdr = probeSilHeader(ab);
       if (!hdr) throw new Error('Not a valid SIL1 .sil file');
       const file = base.endsWith('.sil') ? base : base + '.sil';
       const nm = file.slice(0, -4);
-      blobCache.set(file, ab);
+      const byteLen = ab.byteLength;
+      if (byteLen <= MAX_PINNED_SIL_BYTES) blobCache.set(file, ab);
       catalogModels = catalogModels.filter((m) => m.name !== nm);
       catalogModels.unshift({
-        name: nm, file, bytes: ab.byteLength, vocab: hdr.vocab, dModel: hdr.dModel,
+        name: nm, file, bytes: byteLen, vocab: hdr.vocab, dModel: hdr.dModel,
         nLayers: hdr.nLayers, quant: QUANT_NAMES[hdr.quant], flags: hdr.flags, url: u,
       });
       renderCatalogPanel();
       $<HTMLSelectElement>('r_mod').value = nm;
-      await switchModel(nm);
-      pushToast('Model Fetched', `${file} (${fmtBytes(ab.byteLength)})`, 'ok');
+      silName = file;
+      const parsed = parseSil(ab);
+      model = { cfg: parsed.cfg };
+      modelActiveBytes = activeBytes(parsed);
+      await instantiateActiveEngine(ab);
+      ab = null;
+      pushToast('Model Fetched', `${file} (${fmtBytes(byteLen)})`, 'ok');
     }
   } catch (err) {
     const msg = (err as Error).message ?? String(err);

@@ -25,6 +25,7 @@ export async function runParity(o: ParityOptions): Promise<ParityResult[]> {
   for (const name of CASES) {
     const sil = await load(`${name}.sil`, 'buffer');
     const ref = await load(`${name}.ref.json`, 'json');
+    let fullGpuBytes = 0;
     for (const backend of backends) {
       const nL = parseSil(sil).cfg.nLayers;
       // fixed splits, the live load balancer, and deterministic schedules that force KV migration both ways
@@ -34,7 +35,19 @@ export async function runParity(o: ParityOptions): Promise<ParityResult[]> {
         const label = `${name}/${backend}${split === undefined ? '' : '@' + (Array.isArray(split) ? 'sched[' + split.join(',') + ']' : String(split))}`;
         let eng: Engine | null = null;
         try {
-          eng = await createEngine(backend, sil, split, new Telemetry({ level: 'warn' }));
+          const testDetach = backend === 'webgpu' || (backend === 'hybrid' && split === 1);
+          const silInput = testDetach ? sil.slice(0) : sil;
+          const tel = new Telemetry({ level: 'warn' });
+          eng = await createEngine(backend, silInput, split, tel);
+          if (testDetach && eng.detachHostBuffer) {
+            eng.detachHostBuffer();
+            // Poison original .sil bytes with 0xFF to prove zero dangling views into detached host buffer
+            new Uint8Array(silInput).fill(0xff);
+          }
+          const gpuB = Number(tel.gauges.get('gpu.buffer_bytes') ?? 0);
+          if (backend === 'webgpu') fullGpuBytes = gpuB;
+          const memOk = !(backend === 'hybrid' && typeof split === 'number' && split > 0 && split < nL && fullGpuBytes > 0)
+            || (gpuB > 0 && gpuB < fullGpuBytes);
           let maxErr = 0, scale = 0, argmaxOk = 0, flips = 0;
           eng.resetKv();
           for (let i = 0; i < ref.tokens.length; i++) {
@@ -51,7 +64,7 @@ export async function runParity(o: ParityOptions): Promise<ParityResult[]> {
               if (s[0] - s[1] <= 2 * tol * Math.max(1, scale)) flips++;
             }
           }
-          const ok = maxErr <= tol * Math.max(1, scale) && argmaxOk + flips === ref.tokens.length;
+          const ok = memOk && maxErr <= tol * Math.max(1, scale) && argmaxOk + flips === ref.tokens.length;
           // prefill path must leave the same KV state: prefill n-1 tokens then forward last
           eng.resetKv();
           await eng.prefill(ref.tokens.slice(0, -1), 0);

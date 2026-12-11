@@ -93,7 +93,10 @@ static const float* g_rms_final;
 static Mat g_head;
 static Layer* g_layers;
 
-static int g_first_layer; /* first layer with KV allocated */
+static int g_first_layer; /* first layer resident + with KV allocated */
+static int g_last_layer;  /* one past last layer resident + with KV allocated */
+static int g_has_emb;     /* 1 if token_emb is resident in g_blob */
+static int g_has_head;    /* 1 if rms_final + lm_head are resident in g_blob */
 static float *g_x, *g_xb, *g_xb2, *g_hb, *g_hb2, *g_q, *g_k, *g_v, *g_v0, *g_att, *g_logits, *g_lut;
 static float *g_kc, *g_vc, *g_rcos, *g_rsin;
 static uint64_t g_ffn_zero, g_ffn_total;
@@ -154,24 +157,54 @@ EXPORT void* shale_alloc(uint32_t bytes) { return bump(bytes); }
 EXPORT void shale_heap_mark(void) { g_heap_mark = g_heap_top; }
 EXPORT void shale_heap_release(void) { if (g_heap_mark) g_heap_top = g_heap_mark; }
 
-EXPORT int32_t shale_load(const uint8_t* blob, uint32_t len) {
+/* Load a sliced .sil image containing:
+ *   [Cfg (64B)] + [tok_emb if has_emb] + [rms_final + head if has_head] + [layers[first_layer .. last_layer)]
+ * Enables zero-waste partial WASM residency (1-layer CPU calibration probes, [s_pipe, N) pipeline tails,
+ * and disjoint [s, N) fixed splits) without copying unused embeddings or GPU-owned lower layers. */
+EXPORT int32_t shale_load_slice(const uint8_t* blob, uint32_t len,
+                                int32_t first_layer, int32_t last_layer,
+                                int32_t has_emb, int32_t has_head) {
     g_blob = blob; g_blob_len = len;
     if (len < sizeof(Cfg)) return -1;
     const Cfg* c = (const Cfg*)blob;
     g_cfg = *c;
     if (g_cfg.magic != SIL_MAGIC || g_cfg.version != 1u) return -2;
     if (g_cfg.n_kv_heads <= 0 || g_cfg.n_heads % g_cfg.n_kv_heads) return -3;
+    if (first_layer < 0 || last_layer < first_layer || last_layer > g_cfg.n_layers) return -3;
+
+    g_first_layer = first_layer;
+    g_last_layer = last_layer;
+    g_has_emb = has_emb ? 1 : 0;
+    g_has_head = has_head ? 1 : 0;
+
     size_t cur = sizeof(Cfg);
-    size_t emb_n = (size_t)g_cfg.vocab_size * g_cfg.d_model * 4u;
-    if (cur + emb_n + (size_t)g_cfg.d_model * 4u > len) return -4;
-    g_tok_emb = (const float*)(blob + cur); cur += emb_n;
-    g_rms_final = (const float*)(blob + cur); cur += (size_t)g_cfg.d_model * 4u;
-    if (take_mat(&g_head, &cur, g_cfg.vocab_size, g_cfg.d_model, g_cfg.quant_type)) return -5;
+    if (g_has_emb) {
+        size_t emb_n = (size_t)g_cfg.vocab_size * g_cfg.d_model * 4u;
+        if (cur + emb_n > len) return -4;
+        g_tok_emb = (const float*)(blob + cur);
+        cur += emb_n;
+    } else {
+        g_tok_emb = 0;
+    }
+
+    if (g_has_head) {
+        size_t rms_n = (size_t)g_cfg.d_model * 4u;
+        if (cur + rms_n > len) return -4;
+        g_rms_final = (const float*)(blob + cur);
+        cur += rms_n;
+        if (take_mat(&g_head, &cur, g_cfg.vocab_size, g_cfg.d_model, g_cfg.quant_type)) return -5;
+    } else {
+        g_rms_final = 0;
+        zero(&g_head, sizeof(g_head));
+    }
+
     g_layers = (Layer*)bump(sizeof(Layer) * (size_t)g_cfg.n_layers);
     if (!g_layers) return -6;
+    zero(g_layers, sizeof(Layer) * (size_t)g_cfg.n_layers);
+
     int32_t qdim = g_cfg.n_heads * g_cfg.head_dim, kvdim = g_cfg.n_kv_heads * g_cfg.head_dim;
     int32_t d = g_cfg.d_model, ff = g_cfg.d_ff, qt = g_cfg.quant_type;
-    for (int32_t l = 0; l < g_cfg.n_layers; l++) {
+    for (int32_t l = first_layer; l < last_layer; l++) {
         Layer* L = &g_layers[l];
         size_t dn = (size_t)d * 4u;
         if (cur + 2 * dn > len) return -7;
@@ -192,12 +225,21 @@ EXPORT int32_t shale_load(const uint8_t* blob, uint32_t len) {
     return 0;
 }
 
-/* Allocate scratch + KV for layers [first_layer, n_layers). */
-EXPORT int32_t shale_create(int32_t first_layer) {
+EXPORT int32_t shale_load(const uint8_t* blob, uint32_t len) {
+    if (len < sizeof(Cfg)) return -1;
+    const Cfg* c = (const Cfg*)blob;
+    return shale_load_slice(blob, len, 0, c->n_layers, 1, 1);
+}
+
+/* Allocate scratch + KV for layers [first_layer, last_layer). */
+EXPORT int32_t shale_create_range(int32_t first_layer, int32_t last_layer) {
     const Cfg* c = &g_cfg;
     if (first_layer < 0) first_layer = 0;
     if (first_layer > c->n_layers) first_layer = c->n_layers;
+    if (last_layer < first_layer) last_layer = first_layer;
+    if (last_layer > c->n_layers) last_layer = c->n_layers;
     g_first_layer = first_layer;
+    g_last_layer = last_layer;
     int32_t qdim = c->n_heads * c->head_dim, kvdim = c->n_kv_heads * c->head_dim;
     int32_t half = c->head_dim / 2;
     g_x   = (float*)bump((size_t)c->d_model * 4u);
@@ -210,10 +252,10 @@ EXPORT int32_t shale_create(int32_t first_layer) {
     g_v   = (float*)bump((size_t)kvdim * 4u);
     g_v0  = (float*)bump((size_t)kvdim * 4u);
     g_att = (float*)bump((size_t)c->n_heads * c->max_seq_len * 4u);
-    g_logits = (float*)bump((size_t)c->vocab_size * 4u);
+    g_logits = (float*)bump(g_has_head ? (size_t)c->vocab_size * 4u : 16u);
     int32_t mx = c->d_model; if (qdim > mx) mx = qdim; if (c->d_ff > mx) mx = c->d_ff;
     g_lut = (float*)bump((size_t)(((mx + 79) / 80) * 80 / 5) * 256u * 4u);
-    size_t kv_n = (size_t)(c->n_layers - first_layer) * c->max_seq_len * kvdim;
+    size_t kv_n = (size_t)(last_layer - first_layer) * c->max_seq_len * kvdim;
     g_kc = (float*)bump(kv_n * 4u + 16u);
     g_vc = (float*)bump(kv_n * 4u + 16u);
     g_rcos = (float*)bump((size_t)c->max_seq_len * half * 4u);
@@ -233,16 +275,21 @@ EXPORT int32_t shale_create(int32_t first_layer) {
     return 0;
 }
 
+/* Allocate scratch + KV for layers [first_layer, g_last_layer). */
+EXPORT int32_t shale_create(int32_t first_layer) {
+    return shale_create_range(first_layer, g_last_layer ? g_last_layer : g_cfg.n_layers);
+}
+
 EXPORT void shale_reset_kv(void) {
     const Cfg* c = &g_cfg;
-    size_t n = (size_t)(c->n_layers - g_first_layer) * c->max_seq_len * c->n_kv_heads * c->head_dim;
+    size_t n = (size_t)(g_last_layer - g_first_layer) * c->max_seq_len * c->n_kv_heads * c->head_dim;
     zero(g_kc, n * 4u); zero(g_vc, n * 4u);
     g_ffn_zero = g_ffn_total = 0;
 }
 
 /* base of the K (which=0) or V (which=1) cache of `layer` ([max_seq][kv_dim] floats) */
 EXPORT float* shale_kv_ptr(int32_t which, int32_t layer) {
-    if (layer < g_first_layer || layer >= g_cfg.n_layers) return 0;
+    if (layer < g_first_layer || layer >= g_last_layer) return 0;
     size_t off = (size_t)(layer - g_first_layer) * g_cfg.max_seq_len * g_cfg.n_kv_heads * g_cfg.head_dim;
     return (which ? g_vc : g_kc) + off;
 }
@@ -388,15 +435,16 @@ static int32_t clamp_pos(int32_t pos) {
 
 EXPORT void shale_embed(int32_t token) {
     const Cfg* c = &g_cfg;
+    if (!g_has_emb || !g_tok_emb) return;
     if (token < 0 || token >= c->vocab_size) token = 0;
     copyf(g_x, g_tok_emb + (size_t)token * c->d_model, (size_t)c->d_model);
 }
 
 /* Run transformer layers [l0, l1) on the residual stream in shale_x_ptr().
- * Requires l0 >= first_layer passed to shale_create. */
+ * Requires [l0, l1) within [g_first_layer, g_last_layer]. */
 EXPORT int32_t shale_layers(int32_t pos, int32_t l0, int32_t l1) {
     const Cfg* c = &g_cfg;
-    if (l0 < g_first_layer || l1 > c->n_layers) return -1;
+    if (l0 < g_first_layer || l1 > g_last_layer || l0 > l1) return -1;
     pos = clamp_pos(pos);
     int32_t d = c->d_model, hd = c->head_dim;
     int32_t kvdim = c->n_kv_heads * hd, kv_mul = c->n_heads / c->n_kv_heads;
@@ -466,6 +514,7 @@ EXPORT int32_t shale_layers(int32_t pos, int32_t l0, int32_t l1) {
 /* Final RMSNorm + lm_head (+ softcap); returns greedy argmax, logits at shale_logits_ptr(). */
 EXPORT int32_t shale_head(void) {
     const Cfg* c = &g_cfg;
+    if (!g_has_head || !g_rms_final) return -1;
     rmsnorm(g_xb, g_x, g_rms_final, c->d_model, c->rms_eps);
     gemv(&g_head, g_xb, g_logits);
     if (c->arch_flags & FLAG_SOFTCAP)
@@ -476,17 +525,19 @@ EXPORT int32_t shale_head(void) {
 }
 
 EXPORT int32_t shale_forward(int32_t token, int32_t pos) {
+    if (!g_has_emb || !g_has_head) return -1;
     shale_embed(token);
-    if (shale_layers(pos, g_first_layer, g_cfg.n_layers)) return -1;
+    if (shale_layers(pos, g_first_layer, g_last_layer)) return -1;
     return shale_head();
 }
 
 /* Prefill: run all layers for n tokens without computing logits. */
 EXPORT int32_t shale_prefill(const int32_t* tokens, int32_t n, int32_t start) {
+    if (!g_has_emb) return -1;
     if (start < 0 || start + n > g_cfg.max_seq_len) return -1;
     for (int32_t i = 0; i < n; i++) {
         shale_embed(tokens[i]);
-        if (shale_layers(start + i, g_first_layer, g_cfg.n_layers)) return -1;
+        if (shale_layers(start + i, g_first_layer, g_last_layer)) return -1;
     }
     return 0;
 }
@@ -496,7 +547,7 @@ EXPORT int32_t shale_prefill(const int32_t* tokens, int32_t n, int32_t start) {
 EXPORT int32_t shale_layers_batch(int32_t start_pos, int32_t count, int32_t l0, int32_t l1, const float* packed_xv0) {
     const Cfg* c = &g_cfg;
     if (count < 0 || start_pos < 0 || start_pos + count > c->max_seq_len) return -1;
-    if (l0 < g_first_layer || l1 > c->n_layers || l0 > l1) return -1;
+    if (l0 < g_first_layer || l1 > g_last_layer || l0 > l1) return -1;
     int32_t d = c->d_model;
     int32_t kvdim = c->n_kv_heads * c->head_dim;
     int32_t vres = (c->arch_flags & FLAG_VRES) ? 1 : 0;
@@ -521,7 +572,8 @@ EXPORT int32_t shale_profile_step(int32_t token, int32_t pos, int32_t l0, int32_
                                   int32_t do_emb, int32_t do_head, int32_t reps,
                                   double* out_cats, double* out_layers) {
     const Cfg* c = &g_cfg;
-    if (l0 < g_first_layer || l1 > c->n_layers) return -1;
+    if (l0 < g_first_layer || l1 > g_last_layer || l0 > l1) return -1;
+    if ((do_emb && !g_has_emb) || (do_head && !g_has_head)) return -1;
     if (reps < 1) reps = 1;
     double inv_reps = 1.0 / (double)reps;
     for (int i = 0; i < 10; i++) out_cats[i] = 0.0;

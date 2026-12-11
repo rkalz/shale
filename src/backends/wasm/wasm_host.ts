@@ -1,5 +1,5 @@
 // WebAssembly CPU engine: thin host around build/web/shale.wasm (src/backends/wasm/wasm_engine.c).
-import { parseSil, type SilConfig } from '../../core/web_silicon_format.js';
+import { parseSil, probeSilHeader, silLayout, type SilConfig } from '../../core/web_silicon_format.js';
 import { DECODE_PROF_KEYS, type Engine, type ForwardResult, type ProfileResult } from '../web_backend.js';
 
 interface WasmExports {
@@ -8,7 +8,9 @@ interface WasmExports {
   shale_heap_mark(): void;
   shale_heap_release(): void;
   shale_load(ptr: number, len: number): number;
+  shale_load_slice(ptr: number, len: number, firstLayer: number, lastLayer: number, hasEmb: number, hasHead: number): number;
   shale_create(firstLayer: number): number;
+  shale_create_range(firstLayer: number, lastLayer: number): number;
   shale_reset_kv(): void;
   shale_x_ptr(): number;
   shale_kv_ptr(which: number, layer: number): number;
@@ -24,18 +26,32 @@ interface WasmExports {
   shale_profile_step(token: number, pos: number, l0: number, l1: number, doEmb: number, doHead: number, reps: number, outCats: number, outLayers: number): number;
 }
 
+export interface WasmCreateOptions {
+  /** First transformer layer resident + with KV allocated in WASM (default: 0). */
+  firstLayer?: number;
+  /** One past last transformer layer resident + with KV allocated in WASM (default: nLayers). */
+  lastLayer?: number;
+  /** Copy `token_emb` into WASM linear memory (default: true iff `firstLayer === 0`). */
+  includeEmb?: boolean;
+  /** Copy `rms_final` + `lm_head` into WASM linear memory (default: true). */
+  includeHead?: boolean;
+}
+
 export class WasmEngine implements Engine {
   name = 'wasm';
   x!: WasmExports;
   cfg!: SilConfig;
   firstLayer = 0;
+  lastLayer = 0;
+  hasEmb = true;
+  hasHead = true;
 
   /**
    * @param wasm compiled module or bytes of shale.wasm
    * @param silBuffer .sil file contents
-   * @param opts.firstLayer first layer this engine will execute (KV is only allocated from there)
+   * @param opts optional layer/section slice so hybrid splits & 1-layer probes never allocate unused weights/KV
    */
-  static async create(wasm: BufferSource | WebAssembly.Module, silBuffer: ArrayBuffer, opts: { firstLayer?: number } = {}): Promise<WasmEngine> {
+  static async create(wasm: BufferSource | WebAssembly.Module, silBuffer: ArrayBuffer, opts: WasmCreateOptions = {}): Promise<WasmEngine> {
     const self = new WasmEngine();
     const imports = {
       env: {
@@ -50,26 +66,72 @@ export class WasmEngine implements Engine {
     const mod = wasm instanceof WebAssembly.Module ? wasm : await WebAssembly.compile(wasm);
     const inst = await WebAssembly.instantiate(mod, imports);
     self.x = inst.exports as unknown as WasmExports;
-    self.cfg = parseSil(silBuffer).cfg;
-    const len = silBuffer.byteLength;
-    const ptr = self.x.shale_alloc(len) >>> 0;
-    if (!ptr) throw new Error('wasm: out of memory loading model (' + len + ' bytes)');
+    const probed = probeSilHeader(silBuffer);
+    self.cfg = probed ?? parseSil(silBuffer).cfg;
+    const nL = self.cfg.nLayers;
+    const firstLayer = Math.max(0, Math.min(nL, opts.firstLayer ?? 0));
+    const lastLayer = Math.max(firstLayer, Math.min(nL, opts.lastLayer ?? nL));
+    const includeEmb = opts.includeEmb ?? (firstLayer === 0);
+    const includeHead = opts.includeHead ?? true;
+    self.firstLayer = firstLayer;
+    self.lastLayer = lastLayer;
+    self.hasEmb = includeEmb;
+    self.hasHead = includeHead;
+
     const src = new Uint8Array(silBuffer);
     const CHUNK = 32 * 1024 * 1024;
     const inBrowserMain = typeof document !== 'undefined';
-    for (let off = 0; off < len; off += CHUNK) {
-      const end = Math.min(len, off + CHUNK);
-      new Uint8Array(self.x.memory.buffer, ptr + off, end - off).set(src.subarray(off, end));
-      if (inBrowserMain && end < len) await new Promise((r) => setTimeout(r, 0));
+    const isFull = firstLayer === 0 && lastLayer === nL && includeEmb && includeHead;
+
+    if (isFull) {
+      const len = silBuffer.byteLength;
+      const ptr = self.x.shale_alloc(len) >>> 0;
+      if (!ptr) throw new Error('wasm: out of memory loading model (' + len + ' bytes)');
+      for (let off = 0; off < len; off += CHUNK) {
+        const end = Math.min(len, off + CHUNK);
+        new Uint8Array(self.x.memory.buffer, ptr + off, end - off).set(src.subarray(off, end));
+        if (inBrowserMain && end < len) await new Promise((r) => setTimeout(r, 0));
+      }
+      if (inBrowserMain && len > CHUNK) await new Promise((r) => setTimeout(r, 0));
+      const rc = self.x.shale_load(ptr, len);
+      if (rc !== 0) throw new Error('wasm: shale_load failed (' + rc + ')');
+      if (self.x.shale_create(0) !== 0) throw new Error('wasm: out of memory allocating state');
+    } else {
+      const lay = silLayout(self.cfg);
+      if (lay.totalBytes > silBuffer.byteLength) throw new Error('sil: truncated');
+      const spans: [number, number][] = [[0, lay.headerBytes]];
+      if (includeEmb) spans.push([lay.embOffset, lay.embBytes]);
+      if (includeHead) spans.push([lay.headOffset, lay.headBytes]);
+      if (lastLayer > firstLayer) {
+        spans.push([lay.layersOffset + firstLayer * lay.layerBytes, (lastLayer - firstLayer) * lay.layerBytes]);
+      }
+      const sliceLen = spans.reduce((acc, [, n]) => acc + n, 0);
+      const ptr = self.x.shale_alloc(sliceLen) >>> 0;
+      if (!ptr) throw new Error('wasm: out of memory loading model slice (' + sliceLen + ' bytes)');
+      let dstOff = 0;
+      let copiedSinceYield = 0;
+      for (const [srcBase, byteLen] of spans) {
+        for (let off = 0; off < byteLen; off += CHUNK) {
+          const step = Math.min(CHUNK, byteLen - off);
+          new Uint8Array(self.x.memory.buffer, ptr + dstOff + off, step).set(src.subarray(srcBase + off, srcBase + off + step));
+          copiedSinceYield += step;
+          if (inBrowserMain && copiedSinceYield >= CHUNK) {
+            copiedSinceYield = 0;
+            await new Promise((r) => setTimeout(r, 0));
+          }
+        }
+        dstOff += byteLen;
+      }
+      const rc = self.x.shale_load_slice(ptr, sliceLen, firstLayer, lastLayer, includeEmb ? 1 : 0, includeHead ? 1 : 0);
+      if (rc !== 0) throw new Error('wasm: shale_load_slice failed (' + rc + ')');
+      if (self.x.shale_create_range(firstLayer, lastLayer) !== 0) throw new Error('wasm: out of memory allocating sliced state');
     }
-    if (inBrowserMain && len > CHUNK) await new Promise((r) => setTimeout(r, 0));
-    const rc = self.x.shale_load(ptr, len);
-    if (rc !== 0) throw new Error('wasm: shale_load failed (' + rc + ')');
-    self.firstLayer = opts.firstLayer ?? 0;
-    if (self.x.shale_create(self.firstLayer) !== 0) throw new Error('wasm: out of memory allocating state');
+
     self.x.shale_heap_mark(); // everything allocated after this point is scratch (see prefill)
     return self;
   }
+
+  memoryBytes(): number { return this.x.memory.buffer.byteLength; }
 
   private f32(ptr: number, n: number): Float32Array { return new Float32Array(this.x.memory.buffer, ptr >>> 0, n); }
   resetKv(): void { this.x.shale_reset_kv(); }
@@ -114,12 +176,13 @@ export class WasmEngine implements Engine {
   /** Final norm + lm_head (+softcap). `logits` is a copy. */
   head(): ForwardResult {
     const token = this.x.shale_head();
+    if (token < 0) throw new Error('wasm: shale_head unavailable on headless slice');
     return { token, logits: this.f32(this.x.shale_logits_ptr(), this.cfg.vocab).slice() };
   }
 
   /** 10-bucket Shale decode profile (`Emb`, `RMS`, `Wqkv`, `RoPE`, `Attn`, `Wo`, `FFN`, `W2`, `LMH`, `Arg`). */
   async profileToken(token: number, pos: number): Promise<ProfileResult> {
-    return this.profileSegment(token, pos, this.firstLayer, this.cfg.nLayers, true, true);
+    return this.profileSegment(token, pos, this.firstLayer, this.lastLayer, this.hasEmb, this.hasHead);
   }
   /** Profile layers [l0, l1) (+ optional embed / head); used standalone and by HybridEngine. */
   async profileSegment(token: number, pos: number, l0: number, l1: number, doEmb: boolean, doHead: boolean): Promise<ProfileResult> {

@@ -52,6 +52,8 @@ export interface Engine {
   profileToken?(token: number, pos: number): Promise<ProfileResult>;
   /** Release GPU buffers / linear memory references when an engine is replaced. */
   destroy?(): void;
+  /** Copy `token_emb` into a compact standalone Float32Array so the caller's `.sil` ArrayBuffer can be freed. */
+  detachHostBuffer?(): Float32Array;
 }
 
 /** How a host creates an engine for a backend. Hosts (browser page, Node CLI) provide this so the

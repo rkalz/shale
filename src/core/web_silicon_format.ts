@@ -35,6 +35,57 @@ export const QUANT_NAMES = ['FP32', 'Q4_0', 'T158'];
 
 const alignUp = (v: number, a: number): number => Math.ceil(v / a) * a;
 
+export interface SilLayout {
+  headerBytes: 64;
+  embOffset: number;
+  embBytes: number;
+  headOffset: number;
+  headBytes: number;
+  layersOffset: number;
+  layerBytes: number;
+  totalBytes: number;
+}
+
+/** Exact byte size of a serialized matrix in SIL1 format (matches `take_mat` in `wasm_engine.c`). */
+export function silMatrixBytes(rows: number, cols: number, quant: number): number {
+  if (quant === QUANT.FP32) return rows * cols * 4;
+  if (quant === QUANT.Q4_0) {
+    const pcols = alignUp(cols, 32);
+    const qb = alignUp(rows * (pcols / 2), 128);
+    const sc = alignUp(rows * (pcols / 32), 64);
+    return qb + sc * 2;
+  }
+  if (quant === QUANT.T158) {
+    const pcols = Math.ceil(cols / 80) * 80;
+    const qb = alignUp(rows * (pcols / 5), 128);
+    const sc = alignUp(rows, 64);
+    return qb + sc * 2;
+  }
+  throw new Error('sil: unknown quant ' + quant);
+}
+
+/** Deterministic byte offsets and section lengths of a `.sil` file from its 64-byte `SilConfig` header. */
+export function silLayout(cfg: SilConfig): SilLayout {
+  const qDim = cfg.nHeads * cfg.headDim;
+  const kvDim = cfg.nKvHeads * cfg.headDim;
+  const headerBytes = 64 as const;
+  const embOffset = headerBytes;
+  const embBytes = cfg.vocab * cfg.dModel * 4;
+  const headOffset = embOffset + embBytes;
+  const headBytes = cfg.dModel * 4 + silMatrixBytes(cfg.vocab, cfg.dModel, cfg.quant);
+  const layersOffset = headOffset + headBytes;
+  const normBytes = (2 * cfg.dModel + (cfg.subln ? qDim + cfg.dFf : 0)) * 4;
+  const layerMatBytes =
+    silMatrixBytes(qDim, cfg.dModel, cfg.quant) +
+    2 * silMatrixBytes(kvDim, cfg.dModel, cfg.quant) +
+    silMatrixBytes(cfg.dModel, qDim, cfg.quant) +
+    2 * silMatrixBytes(cfg.dFf, cfg.dModel, cfg.quant) +
+    silMatrixBytes(cfg.dModel, cfg.dFf, cfg.quant);
+  const layerBytes = normBytes + layerMatBytes;
+  const totalBytes = layersOffset + cfg.nLayers * layerBytes;
+  return { headerBytes, embOffset, embBytes, headOffset, headBytes, layersOffset, layerBytes, totalBytes };
+}
+
 export function parseSil(input: ArrayBuffer | ArrayBufferView): SilModel {
   const buffer: ArrayBuffer = input instanceof ArrayBuffer
     ? input

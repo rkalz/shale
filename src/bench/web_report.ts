@@ -81,6 +81,15 @@ export function renderReport(rep: BenchReport, baseline?: BenchReport, threshold
       const hist = Object.entries(sc.histogram).map(([k, v]) => `${k}:${v}`).join(' ');
       out.push(`**Load balancer — ${label(r)}**: ended at split ${sc.split}/${r.layers}, ${sc.switches} switches, steps per split {${hist}}; ${sc.model}`, '');
     }
+    const memRecs = recs.filter((x) => !x.error && (x.wasmMemoryBytes !== undefined || x.gpuBufferBytes !== undefined));
+    if (memRecs.length) {
+      const parts = memRecs.map((r) => {
+        const wMb = (r.wasmMemoryBytes ?? 0) / 1048576;
+        const gMb = (r.gpuBufferBytes ?? 0) / 1048576;
+        return `${label(r)}: ${(wMb + gMb).toFixed(1)} MiB (wasm ${wMb.toFixed(1)} + gpu ${gMb.toFixed(1)})`;
+      });
+      out.push(`**Device memory** — ${parts.join(' · ')}`, '');
+    }
     for (const r of recs) {
       const p = r.profile; if (!p) continue;
       out.push(`**Profile — ${label(r)}** (${p.method}, ${f(p.totalMs, 3)} ms/token profiled)`, '', '| kernel | ms/token | % | dispatches |', '|:--|--:|--:|--:|');

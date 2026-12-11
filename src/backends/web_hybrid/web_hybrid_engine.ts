@@ -16,6 +16,7 @@ import { Telemetry, silent } from '../../runtime/web_telemetry.js';
 import { DECODE_PROF_KEYS, type Engine, type ForwardResult, type HybridSplit, type ProfileResult } from '../web_backend.js';
 
 export type PrefillMode = 'gpu' | 'cpu' | 'pipe';
+export type HybridResidency = 'gpu-only' | 'wasm-only' | 'partitioned' | 'sliced-pipe' | 'dual';
 
 function matBytes(m: SilMatrix): number {
   return (m.f32?.byteLength ?? 0) + (m.qs?.byteLength ?? 0) + (m.sc?.byteLength ?? 0);
@@ -61,13 +62,25 @@ export class LoadBalancer {
   migCpuToGpuPerLayerMs = 0.004;
 
   decodeSplit = 0;
+  minSplit = 0;
+  maxSplit: number;
+  residencyTag = 'dual';
   private baselineSplitMs = new Map<number, number>();
   private activeEmaMs = NaN;
   private driftStreak = 0;
   private probeReturnSplit: number | null = null;
   private probeSplit: number | null = null;
 
-  constructor(private nLayers: number) {}
+  constructor(private nLayers: number) {
+    this.maxSplit = nLayers;
+  }
+
+  setBounds(minSplit: number, maxSplit: number, residencyTag = this.residencyTag): void {
+    this.minSplit = Math.max(0, Math.min(this.nLayers, minSplit));
+    this.maxSplit = Math.max(this.minSplit, Math.min(this.nLayers, maxSplit));
+    this.decodeSplit = Math.max(this.minSplit, Math.min(this.maxSplit, this.decodeSplit));
+    this.residencyTag = residencyTag;
+  }
 
   setCalibration(cal: {
     gpuFullMs: number;
@@ -140,16 +153,33 @@ export class LoadBalancer {
   /** Choose the fastest prefill execution strategy ('gpu' | 'cpu' | 'pipe') for `nTokens`. */
   pickPrefill(nTokens: number, curSplit: number, targetSplit: number): { mode: PrefillMode; pipeSplit: number } {
     const N = this.nLayers;
+    if (this.minSplit === N) return { mode: 'gpu', pipeSplit: N };
+    if (this.maxSplit === 0) return { mode: 'cpu', pipeSplit: 0 };
     if (N < 2 || Number.isNaN(this.gpuPrefillTokMs) || Number.isNaN(this.cpuPrefillTokMs)) {
+      if (this.maxSplit === N && this.minSplit > 0) return { mode: 'gpu', pipeSplit: this.pipeSplit };
+      if (this.minSplit === 0 && this.maxSplit < N) return { mode: 'cpu', pipeSplit: this.pipeSplit };
       return { mode: targetSplit >= Math.ceil(N / 2) ? 'gpu' : 'cpu', pipeSplit: this.pipeSplit };
     }
-    const gpuTotal = this.estMigrateMs(curSplit, N) + nTokens * this.gpuPrefillTokMs + this.estMigrateMs(N, targetSplit);
-    const cpuTotal = this.estMigrateMs(curSplit, 0) + nTokens * this.cpuPrefillTokMs + this.estMigrateMs(0, targetSplit);
+    let bestMode: PrefillMode = 'gpu';
+    let bestMs = Infinity;
 
-    let bestMode: PrefillMode = gpuTotal <= cpuTotal ? 'gpu' : 'cpu';
-    let bestMs = Math.min(gpuTotal, cpuTotal);
+    if (this.maxSplit === N) {
+      const gpuTotal = this.estMigrateMs(curSplit, N) + nTokens * this.gpuPrefillTokMs + this.estMigrateMs(N, targetSplit);
+      bestMode = 'gpu';
+      bestMs = gpuTotal;
+    }
+    if (this.minSplit === 0) {
+      const cpuTotal = this.estMigrateMs(curSplit, 0) + nTokens * this.cpuPrefillTokMs + this.estMigrateMs(0, targetSplit);
+      if (cpuTotal < bestMs) {
+        bestMode = 'cpu';
+        bestMs = cpuTotal;
+      }
+    }
 
-    if (nTokens >= 6 && this.pipeSplit > 0 && this.pipeSplit < N && Number.isFinite(this.pipePrefillTokMs)) {
+    const canPipe = this.pipeSplit > 0 && this.pipeSplit < N
+      && this.pipeSplit >= this.minSplit && this.pipeSplit <= this.maxSplit
+      && this.minSplit < N && this.maxSplit > 0;
+    if (nTokens >= 6 && canPipe && Number.isFinite(this.pipePrefillTokMs)) {
       const pipeTotal = this.estMigrateMs(curSplit, this.pipeSplit)
         + nTokens * this.pipePrefillTokMs
         + this.estMigrateMs(this.pipeSplit, targetSplit);
@@ -157,6 +187,9 @@ export class LoadBalancer {
         bestMode = 'pipe';
         bestMs = pipeTotal;
       }
+    }
+    if (!Number.isFinite(bestMs) && canPipe) {
+      return { mode: 'pipe', pipeSplit: this.pipeSplit };
     }
     return { mode: bestMode, pipeSplit: this.pipeSplit };
   }
@@ -202,14 +235,15 @@ export class LoadBalancer {
 
     if (this.driftStreak >= 8) {
       this.driftStreak = 0;
-      const N = this.nLayers;
-      const alt = cur === N ? 0 : N;
-      const altPred = this.predict(alt, true);
-      // Never probe an alternative device predicted to be much slower than even the drifted latency
-      if (Number.isFinite(altPred) && altPred < this.activeEmaMs * 1.15) {
-        this.probeReturnSplit = cur;
-        this.probeSplit = alt;
-        return { split: alt, reason: 'drift-probe' };
+      if (this.minSplit < this.maxSplit) {
+        const alt = cur === this.maxSplit ? this.minSplit : this.maxSplit;
+        const altPred = this.predict(alt, true);
+        // Never probe an alternative device predicted to be much slower than even the drifted latency
+        if (Number.isFinite(altPred) && altPred < this.activeEmaMs * 1.15) {
+          this.probeReturnSplit = cur;
+          this.probeSplit = alt;
+          return { split: alt, reason: 'drift-probe' };
+        }
       }
       // Re-anchor baseline to current thermal regime so we don't spin
       this.baselineSplitMs.set(cur, this.activeEmaMs);
@@ -224,7 +258,7 @@ export class LoadBalancer {
     const gp = Number.isFinite(this.gpuPrefillTokMs) ? `${this.gpuPrefillTokMs.toFixed(2)}` : '?';
     const cp = Number.isFinite(this.cpuPrefillTokMs) ? `${this.cpuPrefillTokMs.toFixed(2)}` : '?';
     const pp = Number.isFinite(this.pipePrefillTokMs) ? `, pipe@${this.pipeSplit} ${this.pipePrefillTokMs.toFixed(2)}ms/tok` : '';
-    return `dec(gpu=${g}, cpu=${c}) pre(gpu=${gp}, cpu=${cp}ms/tok${pp})`;
+    return `dec(gpu=${g}, cpu=${c}) pre(gpu=${gp}, cpu=${cp}ms/tok${pp}) res=${this.residencyTag}`;
   }
 }
 
@@ -233,13 +267,14 @@ export class HybridEngine implements Engine {
   cfg!: SilConfig;
   /** Current number of layers resident/active on the GPU. */
   split = 0;
-  gpu!: WebGpuEngine;
-  wasm!: WasmEngine;
+  gpu: WebGpuEngine | null = null;
+  wasm: WasmEngine | null = null;
+  tokEmb!: Float32Array;
+  residency: HybridResidency = 'dual';
   tel: Telemetry = silent;
   warmedUp = false;
   readonly splitHistogram = new Map<number, number>();
   switches = 0;
-  private model!: SilModel;
   private mode: 'auto' | 'fixed' | 'schedule' = 'auto';
   private fixed = 0;
   private schedule: number[] = [];
@@ -249,7 +284,7 @@ export class HybridEngine implements Engine {
     wasmModule: BufferSource | WebAssembly.Module,
     device: GPUDevice,
     sil: ArrayBuffer,
-    opts: { split?: HybridSplit; telemetry?: Telemetry; kernels?: string } = {},
+    opts: { split?: HybridSplit; telemetry?: Telemetry; kernels?: string; detachHostBuffer?: boolean } = {},
   ): Promise<HybridEngine> {
     const model = parseSil(sil);
     const n = model.cfg.nLayers;
@@ -267,24 +302,66 @@ export class HybridEngine implements Engine {
       self.fixed = spec;
     }
     self.tel = opts.telemetry ?? silent;
-    self.model = model;
     self.cfg = model.cfg;
+    self.tokEmb = model.tokEmb;
     self.balancer = new LoadBalancer(n);
-
-    // Every layer lives on both devices so any split or thermal fallback is available immediately
-    self.gpu = await WebGpuEngine.create(device, model, { nLayers: n, head: true, kernels: opts.kernels });
-    self.wasm = await WasmEngine.create(wasmModule, sil, { firstLayer: 0 });
+    const streamed = modelStreamedBytes(model);
 
     if (self.mode === 'auto') {
-      await self.calibrateAtLoad();
+      self.gpu = await WebGpuEngine.create(device, model, { nLayers: n, head: true, kernels: opts.kernels, tokEmb: self.tokEmb });
+      await self.calibrateAtLoad(wasmModule, sil, streamed);
       self.split = self.balancer.decodeSplit;
-    } else {
-      // Warm GPU compute pipelines once at load so first timed inference token has zero shader compile lag
-      await self.gpu.forward(0, 0);
-      self.gpu.resetKv();
+    } else if (self.mode === 'fixed') {
+      const s = self.fixed;
+      if (s === n) {
+        self.gpu = await WebGpuEngine.create(device, model, { nLayers: n, head: true, kernels: opts.kernels, tokEmb: self.tokEmb });
+        await self.gpu.warm();
+        self.wasm = null;
+        self.residency = 'gpu-only';
+        self.balancer.setBounds(n, n, 'gpu-only');
+      } else if (s === 0) {
+        self.gpu = null;
+        self.wasm = await WasmEngine.create(wasmModule, sil, { firstLayer: 0, lastLayer: n, includeEmb: true, includeHead: true });
+        self.residency = 'wasm-only';
+        self.balancer.setBounds(0, 0, 'wasm-only');
+      } else {
+        // Disjoint 1.0x single-copy partition: GPU owns [0, s) only; WASM owns [s, n) + head (no tok_emb, no lower layers)
+        self.gpu = await WebGpuEngine.create(device, model, { nLayers: s, head: false, kernels: opts.kernels, tokEmb: self.tokEmb });
+        self.wasm = await WasmEngine.create(wasmModule, sil, { firstLayer: s, lastLayer: n, includeEmb: false, includeHead: true });
+        await self.gpu.warm();
+        self.residency = 'partitioned';
+        self.balancer.setBounds(s, s, `part[0..${s}|${s}..${n})`);
+      }
       self.warmedUp = true;
-      self.split = self.mode === 'fixed' ? self.fixed : self.schedule[0];
+      self.split = s;
+    } else {
+      // Schedule mode: allocate only the [minS, maxS] envelope required by the schedule
+      const minS = Math.min(...self.schedule);
+      const maxS = Math.max(...self.schedule);
+      if (maxS > 0) {
+        self.gpu = await WebGpuEngine.create(device, model, {
+          nLayers: maxS,
+          head: self.schedule.includes(n),
+          kernels: opts.kernels,
+          tokEmb: self.tokEmb,
+        });
+        await self.gpu.warm();
+      }
+      if (minS < n) {
+        self.wasm = await WasmEngine.create(wasmModule, sil, {
+          firstLayer: minS,
+          lastLayer: n,
+          includeEmb: minS === 0,
+          includeHead: true,
+        });
+      }
+      self.warmedUp = true;
+      self.split = self.schedule[0];
+      self.residency = minS === n ? 'gpu-only' : maxS === 0 ? 'wasm-only' : minS > 0 ? 'sliced-pipe' : 'dual';
+      self.balancer.setBounds(minS, maxS, self.residency);
     }
+
+    if (opts.detachHostBuffer) self.detachHostBuffer();
 
     self.name = self.mode === 'auto'
       ? 'hybrid(auto)'
@@ -292,24 +369,42 @@ export class HybridEngine implements Engine {
         ? `hybrid(gpu 0-${self.fixed - 1} | wasm ${self.fixed}-${n - 1})`
         : 'hybrid(schedule)';
     self.tel.gauge('hybrid.split', self.split);
+    self.tel.gauge('host.emb_bytes', self.tokEmb.byteLength);
     return self;
   }
 
+  /** Copy `tokEmb` into a standalone Float32Array (shared with WebGpuEngine) so raw `.sil` layer bytes can be GC'd. */
+  detachHostBuffer(): Float32Array {
+    if (this.gpu) {
+      this.tokEmb = this.gpu.detachHostBuffer();
+    } else if (this.tokEmb.byteOffset !== 0 || this.tokEmb.buffer.byteLength !== this.tokEmb.byteLength) {
+      this.tokEmb = this.tokEmb.slice();
+    }
+    this.tel.gauge('host.emb_bytes', this.tokEmb.byteLength);
+    return this.tokEmb;
+  }
+
   /**
-   * Sub-layer load-time micro-calibration (< 10 ms on small models, < 55 ms on 805 MiB 1.1B models):
-   * warms GPU pipelines + WASM JIT, measures exact GPU vs CPU decode & prefill rates (sampling just 1
-   * CPU layer on > 20 MiB models so the browser never stalls), and benchmarks concurrent 2-stage
-   * GPU+CPU pipelined prefill whenever both devices are within 4.5x per-layer throughput.
+   * Sub-layer load-time micro-calibration + Wave 2 single/sliced weight residency optimization:
+   * - On > 20 MiB models, benchmarks CPU per-layer cost on a tiny 1-layer WASM probe (~8-26 MiB)
+   *   instead of allocating the full .sil image in WASM linear memory (saving up to 826 MiB peak RAM).
+   * - Once decode & prefill splits are calibrated, evicts redundant WASM or WebGPU memory whenever
+   *   one device wins by >= 2.5x (or > 20 MiB single-device convergence), or replaces WASM with a
+   *   compact [s_min, N) tail slice when concurrent `pipe@s` prefill is active.
    */
-  private async calibrateAtLoad(): Promise<void> {
+  private async calibrateAtLoad(
+    wasmModule: BufferSource | WebAssembly.Module,
+    sil: ArrayBuffer,
+    streamed: { total: number; perLayer: number; head: number },
+  ): Promise<void> {
     const c = this.cfg;
     const N = c.nLayers;
     const mid = Math.max(1, Math.floor(N / 2));
-    const streamed = modelStreamedBytes(this.model);
     const activeMB = streamed.total / 1048576;
+    const gpu = this.gpu!;
 
     // 1. Untimed GPU pipeline compilation warmup
-    await this.gpu.forward(0, 0);
+    await gpu.forward(0, 0);
     this.warmedUp = true;
 
     // 2. GPU full decode (s = N, head = true)
@@ -317,7 +412,7 @@ export class HybridEngine implements Engine {
     const gpuSamples: number[] = [];
     for (let r = 0; r < gpuReps; r++) {
       const t0 = performance.now();
-      await this.gpu.forward(r % Math.max(1, c.vocab), Math.min(r, c.maxSeq - 1));
+      await gpu.forward(r % Math.max(1, c.vocab), Math.min(r, c.maxSeq - 1));
       gpuSamples.push(performance.now() - t0);
     }
     const gpuFullMs = trimmedMean(gpuSamples);
@@ -327,7 +422,7 @@ export class HybridEngine implements Engine {
     let gpuMidMs = gpuFullMs * (mid / Math.max(1, N));
     if (N >= 2) {
       const t0 = performance.now();
-      await this.gpu.runSegment({ x: emb0, pos: 0, l0: 0, l1: mid, head: false, read: true });
+      await gpu.runSegment({ x: emb0, pos: 0, l0: 0, l1: mid, head: false, read: true });
       gpuMidMs = performance.now() - t0;
     }
 
@@ -336,16 +431,18 @@ export class HybridEngine implements Engine {
     const calToks = new Int32Array(Math.max(12, preBatch));
     for (let i = 0; i < calToks.length; i++) calToks[i] = (i + 1) % Math.max(1, c.vocab);
     const tGp0 = performance.now();
-    await this.gpu.prefill(calToks.subarray(0, preBatch), 0);
+    await gpu.prefill(calToks.subarray(0, preBatch), 0);
     const gpuPrefillTokMs = (performance.now() - tGp0) / preBatch;
 
-    // 5. CPU decode & prefill cost (full pass on <= 20 MiB models; 1-layer sub-sample on large models)
+    // 5. Peak-safe CPU decode & prefill calibration:
+    //    <= 20 MiB models instantiate full WASM (~4-16 MiB); > 20 MiB models probe a single layer (~8-26 MiB).
     let cpuFullMs: number;
     let bC: number;
     let hC: number;
     let cpuPrefillTokMs: number;
 
     if (activeMB <= 20) {
+      this.wasm = await WasmEngine.create(wasmModule, sil, { firstLayer: 0, lastLayer: N, includeEmb: true, includeHead: true });
       // Trigger V8 TurboFan / SpiderMonkey Ion WASM tier-up before timing
       await this.wasm.forward(0, 0);
       if (activeMB <= 4) await this.wasm.forward(1 % Math.max(1, c.vocab), 1 % Math.max(1, c.maxSeq));
@@ -372,18 +469,26 @@ export class HybridEngine implements Engine {
       await this.wasm.prefill(calToks.subarray(0, preBatch), 0);
       cpuPrefillTokMs = (performance.now() - tCp0) / preBatch;
     } else {
-      this.wasm.setHidden(emb0, null);
-      if (activeMB <= 100) this.wasm.runLayers(0, 0, 1); // quick 1-layer JIT warm on medium models
+      const includeProbeHead = activeMB <= 120;
+      let probe: WasmEngine | null = await WasmEngine.create(wasmModule, sil, {
+        firstLayer: 0,
+        lastLayer: Math.min(1, N),
+        includeEmb: false,
+        includeHead: includeProbeHead,
+      });
+      probe.setHidden(emb0, null);
+      if (activeMB <= 100) probe.runLayers(0, 0, Math.min(1, N)); // quick 1-layer JIT warm on medium models
       const tL0 = performance.now();
-      this.wasm.runLayers(0, 0, 1);
+      probe.runLayers(0, 0, Math.min(1, N));
       bC = performance.now() - tL0;
-      if (bC <= 2.0) {
+      if (includeProbeHead && bC <= 2.0) {
         const tH0 = performance.now();
-        this.wasm.head();
+        probe.head();
         hC = performance.now() - tH0;
       } else {
         hC = bC * (streamed.head / Math.max(1, streamed.perLayer));
       }
+      probe = null; // Release 1-layer probe WebAssembly.Memory immediately
       cpuFullMs = N * bC + hC;
       cpuPrefillTokMs = N * bC;
     }
@@ -397,6 +502,9 @@ export class HybridEngine implements Engine {
     const pipeTestN = Math.min(12, c.maxSeq - 1);
     if (N >= 4 && activeMB <= 32 && ratio <= 4.5 && pipeTestN >= 6) {
       const candSplit = Math.max(1, Math.min(N - 1, Math.round((N * cpuPrefillTokMs) / (gpuPrefillTokMs + cpuPrefillTokMs))));
+      if (!this.wasm) {
+        this.wasm = await WasmEngine.create(wasmModule, sil, { firstLayer: candSplit, lastLayer: N, includeEmb: false, includeHead: true });
+      }
       // Warm pipeline staging buffers once, then measure pure pipelined ms/token + batched GPU->CPU KV sync
       this.split = candSplit;
       await this.runPipelinedPrefill(calToks.subarray(0, 4), 0, candSplit, candSplit, false);
@@ -406,10 +514,12 @@ export class HybridEngine implements Engine {
       pipeSplit = candSplit;
       pipePrefillTokMs = pipeElapsed / pipeTestN;
 
-      const tMig0 = performance.now();
-      await this.migrateSlice(candSplit, 0, 0, pipeTestN, false);
-      const migElapsed = performance.now() - tMig0;
-      migGpuToCpuPerLayerMs = Math.max(0.005, (migElapsed - 0.12) / candSplit);
+      if (this.wasm.firstLayer === 0) {
+        const tMig0 = performance.now();
+        await this.migrateSlice(candSplit, 0, 0, pipeTestN, false);
+        const migElapsed = performance.now() - tMig0;
+        migGpuToCpuPerLayerMs = Math.max(0.005, (migElapsed - 0.12) / candSplit);
+      }
     }
 
     this.balancer.setCalibration({
@@ -426,6 +536,66 @@ export class HybridEngine implements Engine {
       migGpuToCpuPerLayerMs,
     });
 
+    // 7. Determine exact active split envelope [sMin, sMax] across decode + all prompt lengths
+    //    and evict or slice unused WASM / WebGPU weight backing.
+    const decSplit = this.balancer.decodeSplit;
+    let sMin = decSplit;
+    let sMax = decSplit;
+    for (const pLen of [1, 4, 8, 16, 32, Math.min(c.maxSeq, 128)]) {
+      const pl = this.balancer.pickPrefill(pLen, decSplit, decSplit);
+      if (pl.mode === 'cpu') sMin = 0;
+      else if (pl.mode === 'gpu') sMax = N;
+      else if (pl.mode === 'pipe') {
+        sMin = Math.min(sMin, pl.pipeSplit);
+        sMax = Math.max(sMax, pl.pipeSplit);
+      }
+    }
+
+    const cpuToGpu = cpuFullMs / Math.max(1e-4, gpuFullMs);
+    const gpuToCpu = gpuFullMs / Math.max(1e-4, cpuFullMs);
+
+    if (sMin === N && (cpuToGpu >= 1.35 || activeMB > 20)) {
+      // GPU dominates both decode and prefill: evict WASM linear memory completely (0 B WASM steady-state)
+      this.wasm = null;
+      this.residency = 'gpu-only';
+      this.balancer.setBounds(N, N, 'gpu-only');
+    } else if (sMax === 0 && (gpuToCpu >= 1.35 || activeMB > 20)) {
+      // CPU dominates both decode and prefill: ensure full WASM is loaded and destroy all GPU weight/KV buffers
+      if (!this.wasm || this.wasm.firstLayer > 0 || !this.wasm.hasEmb) {
+        this.wasm = await WasmEngine.create(wasmModule, sil, { firstLayer: 0, lastLayer: N, includeEmb: true, includeHead: true });
+      }
+      this.gpu?.destroy();
+      this.gpu = null;
+      this.residency = 'wasm-only';
+      this.balancer.setBounds(0, 0, 'wasm-only');
+    } else if ((sMin > 0 && sMin < N) || (sMax > 0 && sMax < N)) {
+      // Phase-specialized / concurrent pipelined residency (e.g. Shale-13M pipe@5 + decode@10):
+      // trim GPU upper layers above sMax and keep only WASM tail layers [sMin, N) (no tok_emb, no lower layers).
+      if (sMax < N) this.gpu?.trimLayers(sMax, false);
+      if (!this.wasm || this.wasm.firstLayer !== sMin || this.wasm.hasEmb !== (sMin === 0)) {
+        this.wasm = await WasmEngine.create(wasmModule, sil, {
+          firstLayer: sMin,
+          lastLayer: N,
+          includeEmb: sMin === 0,
+          includeHead: true,
+        });
+      }
+      this.residency = sMin > 0 && sMax === N ? 'sliced-pipe' : sMin > 0 && sMax < N ? 'partitioned' : 'dual';
+      const tag = sMin > 0 && sMax === N
+        ? `sliced[${sMin}..${N})`
+        : sMin > 0 && sMax < N
+          ? `part[0..${sMax}|${sMin}..${N})`
+          : `dual[${sMin}..${sMax}]`;
+      this.balancer.setBounds(sMin, sMax, tag);
+    } else {
+      // Low-margin small model (< 20 MiB, < 2.5x margin): keep full dual fallback armed for thermal drift
+      if (!this.wasm || this.wasm.firstLayer > 0 || !this.wasm.hasEmb) {
+        this.wasm = await WasmEngine.create(wasmModule, sil, { firstLayer: 0, lastLayer: N, includeEmb: true, includeHead: true });
+      }
+      this.residency = 'dual';
+      this.balancer.setBounds(0, N, 'dual');
+    }
+
     this.resetKv();
     this.switches = 0;
     this.splitHistogram.clear();
@@ -433,29 +603,39 @@ export class HybridEngine implements Engine {
   }
 
   resetKv(): void {
-    this.gpu.resetKv();
-    this.wasm.resetKv();
+    this.gpu?.resetKv();
+    this.wasm?.resetKv();
   }
   destroy(): void {
-    this.gpu.destroy();
+    this.gpu?.destroy();
   }
   ffnSparsity(): number {
-    return this.wasm.ffnSparsity();
+    return this.wasm ? this.wasm.ffnSparsity() : 0;
   }
-  schedulerStats(): { mode: string; split: number; switches: number; histogram: Record<number, number>; model: string } {
+  schedulerStats(): { mode: string; split: number; switches: number; histogram: Record<number, number>; model: string; residency?: HybridResidency } {
     return {
       mode: this.mode,
       split: this.split,
       switches: this.switches,
       histogram: Object.fromEntries(this.splitHistogram),
       model: this.balancer.describe(),
+      residency: this.residency,
     };
   }
 
   private embed(token: number): Float32Array {
     const c = this.cfg;
     if (token < 0 || token >= c.vocab) token = 0;
-    return this.model.tokEmb.subarray(token * c.dModel, (token + 1) * c.dModel);
+    return this.tokEmb.subarray(token * c.dModel, (token + 1) * c.dModel);
+  }
+
+  private requireGpu(): WebGpuEngine {
+    if (!this.gpu) throw new Error('hybrid: WebGPU segment evicted under single-residency wasm-only mode');
+    return this.gpu;
+  }
+  private requireWasm(): WasmEngine {
+    if (!this.wasm) throw new Error('hybrid: WASM segment evicted under single-residency gpu-only mode');
+    return this.wasm;
   }
 
   /**
@@ -464,22 +644,24 @@ export class HybridEngine implements Engine {
    */
   private async migrateSlice(from: number, to: number, startPos: number, count: number, recordTel = true): Promise<void> {
     if (count <= 0 || from === to) return;
+    const gpu = this.requireGpu();
+    const wasm = this.requireWasm();
     const t0 = performance.now();
     const lo = Math.min(from, to);
     const hi = Math.max(from, to);
     if (to > from) {
       for (let l = lo; l < hi; l++) {
-        const k = this.wasm.readKvSlice('k', l, startPos, count);
-        const v = this.wasm.readKvSlice('v', l, startPos, count);
-        this.gpu.writeKvSlice(l, startPos, count, k, v);
+        const k = wasm.readKvSlice('k', l, startPos, count);
+        const v = wasm.readKvSlice('v', l, startPos, count);
+        gpu.writeKvSlice(l, startPos, count, k, v);
       }
     } else {
-      const all = await this.gpu.readKvRange(lo, hi, startPos, count);
+      const all = await gpu.readKvRange(lo, hi, startPos, count);
       const segLen = count * this.cfg.kvDim;
       for (let i = 0; i < hi - lo; i++) {
         const base = i * 2 * segLen;
-        this.wasm.writeKvSlice('k', lo + i, startPos, all.subarray(base, base + segLen), count);
-        this.wasm.writeKvSlice('v', lo + i, startPos, all.subarray(base + segLen, base + 2 * segLen), count);
+        wasm.writeKvSlice('k', lo + i, startPos, all.subarray(base, base + segLen), count);
+        wasm.writeKvSlice('v', lo + i, startPos, all.subarray(base + segLen, base + 2 * segLen), count);
       }
     }
     const ms = performance.now() - t0;
@@ -523,11 +705,13 @@ export class HybridEngine implements Engine {
     }
     this.split = pipeSplit;
 
+    const gpu = this.requireGpu();
+    const wasm = this.requireWasm();
     const B = P <= 8 ? Math.max(2, Math.ceil(P / 3)) : P <= 20 ? 4 : Math.min(8, Math.max(4, Math.ceil(P / 6)));
     let curIdx = 0;
     let curCount = Math.min(B, P);
     let curSlot: 0 | 1 = 0;
-    let inflight = this.gpu.submitPrefillChunk(curSlot, tokens, 0, curCount, start, pipeSplit);
+    let inflight = gpu.submitPrefillChunk(curSlot, tokens, 0, curCount, start, pipeSplit);
     let gpuWaitMs = 0;
     let cpuWorkMs = 0;
 
@@ -544,13 +728,13 @@ export class HybridEngine implements Engine {
         const nextCount = Math.min(B, P - nextIdx);
         const nextSlot = (curSlot ^ 1) as 0 | 1;
         // Dispatch next micro-batch to GPU hardware BEFORE starting synchronous CPU WASM execution
-        inflight = this.gpu.submitPrefillChunk(nextSlot, tokens, nextIdx, nextCount, start + nextIdx, pipeSplit);
+        inflight = gpu.submitPrefillChunk(nextSlot, tokens, nextIdx, nextCount, start + nextIdx, pipeSplit);
         curSlot = nextSlot;
         curCount = nextCount;
       }
 
       const c0 = performance.now();
-      this.wasm.runLayersBatch(prevPos, prevCount, pipeSplit, N, packed);
+      wasm.runLayersBatch(prevPos, prevCount, pipeSplit, N, packed);
       cpuWorkMs += performance.now() - c0;
 
       curIdx = nextIdx;
@@ -578,9 +762,10 @@ export class HybridEngine implements Engine {
     let v0: Float32Array | null = null;
 
     if (s > 0) {
+      const gpu = this.requireGpu();
       const head = s === N && needHead;
       const t0 = performance.now();
-      const r = await this.gpu.runSegment({ x, pos, l0: 0, l1: s, head, read: s < N || head, wait: false });
+      const r = await gpu.runSegment({ x, pos, l0: 0, l1: s, head, read: s < N || head, wait: false });
       const ms = performance.now() - t0;
       tel.record('hybrid.gpu', ms);
       if (head) {
@@ -592,7 +777,8 @@ export class HybridEngine implements Engine {
       v0 = r.v0 ?? null;
     }
 
-    this.wasm.setHidden(x, v0);
+    const wasm = this.requireWasm();
+    wasm.setHidden(x, v0);
     let layersMs = 0;
     const inBrowserMain = typeof document !== 'undefined';
     if (inBrowserMain && c.dModel >= 768 && N - s > 2) {
@@ -600,7 +786,7 @@ export class HybridEngine implements Engine {
       for (let l = s; l < N; l += 2) {
         const end = Math.min(N, l + 2);
         const ts = performance.now();
-        this.wasm.runLayers(pos, l, end);
+        wasm.runLayers(pos, l, end);
         layersMs += performance.now() - ts;
         if (end < N && performance.now() - frameStart >= 18) {
           await new Promise((res) => setTimeout(res, 0));
@@ -609,14 +795,14 @@ export class HybridEngine implements Engine {
       }
     } else {
       const t1 = performance.now();
-      this.wasm.runLayers(pos, s, N);
+      wasm.runLayers(pos, s, N);
       layersMs = performance.now() - t1;
     }
     tel.record('hybrid.cpu_layers', layersMs);
 
     if (!needHead) return null;
     const t2 = performance.now();
-    const res = this.wasm.head();
+    const res = wasm.head();
     const headMs = performance.now() - t2;
     tel.record('hybrid.cpu_head', headMs);
     return res;
@@ -635,8 +821,9 @@ export class HybridEngine implements Engine {
 
     // Endpoint fast-paths: zero wrapper overhead, identical call depth to exclusive WebGPU / WASM
     if (s === N) {
+      const gpu = this.requireGpu();
       const t0 = performance.now();
-      const res = await this.gpu.forward(token, pos);
+      const res = await gpu.forward(token, pos);
       const ms = performance.now() - t0;
       this.tel.record('hybrid.gpu', ms);
       if (this.mode === 'auto') this.balancer.observeDecodeStep(N, ms);
@@ -645,8 +832,9 @@ export class HybridEngine implements Engine {
 
     const inBrowserMain = typeof document !== 'undefined';
     if (s === 0 && !(inBrowserMain && this.cfg.dModel >= 768 && N > 2)) {
+      const wasm = this.requireWasm();
       const t0 = performance.now();
-      const res = await this.wasm.forward(token, pos);
+      const res = await wasm.forward(token, pos);
       const ms = performance.now() - t0;
       this.tel.record('hybrid.cpu_layers', ms);
       if (this.mode === 'auto') this.balancer.observeDecodeStep(0, ms);
@@ -681,7 +869,7 @@ export class HybridEngine implements Engine {
         this.tel.gauge('hybrid.split', s);
         await this.stepInterior(tokens[i], pos, s, false);
       }
-      await this.gpu.idle();
+      await this.gpu?.idle();
       return;
     }
 
@@ -694,15 +882,17 @@ export class HybridEngine implements Engine {
         this.switches++;
       }
       if (s === N) {
+        const gpu = this.requireGpu();
         const t0 = performance.now();
-        await this.gpu.prefill(tokens, start);
+        await gpu.prefill(tokens, start);
         this.tel.record('hybrid.gpu', performance.now() - t0);
         this.splitHistogram.set(N, (this.splitHistogram.get(N) ?? 0) + P);
         return;
       }
       if (s === 0) {
+        const wasm = this.requireWasm();
         const t0 = performance.now();
-        await this.wasm.prefill(tokens, start);
+        await wasm.prefill(tokens, start);
         this.tel.record('hybrid.cpu_layers', performance.now() - t0);
         this.splitHistogram.set(0, (this.splitHistogram.get(0) ?? 0) + P);
         return;
@@ -712,7 +902,7 @@ export class HybridEngine implements Engine {
         return;
       }
       for (let i = 0; i < P; i++) await this.stepInterior(tokens[i], start + i, s, false);
-      await this.gpu.idle();
+      await this.gpu?.idle();
       return;
     }
 
@@ -726,13 +916,14 @@ export class HybridEngine implements Engine {
     }
 
     if (plan.mode === 'gpu') {
+      const gpu = this.requireGpu();
       if (start > 0 && this.split !== N) {
         await this.migrateSlice(this.split, N, 0, start, true);
         this.switches++;
       }
       this.split = N;
       const t0 = performance.now();
-      await this.gpu.prefill(tokens, start);
+      await gpu.prefill(tokens, start);
       this.tel.record('hybrid.gpu', performance.now() - t0);
       this.splitHistogram.set(N, (this.splitHistogram.get(N) ?? 0) + P);
       if (targetSplit !== N) {
@@ -745,6 +936,7 @@ export class HybridEngine implements Engine {
     }
 
     // plan.mode === 'cpu'
+    const wasm = this.requireWasm();
     if (start > 0 && this.split !== 0) {
       await this.migrateSlice(this.split, 0, 0, start, true);
       this.switches++;
@@ -758,7 +950,7 @@ export class HybridEngine implements Engine {
         if ((i & 1) === 1) await new Promise((r) => setTimeout(r, 0));
       }
     } else {
-      await this.wasm.prefill(tokens, start);
+      await wasm.prefill(tokens, start);
     }
     this.tel.record('hybrid.cpu_layers', performance.now() - t0);
     this.splitHistogram.set(0, (this.splitHistogram.get(0) ?? 0) + P);
@@ -774,17 +966,19 @@ export class HybridEngine implements Engine {
     const N = this.cfg.nLayers;
     const s = this.split;
     if (s === 0) {
-      const w = await this.wasm.profileToken(token, pos);
+      const w = await this.requireWasm().profileToken(token, pos);
       return { ...w, split: 0 };
     }
     if (s === N) {
-      const g = await this.gpu.profileToken(token, pos);
+      const g = await this.requireGpu().profileToken(token, pos);
       return { ...g, split: N };
     }
-    const g = await this.gpu.profileSegment({ x: this.embed(token), pos, l0: 0, l1: s, head: false });
-    const h = await this.gpu.readHidden();
-    this.wasm.setHidden(h.x, h.v0);
-    const w = await this.wasm.profileSegment(token, pos, s, N, false, true);
+    const gpu = this.requireGpu();
+    const wasm = this.requireWasm();
+    const g = await gpu.profileSegment({ x: this.embed(token), pos, l0: 0, l1: s, head: false });
+    const h = await gpu.readHidden();
+    wasm.setHidden(h.x, h.v0);
+    const w = await wasm.profileSegment(token, pos, s, N, false, true);
     const byKind: ProfileResult['byKind'] = {};
     for (const k of DECODE_PROF_KEYS) {
       const gm = g.byKind[k]?.ms ?? 0, gc = g.byKind[k]?.count ?? 0;

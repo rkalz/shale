@@ -22,6 +22,8 @@ export interface CreateEngineOptions {
   kernels?: string;
   /** Run standalone WASM in a dedicated Web Worker when available in the browser (default true). */
   useWorker?: boolean;
+  /** Detach `token_emb` into a compact Float32Array so the caller can drop the full `.sil` ArrayBuffer. */
+  detachHostBuffer?: boolean;
 }
 
 export async function createEngine(o: CreateEngineOptions): Promise<Engine> {
@@ -43,27 +45,43 @@ export async function createEngine(o: CreateEngineOptions): Promise<Engine> {
       device.addEventListener('uncapturederror', (e) => tel.error('WebGPU uncaptured error: ' + (e as GPUUncapturedErrorEvent).error.message));
       void device.lost.then((i) => tel.error('WebGPU device lost: ' + i.message));
     }
-    if (o.backend === 'webgpu') eng = await WebGpuEngine.create(device, model, { kernels: o.kernels });
-    else if (o.backend === 'hybrid') eng = await HybridEngine.create(o.wasm, device, o.sil, { split: o.split, telemetry: tel, kernels: o.kernels });
-    else throw new Error('unknown backend ' + String(o.backend));
+    if (o.backend === 'webgpu') {
+      eng = await WebGpuEngine.create(device, model, { kernels: o.kernels, detachHostBuffer: o.detachHostBuffer });
+    } else if (o.backend === 'hybrid') {
+      eng = await HybridEngine.create(o.wasm, device, o.sil, {
+        split: o.split,
+        telemetry: tel,
+        kernels: o.kernels,
+        detachHostBuffer: o.detachHostBuffer,
+      });
+    } else {
+      throw new Error('unknown backend ' + String(o.backend));
+    }
   }
   tel.info(`engine ready: ${eng.name} in ${(performance.now() - t0).toFixed(0)} ms`);
   if (eng instanceof WebGpuEngine) {
-    await eng.forward(0, 0);
-    eng.resetKv();
-  } else if (eng instanceof HybridEngine && !eng.warmedUp) {
-    await eng.gpu.forward(0, 0);
-    eng.gpu.resetKv();
+    await eng.warm();
+    tel.gauge('host.emb_bytes', eng.tokEmb.byteLength);
+  } else if (eng instanceof HybridEngine && !eng.warmedUp && eng.gpu) {
+    await eng.gpu.warm();
   }
-  const gpu = eng instanceof HybridEngine ? eng.gpu : eng instanceof WebGpuEngine ? eng : null;
-  if (gpu) { tel.gauge('gpu.buffer_bytes', gpu.gpuBytes); tel.info('GPU dispatches per token', gpu.opCounts()); }
+  if (eng instanceof HybridEngine) {
+    tel.gauge('gpu.buffer_bytes', eng.gpu ? eng.gpu.gpuBytes : 0);
+    if (eng.gpu) tel.info('GPU dispatches per token', eng.gpu.opCounts());
+  } else if (eng instanceof WebGpuEngine) {
+    tel.gauge('gpu.buffer_bytes', eng.gpuBytes);
+    tel.info('GPU dispatches per token', eng.opCounts());
+  } else {
+    tel.gauge('gpu.buffer_bytes', 0);
+  }
   return instrument(eng, tel);
 }
 
-function wasmMemoryBytes(eng: Engine): number | null {
+function wasmMemoryBytes(eng: Engine): number {
   if (eng instanceof WasmWorkerEngine) return eng.memBytes;
-  const w = eng instanceof HybridEngine ? eng.wasm : eng instanceof WasmEngine ? eng : null;
-  return w ? w.x.memory.buffer.byteLength : null;
+  if (eng instanceof HybridEngine) return eng.wasm ? eng.wasm.x.memory.buffer.byteLength : 0;
+  if (eng instanceof WasmEngine) return eng.x.memory.buffer.byteLength;
+  return 0;
 }
 
 function instrument(eng: Engine, tel: Telemetry): Engine {
@@ -71,8 +89,7 @@ function instrument(eng: Engine, tel: Telemetry): Engine {
   const isWorker = eng instanceof WasmWorkerEngine;
   eng.tel = tel;
   tel.gauge('wasm.worker_active', isWorker ? 1 : 0);
-  const wm = wasmMemoryBytes(eng);
-  if (wm !== null) tel.gauge('wasm.memory_bytes', wm);
+  tel.gauge('wasm.memory_bytes', wasmMemoryBytes(eng));
   eng.forward = async (token, pos) => {
     const s = performance.now();
     const r = await fwd(token, pos);
@@ -80,7 +97,7 @@ function instrument(eng: Engine, tel: Telemetry): Engine {
     tel.record('forward', ms); tel.token(ms);
     if (isWorker) tel.gauge('wasm.worker_cpu_ms', eng.lastCpuMs);
     tel.gauge('ffn.sparsity_pct', eng.ffnSparsity ? eng.ffnSparsity() : 0);
-    const m = wasmMemoryBytes(eng); if (m !== null) tel.gauge('wasm.memory_bytes', m);
+    tel.gauge('wasm.memory_bytes', wasmMemoryBytes(eng));
     tel.debug(`forward tok=${token} pos=${pos} -> ${r.token} (${ms.toFixed(2)} ms)`);
     return r;
   };
