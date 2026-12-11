@@ -65,6 +65,7 @@ function drawLayers(): void {
   }
 }
 const yieldFrame = (): Promise<void> => new Promise((r) => setTimeout(r, 0));
+const setStatus = (s: string): void => { $('status').textContent = s; };
 
 $('backend').onchange = () => { drawLayers(); if (silBuf) $('load').click(); };
 $('split').oninput = drawLayers;
@@ -141,6 +142,7 @@ async function initDefaultModel(): Promise<void> {
 }
 $('load').onclick = async () => {
   if (!silBuf) return;
+  setStatus('Loading…');
   $<HTMLButtonElement>('load').disabled = $<HTMLButtonElement>('go').disabled = $<HTMLButtonElement>('benchbtn').disabled = true; tel.reset();
   await yieldFrame();
   try {
@@ -149,7 +151,8 @@ $('load').onclick = async () => {
     eng = await createEngine({ backend: $<HTMLSelectElement>('backend').value as Backend, sil: silBuf, wasm: assets.wasm, kernels: assets.kernels,
       split: $<HTMLInputElement>('autosplit').checked ? 'auto' : +$<HTMLInputElement>('split').value, telemetry: tel });
     $<HTMLButtonElement>('go').disabled = $<HTMLButtonElement>('benchbtn').disabled = false;
-  } catch (err) { tel.error('load failed: ' + ((err as Error).stack ?? String(err))); eng = null; }
+    setStatus('Ready');
+  } catch (err) { tel.error('load failed: ' + ((err as Error).stack ?? String(err))); eng = null; setStatus('Error'); }
   $<HTMLButtonElement>('load').disabled = false;
   drawLayers();
 };
@@ -164,6 +167,7 @@ $('go').onclick = async () => {
   const bad = prompt.find((t) => !(t >= 0 && t < c.vocab));
   if (bad !== undefined) { tel.error(`token id ${bad} outside vocab (0..${c.vocab - 1})`); return; }
   abort = new AbortController();
+  setStatus('Generating…');
   $<HTMLButtonElement>('go').disabled = true; $<HTMLButtonElement>('stop').disabled = false; tel.reset();
   const gen: number[] = []; $('out').textContent = '';
   const stream = tok ? tok.stream() : null;
@@ -181,11 +185,13 @@ $('go').onclick = async () => {
   } catch (err) { tel.error('generation failed: ' + ((err as Error).stack ?? String(err))); }
   tel.info(`generated ${gen.length} tokens in ${((performance.now() - t0) / 1000).toFixed(2)} s`);
   $<HTMLButtonElement>('go').disabled = false; $<HTMLButtonElement>('stop').disabled = true;
+  setStatus('Ready');
 };
 $('stop').onclick = () => abort?.abort();
 
 $('benchbtn').onclick = async () => {
   if (!silBuf) return;
+  setStatus('Benchmarking…');
   $<HTMLButtonElement>('benchbtn').disabled = $<HTMLButtonElement>('go').disabled = true;
   $('benchout').textContent = 'Running benchmark…';
   try {
@@ -214,6 +220,7 @@ $('benchbtn').onclick = async () => {
     $('benchout').textContent = 'Benchmark failed: ' + ((err as Error).message ?? String(err));
   }
   $<HTMLButtonElement>('benchbtn').disabled = $<HTMLButtonElement>('go').disabled = false;
+  setStatus('Ready');
 };
 
 // ---- stats rendering
@@ -257,6 +264,7 @@ function refresh(): void {
   $('gauges').innerHTML = rowsG.filter(([, v]) => v !== undefined).map(([k, v]) => `<div>${k}</div><div>${v}</div>`).join('');
   spark();
 }
+if (typeof ResizeObserver !== 'undefined') new ResizeObserver(spark).observe($('spark'));
 setInterval(refresh, 500);
 tel.info('ready');
 void initDefaultModel();
