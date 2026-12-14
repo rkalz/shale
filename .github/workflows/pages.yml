@@ -1,0 +1,56 @@
+name: Deploy Shale Web to GitHub Pages
+
+on:
+  push:
+    branches: [ main, web ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build-pages:
+    name: Build Static Web Bundle (WASM + WGSL + Release Models)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Clang & LLD (wasm-ld)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+      - name: Build WASM (-Werror), TypeScript, Release Models, Scalar Refs & Pages Bundle
+        run: |
+          ./scripts/web/build_wasm.sh
+          npm ci --no-audit --no-fund
+          npx tsc -p .
+          ./scripts/fetch_models.sh
+          make web-fixtures web-tok-refs web-refs
+          ./scripts/web/stage_pages.sh build/web/pages
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+      - name: Upload GitHub Pages Artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: build/web/pages
+
+  deploy-pages:
+    name: Deploy to GitHub Pages
+    needs: build-pages
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

@@ -125,7 +125,10 @@ web-bench-node-suite: web-wasm web-ts web-refs
 web-analyze:
 	node build/web/js/scripts/web/web_analyze_cli.js $(ARGS) $(wildcard build/web/results/*.json)
 
+web-pages: web-wasm web-fixtures web-tok-refs web-ts
+	./scripts/web/stage_pages.sh build/web/pages
+
 web-clean:
 	rm -rf build/web
 
-.PHONY: all portable test clean web-wasm web-ts web-fixtures web-test web-test-browser web-test-firefox web-test-ladybird web-test-browsers web-tok-refs web-tok-test web-ci web-serve web-models web-external-models web-refs web-bench web-bench-browser web-bench-suite web-bench-node-suite web-analyze web-clean
+.PHONY: all portable test clean web-wasm web-ts web-fixtures web-test web-test-browser web-test-firefox web-test-ladybird web-test-browsers web-tok-refs web-tok-test web-ci web-serve web-models web-external-models web-refs web-bench web-bench-browser web-bench-suite web-bench-node-suite web-analyze web-pages web-clean

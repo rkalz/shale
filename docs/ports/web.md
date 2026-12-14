@@ -165,6 +165,10 @@ make web-external-models
 make web-serve
 # Desktop : http://localhost:8137/src/ui/web/index.html
 # iPhone  : https://<LAN-IP>:8443/src/ui/web/index.html (accept local dev cert on first visit)
+# Live    : https://rkalz.github.io/shale/ (deployed automatically via .github/workflows/pages.yml)
+
+# 5. Stage a self-contained static bundle (root index.html + coi_sw.js + WASM + WGSL + <95 MiB models) in build/web/pages
+make web-pages
 ```
 
 > [!IMPORTANT]

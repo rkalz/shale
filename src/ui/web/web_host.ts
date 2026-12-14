@@ -1,15 +1,21 @@
-// Browser host glue shared by the UI pages: asset URLs (repo root is served) and engine construction.
+// Browser host glue shared by the UI pages: subpath-safe asset URLs (works both at `/` and under
+// GitHub Pages project subpaths such as `/shale/`) and engine construction.
 import { createEngine } from '../../backends/web_registry.js';
 import { requestDevice } from '../../backends/webgpu/webgpu_device.js';
 import type { EngineFactory } from '../../backends/web_backend.js';
 
+// Compiled module always lives at `<site-root>/build/web/js/src/ui/web/web_host.js` (6 levels deep).
+export const SITE_ROOT = new URL('../../../../../../', import.meta.url).href;
+
 export const URLS = {
-  wasm: '/build/web/shale.wasm',
-  bpeWasm: '/build/web/shale_bpe.wasm',
-  kernels: '/kernels/webgpu_infer.wgsl',
-  models: '/models/',
-  refs: '/build/web/refs/',
-  fixtures: '/build/web/fixtures/',
+  wasm: new URL('build/web/shale.wasm', SITE_ROOT).href,
+  bpeWasm: new URL('build/web/shale_bpe.wasm', SITE_ROOT).href,
+  kernels: new URL('kernels/webgpu_infer.wgsl', SITE_ROOT).href,
+  models: new URL('models/', SITE_ROOT).href,
+  refs: new URL('build/web/refs/', SITE_ROOT).href,
+  fixtures: new URL('build/web/fixtures/', SITE_ROOT).href,
+  tokFixtures: new URL('build/web/tokenizer_fixtures/', SITE_ROOT).href,
+  tokRefs: new URL('build/web/tokenizer_refs/', SITE_ROOT).href,
 };
 
 export interface Assets { wasm: ArrayBuffer; bpeWasm: ArrayBuffer; kernels: string }

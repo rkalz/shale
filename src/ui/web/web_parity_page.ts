@@ -13,8 +13,8 @@ async function runInBrowserTokenizerParity(bpeWasm: ArrayBuffer): Promise<number
   let bad = 0;
   for (const name of cases) {
     const [bpeRes, refRes] = await Promise.all([
-      fetch(`/build/web/tokenizer_fixtures/${name}.silbpe`),
-      fetch(`/build/web/tokenizer_refs/${name}.json`),
+      fetch(`${URLS.tokFixtures}${name}.silbpe`),
+      fetch(`${URLS.tokRefs}${name}.json`),
     ]);
     if (!bpeRes.ok || !refRes.ok) continue;
     const bpeBuf = await bpeRes.arrayBuffer();

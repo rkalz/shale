@@ -276,7 +276,7 @@
           <button id="btnRefreshCat">Refresh Catalog</button>
         </div>
         <div class="row">
-          <input id="fetchUrl" style="flex:1;min-width:180px" placeholder="Fetch URL (.sil or .silbpe, e.g. /models/shale_2m_8k_muon_best_t158.sil)">
+          <input id="fetchUrl" style="flex:1;min-width:180px" placeholder="Fetch URL (.sil or .silbpe, e.g. models/shale_2m_8k_muon_best_t158.sil)">
           <button class="go" id="btnFetchUrl">Fetch URL</button>
         </div>
         <div class="io-box" id="ioActiveBox">
@@ -305,6 +305,23 @@
   </div>
 </div>
 
-<script type="module">import('/build/web/js/src/ui/web/web_app.js?v=' + Date.now());</script>
+<script>
+if (!window.crossOriginIsolated && window.isSecureContext && 'serviceWorker' in navigator && location.protocol === 'https:') {
+  navigator.serviceWorker.register('./coi_sw.js').then(function(reg) {
+    if (reg.active && !navigator.serviceWorker.controller && !sessionStorage.getItem('shale_coi')) {
+      sessionStorage.setItem('shale_coi', '1');
+      location.reload();
+    } else if (!navigator.serviceWorker.controller) {
+      navigator.serviceWorker.addEventListener('controllerchange', function() {
+        if (!sessionStorage.getItem('shale_coi')) {
+          sessionStorage.setItem('shale_coi', '1');
+          location.reload();
+        }
+      });
+    }
+  }).catch(function() {});
+}
+</script>
+<script type="module">import('../../../build/web/js/src/ui/web/web_app.js?v=' + Date.now());</script>
 </body>
 </html>

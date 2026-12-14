@@ -14,5 +14,15 @@
 <label>label <input id="label" size="14"></label>
 <button id="go">Run</button> <button id="pSuite">Preset: Suite (2M→1.1B)</button> <button id="pAll">Preset: All</button> <button id="dl">Download JSON</button>
 <h4>Log</h4><pre id="log"></pre><h4>Report</h4><pre id="md"></pre><pre id="json" style="display:none"></pre>
-<script type="module">import('/build/web/js/src/ui/web/web_bench_page.js?v=' + Date.now());</script>
+<script>
+if (!window.crossOriginIsolated && window.isSecureContext && 'serviceWorker' in navigator && location.protocol === 'https:') {
+  navigator.serviceWorker.register('./coi_sw.js').then(function(reg) {
+    if (reg.active && !navigator.serviceWorker.controller && !sessionStorage.getItem('shale_coi')) {
+      sessionStorage.setItem('shale_coi', '1');
+      location.reload();
+    }
+  }).catch(function() {});
+}
+</script>
+<script type="module">import('../../../build/web/js/src/ui/web/web_bench_page.js?v=' + Date.now());</script>
 </body></html>

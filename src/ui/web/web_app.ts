@@ -2112,8 +2112,13 @@ $<HTMLInputElement>('uf').onchange = async (e) => {
 
 $('btnRefreshCat').onclick = () => { void loadCatalog(); };
 $('btnFetchUrl').onclick = async () => {
-  const u = $<HTMLInputElement>('fetchUrl').value.trim();
-  if (!u || busy) return;
+  const rawU = $<HTMLInputElement>('fetchUrl').value.trim();
+  if (!rawU || busy) return;
+  const u = rawU.startsWith('/models/')
+    ? `${URLS.models}${rawU.slice('/models/'.length)}`
+    : rawU.startsWith('models/')
+      ? `${URLS.models}${rawU.slice('models/'.length)}`
+      : rawU;
   const base = u.split('?')[0].split('/').pop() || 'downloaded.sil';
   try {
     const ab = await fetchBufferWithIo(u, base);
