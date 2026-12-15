@@ -1,4 +1,35 @@
-# Shale web benchmark — suite
+# Shale Web Benchmark Suite — Wave 4 `WASM SIMD128` & Multi-Backend Browser Archive
+
+## Part A — Wave 4 Freestanding `WASM SIMD128` vs. Scalar `WASM` Suite (Apple M4 Pro, `Node v26.15.0`)
+
+- when: 2026-12-15T11:00:18.112Z
+- agent: node v26.15.0 (`Apple M4 Pro`, `24 GB`, freestanding `clang --target=wasm32 -O3 -msimd128`, `93,042 B` `shale.wasm`)
+- baseline: `WASM_SIMD=0` scalar freestanding `shale.wasm` (`30,710 B`) on identical runtime
+- prompt 32, decode 64/run × 1 runs (plus 3-repeat `m4pro-simd-v2` runs), warmup 8, `K=8` multi-token decode burst
+
+| model | quant & shape | streamed/tok | scalar `wasm` tok/s | **Wave 4 `WASM SIMD128` tok/s** | **`burst8` (`K=8`) tok/s** | prefill tok/s (vs scalar) | p50 / p95 / p99 ms | eff. GB/s | Δ scalar | verify |
+|:--|:--|--:|--:|--:|--:|--:|--:|--:|--:|:--:|
+| **shale_2m_8k_muon_best_t158** | T158 (L=4, d=160, V=4096) | 0.37 MiB | 6108.3 | **9325.6** *(10017.7 3x)* | **11956.8** | **12372.8** *(vs 9420.6)* | 0.10 / 0.13 / 0.27 | **3.66–3.94** | **+52.7% (1.64×)** | ✅ 3.5e-4 (16/16) |
+| **shale_13m_15k_best_t158** | T158 (L=10, d=320, V=4096) | 2.57 MiB | 1171.7 | **2260.3** *(2278.8 3x)* | **2355.1** | **2390.6** *(vs 1456.7)* | 0.43 / 0.50 / 0.64 | **6.09–6.14** | **+92.9% (1.94×)** | ✅ 3.9e-4 (16/16) |
+| **shale_25m_organic_v3_sft_t158** | T158 (L=12, d=448, V=4096) | 5.77 MiB | 580.4 | **1151.2** *(1153.8 3x)* | **1215.6** | **1194.3** *(vs 693.4)* | 0.86 / 1.01 / 1.33 | **6.96–6.98** | **+98.3% (1.99×)** | ✅ 2.2e-4 (16/16) |
+| **smollm2_135m_q4** | Q4_0 (L=30, d=576, V=49152) | 72.28 MiB | 18.5 | **121.7** | – | **181.2** *(vs 23.7, **7.65×**)* | 8.22 / 8.52 / 8.52 | **9.23** | **+556.4% (6.58×)** | ✅ 1.2e-2 (16/16) |
+| **smollm2_360m_q4** | Q4_0 (L=32, d=960, V=49152) | 194.30 MiB | 7.0 | **46.0** | – | **62.5** *(vs 8.1, **7.72×**)* | 21.82 / 22.22 / 22.22 | **9.36** | **+555.5% (6.57×)** | ✅ 2.1e-2 (16/16) |
+| **tinyllama_1b_q4** | Q4_0 (L=22, d=2048, V=32000) | 555.27 MiB | 2.5 | **16.2** | – | **20.9** *(vs 2.6, **8.04×**)* | 62.03 / 62.11 / 62.11 | **9.44** | **+557.6% (6.58×)** | ✅ 5.3e-3 (16/16) |
+
+### Wave 4 `WASM SIMD128` 10-Bucket Decode Kernel Profiles (`ms/token`)
+
+| model | total ms | FFN | W2 | Wqkv | Wo | LMH | Attn | RoPE | RMS | Arg | Emb | WASM RAM |
+|:--|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| **shale_2m_8k_muon_best_t158** | **0.073** | 0.021 | 0.013 | 0.006 | 0.005 | 0.018 | 0.006 | 0.001 | 0.001 | 0.001 | 0.000 | 4.0 MiB |
+| **shale_13m_15k_best_t158** | **0.354** | 0.144 | 0.074 | 0.042 | 0.034 | 0.031 | 0.027 | 0.001 | 0.001 | 0.001 | 0.000 | 13.9 MiB |
+| **shale_25m_organic_v3_sft_t158** | **0.721** | 0.306 | 0.169 | 0.085 | 0.070 | 0.043 | 0.044 | 0.001 | 0.002 | 0.001 | 0.000 | 26.6 MiB |
+| **smollm2_135m_q4** | **8.294** | 3.477 | 1.536 | 0.960 | 0.581 | 1.590 | 0.072 | 0.061 | 0.008 | 0.008 | 0.001 | 203.8 MiB |
+| **smollm2_360m_q4** | **22.097** | 9.907 | 4.635 | 2.881 | 1.738 | 2.763 | 0.127 | 0.022 | 0.015 | 0.009 | 0.001 | 415.6 MiB |
+| **tinyllama_1b_q4** | **61.951** | 29.615 | 16.720 | 6.481 | 5.198 | 3.773 | 0.117 | 0.019 | 0.023 | 0.006 | 0.001 | 829.6 MiB |
+
+---
+
+## Part B — 6-Model × 6-Backend Browser Suite (`HeadlessChrome 158.0`, `apple metal-3` / `CoreML ANE`)
 
 - when: 2026-12-11T16:27:32.516Z
 - agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/158.0.0.0 Safari/537.36

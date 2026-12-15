@@ -21,7 +21,10 @@ interface WasmExports {
   shale_layers(pos: number, l0: number, l1: number): number;
   shale_layers_batch(startPos: number, count: number, l0: number, l1: number, packedXv0Ptr: number): number;
   shale_head(): number;
+  shale_head_penalized(recentPtr: number, nRecent: number, repPen: number): number;
   shale_forward(token: number, pos: number): number;
+  shale_forward_penalized(token: number, pos: number, recentPtr: number, nRecent: number, repPen: number): number;
+  shale_forward_burst(firstToken: number, startPos: number, steps: number, outPtr: number): number;
   shale_prefill(tokens: number, n: number, start: number): number;
   shale_profile_step(token: number, pos: number, l0: number, l1: number, doEmb: number, doHead: number, reps: number, outCats: number, outLayers: number): number;
 }
@@ -179,6 +182,21 @@ export class WasmEngine implements Engine {
     if (token < 0) throw new Error('wasm: shale_head unavailable on headless slice');
     return { token, logits: this.f32(this.x.shale_logits_ptr(), this.cfg.vocab).slice() };
   }
+  /** Final norm + lm_head (+softcap + optional repPenalty) returning only greedy token ID (zero logit copy). */
+  headGreedy(recent?: Uint32Array, repPenalty = 1.0): number {
+    if (recent && recent.length > 0 && repPenalty > 1.0) {
+      const ptr = this.x.shale_alloc(recent.byteLength) >>> 0;
+      if (!ptr) throw new Error('wasm: out of memory in headGreedy');
+      new Uint32Array(this.x.memory.buffer, ptr, recent.length).set(recent);
+      const token = this.x.shale_head_penalized(ptr, recent.length, repPenalty);
+      this.x.shale_heap_release();
+      if (token < 0) throw new Error('wasm: shale_head_penalized failed');
+      return token;
+    }
+    const token = this.x.shale_head();
+    if (token < 0) throw new Error('wasm: shale_head unavailable on headless slice');
+    return token;
+  }
 
   /** 10-bucket Shale decode profile (`Emb`, `RMS`, `Wqkv`, `RoPE`, `Attn`, `Wo`, `FFN`, `W2`, `LMH`, `Arg`). */
   async profileToken(token: number, pos: number): Promise<ProfileResult> {
@@ -222,6 +240,30 @@ export class WasmEngine implements Engine {
     const t = this.x.shale_forward(token, pos);
     if (t < 0) throw new Error('wasm: forward failed');
     return { token: t, logits: this.f32(this.x.shale_logits_ptr(), this.cfg.vocab).slice() };
+  }
+  async forwardGreedy(token: number, pos: number, recent?: Uint32Array, repPenalty = 1.0): Promise<number> {
+    if (recent && recent.length > 0 && repPenalty > 1.0) {
+      const ptr = this.x.shale_alloc(recent.byteLength) >>> 0;
+      if (!ptr) throw new Error('wasm: out of memory in forwardGreedy');
+      new Uint32Array(this.x.memory.buffer, ptr, recent.length).set(recent);
+      const t = this.x.shale_forward_penalized(token, pos, ptr, recent.length, repPenalty);
+      this.x.shale_heap_release();
+      if (t < 0) throw new Error('wasm: forwardGreedy failed');
+      return t;
+    }
+    const t = this.x.shale_forward(token, pos);
+    if (t < 0) throw new Error('wasm: forwardGreedy failed');
+    return t;
+  }
+  async forwardBurst(token: number, startPos: number, steps: number): Promise<Int32Array> {
+    if (steps <= 0) return new Int32Array(0);
+    const ptr = this.x.shale_alloc(steps * 4) >>> 0;
+    if (!ptr) throw new Error('wasm: out of memory in forwardBurst');
+    const rc = this.x.shale_forward_burst(token, startPos, steps, ptr);
+    const out = rc > 0 ? new Int32Array(this.x.memory.buffer, ptr, steps).slice() : null;
+    this.x.shale_heap_release();
+    if (!out || rc !== steps) throw new Error('wasm: forwardBurst failed');
+    return out;
   }
   async prefill(tokens: ArrayLike<number>, start = 0): Promise<void> {
     const n = tokens.length;

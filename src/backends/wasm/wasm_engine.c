@@ -1,28 +1,31 @@
 /* Shale WebAssembly inference engine (freestanding wasm32, no libc, no Emscripten).
  *
- * Mirrors src/backends/cpu/cpu_scalar.c op-for-op (same accumulation order) so
- * results match the portable ISO C99 reference up to the 1-ulp differences in
- * the JS-imported transcendental functions.  Weights are consumed zero-copy
- * straight out of a .sil blob that the host placed in linear memory.
+ * Mirrors src/backends/cpu/cpu_scalar.c op-for-op (with WASM SIMD128 microkernels when
+ * compiled with -msimd128):
+ *   - T158: 16-row interleaved Dual-Swizzle (`i8x16.swizzle`) signed INT16 T-MAC LUT,
+ *     ReLU^2 dead-block/row zero-skipping on W3, and exact FP32 Dual-Side Sparse W2^T
+ *     column accumulation (at >= 60% FFN sparsity), falling back cleanly to 4-row
+ *     L1d-blocked exact FP32 T-MAC when unpacked buffers are omitted.
+ *   - Q4_0: zero-copy 4-row-blocked `i32x4.dot_i16x8_s` microkernel over per-32-column
+ *     15-bit deinterleaved activation blocks (`0` extra weight memory) + B=4 batched
+ *     multi-token prefill GEMM.
+ *   - FP32: 4-row-blocked `f32x4` GEMV + B=4 batched prefill GEMM, plus SIMD128
+ *     RMSNorm, RoPE, QKNorm, GQA Attention (Q*K dot & V FMA), and Argmax.
  *
- * Differences from the native scalar backend (documented in docs/ports/web.md):
- *   - FP32 KV cache only (no FP16 / INT8 KV).
- *   - Inference only (no training).
- *
- * The API is deliberately layer-granular (embed / layers[l0,l1) / head) so the
- * host can split a model between WebGPU and WASM ("hybrid" mode).
- *
- * Build: scripts/web/build_wasm.sh   (clang --target=wasm32 + wasm-ld)
+ * Build: scripts/web/build_wasm.sh   (clang --target=wasm32 -msimd128 + wasm-ld)
  */
 #include <stdint.h>
 #include <stddef.h>
+#ifdef __wasm_simd128__
+#include <wasm_simd128.h>
+#endif
 
 #define EXPORT __attribute__((visibility("default"), used))
 #define IMPORT(name) __attribute__((import_module("env"), import_name(name)))
 
-IMPORT("expf")  extern float js_expf(float);
-IMPORT("tanhf") extern float js_tanhf(float);
-IMPORT("powf")  extern float js_powf(float, float);
+IMPORT("expf")   extern float  js_expf(float);
+IMPORT("tanhf")  extern float  js_tanhf(float);
+IMPORT("powf")   extern float  js_powf(float, float);
 IMPORT("sinf")   extern float  js_sinf(float);
 IMPORT("cosf")   extern float  js_cosf(float);
 IMPORT("now_ms") extern double js_now_ms(void);
@@ -30,14 +33,15 @@ IMPORT("now_ms") extern double js_now_ms(void);
 #define SQRTF(x) __builtin_sqrtf(x)
 #define FABSF(x) __builtin_fabsf(x)
 
-#define SIL_MAGIC 0x314C4953u
-#define QUANT_FP32 0
-#define QUANT_Q4_0 1
-#define QUANT_T158 2
-#define FLAG_QKNORM (1u << 0)
-#define FLAG_VRES   (1u << 1)
+#define SIL_MAGIC   0x314C4953u
+#define QUANT_FP32  0
+#define QUANT_Q4_0  1
+#define QUANT_T158  2
+#define FLAG_QKNORM  (1u << 0)
+#define FLAG_VRES    (1u << 1)
 #define FLAG_SOFTCAP (1u << 2)
-#define FLAG_SILU   (1u << 3)
+#define FLAG_SILU    (1u << 3)
+#define PREFILL_B    4
 
 typedef struct {
     uint32_t magic, version;
@@ -48,15 +52,25 @@ typedef struct {
 } Cfg;
 
 typedef struct {
+    uint8_t* qs;       /* [n_rb * n_quads * 16], 16-byte aligned; 0 if not packed */
+    int32_t  rows;
+    int32_t  n_rb;     /* (rows + 15) / 16 */
+    int32_t  n_blocks; /* pcols / 80 */
+    int32_t  n_quads;  /* pcols / 4 (n_blocks * 20) */
+} PackedT158;
+
+typedef struct {
     int32_t rows, cols, pcols, qt;
-    const float* f32;
-    const uint8_t* qs;
+    const float*    f32;
+    const uint8_t*  qs;
     const uint16_t* sc;
+    PackedT158      pk;
 } Mat;
 
 typedef struct {
     const float *rms_att, *rms_ffn, *rms_sub_att, *rms_sub_ffn;
     Mat wq, wk, wv, wo, w1, w3, w2;
+    int8_t* w2_col; /* optional [d_ff * g_w2_stride] column-major unpacked W2^T for ReLU^2 sparse bypass */
 } Layer;
 
 /* ---------------- bump allocator over wasm linear memory ---------------- */
@@ -101,23 +115,43 @@ static float *g_x, *g_xb, *g_xb2, *g_hb, *g_hb2, *g_q, *g_k, *g_v, *g_v0, *g_att
 static float *g_kc, *g_vc, *g_rcos, *g_rsin;
 static uint64_t g_ffn_zero, g_ffn_total;
 
-static float fp16_to_fp32(uint16_t h) {
+/* SIMD128 & batched-prefill scratch */
+static uint8_t* g_t158_i16_lut;   /* [PREFILL_B][max_blocks * 1280] (lo/hi 16B swizzle pairs) */
+static float*   g_t158_act_sc;    /* [PREFILL_B][max_blocks] */
+static int16_t* g_q4_qxe;         /* [PREFILL_B][max_q4_blocks * 16] */
+static int16_t* g_q4_qxo;         /* [PREFILL_B][max_q4_blocks * 16] */
+static float*   g_q4_xsc;         /* [PREFILL_B][max_q4_blocks] */
+static int32_t* g_nz_idx;         /* [d_ff] active FFN indices */
+static float*   g_nz_val;         /* [d_ff] active FFN values */
+#ifdef __wasm_simd128__
+static int32_t  g_w2_stride;      /* (d_model + 15) & ~15 */
+#endif
+static int32_t  g_max_t158_blks;
+static int32_t  g_max_q4_blks;
+
+/* Multi-token prefill batch buffers [PREFILL_B * dim] */
+static float *g_bx, *g_bxb, *g_bxb2, *g_bhb, *g_bhb2, *g_bq, *g_bk, *g_bv;
+
+static inline float fp16_to_fp32(uint16_t h) {
+    uint32_t exp = h & 0x7C00u;
+    if (__builtin_expect(exp != 0u && exp != 0x7C00u, 1)) {
+        union { uint32_t u; float f; } c;
+        c.u = ((uint32_t)(h & 0x8000u) << 16) | (((uint32_t)(h & 0x7FFFu) + 0x1C000u) << 13);
+        return c.f;
+    }
     uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
-    uint32_t exp = (h >> 10) & 0x1Fu;
     uint32_t man = h & 0x3FFu;
     uint32_t bits;
-    if (exp == 0) {
-        if (man == 0) bits = sign;
+    if (exp == 0u) {
+        if (man == 0u) bits = sign;
         else {
             int e = -1;
             do { e++; man <<= 1; } while (!(man & 0x400u));
             man &= 0x3FFu;
             bits = sign | ((uint32_t)(127 - 15 - e) << 23) | (man << 13);
         }
-    } else if (exp == 31) {
-        bits = sign | 0x7F800000u | (man << 13);
     } else {
-        bits = sign | ((exp + 127 - 15) << 23) | (man << 13);
+        bits = sign | 0x7F800000u | (man << 13);
     }
     union { uint32_t u; float f; } c; c.u = bits;
     return c.f;
@@ -128,6 +162,7 @@ static size_t align_up(size_t v, size_t a) { return (v + a - 1) & ~(a - 1); }
 static int take_mat(Mat* m, size_t* cur, int32_t rows, int32_t cols, int32_t qt) {
     m->rows = rows; m->cols = cols; m->qt = qt;
     m->f32 = 0; m->qs = 0; m->sc = 0;
+    zero(&m->pk, sizeof(m->pk));
     if (qt == QUANT_FP32) {
         m->pcols = cols;
         size_t n = (size_t)rows * cols * 4u;
@@ -152,15 +187,85 @@ static int take_mat(Mat* m, size_t* cur, int32_t rows, int32_t cols, int32_t qt)
     return 0;
 }
 
+#ifdef __wasm_simd128__
+static int pack_t158_mat(Mat* m, int8_t* trits_scratch) {
+    if (m->qt != QUANT_T158 || !m->qs || m->rows <= 0) return 0;
+    int32_t pcols = m->pcols;
+    int32_t n_rb = (m->rows + 15) / 16;
+    int32_t n_blocks = pcols / 20;
+    int32_t n_quads = pcols / 4;
+    size_t qbytes = (size_t)n_rb * (size_t)n_quads * 16u;
+    uint8_t* dst = (uint8_t*)bump(qbytes);
+    if (!dst) return -1;
+    __builtin_memset(dst, 0x44, qbytes); /* 0x44 => pair (4,4) => trits (0,0,0,0) */
+
+    int32_t ng = pcols / 5;
+    for (int32_t r = 0; r < m->rows; r++) {
+        const uint8_t* qrow = m->qs + (size_t)r * ng;
+        for (int32_t g = 0; g < ng; g++) {
+            uint32_t b = qrow[g];
+            int32_t base = g * 5;
+            uint32_t q0 = (b * 171u) >> 9; uint32_t t0 = b - q0 * 3u;
+            uint32_t q1 = (q0 * 171u) >> 9; uint32_t t1 = q0 - q1 * 3u;
+            uint32_t q2 = (q1 * 171u) >> 9; uint32_t t2 = q1 - q2 * 3u;
+            uint32_t q3 = (q2 * 171u) >> 9; uint32_t t3 = q2 - q3 * 3u;
+            uint32_t t4 = q3;
+            trits_scratch[base + 0] = (base + 0 < m->cols) ? (int8_t)((int32_t)t0 - 1) : 0;
+            trits_scratch[base + 1] = (base + 1 < m->cols) ? (int8_t)((int32_t)t1 - 1) : 0;
+            trits_scratch[base + 2] = (base + 2 < m->cols) ? (int8_t)((int32_t)t2 - 1) : 0;
+            trits_scratch[base + 3] = (base + 3 < m->cols) ? (int8_t)((int32_t)t3 - 1) : 0;
+            trits_scratch[base + 4] = (base + 4 < m->cols) ? (int8_t)((int32_t)t4 - 1) : 0;
+        }
+        size_t rb_base = ((size_t)(r >> 4) * (size_t)n_quads) * 16u + (size_t)(r & 15);
+        for (int32_t q = 0; q < n_quads; q++) {
+            uint8_t lo = (uint8_t)((trits_scratch[4 * q + 0] + 1) + 3 * (trits_scratch[4 * q + 1] + 1));
+            uint8_t hi = (uint8_t)((trits_scratch[4 * q + 2] + 1) + 3 * (trits_scratch[4 * q + 3] + 1));
+            dst[rb_base + (size_t)q * 16u] = (uint8_t)(lo | (hi << 4));
+        }
+    }
+    m->pk.qs = dst;
+    m->pk.rows = m->rows;
+    m->pk.n_rb = n_rb;
+    m->pk.n_blocks = n_blocks;
+    m->pk.n_quads = n_quads;
+    return 0;
+}
+
+static int8_t* unpack_w2_col_t158(const Mat* w2, int32_t d_model, int32_t d_ff, int32_t stride) {
+    if (w2->qt != QUANT_T158 || !w2->qs) return 0;
+    size_t nbytes = (size_t)d_ff * (size_t)stride;
+    int8_t* wt = (int8_t*)bump(nbytes);
+    if (!wt) return 0;
+    zero(wt, nbytes);
+    int32_t ng = w2->pcols / 5;
+    for (int32_t r = 0; r < d_model; r++) {
+        const uint8_t* qrow = w2->qs + (size_t)r * ng;
+        for (int32_t g = 0; g < ng; g++) {
+            uint32_t b = qrow[g];
+            int32_t base = g * 5;
+            uint32_t q0 = (b * 171u) >> 9; uint32_t t0 = b - q0 * 3u;
+            uint32_t q1 = (q0 * 171u) >> 9; uint32_t t1 = q0 - q1 * 3u;
+            uint32_t q2 = (q1 * 171u) >> 9; uint32_t t2 = q1 - q2 * 3u;
+            uint32_t q3 = (q2 * 171u) >> 9; uint32_t t3 = q2 - q3 * 3u;
+            uint32_t t4 = q3;
+            if (base + 0 < d_ff) wt[(size_t)(base + 0) * stride + r] = (int8_t)((int32_t)t0 - 1);
+            if (base + 1 < d_ff) wt[(size_t)(base + 1) * stride + r] = (int8_t)((int32_t)t1 - 1);
+            if (base + 2 < d_ff) wt[(size_t)(base + 2) * stride + r] = (int8_t)((int32_t)t2 - 1);
+            if (base + 3 < d_ff) wt[(size_t)(base + 3) * stride + r] = (int8_t)((int32_t)t3 - 1);
+            if (base + 4 < d_ff) wt[(size_t)(base + 4) * stride + r] = (int8_t)((int32_t)t4 - 1);
+        }
+    }
+    return wt;
+}
+#endif
+
 /* ---------------- exports: memory + load ---------------- */
 EXPORT void* shale_alloc(uint32_t bytes) { return bump(bytes); }
 EXPORT void shale_heap_mark(void) { g_heap_mark = g_heap_top; }
 EXPORT void shale_heap_release(void) { if (g_heap_mark) g_heap_top = g_heap_mark; }
 
 /* Load a sliced .sil image containing:
- *   [Cfg (64B)] + [tok_emb if has_emb] + [rms_final + head if has_head] + [layers[first_layer .. last_layer)]
- * Enables zero-waste partial WASM residency (1-layer CPU calibration probes, [s_pipe, N) pipeline tails,
- * and disjoint [s, N) fixed splits) without copying unused embeddings or GPU-owned lower layers. */
+ *   [Cfg (64B)] + [tok_emb if has_emb] + [rms_final + head if has_head] + [layers[first_layer .. last_layer)] */
 EXPORT int32_t shale_load_slice(const uint8_t* blob, uint32_t len,
                                 int32_t first_layer, int32_t last_layer,
                                 int32_t has_emb, int32_t has_head) {
@@ -231,7 +336,7 @@ EXPORT int32_t shale_load(const uint8_t* blob, uint32_t len) {
     return shale_load_slice(blob, len, 0, c->n_layers, 1, 1);
 }
 
-/* Allocate scratch + KV for layers [first_layer, last_layer). */
+/* Allocate scratch + KV (+ SIMD packed T158 tiles when <= 64 MiB) for layers [first_layer, last_layer). */
 EXPORT int32_t shale_create_range(int32_t first_layer, int32_t last_layer) {
     const Cfg* c = &g_cfg;
     if (first_layer < 0) first_layer = 0;
@@ -253,29 +358,99 @@ EXPORT int32_t shale_create_range(int32_t first_layer, int32_t last_layer) {
     g_v0  = (float*)bump((size_t)kvdim * 4u);
     g_att = (float*)bump((size_t)c->n_heads * c->max_seq_len * 4u);
     g_logits = (float*)bump(g_has_head ? (size_t)c->vocab_size * 4u : 16u);
-    int32_t mx = c->d_model; if (qdim > mx) mx = qdim; if (c->d_ff > mx) mx = c->d_ff;
-    g_lut = (float*)bump((size_t)(((mx + 79) / 80) * 80 / 5) * 256u * 4u);
+
+    int32_t mx = c->d_model;
+    if (qdim > mx) mx = qdim;
+    if (c->d_ff > mx) mx = c->d_ff;
+    int32_t max_t158_pcols = ((mx + 79) / 80) * 80;
+    int32_t max_q4_pcols = (int32_t)align_up((size_t)mx, 32);
+    g_max_t158_blks = max_t158_pcols / 20;
+    g_max_q4_blks = max_q4_pcols / 32;
+
+    g_lut = (float*)bump((size_t)(max_t158_pcols / 5) * 256u * 4u);
+    g_t158_i16_lut = (uint8_t*)bump((size_t)PREFILL_B * (size_t)g_max_t158_blks * 320u);
+    g_t158_act_sc  = (float*)bump((size_t)PREFILL_B * (size_t)g_max_t158_blks * 4u);
+    g_q4_qxe = (int16_t*)bump((size_t)PREFILL_B * (size_t)g_max_q4_blks * 16u * sizeof(int16_t));
+    g_q4_qxo = (int16_t*)bump((size_t)PREFILL_B * (size_t)g_max_q4_blks * 16u * sizeof(int16_t));
+    g_q4_xsc = (float*)bump((size_t)PREFILL_B * (size_t)g_max_q4_blks * sizeof(float));
+    g_nz_idx = (int32_t*)bump((size_t)c->d_ff * sizeof(int32_t));
+    g_nz_val = (float*)bump((size_t)c->d_ff * sizeof(float));
+
+    g_bx   = (float*)bump((size_t)PREFILL_B * (size_t)c->d_model * 4u);
+    g_bxb  = (float*)bump((size_t)PREFILL_B * (size_t)c->d_model * 4u);
+    g_bxb2 = (float*)bump((size_t)PREFILL_B * (size_t)qdim * 4u);
+    g_bhb  = (float*)bump((size_t)PREFILL_B * (size_t)c->d_ff * 4u);
+    g_bhb2 = (float*)bump((size_t)PREFILL_B * (size_t)c->d_ff * 4u);
+    g_bq   = (float*)bump((size_t)PREFILL_B * (size_t)qdim * 4u);
+    g_bk   = (float*)bump((size_t)PREFILL_B * (size_t)kvdim * 4u);
+    g_bv   = (float*)bump((size_t)PREFILL_B * (size_t)kvdim * 4u);
+
     size_t kv_n = (size_t)(last_layer - first_layer) * c->max_seq_len * kvdim;
     g_kc = (float*)bump(kv_n * 4u + 16u);
     g_vc = (float*)bump(kv_n * 4u + 16u);
     g_rcos = (float*)bump((size_t)c->max_seq_len * half * 4u);
     g_rsin = (float*)bump((size_t)c->max_seq_len * half * 4u);
     if (!g_x || !g_xb || !g_xb2 || !g_hb || !g_hb2 || !g_q || !g_k || !g_v || !g_v0 || !g_att ||
-        !g_logits || !g_lut || !g_kc || !g_vc || !g_rcos || !g_rsin) return -1;
-    /* Freshly grown WASM linear memory is guaranteed zero-initialized by the spec; only clear if reusing heap. */
+        !g_logits || !g_lut || !g_t158_i16_lut || !g_t158_act_sc || !g_q4_qxe || !g_q4_qxo ||
+        !g_q4_xsc || !g_nz_idx || !g_nz_val || !g_bx || !g_bxb || !g_bxb2 || !g_bhb || !g_bhb2 ||
+        !g_bq || !g_bk || !g_bv || !g_kc || !g_vc || !g_rcos || !g_rsin) return -1;
+
     if (g_heap_mark) { zero(g_kc, kv_n * 4u); zero(g_vc, kv_n * 4u); zero(g_v0, (size_t)kvdim * 4u); }
-    for (int32_t p = 0; p < c->max_seq_len; p++)
+    for (int32_t p = 0; p < c->max_seq_len; p++) {
         for (int32_t i = 0; i < half; i++) {
             float freq = 1.0f / js_powf(c->rope_theta, (float)(2 * i) / (float)c->head_dim);
             float ang = (float)p * freq;
             g_rcos[(size_t)p * half + i] = js_cosf(ang);
             g_rsin[(size_t)p * half + i] = js_sinf(ang);
         }
+    }
+
+#ifdef __wasm_simd128__
+    g_w2_stride = (c->d_model + 15) & ~15;
+    if (c->quant_type == QUANT_T158) {
+        int32_t nL = last_layer - first_layer;
+        size_t est_pack = (size_t)nL * (size_t)(2 * qdim * c->d_model + 2 * kvdim * c->d_model + 3 * c->d_ff * c->d_model) / 4u
+                        + (g_has_head ? (size_t)c->vocab_size * (size_t)c->d_model / 4u : 0u);
+        /* Pre-pack 16-row swizzle tiles for models <= 64 MiB packed (covers all Shale 2M/13M/25M/50M models). */
+        if (est_pack <= 64u * 1024u * 1024u) {
+            uintptr_t save_top = g_heap_top;
+            int8_t* trits = (int8_t*)bump((size_t)max_t158_pcols);
+            if (trits) {
+                int ok = 1;
+                if (g_has_head && pack_t158_mat(&g_head, trits) != 0) ok = 0;
+                int is_silu = (c->arch_flags & FLAG_SILU) ? 1 : 0;
+                for (int32_t l = first_layer; ok && l < last_layer; l++) {
+                    Layer* L = &g_layers[l];
+                    if (pack_t158_mat(&L->wq, trits) || pack_t158_mat(&L->wk, trits) ||
+                        pack_t158_mat(&L->wv, trits) || pack_t158_mat(&L->wo, trits) ||
+                        pack_t158_mat(&L->w1, trits)) ok = 0;
+                    if (ok && is_silu) {
+                        if (pack_t158_mat(&L->w3, trits) || pack_t158_mat(&L->w2, trits)) ok = 0;
+                    } else if (ok) {
+                        L->w2_col = unpack_w2_col_t158(&L->w2, c->d_model, c->d_ff, g_w2_stride);
+                        if (!L->w2_col && pack_t158_mat(&L->w2, trits)) ok = 0;
+                    }
+                }
+                if (!ok) {
+                    g_heap_top = save_top;
+                    zero(&g_head.pk, sizeof(g_head.pk));
+                    for (int32_t l = first_layer; l < last_layer; l++) {
+                        Layer* L = &g_layers[l];
+                        zero(&L->wq.pk, sizeof(PackedT158)); zero(&L->wk.pk, sizeof(PackedT158));
+                        zero(&L->wv.pk, sizeof(PackedT158)); zero(&L->wo.pk, sizeof(PackedT158));
+                        zero(&L->w1.pk, sizeof(PackedT158)); zero(&L->w3.pk, sizeof(PackedT158));
+                        zero(&L->w2.pk, sizeof(PackedT158)); L->w2_col = 0;
+                    }
+                }
+            }
+        }
+    }
+#endif
+
     g_ffn_zero = g_ffn_total = 0;
     return 0;
 }
 
-/* Allocate scratch + KV for layers [first_layer, g_last_layer). */
 EXPORT int32_t shale_create(int32_t first_layer) {
     return shale_create_range(first_layer, g_last_layer ? g_last_layer : g_cfg.n_layers);
 }
@@ -287,31 +462,75 @@ EXPORT void shale_reset_kv(void) {
     g_ffn_zero = g_ffn_total = 0;
 }
 
-/* base of the K (which=0) or V (which=1) cache of `layer` ([max_seq][kv_dim] floats) */
 EXPORT float* shale_kv_ptr(int32_t which, int32_t layer) {
     if (layer < g_first_layer || layer >= g_last_layer) return 0;
     size_t off = (size_t)(layer - g_first_layer) * g_cfg.max_seq_len * g_cfg.n_kv_heads * g_cfg.head_dim;
     return (which ? g_vc : g_kc) + off;
 }
-EXPORT float* shale_x_ptr(void)      { return g_x; }
-EXPORT float* shale_v0_ptr(void)     { return g_v0; }
-EXPORT float* shale_logits_ptr(void) { return g_logits; }
+EXPORT float* shale_x_ptr(void)        { return g_x; }
+EXPORT float* shale_v0_ptr(void)       { return g_v0; }
+EXPORT float* shale_logits_ptr(void)   { return g_logits; }
 EXPORT float* shale_rope_cos_ptr(void) { return g_rcos; }
 EXPORT float* shale_rope_sin_ptr(void) { return g_rsin; }
 EXPORT double shale_ffn_sparsity(void) {
     return g_ffn_total ? 100.0 * (double)g_ffn_zero / (double)g_ffn_total : 0.0;
 }
 
-/* ---------------- math kernels ---------------- */
+/* ---------------- SIMD128 helpers & math kernels ---------------- */
+#ifdef __wasm_simd128__
+static inline float hsum_f32x4(v128_t v) {
+    v128_t shuf = wasm_i32x4_shuffle(v, v, 2, 3, 0, 1);
+    v128_t s = wasm_f32x4_add(v, shuf);
+    s = wasm_f32x4_add(s, wasm_i32x4_shuffle(s, s, 1, 0, 3, 2));
+    return wasm_f32x4_extract_lane(s, 0);
+}
+#endif
+
 static void rmsnorm(float* o, const float* x, const float* w, int32_t n, float eps) {
+#ifdef __wasm_simd128__
+    v128_t acc0 = wasm_f32x4_splat(0.0f);
+    v128_t acc1 = wasm_f32x4_splat(0.0f);
+    int32_t i = 0;
+    for (; i + 7 < n; i += 8) {
+        v128_t v0 = wasm_v128_load(x + i);
+        v128_t v1 = wasm_v128_load(x + i + 4);
+        acc0 = wasm_f32x4_add(acc0, wasm_f32x4_mul(v0, v0));
+        acc1 = wasm_f32x4_add(acc1, wasm_f32x4_mul(v1, v1));
+    }
+    float ss = hsum_f32x4(wasm_f32x4_add(acc0, acc1));
+    for (; i < n; i++) ss += x[i] * x[i];
+    float inv = 1.0f / SQRTF(ss / (float)n + eps);
+    v128_t vinv = wasm_f32x4_splat(inv);
+    i = 0;
+    for (; i + 3 < n; i += 4) {
+        v128_t vx = wasm_v128_load(x + i);
+        v128_t vw = wasm_v128_load(w + i);
+        wasm_v128_store(o + i, wasm_f32x4_mul(wasm_f32x4_mul(vx, vinv), vw));
+    }
+    for (; i < n; i++) o[i] = x[i] * inv * w[i];
+#else
     float ss = 0.0f;
     for (int32_t i = 0; i < n; i++) ss += x[i] * x[i];
     float inv = 1.0f / SQRTF(ss / (float)n + eps);
     for (int32_t i = 0; i < n; i++) o[i] = x[i] * inv * w[i];
+#endif
 }
 
+static void vec_add_inplace(float* dst, const float* src, int32_t n) {
+#ifdef __wasm_simd128__
+    int32_t i = 0;
+    for (; i + 3 < n; i += 4) {
+        wasm_v128_store(dst + i, wasm_f32x4_add(wasm_v128_load(dst + i), wasm_v128_load(src + i)));
+    }
+    for (; i < n; i++) dst[i] += src[i];
+#else
+    for (int32_t i = 0; i < n; i++) dst[i] += src[i];
+#endif
+}
+
+/* Zero-multiply T158 FP32 LUT builder (used by scalar build and unpacked fallback) */
 static void build_lut(const float* x, int32_t cols, float* lut) {
-    int32_t ng = (cols + 4) / 5;
+    int32_t ng = ((cols + 79) / 80) * 16;
     for (int32_t g = 0; g < ng; g++) {
         int32_t c = g * 5;
         float x0 = (c + 0 < cols) ? x[c + 0] : 0.0f;
@@ -319,33 +538,526 @@ static void build_lut(const float* x, int32_t cols, float* lut) {
         float x2 = (c + 2 < cols) ? x[c + 2] : 0.0f;
         float x3 = (c + 3 < cols) ? x[c + 3] : 0.0f;
         float x4 = (c + 4 < cols) ? x[c + 4] : 0.0f;
-        float* l = lut + (size_t)g * 256u;
-        int idx = 0;
-        for (int t4 = -1; t4 <= 1; t4++) {
-            float s4 = t4 * x4;
-            for (int t3 = -1; t3 <= 1; t3++) {
-                float s3 = s4 + t3 * x3;
-                for (int t2 = -1; t2 <= 1; t2++) {
-                    float s2 = s3 + t2 * x2;
-                    for (int t1 = -1; t1 <= 1; t1++) {
-                        float s1 = s2 + t1 * x1;
-                        l[idx++] = s1 - x0;
-                        l[idx++] = s1;
-                        l[idx++] = s1 + x0;
-                    }
-                }
+        float a0[3] = { -x0, 0.0f, x0 };
+        float a1[3] = { -x1, 0.0f, x1 };
+        float a2[3] = { -x2, 0.0f, x2 };
+        float a3[3] = { -x3, 0.0f, x3 };
+        float a4[3] = { -x4, 0.0f, x4 };
+        float t3[28];
+        for (int i2 = 0; i2 < 3; i2++) {
+            for (int i1 = 0; i1 < 3; i1++) {
+                float s12 = a1[i1] + a2[i2];
+                int idx = i2 * 9 + i1 * 3;
+                t3[idx + 0] = s12 + a0[0];
+                t3[idx + 1] = s12;
+                t3[idx + 2] = s12 + a0[2];
             }
         }
-        while (idx < 256) l[idx++] = 0.0f;
+        t3[27] = 0.0f;
+        float* dst = lut + ((size_t)g << 8);
+        for (int i4 = 0; i4 < 3; i4++) {
+            for (int i3 = 0; i3 < 3; i3++) {
+                float bias = a3[i3] + a4[i4];
+                float* d = dst + i4 * 81 + i3 * 27;
+#ifdef __wasm_simd128__
+                v128_t vb = wasm_f32x4_splat(bias);
+                for (int k = 0; k < 24; k += 4) {
+                    wasm_v128_store(d + k, wasm_f32x4_add(wasm_v128_load(t3 + k), vb));
+                }
+                d[24] = t3[24] + bias;
+                d[25] = t3[25] + bias;
+                d[26] = t3[26] + bias;
+#else
+                for (int k = 0; k < 27; k++) d[k] = t3[k] + bias;
+#endif
+            }
+        }
+        for (int idx = 243; idx < 256; idx++) dst[idx] = 0.0f;
     }
 }
 
-static float gemv_row(const Mat* w, const float* x, const float* lut, int32_t r) {
+#ifdef __wasm_simd128__
+static inline int16_t round_i16_clamped(float v, int32_t lim) {
+    int32_t iv = (v >= 0.0f) ? (int32_t)(v + 0.5f) : (int32_t)(v - 0.5f);
+    if (iv > lim) iv = lim;
+    else if (iv < -lim) iv = -lim;
+    return (int16_t)iv;
+}
+
+/* Build per-40-col 15-bit Dual-Byte INT16 swizzle LUT (`[-16383, +16383]` per pair => `2 * 16383 = 32,766 <= 32,767` per quad).
+ * Layout per 40-col block (`640` bytes = `10` quads * `64` bytes):
+ *   quad q: [pair0_lo (16B), pair0_hi (16B), pair1_lo (16B), pair1_hi (16B)] */
+static void build_t158_i16_lut(const float* x, int32_t cols, uint8_t* lut_out, float* act_scales) {
+    int32_t pcols = ((cols + 79) / 80) * 80;
+    int32_t n_blocks = pcols / 20;
+    for (int32_t blk = 0; blk < n_blocks; blk++) {
+        int32_t bstart = blk * 20;
+        float max_pair = 0.0f;
+        for (int32_t p = 0; p < 10; p++) {
+            int32_t c0 = bstart + 2 * p;
+            float x0 = (c0 + 0 < cols) ? FABSF(x[c0 + 0]) : 0.0f;
+            float x1 = (c0 + 1 < cols) ? FABSF(x[c0 + 1]) : 0.0f;
+            float s = x0 + x1;
+            if (s > max_pair) max_pair = s;
+        }
+        uint8_t* blk_dst = lut_out + (size_t)blk * 320u;
+        if (max_pair < 1e-12f) {
+            act_scales[blk] = 0.0f;
+            continue;
+        }
+        float inv_s = 32767.0f / max_pair;
+        act_scales[blk] = max_pair / 32767.0f;
+        for (int32_t p = 0; p < 10; p++) {
+            int32_t c0 = bstart + 2 * p;
+            float qa = ((c0 + 0 < cols) ? x[c0 + 0] : 0.0f) * inv_s;
+            float qb = ((c0 + 1 < cols) ? x[c0 + 1] : 0.0f) * inv_s;
+            uint8_t* d_lo = blk_dst + (size_t)p * 32u;
+            uint8_t* d_hi = d_lo + 16u;
+            int16_t vals[9];
+            vals[0] = round_i16_clamped(-qa - qb, 32767);
+            vals[1] = round_i16_clamped(-qb,      32767);
+            vals[2] = round_i16_clamped( qa - qb, 32767);
+            vals[3] = round_i16_clamped(-qa,      32767);
+            vals[4] = 0;
+            vals[5] = round_i16_clamped( qa,      32767);
+            vals[6] = round_i16_clamped(-qa + qb, 32767);
+            vals[7] = round_i16_clamped( qb,      32767);
+            vals[8] = round_i16_clamped( qa + qb, 32767);
+            v128_t z = wasm_i8x16_splat(0);
+            wasm_v128_store(d_lo, z);
+            wasm_v128_store(d_hi, z);
+            for (int k = 0; k < 9; k++) {
+                uint16_t u = (uint16_t)vals[k];
+                d_lo[k] = (uint8_t)(u & 0xFFu);
+                d_hi[k] = (uint8_t)(u >> 8);
+            }
+        }
+    }
+}
+
+#define T158_SWIZZLE_QUAD_I32(wp_ptr, l0_lo, l0_hi, l1_lo, l1_hi, mask0f, i0, i1, i2, i3) do { \
+    v128_t _w = wasm_v128_load(wp_ptr); \
+    v128_t _idx0 = wasm_v128_and(_w, mask0f); \
+    v128_t _idx1 = wasm_v128_and(wasm_u16x8_shr(_w, 4), mask0f); \
+    v128_t _lo0 = wasm_i8x16_swizzle(l0_lo, _idx0); \
+    v128_t _hi0 = wasm_i8x16_swizzle(l0_hi, _idx0); \
+    v128_t _lo1 = wasm_i8x16_swizzle(l1_lo, _idx1); \
+    v128_t _hi1 = wasm_i8x16_swizzle(l1_hi, _idx1); \
+    v128_t _p0l = wasm_i8x16_shuffle(_lo0, _hi0, 0,16, 1,17, 2,18, 3,19, 4,20, 5,21, 6,22, 7,23); \
+    v128_t _p1l = wasm_i8x16_shuffle(_lo1, _hi1, 0,16, 1,17, 2,18, 3,19, 4,20, 5,21, 6,22, 7,23); \
+    v128_t _p0h = wasm_i8x16_shuffle(_lo0, _hi0, 8,24, 9,25, 10,26, 11,27, 12,28, 13,29, 14,30, 15,31); \
+    v128_t _p1h = wasm_i8x16_shuffle(_lo1, _hi1, 8,24, 9,25, 10,26, 11,27, 12,28, 13,29, 14,30, 15,31); \
+    i0 = wasm_i32x4_add(i0, wasm_i32x4_add(wasm_i32x4_extend_low_i16x8(_p0l),  wasm_i32x4_extend_low_i16x8(_p1l))); \
+    i1 = wasm_i32x4_add(i1, wasm_i32x4_add(wasm_i32x4_extend_high_i16x8(_p0l), wasm_i32x4_extend_high_i16x8(_p1l))); \
+    i2 = wasm_i32x4_add(i2, wasm_i32x4_add(wasm_i32x4_extend_low_i16x8(_p0h),  wasm_i32x4_extend_low_i16x8(_p1h))); \
+    i3 = wasm_i32x4_add(i3, wasm_i32x4_add(wasm_i32x4_extend_high_i16x8(_p0h), wasm_i32x4_extend_high_i16x8(_p1h))); \
+} while (0)
+
+#define T158_I32_TO_F32_ACC(i0, i1, i2, i3, vsc, f0, f1, f2, f3) do { \
+    f0 = wasm_f32x4_add(f0, wasm_f32x4_mul(wasm_f32x4_convert_i32x4(i0), vsc)); \
+    f1 = wasm_f32x4_add(f1, wasm_f32x4_mul(wasm_f32x4_convert_i32x4(i1), vsc)); \
+    f2 = wasm_f32x4_add(f2, wasm_f32x4_mul(wasm_f32x4_convert_i32x4(i2), vsc)); \
+    f3 = wasm_f32x4_add(f3, wasm_f32x4_mul(wasm_f32x4_convert_i32x4(i3), vsc)); \
+} while (0)
+
+static void eval_t158_packed_mat(const Mat* w, const uint8_t* lut_i16, const float* act_scales, float* y) {
+    const PackedT158* pm = &w->pk;
+    const v128_t mask0f = wasm_i8x16_splat(0x0F);
+    int32_t n_rb = pm->n_rb, n_blocks = pm->n_blocks, n_quads = pm->n_quads, rows = w->rows;
+    float tmp[32];
+
+    int32_t rb = 0;
+    /* 2-row-block (32 rows) inner loop sharing LUT vector loads */
+    for (; rb + 1 < n_rb; rb += 2) {
+        const uint8_t* base0 = pm->qs + (size_t)rb * (size_t)n_quads * 16u;
+        const uint8_t* base1 = base0 + (size_t)n_quads * 16u;
+        v128_t a0 = wasm_f32x4_splat(0.0f), a1 = wasm_f32x4_splat(0.0f), a2 = wasm_f32x4_splat(0.0f), a3 = wasm_f32x4_splat(0.0f);
+        v128_t b0 = wasm_f32x4_splat(0.0f), b1 = wasm_f32x4_splat(0.0f), b2 = wasm_f32x4_splat(0.0f), b3 = wasm_f32x4_splat(0.0f);
+
+        for (int32_t blk = 0; blk < n_blocks; blk++) {
+            float sc = act_scales[blk];
+            if (sc == 0.0f) continue;
+            const uint8_t* lp = lut_i16 + (size_t)blk * 320u;
+            const uint8_t* wp0 = base0 + (size_t)blk * 5u * 16u;
+            const uint8_t* wp1 = base1 + (size_t)blk * 5u * 16u;
+            v128_t s0_0 = wasm_i32x4_splat(0), s0_1 = wasm_i32x4_splat(0), s0_2 = wasm_i32x4_splat(0), s0_3 = wasm_i32x4_splat(0);
+            v128_t s1_0 = wasm_i32x4_splat(0), s1_1 = wasm_i32x4_splat(0), s1_2 = wasm_i32x4_splat(0), s1_3 = wasm_i32x4_splat(0);
+            for (int32_t q = 0; q < 5; q++) {
+                v128_t l0_lo = wasm_v128_load(lp + q * 64 + 0);
+                v128_t l0_hi = wasm_v128_load(lp + q * 64 + 16);
+                v128_t l1_lo = wasm_v128_load(lp + q * 64 + 32);
+                v128_t l1_hi = wasm_v128_load(lp + q * 64 + 48);
+                T158_SWIZZLE_QUAD_I32(wp0 + q * 16, l0_lo, l0_hi, l1_lo, l1_hi, mask0f, s0_0, s0_1, s0_2, s0_3);
+                T158_SWIZZLE_QUAD_I32(wp1 + q * 16, l0_lo, l0_hi, l1_lo, l1_hi, mask0f, s1_0, s1_1, s1_2, s1_3);
+            }
+            v128_t vsc = wasm_f32x4_splat(sc);
+            T158_I32_TO_F32_ACC(s0_0, s0_1, s0_2, s0_3, vsc, a0, a1, a2, a3);
+            T158_I32_TO_F32_ACC(s1_0, s1_1, s1_2, s1_3, vsc, b0, b1, b2, b3);
+        }
+        wasm_v128_store(tmp + 0,  a0); wasm_v128_store(tmp + 4,  a1);
+        wasm_v128_store(tmp + 8,  a2); wasm_v128_store(tmp + 12, a3);
+        wasm_v128_store(tmp + 16, b0); wasm_v128_store(tmp + 20, b1);
+        wasm_v128_store(tmp + 24, b2); wasm_v128_store(tmp + 28, b3);
+        int32_t rbase = rb * 16;
+        int32_t rn = (rbase + 32 <= rows) ? 32 : (rows - rbase);
+        for (int32_t i = 0; i < rn; i++) y[rbase + i] = tmp[i] * fp16_to_fp32(w->sc[rbase + i]);
+    }
+
+    for (; rb < n_rb; rb++) {
+        const uint8_t* base0 = pm->qs + (size_t)rb * (size_t)n_quads * 16u;
+        v128_t a0 = wasm_f32x4_splat(0.0f), a1 = wasm_f32x4_splat(0.0f), a2 = wasm_f32x4_splat(0.0f), a3 = wasm_f32x4_splat(0.0f);
+        for (int32_t blk = 0; blk < n_blocks; blk++) {
+            float sc = act_scales[blk];
+            if (sc == 0.0f) continue;
+            const uint8_t* lp = lut_i16 + (size_t)blk * 320u;
+            const uint8_t* wp0 = base0 + (size_t)blk * 5u * 16u;
+            v128_t s0_0 = wasm_i32x4_splat(0), s0_1 = wasm_i32x4_splat(0), s0_2 = wasm_i32x4_splat(0), s0_3 = wasm_i32x4_splat(0);
+            for (int32_t q = 0; q < 5; q++) {
+                v128_t l0_lo = wasm_v128_load(lp + q * 64 + 0);
+                v128_t l0_hi = wasm_v128_load(lp + q * 64 + 16);
+                v128_t l1_lo = wasm_v128_load(lp + q * 64 + 32);
+                v128_t l1_hi = wasm_v128_load(lp + q * 64 + 48);
+                T158_SWIZZLE_QUAD_I32(wp0 + q * 16, l0_lo, l0_hi, l1_lo, l1_hi, mask0f, s0_0, s0_1, s0_2, s0_3);
+            }
+            v128_t vsc = wasm_f32x4_splat(sc);
+            T158_I32_TO_F32_ACC(s0_0, s0_1, s0_2, s0_3, vsc, a0, a1, a2, a3);
+        }
+        wasm_v128_store(tmp + 0, a0); wasm_v128_store(tmp + 4, a1);
+        wasm_v128_store(tmp + 8, a2); wasm_v128_store(tmp + 12, a3);
+        int32_t rbase = rb * 16;
+        int32_t rn = (rbase + 16 <= rows) ? 16 : (rows - rbase);
+        for (int32_t i = 0; i < rn; i++) y[rbase + i] = tmp[i] * fp16_to_fp32(w->sc[rbase + i]);
+    }
+}
+
+/* Exact ReLU^2 gate-driven sparse W3 evaluation: compacts active rows (`hb[r] > 0`) into 32-row batches
+ * and runs 4-row-unrolled 16 KB L1d-blocked T-MAC lookups, skipping 100% of dead W3 rows (~80% on Shale). */
+static uint64_t eval_t158_sparse_w3_lut(const Mat* w3, const float* xb, float* lut, float* hb) {
+    int32_t rows = w3->rows, ng = w3->pcols / 5;
+    uint64_t zeros = 0;
+    int32_t act[32];
+    float acc[32];
+    int32_t na = 0;
+    int lut_ready = 0;
+
+    for (int32_t rr = 0; rr <= rows; rr++) {
+        if (rr < rows) {
+            if (hb[rr] <= 0.0f) { hb[rr] = 0.0f; zeros++; continue; }
+            act[na++] = rr;
+            if (na < 32) continue;
+        }
+        if (na == 0) continue;
+        if (!lut_ready) { build_lut(xb, w3->cols, lut); lut_ready = 1; }
+        for (int32_t i = 0; i < na; i++) acc[i] = 0.0f;
+        for (int32_t g0 = 0; g0 < ng; g0 += 16) {
+            int32_t g_end = (g0 + 16 <= ng) ? (g0 + 16) : ng;
+            int32_t i = 0;
+            for (; i + 3 < na; i += 4) {
+                const uint8_t* q0 = w3->qs + (size_t)act[i + 0] * (size_t)ng;
+                const uint8_t* q1 = w3->qs + (size_t)act[i + 1] * (size_t)ng;
+                const uint8_t* q2 = w3->qs + (size_t)act[i + 2] * (size_t)ng;
+                const uint8_t* q3 = w3->qs + (size_t)act[i + 3] * (size_t)ng;
+                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                for (int32_t g = g0; g < g_end; g++) {
+                    const float* lg = lut + ((size_t)g << 8);
+                    a0 += lg[q0[g]]; a1 += lg[q1[g]]; a2 += lg[q2[g]]; a3 += lg[q3[g]];
+                }
+                acc[i + 0] += a0; acc[i + 1] += a1; acc[i + 2] += a2; acc[i + 3] += a3;
+            }
+            for (; i < na; i++) {
+                const uint8_t* qr = w3->qs + (size_t)act[i] * (size_t)ng;
+                float s = 0.0f;
+                for (int32_t g = g0; g < g_end; g++) s += lut[((size_t)g << 8) + qr[g]];
+                acc[i] += s;
+            }
+        }
+        for (int32_t i = 0; i < na; i++) {
+            int32_t r = act[i];
+            float g = hb[r];
+            hb[r] = (g * g) * (acc[i] * fp16_to_fp32(w3->sc[r]));
+        }
+        na = 0;
+    }
+    return zeros;
+}
+
+/* Exact FP32 Dual-Side Sparse W2^T column accumulation (`hb` has `na` active non-zeros). */
+static void gemv_w2_sparse_col_simd(const int8_t* w2t, const uint16_t* scales,
+                                    const int32_t* nz_idx, const float* nz_val, int32_t na,
+                                    int32_t d_model, int32_t stride, float* y_out) {
+    float tmp[64];
+    int32_t rb = 0;
+    for (; rb + 63 < d_model; rb += 64) {
+        v128_t a0 = wasm_f32x4_splat(0.0f), a1 = wasm_f32x4_splat(0.0f), a2 = wasm_f32x4_splat(0.0f), a3 = wasm_f32x4_splat(0.0f);
+        v128_t a4 = wasm_f32x4_splat(0.0f), a5 = wasm_f32x4_splat(0.0f), a6 = wasm_f32x4_splat(0.0f), a7 = wasm_f32x4_splat(0.0f);
+        v128_t a8 = wasm_f32x4_splat(0.0f), a9 = wasm_f32x4_splat(0.0f), a10 = wasm_f32x4_splat(0.0f), a11 = wasm_f32x4_splat(0.0f);
+        v128_t a12 = wasm_f32x4_splat(0.0f), a13 = wasm_f32x4_splat(0.0f), a14 = wasm_f32x4_splat(0.0f), a15 = wasm_f32x4_splat(0.0f);
+        for (int32_t k = 0; k < na; k++) {
+            const int8_t* col = w2t + (size_t)nz_idx[k] * (size_t)stride + rb;
+            v128_t vh = wasm_f32x4_splat(nz_val[k]);
+            #define SPW2_16(off, f0, f1, f2, f3) do { \
+                v128_t _m = wasm_v128_load(col + (off)); \
+                v128_t _ml = wasm_i16x8_extend_low_i8x16(_m); \
+                v128_t _mh = wasm_i16x8_extend_high_i8x16(_m); \
+                f0 = wasm_f32x4_add(f0, wasm_f32x4_mul(wasm_f32x4_convert_i32x4(wasm_i32x4_extend_low_i16x8(_ml)), vh)); \
+                f1 = wasm_f32x4_add(f1, wasm_f32x4_mul(wasm_f32x4_convert_i32x4(wasm_i32x4_extend_high_i16x8(_ml)), vh)); \
+                f2 = wasm_f32x4_add(f2, wasm_f32x4_mul(wasm_f32x4_convert_i32x4(wasm_i32x4_extend_low_i16x8(_mh)), vh)); \
+                f3 = wasm_f32x4_add(f3, wasm_f32x4_mul(wasm_f32x4_convert_i32x4(wasm_i32x4_extend_high_i16x8(_mh)), vh)); \
+            } while (0)
+            SPW2_16(0,  a0,  a1,  a2,  a3);
+            SPW2_16(16, a4,  a5,  a6,  a7);
+            SPW2_16(32, a8,  a9,  a10, a11);
+            SPW2_16(48, a12, a13, a14, a15);
+        }
+        wasm_v128_store(tmp + 0,  a0);  wasm_v128_store(tmp + 4,  a1);  wasm_v128_store(tmp + 8,  a2);  wasm_v128_store(tmp + 12, a3);
+        wasm_v128_store(tmp + 16, a4);  wasm_v128_store(tmp + 20, a5);  wasm_v128_store(tmp + 24, a6);  wasm_v128_store(tmp + 28, a7);
+        wasm_v128_store(tmp + 32, a8);  wasm_v128_store(tmp + 36, a9);  wasm_v128_store(tmp + 40, a10); wasm_v128_store(tmp + 44, a11);
+        wasm_v128_store(tmp + 48, a12); wasm_v128_store(tmp + 52, a13); wasm_v128_store(tmp + 56, a14); wasm_v128_store(tmp + 60, a15);
+        for (int32_t i = 0; i < 64; i++) y_out[rb + i] = tmp[i] * fp16_to_fp32(scales[rb + i]);
+    }
+    for (; rb < d_model; rb += 16) {
+        v128_t a0 = wasm_f32x4_splat(0.0f), a1 = wasm_f32x4_splat(0.0f), a2 = wasm_f32x4_splat(0.0f), a3 = wasm_f32x4_splat(0.0f);
+        for (int32_t k = 0; k < na; k++) {
+            const int8_t* col = w2t + (size_t)nz_idx[k] * (size_t)stride + rb;
+            v128_t vh = wasm_f32x4_splat(nz_val[k]);
+            SPW2_16(0, a0, a1, a2, a3);
+        }
+        #undef SPW2_16
+        wasm_v128_store(tmp + 0, a0); wasm_v128_store(tmp + 4, a1);
+        wasm_v128_store(tmp + 8, a2); wasm_v128_store(tmp + 12, a3);
+        int32_t rn = (rb + 16 <= d_model) ? 16 : (d_model - rb);
+        for (int32_t i = 0; i < rn; i++) y_out[rb + i] = tmp[i] * fp16_to_fp32(scales[rb + i]);
+    }
+}
+
+/* Quantize activation `x` into per-32-element deinterleaved 15-bit `int16_t` blocks for `i32x4.dot_i16x8_s` Q4_0 GEMV/GEMM. */
+static void quantize_q4_act(const float* x, int32_t cols, int32_t pcols,
+                            int16_t* qxe_out, int16_t* qxo_out, float* xsc_out) {
+    int32_t nb = pcols / 32;
+    for (int32_t b = 0; b < nb; b++) {
+        int32_t base = b * 32;
+        float max_abs = 0.0f;
+        if (base + 32 <= cols) {
+            v128_t vm0 = wasm_f32x4_abs(wasm_v128_load(x + base + 0));
+            v128_t vm1 = wasm_f32x4_abs(wasm_v128_load(x + base + 4));
+            vm0 = wasm_f32x4_max(vm0, wasm_f32x4_abs(wasm_v128_load(x + base + 8)));
+            vm1 = wasm_f32x4_max(vm1, wasm_f32x4_abs(wasm_v128_load(x + base + 12)));
+            vm0 = wasm_f32x4_max(vm0, wasm_f32x4_abs(wasm_v128_load(x + base + 16)));
+            vm1 = wasm_f32x4_max(vm1, wasm_f32x4_abs(wasm_v128_load(x + base + 20)));
+            vm0 = wasm_f32x4_max(vm0, wasm_f32x4_abs(wasm_v128_load(x + base + 24)));
+            vm1 = wasm_f32x4_max(vm1, wasm_f32x4_abs(wasm_v128_load(x + base + 28)));
+            v128_t vm = wasm_f32x4_max(vm0, vm1);
+            float a = wasm_f32x4_extract_lane(vm, 0), c = wasm_f32x4_extract_lane(vm, 1);
+            float d = wasm_f32x4_extract_lane(vm, 2), e = wasm_f32x4_extract_lane(vm, 3);
+            max_abs = a > c ? a : c;
+            if (d > max_abs) max_abs = d;
+            if (e > max_abs) max_abs = e;
+        } else {
+            for (int32_t i = 0; i < 32; i++) {
+                float v = (base + i < cols) ? FABSF(x[base + i]) : 0.0f;
+                if (v > max_abs) max_abs = v;
+            }
+        }
+        int16_t* dst_e = qxe_out + (size_t)b * 16u;
+        int16_t* dst_o = qxo_out + (size_t)b * 16u;
+        if (max_abs < 1e-12f) {
+            xsc_out[b] = 0.0f;
+            zero(dst_e, 16u * sizeof(int16_t));
+            zero(dst_o, 16u * sizeof(int16_t));
+            continue;
+        }
+        float inv_s = 16384.0f / max_abs;
+        xsc_out[b] = max_abs / 16384.0f;
+        for (int32_t i = 0; i < 16; i++) {
+            float xe = (base + 2 * i + 0 < cols) ? x[base + 2 * i + 0] * inv_s : 0.0f;
+            float xo = (base + 2 * i + 1 < cols) ? x[base + 2 * i + 1] * inv_s : 0.0f;
+            dst_e[i] = round_i16_clamped(xe, 16384);
+            dst_o[i] = round_i16_clamped(xo, 16384);
+        }
+    }
+}
+
+#define Q4_DOT_WEIGHTS(lo, hi, qxe0, qxe1, qxo0, qxo1) \
+    wasm_i32x4_add( \
+        wasm_i32x4_add(wasm_i32x4_dot_i16x8(wasm_i16x8_extend_low_i8x16(lo), qxe0), \
+                       wasm_i32x4_dot_i16x8(wasm_i16x8_extend_high_i8x16(lo), qxe1)), \
+        wasm_i32x4_add(wasm_i32x4_dot_i16x8(wasm_i16x8_extend_low_i8x16(hi), qxo0), \
+                       wasm_i32x4_dot_i16x8(wasm_i16x8_extend_high_i8x16(hi), qxo1)))
+
+static void gemv_q4_prequant(const Mat* w, const int16_t* qxe, const int16_t* qxo, const float* xsc, float* y) {
+    int32_t rows = w->rows, nb = w->pcols / 32, row_qb = w->pcols / 2;
+    const v128_t mask0f = wasm_i8x16_splat(0x0F);
+    const v128_t bias8  = wasm_i8x16_splat(8);
+
+    int32_t r = 0;
+    for (; r + 3 < rows; r += 4) {
+        const uint8_t* qr0 = w->qs + (size_t)r * (size_t)row_qb;
+        const uint8_t* qr1 = qr0 + row_qb;
+        const uint8_t* qr2 = qr1 + row_qb;
+        const uint8_t* qr3 = qr2 + row_qb;
+        const uint16_t* sr0 = w->sc + (size_t)r * (size_t)nb;
+        const uint16_t* sr1 = sr0 + nb;
+        const uint16_t* sr2 = sr1 + nb;
+        const uint16_t* sr3 = sr2 + nb;
+        v128_t acc0 = wasm_f32x4_splat(0.0f), acc1 = wasm_f32x4_splat(0.0f);
+        v128_t acc2 = wasm_f32x4_splat(0.0f), acc3 = wasm_f32x4_splat(0.0f);
+
+        for (int32_t b = 0; b < nb; b++) {
+            float xs = xsc[b];
+            if (xs == 0.0f) continue;
+            v128_t xe0 = wasm_v128_load(qxe + (size_t)b * 16u + 0);
+            v128_t xe1 = wasm_v128_load(qxe + (size_t)b * 16u + 8);
+            v128_t xo0 = wasm_v128_load(qxo + (size_t)b * 16u + 0);
+            v128_t xo1 = wasm_v128_load(qxo + (size_t)b * 16u + 8);
+            size_t boff = (size_t)b * 16u;
+
+            #define Q4_STEP_ROW(qr, sr, acc) do { \
+                v128_t _raw = wasm_v128_load((qr) + boff); \
+                v128_t _lo = wasm_i8x16_sub(wasm_v128_and(_raw, mask0f), bias8); \
+                v128_t _hi = wasm_i8x16_sub(wasm_v128_and(wasm_u16x8_shr(_raw, 4), mask0f), bias8); \
+                v128_t _d = Q4_DOT_WEIGHTS(_lo, _hi, xe0, xe1, xo0, xo1); \
+                acc = wasm_f32x4_add(acc, wasm_f32x4_mul(wasm_f32x4_convert_i32x4(_d), wasm_f32x4_splat(fp16_to_fp32((sr)[b]) * xs))); \
+            } while (0)
+            Q4_STEP_ROW(qr0, sr0, acc0);
+            Q4_STEP_ROW(qr1, sr1, acc1);
+            Q4_STEP_ROW(qr2, sr2, acc2);
+            Q4_STEP_ROW(qr3, sr3, acc3);
+            #undef Q4_STEP_ROW
+        }
+        y[r + 0] = hsum_f32x4(acc0);
+        y[r + 1] = hsum_f32x4(acc1);
+        y[r + 2] = hsum_f32x4(acc2);
+        y[r + 3] = hsum_f32x4(acc3);
+    }
+    for (; r < rows; r++) {
+        const uint8_t* qr = w->qs + (size_t)r * (size_t)row_qb;
+        const uint16_t* sr = w->sc + (size_t)r * (size_t)nb;
+        v128_t acc = wasm_f32x4_splat(0.0f);
+        for (int32_t b = 0; b < nb; b++) {
+            float xs = xsc[b];
+            if (xs == 0.0f) continue;
+            v128_t xe0 = wasm_v128_load(qxe + (size_t)b * 16u + 0);
+            v128_t xe1 = wasm_v128_load(qxe + (size_t)b * 16u + 8);
+            v128_t xo0 = wasm_v128_load(qxo + (size_t)b * 16u + 0);
+            v128_t xo1 = wasm_v128_load(qxo + (size_t)b * 16u + 8);
+            v128_t raw = wasm_v128_load(qr + (size_t)b * 16u);
+            v128_t lo = wasm_i8x16_sub(wasm_v128_and(raw, mask0f), bias8);
+            v128_t hi = wasm_i8x16_sub(wasm_v128_and(wasm_u16x8_shr(raw, 4), mask0f), bias8);
+            v128_t d = Q4_DOT_WEIGHTS(lo, hi, xe0, xe1, xo0, xo1);
+            acc = wasm_f32x4_add(acc, wasm_f32x4_mul(wasm_f32x4_convert_i32x4(d), wasm_f32x4_splat(fp16_to_fp32(sr[b]) * xs)));
+        }
+        y[r] = hsum_f32x4(acc);
+    }
+}
+
+static float gemv_q4_single_row(const Mat* w, const int16_t* qxe, const int16_t* qxo, const float* xsc, int32_t r) {
+    int32_t nb = w->pcols / 32, row_qb = w->pcols / 2;
+    const v128_t mask0f = wasm_i8x16_splat(0x0F);
+    const v128_t bias8  = wasm_i8x16_splat(8);
+    const uint8_t* qr = w->qs + (size_t)r * (size_t)row_qb;
+    const uint16_t* sr = w->sc + (size_t)r * (size_t)nb;
+    v128_t acc = wasm_f32x4_splat(0.0f);
+    for (int32_t b = 0; b < nb; b++) {
+        float xs = xsc[b];
+        if (xs == 0.0f) continue;
+        v128_t xe0 = wasm_v128_load(qxe + (size_t)b * 16u + 0);
+        v128_t xe1 = wasm_v128_load(qxe + (size_t)b * 16u + 8);
+        v128_t xo0 = wasm_v128_load(qxo + (size_t)b * 16u + 0);
+        v128_t xo1 = wasm_v128_load(qxo + (size_t)b * 16u + 8);
+        v128_t raw = wasm_v128_load(qr + (size_t)b * 16u);
+        v128_t lo = wasm_i8x16_sub(wasm_v128_and(raw, mask0f), bias8);
+        v128_t hi = wasm_i8x16_sub(wasm_v128_and(wasm_u16x8_shr(raw, 4), mask0f), bias8);
+        v128_t d = Q4_DOT_WEIGHTS(lo, hi, xe0, xe1, xo0, xo1);
+        acc = wasm_f32x4_add(acc, wasm_f32x4_mul(wasm_f32x4_convert_i32x4(d), wasm_f32x4_splat(fp16_to_fp32(sr[b]) * xs)));
+    }
+    return hsum_f32x4(acc);
+}
+
+static void gemv_fp32_simd(const Mat* w, const float* x, float* y) {
+    int32_t rows = w->rows, cols = w->cols;
+    int32_t r = 0;
+    for (; r + 3 < rows; r += 4) {
+        const float* r0 = w->f32 + (size_t)(r + 0) * cols;
+        const float* r1 = r0 + cols;
+        const float* r2 = r1 + cols;
+        const float* r3 = r2 + cols;
+        v128_t a0 = wasm_f32x4_splat(0.0f), a1 = wasm_f32x4_splat(0.0f);
+        v128_t a2 = wasm_f32x4_splat(0.0f), a3 = wasm_f32x4_splat(0.0f);
+        int32_t c = 0;
+        for (; c + 3 < cols; c += 4) {
+            v128_t vx = wasm_v128_load(x + c);
+            a0 = wasm_f32x4_add(a0, wasm_f32x4_mul(wasm_v128_load(r0 + c), vx));
+            a1 = wasm_f32x4_add(a1, wasm_f32x4_mul(wasm_v128_load(r1 + c), vx));
+            a2 = wasm_f32x4_add(a2, wasm_f32x4_mul(wasm_v128_load(r2 + c), vx));
+            a3 = wasm_f32x4_add(a3, wasm_f32x4_mul(wasm_v128_load(r3 + c), vx));
+        }
+        float s0 = hsum_f32x4(a0), s1 = hsum_f32x4(a1), s2 = hsum_f32x4(a2), s3 = hsum_f32x4(a3);
+        for (; c < cols; c++) {
+            float xc = x[c];
+            s0 += r0[c] * xc; s1 += r1[c] * xc; s2 += r2[c] * xc; s3 += r3[c] * xc;
+        }
+        y[r + 0] = s0; y[r + 1] = s1; y[r + 2] = s2; y[r + 3] = s3;
+    }
+    for (; r < rows; r++) {
+        const float* row = w->f32 + (size_t)r * cols;
+        v128_t a0 = wasm_f32x4_splat(0.0f);
+        int32_t c = 0;
+        for (; c + 3 < cols; c += 4) a0 = wasm_f32x4_add(a0, wasm_f32x4_mul(wasm_v128_load(row + c), wasm_v128_load(x + c)));
+        float s = hsum_f32x4(a0);
+        for (; c < cols; c++) s += row[c] * x[c];
+        y[r] = s;
+    }
+}
+#endif /* __wasm_simd128__ */
+
+/* L1d-blocked 32-row x 16-group T158 FP32 LUT GEMV (fallback when T158 packed tiles are omitted or WASM_SIMD=0) */
+static void gemv_t158_lut_blocked(const Mat* w, const float* lut, float* y) {
+    int32_t rows = w->rows, ng = w->pcols / 5;
+    float acc[32];
+    for (int32_t rb = 0; rb < rows; rb += 32) {
+        int32_t rn = (rb + 32 <= rows) ? 32 : (rows - rb);
+        for (int32_t i = 0; i < rn; i++) acc[i] = 0.0f;
+        for (int32_t g0 = 0; g0 < ng; g0 += 16) {
+            int32_t g_end = (g0 + 16 <= ng) ? (g0 + 16) : ng;
+            int32_t i = 0;
+            for (; i + 3 < rn; i += 4) {
+                const uint8_t* q0 = w->qs + (size_t)(rb + i + 0) * ng;
+                const uint8_t* q1 = q0 + ng;
+                const uint8_t* q2 = q1 + ng;
+                const uint8_t* q3 = q2 + ng;
+                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                for (int32_t g = g0; g < g_end; g++) {
+                    const float* lg = lut + ((size_t)g << 8);
+                    a0 += lg[q0[g]]; a1 += lg[q1[g]]; a2 += lg[q2[g]]; a3 += lg[q3[g]];
+                }
+                acc[i + 0] += a0; acc[i + 1] += a1; acc[i + 2] += a2; acc[i + 3] += a3;
+            }
+            for (; i < rn; i++) {
+                const uint8_t* qr = w->qs + (size_t)(rb + i) * ng;
+                float s = 0.0f;
+                for (int32_t g = g0; g < g_end; g++) s += lut[((size_t)g << 8) + qr[g]];
+                acc[i] += s;
+            }
+        }
+        for (int32_t i = 0; i < rn; i++) y[rb + i] = acc[i] * fp16_to_fp32(w->sc[rb + i]);
+    }
+}
+
+static float gemv_row_fallback(const Mat* w, const float* x, const float* lut, int32_t r) {
     if (w->qt == QUANT_FP32) {
         const float* row = w->f32 + (size_t)r * w->cols;
+#ifdef __wasm_simd128__
+        v128_t a = wasm_f32x4_splat(0.0f);
+        int32_t c = 0;
+        for (; c + 3 < w->cols; c += 4) a = wasm_f32x4_add(a, wasm_f32x4_mul(wasm_v128_load(row + c), wasm_v128_load(x + c)));
+        float s = hsum_f32x4(a);
+        for (; c < w->cols; c++) s += row[c] * x[c];
+        return s;
+#else
         float s = 0.0f;
         for (int32_t c = 0; c < w->cols; c++) s += row[c] * x[c];
         return s;
+#endif
     } else if (w->qt == QUANT_Q4_0) {
         int32_t nb = w->pcols / 32;
         const uint8_t* qrow = w->qs + (size_t)r * (w->pcols / 2);
@@ -358,8 +1070,10 @@ static float gemv_row(const Mat* w, const float* x, const float* lut, int32_t r)
             float bs = 0.0f;
             for (int32_t i = 0; i < 16; i++) {
                 uint8_t byte = qb[i];
-                bs += (float)((int32_t)(byte & 0x0Fu) - 8) * xb[2 * i] +
-                      (float)((int32_t)(byte >> 4) - 8) * xb[2 * i + 1];
+                float x0 = (b * 32 + 2 * i + 0 < w->cols) ? xb[2 * i + 0] : 0.0f;
+                float x1 = (b * 32 + 2 * i + 1 < w->cols) ? xb[2 * i + 1] : 0.0f;
+                bs += (float)((int32_t)(byte & 0x0Fu) - 8) * x0 +
+                      (float)((int32_t)(byte >> 4) - 8) * x1;
             }
             tot += bs * sc;
         }
@@ -368,21 +1082,217 @@ static float gemv_row(const Mat* w, const float* x, const float* lut, int32_t r)
         int32_t ng = w->pcols / 5;
         const uint8_t* qrow = w->qs + (size_t)r * ng;
         float sum = 0.0f;
-        for (int32_t g = 0; g < ng; g++) sum += lut[(size_t)g * 256u + qrow[g]];
+        for (int32_t g = 0; g < ng; g++) sum += lut[((size_t)g << 8) + qrow[g]];
         return sum * fp16_to_fp32(w->sc[r]);
     }
 }
 
 static void gemv(const Mat* w, const float* x, float* y) {
-    if (w->qt == QUANT_T158) build_lut(x, w->cols, g_lut);
-    for (int32_t r = 0; r < w->rows; r++) y[r] = gemv_row(w, x, g_lut, r);
+#ifdef __wasm_simd128__
+    if (w->qt == QUANT_T158) {
+        if (w->pk.qs) {
+            build_t158_i16_lut(x, w->cols, g_t158_i16_lut, g_t158_act_sc);
+            eval_t158_packed_mat(w, g_t158_i16_lut, g_t158_act_sc, y);
+        } else {
+            build_lut(x, w->cols, g_lut);
+            gemv_t158_lut_blocked(w, g_lut, y);
+        }
+        return;
+    }
+    if (w->qt == QUANT_Q4_0) {
+        quantize_q4_act(x, w->cols, w->pcols, g_q4_qxe, g_q4_qxo, g_q4_xsc);
+        gemv_q4_prequant(w, g_q4_qxe, g_q4_qxo, g_q4_xsc, y);
+        return;
+    }
+    gemv_fp32_simd(w, x, y);
+#else
+    if (w->qt == QUANT_T158) {
+        build_lut(x, w->cols, g_lut);
+        gemv_t158_lut_blocked(w, g_lut, y);
+        return;
+    }
+    for (int32_t r = 0; r < w->rows; r++) y[r] = gemv_row_fallback(w, x, g_lut, r);
+#endif
 }
+
+static void gemv_qkv(const Layer* L, const float* xb, float* q, float* k, float* v) {
+#ifdef __wasm_simd128__
+    if (L->wq.qt == QUANT_T158 && L->wq.pk.qs && L->wk.pk.qs && L->wv.pk.qs) {
+        build_t158_i16_lut(xb, L->wq.cols, g_t158_i16_lut, g_t158_act_sc);
+        eval_t158_packed_mat(&L->wq, g_t158_i16_lut, g_t158_act_sc, q);
+        eval_t158_packed_mat(&L->wk, g_t158_i16_lut, g_t158_act_sc, k);
+        eval_t158_packed_mat(&L->wv, g_t158_i16_lut, g_t158_act_sc, v);
+        return;
+    }
+    if (L->wq.qt == QUANT_Q4_0) {
+        quantize_q4_act(xb, L->wq.cols, L->wq.pcols, g_q4_qxe, g_q4_qxo, g_q4_xsc);
+        gemv_q4_prequant(&L->wq, g_q4_qxe, g_q4_qxo, g_q4_xsc, q);
+        gemv_q4_prequant(&L->wk, g_q4_qxe, g_q4_qxo, g_q4_xsc, k);
+        gemv_q4_prequant(&L->wv, g_q4_qxe, g_q4_qxo, g_q4_xsc, v);
+        return;
+    }
+#endif
+    if (L->wq.qt == QUANT_T158) {
+        build_lut(xb, L->wq.cols, g_lut);
+        gemv_t158_lut_blocked(&L->wq, g_lut, q);
+        gemv_t158_lut_blocked(&L->wk, g_lut, k);
+        gemv_t158_lut_blocked(&L->wv, g_lut, v);
+    } else {
+        gemv(&L->wq, xb, q);
+        gemv(&L->wk, xb, k);
+        gemv(&L->wv, xb, v);
+    }
+}
+
+#ifdef __wasm_simd128__
+/* Multi-token batched GEMM (`cnt` tokens <= PREFILL_B) sharing weight loads across tokens during prefill. */
+static void gemm_batch(const Mat* w, const float* x_batch, int32_t x_stride, float* y_batch, int32_t y_stride, int32_t cnt) {
+    if (cnt == 1) {
+        gemv(w, x_batch, y_batch);
+        return;
+    }
+    if (w->qt == QUANT_Q4_0) {
+        int32_t rows = w->rows, nb = w->pcols / 32, row_qb = w->pcols / 2;
+        size_t q_stride = (size_t)g_max_q4_blks * 16u;
+        size_t s_stride = (size_t)g_max_q4_blks;
+        for (int32_t t = 0; t < cnt; t++) {
+            quantize_q4_act(x_batch + (size_t)t * x_stride, w->cols, w->pcols,
+                            g_q4_qxe + (size_t)t * q_stride, g_q4_qxo + (size_t)t * q_stride,
+                            g_q4_xsc + (size_t)t * s_stride);
+        }
+        const v128_t mask0f = wasm_i8x16_splat(0x0F);
+        const v128_t bias8  = wasm_i8x16_splat(8);
+        for (int32_t r = 0; r < rows; r++) {
+            const uint8_t* qr = w->qs + (size_t)r * (size_t)row_qb;
+            const uint16_t* sr = w->sc + (size_t)r * (size_t)nb;
+            v128_t acc[PREFILL_B];
+            for (int32_t t = 0; t < cnt; t++) acc[t] = wasm_f32x4_splat(0.0f);
+            for (int32_t b = 0; b < nb; b++) {
+                v128_t raw = wasm_v128_load(qr + (size_t)b * 16u);
+                v128_t lo = wasm_i8x16_sub(wasm_v128_and(raw, mask0f), bias8);
+                v128_t hi = wasm_i8x16_sub(wasm_v128_and(wasm_u16x8_shr(raw, 4), mask0f), bias8);
+                v128_t wlo0 = wasm_i16x8_extend_low_i8x16(lo), wlo1 = wasm_i16x8_extend_high_i8x16(lo);
+                v128_t whi0 = wasm_i16x8_extend_low_i8x16(hi), whi1 = wasm_i16x8_extend_high_i8x16(hi);
+                float wsc = fp16_to_fp32(sr[b]);
+                for (int32_t t = 0; t < cnt; t++) {
+                    float xs = g_q4_xsc[(size_t)t * s_stride + b];
+                    if (xs == 0.0f) continue;
+                    const int16_t* pe = g_q4_qxe + (size_t)t * q_stride + (size_t)b * 16u;
+                    const int16_t* po = g_q4_qxo + (size_t)t * q_stride + (size_t)b * 16u;
+                    v128_t d = wasm_i32x4_add(
+                        wasm_i32x4_add(wasm_i32x4_dot_i16x8(wlo0, wasm_v128_load(pe)), wasm_i32x4_dot_i16x8(wlo1, wasm_v128_load(pe + 8))),
+                        wasm_i32x4_add(wasm_i32x4_dot_i16x8(whi0, wasm_v128_load(po)), wasm_i32x4_dot_i16x8(whi1, wasm_v128_load(po + 8))));
+                    acc[t] = wasm_f32x4_add(acc[t], wasm_f32x4_mul(wasm_f32x4_convert_i32x4(d), wasm_f32x4_splat(wsc * xs)));
+                }
+            }
+            for (int32_t t = 0; t < cnt; t++) y_batch[(size_t)t * y_stride + r] = hsum_f32x4(acc[t]);
+        }
+        return;
+    }
+    if (w->qt == QUANT_T158 && w->pk.qs) {
+        const PackedT158* pm = &w->pk;
+        size_t l_stride = (size_t)g_max_t158_blks * 320u;
+        size_t s_stride = (size_t)g_max_t158_blks;
+        for (int32_t t = 0; t < cnt; t++) {
+            build_t158_i16_lut(x_batch + (size_t)t * x_stride, w->cols,
+                               g_t158_i16_lut + (size_t)t * l_stride, g_t158_act_sc + (size_t)t * s_stride);
+        }
+        const v128_t mask0f = wasm_i8x16_splat(0x0F);
+        int32_t n_rb = pm->n_rb, n_blocks = pm->n_blocks, n_quads = pm->n_quads, rows = w->rows;
+        float tmp[16];
+        for (int32_t rb = 0; rb < n_rb; rb++) {
+            const uint8_t* base0 = pm->qs + (size_t)rb * (size_t)n_quads * 16u;
+            v128_t f0[PREFILL_B], f1[PREFILL_B], f2[PREFILL_B], f3[PREFILL_B];
+            for (int32_t t = 0; t < cnt; t++) {
+                f0[t] = f1[t] = f2[t] = f3[t] = wasm_f32x4_splat(0.0f);
+            }
+            for (int32_t blk = 0; blk < n_blocks; blk++) {
+                const uint8_t* wp0 = base0 + (size_t)blk * 5u * 16u;
+                v128_t si0[PREFILL_B], si1[PREFILL_B], si2[PREFILL_B], si3[PREFILL_B];
+                for (int32_t t = 0; t < cnt; t++) {
+                    si0[t] = si1[t] = si2[t] = si3[t] = wasm_i32x4_splat(0);
+                }
+                for (int32_t q = 0; q < 5; q++) {
+                    v128_t wv = wasm_v128_load(wp0 + q * 16);
+                    v128_t idx0 = wasm_v128_and(wv, mask0f);
+                    v128_t idx1 = wasm_v128_and(wasm_u16x8_shr(wv, 4), mask0f);
+                    for (int32_t t = 0; t < cnt; t++) {
+                        const uint8_t* lp = g_t158_i16_lut + (size_t)t * l_stride + (size_t)blk * 320u + q * 64;
+                        v128_t lo0 = wasm_i8x16_swizzle(wasm_v128_load(lp + 0),  idx0);
+                        v128_t hi0 = wasm_i8x16_swizzle(wasm_v128_load(lp + 16), idx0);
+                        v128_t lo1 = wasm_i8x16_swizzle(wasm_v128_load(lp + 32), idx1);
+                        v128_t hi1 = wasm_i8x16_swizzle(wasm_v128_load(lp + 48), idx1);
+                        v128_t p0l = wasm_i8x16_shuffle(lo0, hi0, 0,16, 1,17, 2,18, 3,19, 4,20, 5,21, 6,22, 7,23);
+                        v128_t p1l = wasm_i8x16_shuffle(lo1, hi1, 0,16, 1,17, 2,18, 3,19, 4,20, 5,21, 6,22, 7,23);
+                        v128_t p0h = wasm_i8x16_shuffle(lo0, hi0, 8,24, 9,25, 10,26, 11,27, 12,28, 13,29, 14,30, 15,31);
+                        v128_t p1h = wasm_i8x16_shuffle(lo1, hi1, 8,24, 9,25, 10,26, 11,27, 12,28, 13,29, 14,30, 15,31);
+                        si0[t] = wasm_i32x4_add(si0[t], wasm_i32x4_add(wasm_i32x4_extend_low_i16x8(p0l),  wasm_i32x4_extend_low_i16x8(p1l)));
+                        si1[t] = wasm_i32x4_add(si1[t], wasm_i32x4_add(wasm_i32x4_extend_high_i16x8(p0l), wasm_i32x4_extend_high_i16x8(p1l)));
+                        si2[t] = wasm_i32x4_add(si2[t], wasm_i32x4_add(wasm_i32x4_extend_low_i16x8(p0h),  wasm_i32x4_extend_low_i16x8(p1h)));
+                        si3[t] = wasm_i32x4_add(si3[t], wasm_i32x4_add(wasm_i32x4_extend_high_i16x8(p0h), wasm_i32x4_extend_high_i16x8(p1h)));
+                    }
+                }
+                for (int32_t t = 0; t < cnt; t++) {
+                    float sc = g_t158_act_sc[(size_t)t * s_stride + blk];
+                    if (sc == 0.0f) continue;
+                    v128_t vsc = wasm_f32x4_splat(sc);
+                    T158_I32_TO_F32_ACC(si0[t], si1[t], si2[t], si3[t], vsc, f0[t], f1[t], f2[t], f3[t]);
+                }
+            }
+            int32_t rbase = rb * 16;
+            int32_t rn = (rbase + 16 <= rows) ? 16 : (rows - rbase);
+            for (int32_t t = 0; t < cnt; t++) {
+                wasm_v128_store(tmp + 0, f0[t]); wasm_v128_store(tmp + 4, f1[t]);
+                wasm_v128_store(tmp + 8, f2[t]); wasm_v128_store(tmp + 12, f3[t]);
+                float* yt = y_batch + (size_t)t * y_stride + rbase;
+                for (int32_t i = 0; i < rn; i++) yt[i] = tmp[i] * fp16_to_fp32(w->sc[rbase + i]);
+            }
+        }
+        return;
+    }
+    if (w->qt == QUANT_FP32) {
+        int32_t rows = w->rows, cols = w->cols;
+        for (int32_t r = 0; r < rows; r++) {
+            const float* row = w->f32 + (size_t)r * cols;
+            v128_t acc[PREFILL_B];
+            for (int32_t t = 0; t < cnt; t++) acc[t] = wasm_f32x4_splat(0.0f);
+            int32_t c = 0;
+            for (; c + 3 < cols; c += 4) {
+                v128_t vw = wasm_v128_load(row + c);
+                for (int32_t t = 0; t < cnt; t++) {
+                    acc[t] = wasm_f32x4_add(acc[t], wasm_f32x4_mul(vw, wasm_v128_load(x_batch + (size_t)t * x_stride + c)));
+                }
+            }
+            for (int32_t t = 0; t < cnt; t++) {
+                float s = hsum_f32x4(acc[t]);
+                for (int32_t k = c; k < cols; k++) s += row[k] * x_batch[(size_t)t * x_stride + k];
+                y_batch[(size_t)t * y_stride + r] = s;
+            }
+        }
+        return;
+    }
+    for (int32_t t = 0; t < cnt; t++) {
+        gemv(w, x_batch + (size_t)t * x_stride, y_batch + (size_t)t * y_stride);
+    }
+}
+#endif
 
 static void rope(float* vec, int32_t nh, int32_t hd, const float* rc, const float* rs) {
     int32_t half = hd / 2;
     for (int32_t h = 0; h < nh; h++) {
         float* vh = vec + (size_t)h * hd;
-        for (int32_t i = 0; i < half; i++) {
+        int32_t i = 0;
+#ifdef __wasm_simd128__
+        for (; i + 3 < half; i += 4) {
+            v128_t v0 = wasm_v128_load(vh + i);
+            v128_t v1 = wasm_v128_load(vh + i + half);
+            v128_t c  = wasm_v128_load(rc + i);
+            v128_t s  = wasm_v128_load(rs + i);
+            wasm_v128_store(vh + i,        wasm_f32x4_sub(wasm_f32x4_mul(v0, c), wasm_f32x4_mul(v1, s)));
+            wasm_v128_store(vh + i + half, wasm_f32x4_add(wasm_f32x4_mul(v0, s), wasm_f32x4_mul(v1, c)));
+        }
+#endif
+        for (; i < half; i++) {
             float v0 = vh[i], v1 = vh[i + half];
             vh[i] = v0 * rc[i] - v1 * rs[i];
             vh[i + half] = v0 * rs[i] + v1 * rc[i];
@@ -393,38 +1303,182 @@ static void rope(float* vec, int32_t nh, int32_t hd, const float* rc, const floa
 static void qknorm(float* vec, int32_t nh, int32_t hd, float eps) {
     for (int32_t h = 0; h < nh; h++) {
         float* vh = vec + (size_t)h * hd;
+#ifdef __wasm_simd128__
+        v128_t a = wasm_f32x4_splat(0.0f);
+        int32_t i = 0;
+        for (; i + 3 < hd; i += 4) {
+            v128_t v = wasm_v128_load(vh + i);
+            a = wasm_f32x4_add(a, wasm_f32x4_mul(v, v));
+        }
+        float ss = hsum_f32x4(a);
+        for (; i < hd; i++) ss += vh[i] * vh[i];
+        float inv = 1.0f / SQRTF(ss / (float)hd + eps);
+        v128_t vinv = wasm_f32x4_splat(inv);
+        i = 0;
+        for (; i + 3 < hd; i += 4) wasm_v128_store(vh + i, wasm_f32x4_mul(wasm_v128_load(vh + i), vinv));
+        for (; i < hd; i++) vh[i] *= inv;
+#else
         float ss = 0.0f;
         for (int32_t i = 0; i < hd; i++) ss += vh[i] * vh[i];
         float inv = 1.0f / SQRTF(ss / (float)hd + eps);
         for (int32_t i = 0; i < hd; i++) vh[i] *= inv;
+#endif
     }
+}
+
+static void attention_step(int32_t pos, size_t layer_off, const float* q_in, float* out_xb2) {
+    const Cfg* c = &g_cfg;
+    int32_t hd = c->head_dim, kvdim = c->n_kv_heads * hd, kv_mul = c->n_heads / c->n_kv_heads;
+    float inv_sqrt_hd = 1.0f / SQRTF((float)hd);
+
+    for (int32_t h = 0; h < c->n_heads; h++) {
+        const float* qh = q_in + (size_t)h * hd;
+        int32_t kvh = h / kv_mul;
+        float* ah = g_att + (size_t)h * c->max_seq_len;
+        const float* kc_base = g_kc + layer_off + (size_t)kvh * hd;
+        const float* vc_base = g_vc + layer_off + (size_t)kvh * hd;
+        float max_s = -1e30f;
+
+        for (int32_t t = 0; t <= pos; t++) {
+            const float* kh = kc_base + (size_t)t * kvdim;
+#ifdef __wasm_simd128__
+            v128_t a0 = wasm_f32x4_splat(0.0f), a1 = wasm_f32x4_splat(0.0f);
+            int32_t i = 0;
+            for (; i + 7 < hd; i += 8) {
+                a0 = wasm_f32x4_add(a0, wasm_f32x4_mul(wasm_v128_load(qh + i),     wasm_v128_load(kh + i)));
+                a1 = wasm_f32x4_add(a1, wasm_f32x4_mul(wasm_v128_load(qh + i + 4), wasm_v128_load(kh + i + 4)));
+            }
+            float dot = hsum_f32x4(wasm_f32x4_add(a0, a1));
+            for (; i < hd; i++) dot += qh[i] * kh[i];
+#else
+            float dot = 0.0f;
+            for (int32_t i = 0; i < hd; i++) dot += qh[i] * kh[i];
+#endif
+            dot *= inv_sqrt_hd;
+            ah[t] = dot;
+            if (dot > max_s) max_s = dot;
+        }
+        float sum_e = 0.0f;
+        for (int32_t t = 0; t <= pos; t++) { float e = js_expf(ah[t] - max_s); ah[t] = e; sum_e += e; }
+        float inv_se = 1.0f / sum_e;
+        float* oh = out_xb2 + (size_t)h * hd;
+        zero(oh, (size_t)hd * sizeof(float));
+        for (int32_t t = 0; t <= pos; t++) {
+            float a = ah[t] * inv_se;
+            const float* vh = vc_base + (size_t)t * kvdim;
+#ifdef __wasm_simd128__
+            v128_t va = wasm_f32x4_splat(a);
+            int32_t i = 0;
+            for (; i + 7 < hd; i += 8) {
+                wasm_v128_store(oh + i,     wasm_f32x4_add(wasm_v128_load(oh + i),     wasm_f32x4_mul(va, wasm_v128_load(vh + i))));
+                wasm_v128_store(oh + i + 4, wasm_f32x4_add(wasm_v128_load(oh + i + 4), wasm_f32x4_mul(va, wasm_v128_load(vh + i + 4))));
+            }
+            for (; i < hd; i++) oh[i] += a * vh[i];
+#else
+            for (int32_t i = 0; i < hd; i++) oh[i] += a * vh[i];
+#endif
+        }
+    }
+}
+
+/* Evaluate W1 + W3 + GLU into `hb` using `xb` (reusing the activation LUT / Q4 quantization across W1 & W3!). */
+static uint64_t ffn_up_glu(const Layer* L, const float* xb, float* hb, float* hb2, int record_sparsity) {
+    const Cfg* c = &g_cfg;
+    int32_t d = c->d_model, ff = c->d_ff;
+    if (c->arch_flags & FLAG_SILU) {
+#ifdef __wasm_simd128__
+        if (L->w1.qt == QUANT_Q4_0) {
+            quantize_q4_act(xb, d, L->w1.pcols, g_q4_qxe, g_q4_qxo, g_q4_xsc);
+            gemv_q4_prequant(&L->w1, g_q4_qxe, g_q4_qxo, g_q4_xsc, hb);
+            gemv_q4_prequant(&L->w3, g_q4_qxe, g_q4_qxo, g_q4_xsc, hb2);
+        } else if (L->w1.qt == QUANT_T158 && L->w1.pk.qs && L->w3.pk.qs) {
+            build_t158_i16_lut(xb, d, g_t158_i16_lut, g_t158_act_sc);
+            eval_t158_packed_mat(&L->w1, g_t158_i16_lut, g_t158_act_sc, hb);
+            eval_t158_packed_mat(&L->w3, g_t158_i16_lut, g_t158_act_sc, hb2);
+        } else
+#endif
+        {
+            gemv(&L->w1, xb, hb);
+            gemv(&L->w3, xb, hb2);
+        }
+        for (int32_t i = 0; i < ff; i++) {
+            float g = hb[i];
+            hb[i] = (g / (1.0f + js_expf(-g))) * hb2[i];
+        }
+        return 0;
+    }
+
+    uint64_t zeros = 0;
+#ifdef __wasm_simd128__
+    if (L->w1.qt == QUANT_T158 && L->w1.pk.qs) {
+        build_t158_i16_lut(xb, d, g_t158_i16_lut, g_t158_act_sc);
+        eval_t158_packed_mat(&L->w1, g_t158_i16_lut, g_t158_act_sc, hb);
+        zeros = eval_t158_sparse_w3_lut(&L->w3, xb, g_lut, hb);
+    } else if (L->w1.qt == QUANT_Q4_0) {
+        quantize_q4_act(xb, d, L->w1.pcols, g_q4_qxe, g_q4_qxo, g_q4_xsc);
+        gemv_q4_prequant(&L->w1, g_q4_qxe, g_q4_qxo, g_q4_xsc, hb);
+        for (int32_t r = 0; r < ff; r++) {
+            float g = hb[r];
+            if (g <= 0.0f) { hb[r] = 0.0f; zeros++; }
+            else hb[r] = (g * g) * gemv_q4_single_row(&L->w3, g_q4_qxe, g_q4_qxo, g_q4_xsc, r);
+        }
+    } else
+#endif
+    {
+        if (L->w1.qt == QUANT_T158) {
+            build_lut(xb, d, g_lut);
+            gemv_t158_lut_blocked(&L->w1, g_lut, hb);
+        } else {
+            gemv(&L->w1, xb, hb);
+        }
+        for (int32_t r = 0; r < ff; r++) {
+            float g = hb[r];
+            if (g <= 0.0f) { hb[r] = 0.0f; zeros++; }
+            else hb[r] = (g * g) * gemv_row_fallback(&L->w3, xb, g_lut, r);
+        }
+    }
+    if (record_sparsity) {
+        g_ffn_zero += zeros;
+        g_ffn_total += (uint64_t)ff;
+    }
+    return zeros;
+}
+
+static void ffn_down_w2(const Layer* L, const float* hb, float* xb_out) {
+#ifdef __wasm_simd128__
+    const Cfg* c = &g_cfg;
+    if (L->w2_col && !(c->arch_flags & FLAG_SILU)) {
+        int32_t na = 0;
+        for (int32_t k = 0; k < c->d_ff; k++) {
+            float v = hb[k];
+            if (v != 0.0f) {
+                g_nz_idx[na] = k;
+                g_nz_val[na] = v;
+                na++;
+            }
+        }
+        if (na == 0) {
+            zero(xb_out, (size_t)c->d_model * sizeof(float));
+            return;
+        }
+        /* Take exact FP32 sparse W2^T column kernel when >= 60% sparse (na * 5 <= d_ff * 2) */
+        if (na * 5 <= c->d_ff * 2) {
+            gemv_w2_sparse_col_simd(L->w2_col, L->w2.sc, g_nz_idx, g_nz_val, na, c->d_model, g_w2_stride, xb_out);
+            return;
+        }
+    }
+#endif
+    gemv(&L->w2, hb, xb_out);
 }
 
 static void ffn(const Layer* L) {
     const Cfg* c = &g_cfg;
     int32_t d = c->d_model;
     rmsnorm(g_xb, g_x, L->rms_ffn, d, c->rms_eps);
-    gemv(&L->w1, g_xb, g_hb);
-    if (c->arch_flags & FLAG_SILU) {
-        gemv(&L->w3, g_xb, g_hb2);
-        for (int32_t i = 0; i < c->d_ff; i++) {
-            float g = g_hb[i];
-            g_hb[i] = (g / (1.0f + js_expf(-g))) * g_hb2[i];
-        }
-    } else {
-        uint64_t zeros = 0;
-        if (L->w3.qt == QUANT_T158) build_lut(g_xb, d, g_lut);
-        for (int32_t r = 0; r < c->d_ff; r++) {
-            float g = g_hb[r];
-            if (g <= 0.0f) { g_hb[r] = 0.0f; zeros++; }
-            else g_hb[r] = (g * g) * gemv_row(&L->w3, g_xb, g_lut, r);
-        }
-        g_ffn_zero += zeros;
-        g_ffn_total += (uint64_t)c->d_ff;
-    }
+    ffn_up_glu(L, g_xb, g_hb, g_hb2, 1);
     if (c->use_subln) rmsnorm(g_hb, g_hb, L->rms_sub_ffn, c->d_ff, c->rms_eps);
-    gemv(&L->w2, g_hb, g_xb);
-    for (int32_t i = 0; i < d; i++) g_x[i] += g_xb[i];
+    ffn_down_w2(L, g_hb, g_xb);
+    vec_add_inplace(g_x, g_xb, d);
 }
 
 static int32_t clamp_pos(int32_t pos) {
@@ -440,30 +1494,21 @@ EXPORT void shale_embed(int32_t token) {
     copyf(g_x, g_tok_emb + (size_t)token * c->d_model, (size_t)c->d_model);
 }
 
-/* Run transformer layers [l0, l1) on the residual stream in shale_x_ptr().
- * Requires [l0, l1) within [g_first_layer, g_last_layer]. */
+/* Run transformer layers [l0, l1) on the residual stream in shale_x_ptr(). */
 EXPORT int32_t shale_layers(int32_t pos, int32_t l0, int32_t l1) {
     const Cfg* c = &g_cfg;
     if (l0 < g_first_layer || l1 > g_last_layer || l0 > l1) return -1;
     pos = clamp_pos(pos);
     int32_t d = c->d_model, hd = c->head_dim;
-    int32_t kvdim = c->n_kv_heads * hd, kv_mul = c->n_heads / c->n_kv_heads;
+    int32_t kvdim = c->n_kv_heads * hd;
     int32_t half = hd / 2;
-    float inv_sqrt_hd = 1.0f / SQRTF((float)hd);
     const float* rc = g_rcos + (size_t)pos * half;
     const float* rs = g_rsin + (size_t)pos * half;
 
     for (int32_t l = l0; l < l1; l++) {
         const Layer* L = &g_layers[l];
         rmsnorm(g_xb, g_x, L->rms_att, d, c->rms_eps);
-        if (L->wq.qt == QUANT_T158) {
-            build_lut(g_xb, d, g_lut);
-            for (int32_t r = 0; r < L->wq.rows; r++) g_q[r] = gemv_row(&L->wq, g_xb, g_lut, r);
-            for (int32_t r = 0; r < L->wk.rows; r++) g_k[r] = gemv_row(&L->wk, g_xb, g_lut, r);
-            for (int32_t r = 0; r < L->wv.rows; r++) g_v[r] = gemv_row(&L->wv, g_xb, g_lut, r);
-        } else {
-            gemv(&L->wq, g_xb, g_q); gemv(&L->wk, g_xb, g_k); gemv(&L->wv, g_xb, g_v);
-        }
+        gemv_qkv(L, g_xb, g_q, g_k, g_v);
         rope(g_q, c->n_heads, hd, rc, rs);
         rope(g_k, c->n_kv_heads, hd, rc, rs);
         if (c->arch_flags & FLAG_QKNORM) {
@@ -472,43 +1517,56 @@ EXPORT int32_t shale_layers(int32_t pos, int32_t l0, int32_t l1) {
         }
         if (c->arch_flags & FLAG_VRES) {
             if (l == 0) copyf(g_v0, g_v, (size_t)kvdim);
-            else for (int32_t i = 0; i < kvdim; i++) g_v[i] = 0.5f * (g_v[i] + g_v0[i]);
+            else {
+#ifdef __wasm_simd128__
+                v128_t half_v = wasm_f32x4_splat(0.5f);
+                int32_t i = 0;
+                for (; i + 3 < kvdim; i += 4) {
+                    wasm_v128_store(g_v + i, wasm_f32x4_mul(half_v, wasm_f32x4_add(wasm_v128_load(g_v + i), wasm_v128_load(g_v0 + i))));
+                }
+                for (; i < kvdim; i++) g_v[i] = 0.5f * (g_v[i] + g_v0[i]);
+#else
+                for (int32_t i = 0; i < kvdim; i++) g_v[i] = 0.5f * (g_v[i] + g_v0[i]);
+#endif
+            }
         }
         size_t layer_off = (size_t)(l - g_first_layer) * c->max_seq_len * kvdim;
         copyf(g_kc + layer_off + (size_t)pos * kvdim, g_k, (size_t)kvdim);
         copyf(g_vc + layer_off + (size_t)pos * kvdim, g_v, (size_t)kvdim);
 
-        for (int32_t h = 0; h < c->n_heads; h++) {
-            const float* qh = g_q + h * hd;
-            int32_t kvh = h / kv_mul;
-            float* ah = g_att + (size_t)h * c->max_seq_len;
-            float max_s = -1e30f;
-            for (int32_t t = 0; t <= pos; t++) {
-                const float* kh = g_kc + layer_off + (size_t)t * kvdim + (size_t)kvh * hd;
-                float dot = 0.0f;
-                for (int32_t i = 0; i < hd; i++) dot += qh[i] * kh[i];
-                dot *= inv_sqrt_hd;
-                ah[t] = dot;
-                if (dot > max_s) max_s = dot;
-            }
-            float sum_e = 0.0f;
-            for (int32_t t = 0; t <= pos; t++) { float e = js_expf(ah[t] - max_s); ah[t] = e; sum_e += e; }
-            float inv_se = 1.0f / sum_e;
-            for (int32_t t = 0; t <= pos; t++) ah[t] *= inv_se;
-            float* oh = g_xb2 + h * hd;
-            for (int32_t i = 0; i < hd; i++) oh[i] = 0.0f;
-            for (int32_t t = 0; t <= pos; t++) {
-                float a = ah[t];
-                const float* vh = g_vc + layer_off + (size_t)t * kvdim + (size_t)kvh * hd;
-                for (int32_t i = 0; i < hd; i++) oh[i] += a * vh[i];
-            }
-        }
+        attention_step(pos, layer_off, g_q, g_xb2);
         if (c->use_subln) rmsnorm(g_xb2, g_xb2, L->rms_sub_att, c->n_heads * hd, c->rms_eps);
         gemv(&L->wo, g_xb2, g_xb);
-        for (int32_t i = 0; i < d; i++) g_x[i] += g_xb[i];
+        vec_add_inplace(g_x, g_xb, d);
         ffn(L);
     }
     return 0;
+}
+
+static int32_t argmax_f32(const float* v, int32_t n) {
+    int32_t best = 0;
+    float bv = v[0];
+#ifdef __wasm_simd128__
+    v128_t vbv = wasm_f32x4_splat(bv);
+    int32_t i = 4;
+    for (int32_t k = 1; k < 4 && k < n; k++) {
+        if (v[k] > bv) { bv = v[k]; best = k; }
+    }
+    vbv = wasm_f32x4_splat(bv);
+    for (; i + 3 < n; i += 4) {
+        v128_t cur = wasm_v128_load(v + i);
+        if (wasm_i32x4_bitmask(wasm_f32x4_gt(cur, vbv))) {
+            for (int32_t k = 0; k < 4; k++) {
+                if (v[i + k] > bv) { bv = v[i + k]; best = i + k; }
+            }
+            vbv = wasm_f32x4_splat(bv);
+        }
+    }
+    for (; i < n; i++) if (v[i] > bv) { bv = v[i]; best = i; }
+#else
+    for (int32_t i = 1; i < n; i++) if (v[i] > bv) { bv = v[i]; best = i; }
+#endif
+    return best;
 }
 
 /* Final RMSNorm + lm_head (+ softcap); returns greedy argmax, logits at shale_logits_ptr(). */
@@ -517,11 +1575,30 @@ EXPORT int32_t shale_head(void) {
     if (!g_has_head || !g_rms_final) return -1;
     rmsnorm(g_xb, g_x, g_rms_final, c->d_model, c->rms_eps);
     gemv(&g_head, g_xb, g_logits);
-    if (c->arch_flags & FLAG_SOFTCAP)
+    if (c->arch_flags & FLAG_SOFTCAP) {
         for (int32_t i = 0; i < c->vocab_size; i++) g_logits[i] = 30.0f * js_tanhf(g_logits[i] / 30.0f);
-    int32_t best = 0; float bv = g_logits[0];
-    for (int32_t i = 1; i < c->vocab_size; i++) if (g_logits[i] > bv) { bv = g_logits[i]; best = i; }
-    return best;
+    }
+    return argmax_f32(g_logits, c->vocab_size);
+}
+
+EXPORT int32_t shale_head_penalized(const int32_t* recent, int32_t n_recent, float rep_pen) {
+    const Cfg* c = &g_cfg;
+    if (!g_has_head || !g_rms_final) return -1;
+    rmsnorm(g_xb, g_x, g_rms_final, c->d_model, c->rms_eps);
+    gemv(&g_head, g_xb, g_logits);
+    if (c->arch_flags & FLAG_SOFTCAP) {
+        for (int32_t i = 0; i < c->vocab_size; i++) g_logits[i] = 30.0f * js_tanhf(g_logits[i] / 30.0f);
+    }
+    if (rep_pen > 1.0f && recent && n_recent > 0) {
+        for (int32_t i = 0; i < n_recent; i++) {
+            int32_t id = recent[i];
+            if (id >= 0 && id < c->vocab_size) {
+                float lv = g_logits[id];
+                g_logits[id] = (lv > 0.0f) ? (lv / rep_pen) : (lv * rep_pen);
+            }
+        }
+    }
+    return argmax_f32(g_logits, c->vocab_size);
 }
 
 EXPORT int32_t shale_forward(int32_t token, int32_t pos) {
@@ -531,15 +1608,165 @@ EXPORT int32_t shale_forward(int32_t token, int32_t pos) {
     return shale_head();
 }
 
+EXPORT int32_t shale_forward_penalized(int32_t token, int32_t pos, const int32_t* recent, int32_t n_recent, float rep_pen) {
+    if (!g_has_emb || !g_has_head) return -1;
+    shale_embed(token);
+    if (shale_layers(pos, g_first_layer, g_last_layer)) return -1;
+    return shale_head_penalized(recent, n_recent, rep_pen);
+}
+
+/* Multi-token greedy decode burst: executes `steps` consecutive greedy tokens inside one WASM call. */
+EXPORT int32_t shale_forward_burst(int32_t first_token, int32_t start_pos, int32_t steps, int32_t* out_tokens) {
+    if (!g_has_emb || !g_has_head || !out_tokens || steps <= 0) return -1;
+    if (start_pos < 0 || start_pos + steps > g_cfg.max_seq_len) return -1;
+    int32_t tok = first_token;
+    for (int32_t s = 0; s < steps; s++) {
+        tok = shale_forward(tok, start_pos + s);
+        if (tok < 0) return -1;
+        out_tokens[s] = tok;
+    }
+    return steps;
+}
+
+#ifdef __wasm_simd128__
+/* Run layers [l0, l1) across `cnt` (1..PREFILL_B) consecutive tokens already loaded in `g_bx[0..cnt-1]`. */
+static void run_layers_chunk_simd(int32_t start_pos, int32_t cnt, int32_t l0, int32_t l1,
+                                  const float* v0_batch /* optional [cnt * kvdim] when l0 > 0 && VRES */) {
+    const Cfg* c = &g_cfg;
+    int32_t d = c->d_model, hd = c->head_dim, qdim = c->n_heads * hd, kvdim = c->n_kv_heads * hd, ff = c->d_ff;
+    int32_t half = hd / 2;
+    int32_t vres = (c->arch_flags & FLAG_VRES) ? 1 : 0;
+
+    for (int32_t l = l0; l < l1; l++) {
+        const Layer* L = &g_layers[l];
+        for (int32_t t = 0; t < cnt; t++) {
+            rmsnorm(g_bxb + (size_t)t * d, g_bx + (size_t)t * d, L->rms_att, d, c->rms_eps);
+        }
+        gemm_batch(&L->wq, g_bxb, d, g_bq, qdim, cnt);
+        gemm_batch(&L->wk, g_bxb, d, g_bk, kvdim, cnt);
+        gemm_batch(&L->wv, g_bxb, d, g_bv, kvdim, cnt);
+
+        size_t layer_off = (size_t)(l - g_first_layer) * c->max_seq_len * kvdim;
+        for (int32_t t = 0; t < cnt; t++) {
+            int32_t pos = clamp_pos(start_pos + t);
+            const float* rc = g_rcos + (size_t)pos * half;
+            const float* rs = g_rsin + (size_t)pos * half;
+            float* qt = g_bq + (size_t)t * qdim;
+            float* kt = g_bk + (size_t)t * kvdim;
+            float* vt = g_bv + (size_t)t * kvdim;
+            rope(qt, c->n_heads, hd, rc, rs);
+            rope(kt, c->n_kv_heads, hd, rc, rs);
+            if (c->arch_flags & FLAG_QKNORM) {
+                qknorm(qt, c->n_heads, hd, c->rms_eps);
+                qknorm(kt, c->n_kv_heads, hd, c->rms_eps);
+            }
+            if (vres) {
+                float* v0t = v0_batch ? (float*)(v0_batch + (size_t)t * kvdim) : (g_v0);
+                if (l == 0) {
+                    if (v0_batch) copyf(v0t, vt, (size_t)kvdim);
+                    copyf(g_v0, vt, (size_t)kvdim);
+                } else {
+                    const float* v0src = v0_batch ? (v0_batch + (size_t)t * kvdim) : g_v0;
+                    for (int32_t i = 0; i < kvdim; i++) vt[i] = 0.5f * (vt[i] + v0src[i]);
+                }
+            }
+            copyf(g_kc + layer_off + (size_t)pos * kvdim, kt, (size_t)kvdim);
+            copyf(g_vc + layer_off + (size_t)pos * kvdim, vt, (size_t)kvdim);
+            float* xb2t = g_bxb2 + (size_t)t * qdim;
+            attention_step(pos, layer_off, qt, xb2t);
+            if (c->use_subln) rmsnorm(xb2t, xb2t, L->rms_sub_att, qdim, c->rms_eps);
+        }
+
+        gemm_batch(&L->wo, g_bxb2, qdim, g_bxb, d, cnt);
+        for (int32_t t = 0; t < cnt; t++) {
+            vec_add_inplace(g_bx + (size_t)t * d, g_bxb + (size_t)t * d, d);
+            rmsnorm(g_bxb + (size_t)t * d, g_bx + (size_t)t * d, L->rms_ffn, d, c->rms_eps);
+        }
+
+        if (c->arch_flags & FLAG_SILU) {
+            gemm_batch(&L->w1, g_bxb, d, g_bhb, ff, cnt);
+            gemm_batch(&L->w3, g_bxb, d, g_bhb2, ff, cnt);
+            for (int32_t t = 0; t < cnt; t++) {
+                float* hbt = g_bhb + (size_t)t * ff;
+                const float* hb2t = g_bhb2 + (size_t)t * ff;
+                for (int32_t i = 0; i < ff; i++) {
+                    float g = hbt[i];
+                    hbt[i] = (g / (1.0f + js_expf(-g))) * hb2t[i];
+                }
+                if (c->use_subln) rmsnorm(hbt, hbt, L->rms_sub_ffn, ff, c->rms_eps);
+            }
+            gemm_batch(&L->w2, g_bhb, ff, g_bxb, d, cnt);
+            for (int32_t t = 0; t < cnt; t++) {
+                vec_add_inplace(g_bx + (size_t)t * d, g_bxb + (size_t)t * d, d);
+            }
+        } else {
+            gemm_batch(&L->w1, g_bxb, d, g_bhb, ff, cnt);
+            for (int32_t t = 0; t < cnt; t++) {
+                const float* xbt = g_bxb + (size_t)t * d;
+                float* hbt = g_bhb + (size_t)t * ff;
+                uint64_t zeros = 0;
+                if (L->w3.qt == QUANT_T158) {
+                    zeros = eval_t158_sparse_w3_lut(&L->w3, xbt, g_lut, hbt);
+                } else if (L->w3.qt == QUANT_Q4_0) {
+                    quantize_q4_act(xbt, d, L->w3.pcols, g_q4_qxe, g_q4_qxo, g_q4_xsc);
+                    for (int32_t r = 0; r < ff; r++) {
+                        float g = hbt[r];
+                        if (g <= 0.0f) { hbt[r] = 0.0f; zeros++; }
+                        else hbt[r] = (g * g) * gemv_q4_single_row(&L->w3, g_q4_qxe, g_q4_qxo, g_q4_xsc, r);
+                    }
+                } else {
+                    for (int32_t r = 0; r < ff; r++) {
+                        float g = hbt[r];
+                        if (g <= 0.0f) { hbt[r] = 0.0f; zeros++; }
+                        else hbt[r] = (g * g) * gemv_row_fallback(&L->w3, xbt, g_lut, r);
+                    }
+                }
+                g_ffn_zero += zeros;
+                g_ffn_total += (uint64_t)ff;
+                if (c->use_subln) rmsnorm(hbt, hbt, L->rms_sub_ffn, ff, c->rms_eps);
+                ffn_down_w2(L, hbt, g_bxb + (size_t)t * d);
+                vec_add_inplace(g_bx + (size_t)t * d, g_bxb + (size_t)t * d, d);
+            }
+        }
+    }
+    copyf(g_x, g_bx + (size_t)(cnt - 1) * d, (size_t)d);
+}
+#endif
+
 /* Prefill: run all layers for n tokens without computing logits. */
 EXPORT int32_t shale_prefill(const int32_t* tokens, int32_t n, int32_t start) {
     if (!g_has_emb) return -1;
     if (start < 0 || start + n > g_cfg.max_seq_len) return -1;
+#ifdef __wasm_simd128__
+    const Cfg* c = &g_cfg;
+    int32_t d = c->d_model, kvdim = c->n_kv_heads * c->head_dim;
+    float v0_batch[PREFILL_B * 2048];
+    int32_t use_v0_batch = ((c->arch_flags & FLAG_VRES) && kvdim <= 2048) ? 1 : 0;
+    int32_t i = 0;
+    for (; i + 1 < n; ) {
+        if ((c->arch_flags & FLAG_VRES) && !use_v0_batch) break;
+        int32_t cnt = (n - i >= PREFILL_B) ? PREFILL_B : (n - i);
+        for (int32_t t = 0; t < cnt; t++) {
+            int32_t tok = tokens[i + t];
+            if (tok < 0 || tok >= c->vocab_size) tok = 0;
+            copyf(g_bx + (size_t)t * d, g_tok_emb + (size_t)tok * d, (size_t)d);
+        }
+        run_layers_chunk_simd(start + i, cnt, g_first_layer, g_last_layer, use_v0_batch ? v0_batch : 0);
+        if (use_v0_batch) copyf(g_v0, v0_batch + (size_t)(cnt - 1) * kvdim, (size_t)kvdim);
+        i += cnt;
+    }
+    for (; i < n; i++) {
+        shale_embed(tokens[i]);
+        if (shale_layers(start + i, g_first_layer, g_last_layer)) return -1;
+    }
+    return 0;
+#else
     for (int32_t i = 0; i < n; i++) {
         shale_embed(tokens[i]);
         if (shale_layers(start + i, g_first_layer, g_last_layer)) return -1;
     }
     return 0;
+#endif
 }
 
 /* Hybrid pipelined prefill: run layers [l0, l1) across `count` consecutive positions starting at
@@ -552,6 +1779,27 @@ EXPORT int32_t shale_layers_batch(int32_t start_pos, int32_t count, int32_t l0, 
     int32_t kvdim = c->n_kv_heads * c->head_dim;
     int32_t vres = (c->arch_flags & FLAG_VRES) ? 1 : 0;
     const float* src = packed_xv0;
+#ifdef __wasm_simd128__
+    if (!vres || kvdim <= 2048) {
+        float v0_batch[PREFILL_B * 2048];
+        int32_t i = 0;
+        while (i < count) {
+            int32_t cnt = (count - i >= PREFILL_B) ? PREFILL_B : (count - i);
+            for (int32_t t = 0; t < cnt; t++) {
+                copyf(g_bx + (size_t)t * d, src, (size_t)d);
+                src += d;
+                if (vres) {
+                    copyf(v0_batch + (size_t)t * kvdim, src, (size_t)kvdim);
+                    src += kvdim;
+                }
+            }
+            run_layers_chunk_simd(start_pos + i, cnt, l0, l1, vres ? v0_batch : 0);
+            if (vres) copyf(g_v0, v0_batch + (size_t)(cnt - 1) * kvdim, (size_t)kvdim);
+            i += cnt;
+        }
+        return 0;
+    }
+#endif
     for (int32_t i = 0; i < count; i++) {
         copyf(g_x, src, (size_t)d);
         src += d;
@@ -565,9 +1813,7 @@ EXPORT int32_t shale_layers_batch(int32_t start_pos, int32_t count, int32_t l0, 
 }
 
 /* Decode profiler using Shale's 10-bucket keys:
- *   0=Emb, 1=RMS, 2=Wqkv, 3=RoPE, 4=Attn, 5=Wo, 6=FFN, 7=W2, 8=LMH, 9=Arg
- * Repeats each kernel bucket `reps` times inside one timer bracket (preserving exact input/output
- * state) so even sub-millisecond models achieve microsecond resolution across coarsened browser clocks. */
+ *   0=Emb, 1=RMS, 2=Wqkv, 3=RoPE, 4=Attn, 5=Wo, 6=FFN, 7=W2, 8=LMH, 9=Arg */
 EXPORT int32_t shale_profile_step(int32_t token, int32_t pos, int32_t l0, int32_t l1,
                                   int32_t do_emb, int32_t do_head, int32_t reps,
                                   double* out_cats, double* out_layers) {
@@ -579,9 +1825,8 @@ EXPORT int32_t shale_profile_step(int32_t token, int32_t pos, int32_t l0, int32_
     for (int i = 0; i < 10; i++) out_cats[i] = 0.0;
 
     int32_t d = c->d_model, hd = c->head_dim;
-    int32_t qdim = c->n_heads * hd, kvdim = c->n_kv_heads * hd, kv_mul = c->n_heads / c->n_kv_heads;
+    int32_t qdim = c->n_heads * hd, kvdim = c->n_kv_heads * hd;
     int32_t half = hd / 2;
-    float inv_sqrt_hd = 1.0f / SQRTF((float)hd);
     pos = clamp_pos(pos);
     const float* rc = g_rcos + (size_t)pos * half;
     const float* rs = g_rsin + (size_t)pos * half;
@@ -613,16 +1858,7 @@ EXPORT int32_t shale_profile_step(int32_t token, int32_t pos, int32_t l0, int32_
         dt = (js_now_ms() - t0) * inv_reps; out_cats[1] += dt; layer_ms += dt;
 
         t0 = js_now_ms();
-        for (int32_t rep = 0; rep < reps; rep++) {
-            if (L->wq.qt == QUANT_T158) {
-                build_lut(g_xb, d, g_lut);
-                for (int32_t r = 0; r < L->wq.rows; r++) g_q[r] = gemv_row(&L->wq, g_xb, g_lut, r);
-                for (int32_t r = 0; r < L->wk.rows; r++) g_k[r] = gemv_row(&L->wk, g_xb, g_lut, r);
-                for (int32_t r = 0; r < L->wv.rows; r++) g_v[r] = gemv_row(&L->wv, g_xb, g_lut, r);
-            } else {
-                gemv(&L->wq, g_xb, g_q); gemv(&L->wk, g_xb, g_k); gemv(&L->wv, g_xb, g_v);
-            }
-        }
+        for (int32_t rep = 0; rep < reps; rep++) gemv_qkv(L, g_xb, g_q, g_k, g_v);
         dt = (js_now_ms() - t0) * inv_reps; out_cats[2] += dt; layer_ms += dt;
         copyf(q_save, g_q, (size_t)qdim);
         copyf(k_save, g_k, (size_t)kvdim);
@@ -652,33 +1888,7 @@ EXPORT int32_t shale_profile_step(int32_t token, int32_t pos, int32_t l0, int32_
         dt = (js_now_ms() - t0) * inv_reps; out_cats[3] += dt; layer_ms += dt;
 
         t0 = js_now_ms();
-        for (int32_t rep = 0; rep < reps; rep++) {
-            for (int32_t h = 0; h < c->n_heads; h++) {
-                const float* qh = g_q + h * hd;
-                int32_t kvh = h / kv_mul;
-                float* ah = g_att + (size_t)h * c->max_seq_len;
-                float max_s = -1e30f;
-                for (int32_t t = 0; t <= pos; t++) {
-                    const float* kh = g_kc + layer_off + (size_t)t * kvdim + (size_t)kvh * hd;
-                    float dot = 0.0f;
-                    for (int32_t i = 0; i < hd; i++) dot += qh[i] * kh[i];
-                    dot *= inv_sqrt_hd;
-                    ah[t] = dot;
-                    if (dot > max_s) max_s = dot;
-                }
-                float sum_e = 0.0f;
-                for (int32_t t = 0; t <= pos; t++) { float e = js_expf(ah[t] - max_s); ah[t] = e; sum_e += e; }
-                float inv_se = 1.0f / sum_e;
-                for (int32_t t = 0; t <= pos; t++) ah[t] *= inv_se;
-                float* oh = g_xb2 + h * hd;
-                for (int32_t i = 0; i < hd; i++) oh[i] = 0.0f;
-                for (int32_t t = 0; t <= pos; t++) {
-                    float a = ah[t];
-                    const float* vh = g_vc + layer_off + (size_t)t * kvdim + (size_t)kvh * hd;
-                    for (int32_t i = 0; i < hd; i++) oh[i] += a * vh[i];
-                }
-            }
-        }
+        for (int32_t rep = 0; rep < reps; rep++) attention_step(pos, layer_off, g_q, g_xb2);
         dt = (js_now_ms() - t0) * inv_reps; out_cats[4] += dt; layer_ms += dt;
 
         if (c->use_subln) {
@@ -690,7 +1900,8 @@ EXPORT int32_t shale_profile_step(int32_t token, int32_t pos, int32_t l0, int32_
         t0 = js_now_ms();
         for (int32_t rep = 0; rep < reps; rep++) {
             gemv(&L->wo, g_xb2, g_xb);
-            for (int32_t i = 0; i < d; i++) g_x[i] = x_save[i] + g_xb[i];
+            copyf(g_x, x_save, (size_t)d);
+            vec_add_inplace(g_x, g_xb, d);
         }
         dt = (js_now_ms() - t0) * inv_reps; out_cats[5] += dt; layer_ms += dt;
         copyf(x_save, g_x, (size_t)d);
@@ -700,28 +1911,7 @@ EXPORT int32_t shale_profile_step(int32_t token, int32_t pos, int32_t l0, int32_
         dt = (js_now_ms() - t0) * inv_reps; out_cats[1] += dt; layer_ms += dt;
 
         t0 = js_now_ms();
-        for (int32_t rep = 0; rep < reps; rep++) {
-            gemv(&L->w1, g_xb, g_hb);
-            if (c->arch_flags & FLAG_SILU) {
-                gemv(&L->w3, g_xb, g_hb2);
-                for (int32_t i = 0; i < c->d_ff; i++) {
-                    float g = g_hb[i];
-                    g_hb[i] = (g / (1.0f + js_expf(-g))) * g_hb2[i];
-                }
-            } else {
-                uint64_t zeros = 0;
-                if (L->w3.qt == QUANT_T158) build_lut(g_xb, d, g_lut);
-                for (int32_t r = 0; r < c->d_ff; r++) {
-                    float g = g_hb[r];
-                    if (g <= 0.0f) { g_hb[r] = 0.0f; zeros++; }
-                    else g_hb[r] = (g * g) * gemv_row(&L->w3, g_xb, g_lut, r);
-                }
-                if (rep == 0) {
-                    g_ffn_zero += zeros;
-                    g_ffn_total += (uint64_t)c->d_ff;
-                }
-            }
-        }
+        for (int32_t rep = 0; rep < reps; rep++) ffn_up_glu(L, g_xb, g_hb, g_hb2, rep == 0);
         dt = (js_now_ms() - t0) * inv_reps; out_cats[6] += dt; layer_ms += dt;
 
         if (c->use_subln) {
@@ -732,8 +1922,9 @@ EXPORT int32_t shale_profile_step(int32_t token, int32_t pos, int32_t l0, int32_
         }
         t0 = js_now_ms();
         for (int32_t rep = 0; rep < reps; rep++) {
-            gemv(&L->w2, g_hb, g_xb);
-            for (int32_t i = 0; i < d; i++) g_x[i] = x_save[i] + g_xb[i];
+            ffn_down_w2(L, g_hb, g_xb);
+            copyf(g_x, x_save, (size_t)d);
+            vec_add_inplace(g_x, g_xb, d);
         }
         dt = (js_now_ms() - t0) * inv_reps; out_cats[7] += dt; layer_ms += dt;
         if (out_layers) out_layers[l - l0] = layer_ms;
@@ -756,9 +1947,7 @@ EXPORT int32_t shale_profile_step(int32_t token, int32_t pos, int32_t l0, int32_
                 const float* src_l = logits_save ? logits_save : g_logits;
                 for (int32_t i = 0; i < c->vocab_size; i++) g_logits[i] = 30.0f * js_tanhf(src_l[i] / 30.0f);
             }
-            best = 0;
-            float bv = g_logits[0];
-            for (int32_t i = 1; i < c->vocab_size; i++) if (g_logits[i] > bv) { bv = g_logits[i]; best = i; }
+            best = argmax_f32(g_logits, c->vocab_size);
         }
         out_cats[9] += (js_now_ms() - t0) * inv_reps;
         return best;

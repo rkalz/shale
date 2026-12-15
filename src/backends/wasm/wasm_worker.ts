@@ -14,6 +14,8 @@ interface WasmExports {
   shale_logits_ptr(): number;
   shale_ffn_sparsity(): number;
   shale_forward(token: number, pos: number): number;
+  shale_forward_penalized(token: number, pos: number, recentPtr: number, nRecent: number, repPen: number): number;
+  shale_forward_burst(firstToken: number, startPos: number, steps: number, outPtr: number): number;
   shale_prefill(tokens: number, n: number, start: number): number;
   shale_profile_step(token: number, pos: number, l0: number, l1: number, doEmb: number, doHead: number, reps: number, outCats: number, outLayers: number): number;
 }
@@ -121,6 +123,47 @@ scope.onmessage = async (ev: MessageEvent) => {
       scope.postMessage(
         { id, ok: true, token, logitsBuf: logits.buffer, cpuMs, sparsity: x.shale_ffn_sparsity(), memBytes: x.memory.buffer.byteLength },
         [logits.buffer],
+      );
+      return;
+    }
+
+    if (cmd === 'forwardGreedy') {
+      if (!x || !cfg) throw new Error('wasm worker: not ready');
+      const t0 = performance.now();
+      const recent = msg.recent as Uint32Array | undefined;
+      const repPen = (msg.repPenalty as number | undefined) ?? 1.0;
+      let token: number;
+      if (recent && recent.length > 0 && repPen > 1.0) {
+        const ptr = x.shale_alloc(recent.byteLength) >>> 0;
+        if (!ptr) throw new Error('wasm worker: out of memory in forwardGreedy');
+        new Uint32Array(x.memory.buffer, ptr, recent.length).set(recent);
+        token = x.shale_forward_penalized(msg.token as number, msg.pos as number, ptr, recent.length, repPen);
+        x.shale_heap_release();
+      } else {
+        token = x.shale_forward(msg.token as number, msg.pos as number);
+      }
+      if (token < 0) throw new Error('wasm worker: forwardGreedy failed');
+      const cpuMs = performance.now() - t0;
+      scope.postMessage({
+        id, ok: true, token, cpuMs, sparsity: x.shale_ffn_sparsity(), memBytes: x.memory.buffer.byteLength,
+      });
+      return;
+    }
+
+    if (cmd === 'forwardBurst') {
+      if (!x || !cfg) throw new Error('wasm worker: not ready');
+      const t0 = performance.now();
+      const steps = msg.steps as number;
+      const ptr = x.shale_alloc(steps * 4) >>> 0;
+      if (!ptr) throw new Error('wasm worker: out of memory in forwardBurst');
+      const rc = x.shale_forward_burst(msg.token as number, msg.startPos as number, steps, ptr);
+      const out = rc === steps ? new Int32Array(x.memory.buffer, ptr, steps).slice() : null;
+      x.shale_heap_release();
+      if (!out) throw new Error('wasm worker: forwardBurst failed');
+      const cpuMs = performance.now() - t0;
+      scope.postMessage(
+        { id, ok: true, tokensBuf: out.buffer, cpuMs, sparsity: x.shale_ffn_sparsity(), memBytes: x.memory.buffer.byteLength },
+        [out.buffer],
       );
       return;
     }

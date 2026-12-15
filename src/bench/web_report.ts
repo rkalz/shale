@@ -98,6 +98,10 @@ export function renderReport(rep: BenchReport, baseline?: BenchReport, threshold
       const hist = Object.entries(sc.histogram).map(([k, v]) => `${k}:${v}`).join(' ');
       out.push(`**Load balancer — ${label(r)}**: ended at split ${sc.split}/${r.layers}, ${sc.switches} switches, steps per split {${hist}}; ${sc.model}`, '');
     }
+    const burstRecs = recs.filter((x) => !x.error && x.burstTokPerSec !== undefined);
+    if (burstRecs.length) {
+      out.push(`**Multi-token decode burst (K=8)** — ${burstRecs.map((r) => `${label(r)}: **${f(r.burstTokPerSec)} tok/s**`).join(' · ')}`, '');
+    }
     const memRecs = recs.filter((x) => !x.error && (x.wasmMemoryBytes !== undefined || x.gpuBufferBytes !== undefined || x.webnnBufferBytes !== undefined));
     if (memRecs.length) {
       const parts = memRecs.map((r) => {

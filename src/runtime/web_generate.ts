@@ -11,7 +11,9 @@ export interface GenerateOptions {
   signal?: AbortSignal;
   onPrefill?: (ms: number, nTokens: number) => void;
 }
-export interface GeneratedToken { token: number; logits: Float32Array; pos: number }
+export interface GeneratedToken { token: number; logits?: Float32Array; pos: number }
+
+const EMPTY_LOGITS = new Float32Array(0);
 
 /** Greedy (temperature <= 0.01) or sampled generation with optional repetition penalty (e.g. 1.15). */
 export async function* generate(eng: Engine, prompt: number[], opts: GenerateOptions = {}): AsyncGenerator<GeneratedToken> {
@@ -25,16 +27,25 @@ export async function* generate(eng: Engine, prompt: number[], opts: GenerateOpt
     await eng.prefill(prompt.slice(0, -1), 0);
     onPrefill?.(performance.now() - t0, prompt.length - 1);
   }
+  const useFastGreedy = temperature <= 0.01 && typeof eng.forwardGreedy === 'function';
   let tok = prompt[prompt.length - 1], pos = prompt.length - 1;
   for (let i = 0; i < maxNew && pos < c.maxSeq; i++) {
     if (signal?.aborted) return;
-    const r = await eng.forward(tok, pos);
-    const next = (temperature > 0.01 || repPenalty > 1.0)
-      ? sampleWithRepPenalty(r.logits, temperature, topK, repPenalty, recent)
-      : r.token;
+    let next: number;
+    let logits: Float32Array = EMPTY_LOGITS;
+    if (useFastGreedy) {
+      const uniqRecent = repPenalty > 1.0 && recent.length > 0 ? Uint32Array.from(new Set(recent)) : undefined;
+      next = await eng.forwardGreedy!(tok, pos, uniqRecent, repPenalty);
+    } else {
+      const r = await eng.forward(tok, pos);
+      logits = r.logits;
+      next = (temperature > 0.01 || repPenalty > 1.0)
+        ? sampleWithRepPenalty(r.logits, temperature, topK, repPenalty, recent)
+        : r.token;
+    }
     recent.push(next);
     if (recent.length > recentWindow) recent.shift();
-    yield { token: next, logits: r.logits, pos };
+    yield { token: next, logits, pos };
     if (eos !== null && next === eos) return;
     tok = next; pos++;
   }

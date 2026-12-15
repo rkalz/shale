@@ -404,15 +404,15 @@ export class HybridEngine implements Engine {
     const gpu = this.gpu!;
 
     // 1. Untimed GPU pipeline compilation warmup
-    await gpu.forward(0, 0);
+    await gpu.forwardGreedy(0, 0);
     this.warmedUp = true;
 
-    // 2. GPU full decode (s = N, head = true)
+    // 2. GPU full decode (s = N, head = true, 4-byte GPU ARGMAX)
     const gpuReps = activeMB <= 6 ? 5 : activeMB <= 20 ? 3 : 2;
     const gpuSamples: number[] = [];
     for (let r = 0; r < gpuReps; r++) {
       const t0 = performance.now();
-      await gpu.forward(r % Math.max(1, c.vocab), Math.min(r, c.maxSeq - 1));
+      await gpu.forwardGreedy(r % Math.max(1, c.vocab), Math.min(r, c.maxSeq - 1));
       gpuSamples.push(performance.now() - t0);
     }
     const gpuFullMs = trimmedMean(gpuSamples);
@@ -444,14 +444,14 @@ export class HybridEngine implements Engine {
     if (activeMB <= 20) {
       this.wasm = await WasmEngine.create(wasmModule, sil, { firstLayer: 0, lastLayer: N, includeEmb: true, includeHead: true });
       // Trigger V8 TurboFan / SpiderMonkey Ion WASM tier-up before timing
-      await this.wasm.forward(0, 0);
-      if (activeMB <= 4) await this.wasm.forward(1 % Math.max(1, c.vocab), 1 % Math.max(1, c.maxSeq));
+      await this.wasm.forwardGreedy(0, 0);
+      if (activeMB <= 4) await this.wasm.forwardGreedy(1 % Math.max(1, c.vocab), 1 % Math.max(1, c.maxSeq));
 
       const cpuReps = activeMB <= 6 ? 5 : 3;
       const cpuSamples: number[] = [];
       for (let r = 0; r < cpuReps; r++) {
         const t0 = performance.now();
-        await this.wasm.forward(r % Math.max(1, c.vocab), Math.min(r, c.maxSeq - 1));
+        await this.wasm.forwardGreedy(r % Math.max(1, c.vocab), Math.min(r, c.maxSeq - 1));
         cpuSamples.push(performance.now() - t0);
       }
       cpuFullMs = trimmedMean(cpuSamples);
@@ -462,7 +462,7 @@ export class HybridEngine implements Engine {
       bC = (performance.now() - tL0) / nTail;
 
       const tH0 = performance.now();
-      this.wasm.head();
+      this.wasm.headGreedy();
       hC = performance.now() - tH0;
 
       const tCp0 = performance.now();
@@ -483,7 +483,7 @@ export class HybridEngine implements Engine {
       bC = performance.now() - tL0;
       if (includeProbeHead && bC <= 2.0) {
         const tH0 = performance.now();
-        probe.head();
+        probe.headGreedy();
         hC = performance.now() - tH0;
       } else {
         hC = bC * (streamed.head / Math.max(1, streamed.perLayer));
@@ -847,6 +847,79 @@ export class HybridEngine implements Engine {
     if (this.mode === 'auto') this.balancer.observeDecodeStep(s, ms);
     if (!res) throw new Error('hybrid: forward produced no logits');
     return res;
+  }
+
+  async forwardGreedy(token: number, pos: number, recent?: Uint32Array, repPenalty = 1.0): Promise<number> {
+    const N = this.cfg.nLayers;
+    const s = this.chooseDecodeSplit(pos);
+    if (s !== this.split) {
+      await this.migrate(this.split, s, pos);
+      this.split = s;
+      this.switches++;
+    }
+    this.splitHistogram.set(s, (this.splitHistogram.get(s) ?? 0) + 1);
+    this.tel.gauge('hybrid.split', s);
+
+    if (s === N) {
+      const gpu = this.requireGpu();
+      const t0 = performance.now();
+      const next = await gpu.forwardGreedy(token, pos, recent, repPenalty);
+      const ms = performance.now() - t0;
+      this.tel.record('hybrid.gpu', ms);
+      if (this.mode === 'auto') this.balancer.observeDecodeStep(N, ms);
+      return next;
+    }
+
+    const inBrowserMain = typeof document !== 'undefined';
+    if (s === 0 && !(inBrowserMain && this.cfg.dModel >= 768 && N > 2)) {
+      const wasm = this.requireWasm();
+      const t0 = performance.now();
+      const next = await wasm.forwardGreedy(token, pos, recent, repPenalty);
+      const ms = performance.now() - t0;
+      this.tel.record('hybrid.cpu_layers', ms);
+      if (this.mode === 'auto') this.balancer.observeDecodeStep(0, ms);
+      return next;
+    }
+
+    const t0 = performance.now();
+    await this.stepInterior(token, pos, s, false);
+    const t2 = performance.now();
+    const next = this.requireWasm().headGreedy(recent, repPenalty);
+    this.tel.record('hybrid.cpu_head', performance.now() - t2);
+    const ms = performance.now() - t0;
+    if (this.mode === 'auto') this.balancer.observeDecodeStep(s, ms);
+    return next;
+  }
+
+  async forwardBurst(token: number, startPos: number, steps: number): Promise<Int32Array> {
+    if (steps <= 0) return new Int32Array(0);
+    const N = this.cfg.nLayers;
+    if (this.mode !== 'schedule') {
+      const s = this.chooseDecodeSplit(startPos);
+      if (s === N && this.split === N && this.gpu) {
+        const t0 = performance.now();
+        const out = await this.gpu.forwardBurst(token, startPos, steps);
+        const ms = performance.now() - t0;
+        this.tel.record('hybrid.gpu', ms);
+        this.splitHistogram.set(N, (this.splitHistogram.get(N) ?? 0) + steps);
+        return out;
+      }
+      if (s === 0 && this.split === 0 && this.wasm) {
+        const t0 = performance.now();
+        const out = await this.wasm.forwardBurst(token, startPos, steps);
+        const ms = performance.now() - t0;
+        this.tel.record('hybrid.cpu_layers', ms);
+        this.splitHistogram.set(0, (this.splitHistogram.get(0) ?? 0) + steps);
+        return out;
+      }
+    }
+    const out = new Int32Array(steps);
+    let cur = token;
+    for (let i = 0; i < steps; i++) {
+      cur = await this.forwardGreedy(cur, startPos + i);
+      out[i] = cur;
+    }
+    return out;
   }
 
   async prefill(tokens: ArrayLike<number>, start = 0): Promise<void> {

@@ -104,9 +104,18 @@ function wasmMemoryBytes(eng: Engine): number {
   return 0;
 }
 
+function gpuMemoryBytes(eng: Engine): number {
+  if (eng instanceof HybridEngine) return eng.gpu ? eng.gpu.gpuBytes : 0;
+  if (eng instanceof WebGpuEngine) return eng.gpuBytes;
+  return 0;
+}
+
 function instrument(eng: Engine, tel: Telemetry): Engine {
   const fwd = eng.forward.bind(eng), pre = eng.prefill.bind(eng);
+  const fwdGreedy = eng.forwardGreedy ? eng.forwardGreedy.bind(eng) : null;
+  const fwdBurst = eng.forwardBurst ? eng.forwardBurst.bind(eng) : null;
   const isWorker = eng instanceof WasmWorkerEngine;
+  const hasGpu = eng instanceof WebGpuEngine || eng instanceof HybridEngine;
   eng.tel = tel;
   tel.gauge('wasm.worker_active', isWorker ? 1 : 0);
   tel.gauge('wasm.memory_bytes', wasmMemoryBytes(eng));
@@ -118,9 +127,38 @@ function instrument(eng: Engine, tel: Telemetry): Engine {
     if (isWorker) tel.gauge('wasm.worker_cpu_ms', eng.lastCpuMs);
     tel.gauge('ffn.sparsity_pct', eng.ffnSparsity ? eng.ffnSparsity() : 0);
     tel.gauge('wasm.memory_bytes', wasmMemoryBytes(eng));
+    if (hasGpu) tel.gauge('gpu.buffer_bytes', gpuMemoryBytes(eng));
     tel.debug(`forward tok=${token} pos=${pos} -> ${r.token} (${ms.toFixed(2)} ms)`);
     return r;
   };
+  if (fwdGreedy) {
+    eng.forwardGreedy = async (token, pos, recent, repPenalty) => {
+      const s = performance.now();
+      const next = await fwdGreedy(token, pos, recent, repPenalty);
+      const ms = performance.now() - s;
+      tel.record('forward', ms); tel.token(ms);
+      if (isWorker) tel.gauge('wasm.worker_cpu_ms', eng.lastCpuMs);
+      tel.gauge('ffn.sparsity_pct', eng.ffnSparsity ? eng.ffnSparsity() : 0);
+      tel.gauge('wasm.memory_bytes', wasmMemoryBytes(eng));
+      if (hasGpu) tel.gauge('gpu.buffer_bytes', gpuMemoryBytes(eng));
+      tel.debug(`forwardGreedy tok=${token} pos=${pos} -> ${next} (${ms.toFixed(2)} ms)`);
+      return next;
+    };
+  }
+  if (fwdBurst) {
+    eng.forwardBurst = async (token, startPos, steps) => {
+      const s = performance.now();
+      const toks = await fwdBurst(token, startPos, steps);
+      const ms = performance.now() - s;
+      const perTok = toks.length > 0 ? ms / toks.length : ms;
+      for (let i = 0; i < toks.length; i++) { tel.record('forward', perTok); tel.token(perTok); }
+      if (isWorker) tel.gauge('wasm.worker_cpu_ms', eng.lastCpuMs);
+      tel.gauge('ffn.sparsity_pct', eng.ffnSparsity ? eng.ffnSparsity() : 0);
+      tel.gauge('wasm.memory_bytes', wasmMemoryBytes(eng));
+      if (hasGpu) tel.gauge('gpu.buffer_bytes', gpuMemoryBytes(eng));
+      return toks;
+    };
+  }
   eng.prefill = async (tokens, start = 0) => {
     const s = performance.now();
     await pre(tokens, start);

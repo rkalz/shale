@@ -48,13 +48,17 @@ export function formatDecodeProfile(tag: string, pos: number, p: ProfileResult):
   return `[${tag}-DECODE-PROF] pos=${pos} ${devSummary} | ${parts.join(' | ')}`;
 }
 
-/** Common interface of every execution mode (wasm / webgpu / hybrid). */
+/** Common interface of every execution mode (wasm / webgpu / hybrid / webnn). */
 export interface Engine {
   name: string;
   cfg: SilConfig;
   tel?: Telemetry;
   resetKv(): void;
   forward(token: number, pos: number): Promise<ForwardResult>;
+  /** Greedy single-step decode returning only the next token ID (avoids 16-196 KB logit readback/Worker copy). */
+  forwardGreedy?(token: number, pos: number, recent?: Uint32Array, repPenalty?: number): Promise<number>;
+  /** Multi-token greedy decode burst executing `steps` consecutive greedy tokens in one device submission / RPC. */
+  forwardBurst?(token: number, startPos: number, steps: number): Promise<Int32Array>;
   prefill(tokens: ArrayLike<number>, start?: number): Promise<void>;
   ffnSparsity?(): number;
   /** hybrid only: load-balancer state (current split, switch count, time spent per split) */

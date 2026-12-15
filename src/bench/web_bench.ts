@@ -161,6 +161,8 @@ export interface BenchRecord {
   quant: string; layers: number; dModel: number; vocab: number; modelBytes: number; activeBytes: number;
   prefillTokPerSec?: number;
   decodeTokPerSec?: number;
+  /** Multi-token GPU/WASM burst decode tok/s (K=8 steps/submit on <= 32 MiB models). */
+  burstTokPerSec?: number;
   decodeMs?: Dist;
   /** effective weight-streaming bandwidth: activeBytes * decode tok/s */
   effectiveGBs?: number;
@@ -353,7 +355,10 @@ export async function runBench(o: BenchOptions): Promise<BenchReport> {
         // warmup (pipeline compilation, JIT, caches)
         eng.resetKv();
         await eng.prefill(prompt.slice(0, Math.min(wTok, pTok)), 0);
-        for (let i = 0; i < wTok && pTok + i < maxPos; i++) await eng.forward(prompt[i % prompt.length], i);
+        for (let i = 0; i < wTok && pTok + i < maxPos; i++) {
+          if (eng.forwardGreedy) await eng.forwardGreedy(prompt[i % prompt.length], i);
+          else await eng.forward(prompt[i % prompt.length], i);
+        }
 
         const rates: number[] = [], prefillRates: number[] = [], allMs: number[] = [];
         let lastYield = performance.now();
@@ -374,11 +379,13 @@ export async function runBench(o: BenchOptions): Promise<BenchReport> {
               lastYield = performance.now();
             }
             s = performance.now();
-            const res = await eng.forward(tok, pos);
+            const nextTok = eng.forwardGreedy
+              ? await eng.forwardGreedy(tok, pos)
+              : (await eng.forward(tok, pos)).token;
             const stepMs = performance.now() - s;
             ms.push(stepMs);
             o.onToken?.({ backend: job.backend, ms: stepMs, activeBytes: rec.activeBytes, tel });
-            tok = res.token; pos++;
+            tok = nextTok; pos++;
           }
           rates.push(1000 * ms.length / ms.reduce((a, b) => a + b, 0));
           allMs.push(...ms);
@@ -436,7 +443,27 @@ export async function runBench(o: BenchOptions): Promise<BenchReport> {
           }
         }
 
-        log(`${tag}: decode ${rec.decodeTokPerSec.toFixed(1)} tok/s (p50 ${rec.decodeMs.p50.toFixed(2)} ms, p99 ${rec.decodeMs.p99.toFixed(2)} ms), prefill ${rec.prefillTokPerSec.toFixed(1)} tok/s, ${rec.effectiveGBs.toFixed(2)} GB/s${rec.verify ? `, verify ${rec.verify.pass ? 'OK' : 'FAIL'} (${rec.verify.maxAbsDiff.toExponential(1)})` : ''}`);
+        if (eng.forwardBurst && actBytes <= 32 * 1048576 && pTok + 32 < c.maxSeq) {
+          const burstK = 8;
+          const burstRounds = Math.max(2, Math.min(4, Math.floor(nDec / burstK)));
+          eng.resetKv();
+          await eng.prefill(prompt.slice(0, -1), 0);
+          await eng.forwardBurst(prompt[pTok - 1], pTok - 1, burstK); // warm burst resources
+          eng.resetKv();
+          await eng.prefill(prompt.slice(0, -1), 0);
+          let bTok = prompt[pTok - 1], bPos = pTok - 1, bTotalMs = 0;
+          for (let br = 0; br < burstRounds; br++) {
+            const bs0 = performance.now();
+            const chunk = await eng.forwardBurst(bTok, bPos, burstK);
+            bTotalMs += performance.now() - bs0;
+            bTok = chunk[chunk.length - 1];
+            bPos += burstK;
+          }
+          rec.burstTokPerSec = (1000 * burstRounds * burstK) / Math.max(1e-4, bTotalMs);
+        }
+
+        const burstStr = rec.burstTokPerSec ? `, burst8 ${rec.burstTokPerSec.toFixed(1)} tok/s` : '';
+        log(`${tag}: decode ${rec.decodeTokPerSec.toFixed(1)} tok/s${burstStr} (p50 ${rec.decodeMs.p50.toFixed(2)} ms, p99 ${rec.decodeMs.p99.toFixed(2)} ms), prefill ${rec.prefillTokPerSec.toFixed(1)} tok/s, ${rec.effectiveGBs.toFixed(2)} GB/s${rec.verify ? `, verify ${rec.verify.pass ? 'OK' : 'FAIL'} (${rec.verify.maxAbsDiff.toExponential(1)})` : ''}`);
       } catch (e) {
         rec.error = e instanceof Error ? e.message : String(e);
         log(`${tag}: ERROR ${rec.error}`);

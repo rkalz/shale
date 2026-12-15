@@ -74,7 +74,22 @@ export async function runParity(o: ParityOptions): Promise<ParityResult[]> {
           const r2 = await eng.forward(ref.tokens[last], last);
           let e2 = 0;
           for (let j = 0; j < r2.logits.length; j++) e2 = Math.max(e2, Math.abs(r2.logits[j] - ref.logits[last][j]));
-          const pass = ok && e2 <= effTol * Math.max(1, scale);
+          // Multi-token burst & forwardGreedy autoregressive chain check (4 steps from token 0)
+          let burstOk = true;
+          if (eng.forwardBurst && eng.forwardGreedy) {
+            const kSteps = Math.min(4, ref.tokens.length);
+            eng.resetKv();
+            const seqToks: number[] = [];
+            let ct = ref.tokens[0];
+            for (let sIdx = 0; sIdx < kSteps; sIdx++) {
+              ct = await eng.forwardGreedy(ct, sIdx);
+              seqToks.push(ct);
+            }
+            eng.resetKv();
+            const burstToks = await eng.forwardBurst(ref.tokens[0], 0, kSteps);
+            burstOk = burstToks.length === kSteps && seqToks.every((v, idx) => burstToks[idx] === v);
+          }
+          const pass = ok && burstOk && e2 <= effTol * Math.max(1, scale);
           log(`${pass ? 'PASS' : 'FAIL'} ${label}  max|dlogit|=${maxErr.toExponential(2)} prefill=${e2.toExponential(2)} argmax=${argmaxOk}/${ref.tokens.length}${flips ? ` (+${flips} near-tie)` : ''}`);
           results.push({ label, pass });
         } catch (e) {

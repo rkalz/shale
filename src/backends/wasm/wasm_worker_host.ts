@@ -95,6 +95,28 @@ export class WasmWorkerEngine implements Engine {
     return { token: r.token as number, logits: new Float32Array(r.logitsBuf as ArrayBuffer) };
   }
 
+  async forwardGreedy(token: number, pos: number, recent?: Uint32Array, repPenalty = 1.0): Promise<number> {
+    const payload: Record<string, unknown> = { cmd: 'forwardGreedy', token, pos };
+    if (recent && recent.length > 0 && repPenalty > 1.0) {
+      payload.recent = recent;
+      payload.repPenalty = repPenalty;
+    }
+    const r = await this.rpc(payload);
+    this.lastSparsity = (r.sparsity as number) ?? this.lastSparsity;
+    this.memBytes = (r.memBytes as number) ?? this.memBytes;
+    this.lastCpuMs = (r.cpuMs as number) ?? 0;
+    return r.token as number;
+  }
+
+  async forwardBurst(token: number, startPos: number, steps: number): Promise<Int32Array> {
+    if (steps <= 0) return new Int32Array(0);
+    const r = await this.rpc({ cmd: 'forwardBurst', token, startPos, steps });
+    this.lastSparsity = (r.sparsity as number) ?? this.lastSparsity;
+    this.memBytes = (r.memBytes as number) ?? this.memBytes;
+    this.lastCpuMs = (r.cpuMs as number) ?? 0;
+    return new Int32Array(r.tokensBuf as ArrayBuffer);
+  }
+
   async prefill(tokens: ArrayLike<number>, start = 0): Promise<void> {
     const arr = Int32Array.from(tokens);
     const r = await this.rpc({ cmd: 'prefill', tokens: arr, start }, [arr.buffer]);

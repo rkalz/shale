@@ -67,7 +67,7 @@ const ffChannel: MessageChannel | null = isFirefoxWebGpu && typeof MessageChanne
  * Work around Firefox Bug 1870699 (`POLL_TIME_MS = 100` in `dom/webgpu/ipc/WebGPUParent.cpp`):
  * Firefox resolves `mapAsync` and `onSubmittedWorkDone` on a 100 ms (10 Hz) timer unless a
  * `queue.submit([])` IPC message triggers an immediate `wgpu` device poll.
- * Uses `MessageChannel` (~0.3 ms) for the first 3 ms to avoid HTML5's 4 ms `setTimeout` clamp on
+ * Uses `MessageChannel` (~0.3 ms) for the first 15 ms to avoid HTML5's 4 ms `setTimeout` clamp on
  * sub-millisecond models, then `setTimeout(..., 1)` for longer dispatches. Zero cost on Chrome/Safari.
  */
 export function awaitGpu<T>(device: GPUDevice, promise: Promise<T>): Promise<T> {
@@ -111,7 +111,9 @@ export async function requestDevice(): Promise<GPUDevice> {
   const adapter = await navigator.gpu.requestAdapter();
   if (!adapter) throw new Error('No WebGPU adapter found');
   const l = adapter.limits;
-  const requiredFeatures: GPUFeatureName[] = adapter.features.has('timestamp-query') ? ['timestamp-query'] : [];
+  const requiredFeatures: GPUFeatureName[] = [];
+  if (adapter.features.has('timestamp-query')) requiredFeatures.push('timestamp-query');
+  if (adapter.features.has('subgroups' as GPUFeatureName)) requiredFeatures.push('subgroups' as GPUFeatureName);
   const requiredLimits = {
     maxStorageBufferBindingSize: l.maxStorageBufferBindingSize,
     maxBufferSize: l.maxBufferSize,
@@ -120,11 +122,15 @@ export async function requestDevice(): Promise<GPUDevice> {
   try {
     dev = await adapter.requestDevice({ requiredFeatures, requiredLimits });
   } catch {
-    // iOS Safari / WebKit can reject optional timestamp-query or adapter-max limit requests under Jetsam caps
+    const tsOnly: GPUFeatureName[] = adapter.features.has('timestamp-query') ? ['timestamp-query'] : [];
     try {
-      dev = await adapter.requestDevice({ requiredLimits });
+      dev = await adapter.requestDevice({ requiredFeatures: tsOnly, requiredLimits });
     } catch {
-      dev = await adapter.requestDevice();
+      try {
+        dev = await adapter.requestDevice({ requiredLimits });
+      } catch {
+        dev = await adapter.requestDevice();
+      }
     }
   }
   cachedDevice = dev;
@@ -140,6 +146,7 @@ export async function describeWebGpuEnv(device: GPUDevice | null): Promise<Recor
   if (device) {
     env.gpuFeatures = [...device.features];
     env.timestampQuery = device.features.has('timestamp-query');
+    env.subgroups = device.features.has('subgroups' as GPUFeatureName);
     env.gpu = (await describeWebGpu()) ?? null;
   }
   return env;
