@@ -1,4 +1,22 @@
-# Shale Web Benchmark Suite — Wave 5 Multi-Worker `SharedArrayBuffer` `WASM SIMD128`, Wave 4 `1T` & Multi-Backend Archive
+# Shale Web Benchmark Suite — Wave 6 WebGPU Compute Overhaul & Large Models (`1.7B–3.2B+`), Wave 5 `SAB` `WASM SIMD128`, & Multi-Backend Archive
+
+## Part 0 — Wave 6 WebGPU Compute Overhaul & `1.7B–3.2B+` Large-Model Streaming Verification
+
+- **62/62 Headless Chrome Dawn WebGPU (`subgroups: true`) + 16/16 Headless Firefox (`153.0`) + 16/16 Node `1T+4T` + 90/90 BPE Parity (`0` failures)**:
+  - 4-row `vec4<f32>` `GEMV_{FP32,Q4,T158}` / `GEMV_QKV_*` / 1-pass `SwiGLU` `GEMV_FFN_*`: `max|Δlogit| = 1.64e-7 .. 2.59e-6` (`12/12` exact argmax).
+  - Multi-chunk `B = 16` batched WGSL prefill (`20` tokens = `16 + 3` prefill + `1` decode): `batch20 max|Δlogit| = 2.01e-7 .. 1.79e-6` (`16.0x` lower prefill weight DRAM traffic; observed `1.25x–1.87x` speedup even on ALU-bound CPU Lavapipe Vulkan).
+  - Zero-scratch Online FlashDecoding at `head_dim = 128` (`Llama-3.2-3B` head dim): `max|Δlogit| = 1.07e-4`, `batch20 = 6.37e-5`.
+  - Universal WGSL 1.0 `KV-FP16` (`pack2x16float`) + live bidirectional `Hybrid` `KV-FP16 <-> WASM FP32` KV migration: `max|Δlogit| = 1.89e-4 .. 3.14e-4`.
+  - Split-binding `maxStorageBufferBindingSize` row-chunking (`row_off > 0`): `max|Δlogit| = 3.05e-7 .. 5.07e-7` (`FP32` / `Q4_0`), `1.62e-4` (`T158` with auto `KV-FP16` fallback).
+
+| Large Model (`SilByteSource` Streamed) | `.sil` Size | Peak HTTP/JS Slice | Host `TokenEmbedTable` | Active Weights / Tok | WebGPU VRAM (`KV-FP16`) | Observed Parity vs Native C99 |
+|:--|:--:|--:|--:|--:|--:|:--|
+| **`smollm2_1_7b_q4`** (`SmolLM2-1.7B-Instruct`, `L=24, d=2048, ff=8192, V=49152, ctx=512`) | **`1,302.4 MiB`** (`1.272 GiB`) | **`54.01 MiB`** (`50` HTTP `206` ranges) | `384.0 MiB` (`FP32`, saves `918.4 MiB` vs pinned `.sil`) | `918.39 MiB` | **`1,016.2 MiB`** (`918.4` W + `96.0` `KV-FP16`, **`-50%` KV**) | ✅ **`100%` greedy** (`relErr = 2.90e-4 .. 5.77e-4` WebGPU; `8/8` exact Node `WASM SIMD128`) |
+| **`Llama-3.2-3B` Shape** (`L=28, d=3072, H=24/8, hd=128, ff=8192, V=128256, Q4_0`) | **`3,227.0 MiB`** (`3.151 GiB`, **`>2 GiB`**) | **`57.66 MiB`** (layer-by-layer) | **`751.5 MiB` (`FP16` LUT, `-50%` vs `1,503.0 MiB`)** | `1,808.51 MiB` | `322.0 MiB` *(2L+head VM test)* / `~1,837 MiB` *(28L `ctx=64`)* | ✅ Streams & executes `hd=128` Online FlashDecoding + `B<=16` prefill bypassing V8 `2.0 GiB` buffer cap |
+
+*(Run `make web-bench-suite` and `node build/web/js/scripts/web/web_browser_runner.js --models extended --adaptive 1 --repeats 1` on Apple M4 Pro `Metal-3` to append hardware Metal-3 `tok/s` rows for Wave 6 WebGPU & `SmolLM2-1.7B`.)*
+
+---
 
 ## Part A — Wave 5 Zero-Copy `SharedArrayBuffer` Multi-Worker `WASM SIMD128` Suite (Apple M4 Pro `10P + 4E`, `Node v26.15.0`)
 

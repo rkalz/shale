@@ -1,12 +1,12 @@
 // Node CLI (WASM backend only; WebGPU/hybrid need a browser -> web_browser_runner.ts).
-//   node build/web/js/scripts/web/web_bench_cli.js --models models/a.sil[,b.sil]|suite|shale|all [--backends wasm]
+//   node build/web/js/scripts/web/web_bench_cli.js --models models/a.sil[,b.sil]|suite|extended|shale|all [--backends wasm]
 //        [--prompt 32] [--decode 64] [--repeats 3] [--adaptive 1] [--refs build/web/refs] [--label name] [--out results.json] [--md-out path.md]
 import { writeFileSync, existsSync, readFileSync, mkdirSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { runBench, resolveSuiteModels, type ModelInput, type Ref, type SuitePreset } from '../../src/bench/web_bench.js';
 import { renderReport } from '../../src/bench/web_report.js';
 import type { Backend } from '../../src/backends/web_backend.js';
-import { nodeEngineFactory, nodeEnv, readArrayBuffer, repoRoot } from './web_node_host.js';
+import { nodeEngineFactory, nodeEnv, silInputFromFile, repoRoot } from './web_node_host.js';
 
 const a = new Map<string, string>();
 const argv = process.argv.slice(2);
@@ -24,11 +24,11 @@ if (a.has('suite')) {
 }
 
 const rawModels = (a.get('models') ?? '').trim();
-if (!rawModels) { console.error('--models <a.sil,b.sil|suite|shale|all> required'); process.exit(2); }
+if (!rawModels) { console.error('--models <a.sil,b.sil|suite|extended|shale|all> required'); process.exit(2); }
 
 const modelsDir = path.join(repoRoot, 'models');
 let modelPaths: string[];
-if (['suite', 'canonical', 'shale', 'all'].includes(rawModels)) {
+if (['suite', 'canonical', 'extended', 'shale', 'all'].includes(rawModels)) {
   const preset: SuitePreset = rawModels === 'suite' ? 'canonical' : (rawModels as SuitePreset);
   const avail = existsSync(modelsDir)
     ? readdirSync(modelsDir)
@@ -48,7 +48,7 @@ const inputs: ModelInput[] = modelPaths.map((p) => {
   return {
     name,
     load: async () => ({
-      sil: readArrayBuffer(p),
+      sil: silInputFromFile(p),
       ref: existsSync(refPath) ? (JSON.parse(readFileSync(refPath, 'utf8')) as Ref) : undefined,
     }),
   };

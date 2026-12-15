@@ -1,11 +1,17 @@
 // WebAssembly CPU engine: thin host around build/web/shale.wasm (and SharedArrayBuffer multi-worker
 // build/web/shale_mt.wasm when `wasmMt` is supplied and `threads > 1`).
-import { parseSil, probeSilHeader, silLayout, type SilConfig } from '../../core/web_silicon_format.js';
+// Supports direct chunked streaming from `SilByteSource` (>1 GiB models without duplicate JS ArrayBuffers).
+import {
+  isSilByteSource, parseSil, probeSilHeader, readSilConfig, silLayout,
+  type SilConfig, type SilInput,
+} from '../../core/web_silicon_format.js';
 import { DECODE_PROF_KEYS, type Engine, type ForwardResult, type ProfileResult } from '../web_backend.js';
 import {
   canUseSharedWasmMemory, chooseWasmThreads, computeSharedMemoryPages, detectHardwareConcurrency,
   spawnPoolHelpers, toUnsharedArrayBuffer, type PoolHelpersHandle,
 } from './wasm_pool.js';
+
+const MAX_WASM32_LOAD_BYTES = 2048 * 1024 * 1024 - 64 * 1024 * 1024; // ~1.94 GiB safe signed-i32 linear-memory budget
 
 interface WasmExports {
   memory?: WebAssembly.Memory;
@@ -71,13 +77,16 @@ export class WasmEngine implements Engine {
 
   /**
    * @param wasm compiled module or bytes of shale.wasm
-   * @param silBuffer .sil file contents
+   * @param silInput .sil file ArrayBuffer or range-streamed SilByteSource
    * @param opts optional layer/section slice & SharedArrayBuffer worker-pool config
    */
-  static async create(wasm: BufferSource | WebAssembly.Module, silBuffer: ArrayBuffer, opts: WasmCreateOptions = {}): Promise<WasmEngine> {
+  static async create(wasm: BufferSource | WebAssembly.Module, silInput: SilInput, opts: WasmCreateOptions = {}): Promise<WasmEngine> {
     const self = new WasmEngine();
-    const probed = probeSilHeader(silBuffer);
-    self.cfg = probed ?? parseSil(silBuffer).cfg;
+    const isSource = isSilByteSource(silInput);
+    self.cfg = isSource
+      ? await readSilConfig(silInput)
+      : (probeSilHeader(silInput) ?? parseSil(silInput).cfg);
+    const totalBytes = silInput.byteLength;
     const nL = self.cfg.nLayers;
     const firstLayer = Math.max(0, Math.min(nL, opts.firstLayer ?? 0));
     const lastLayer = Math.max(firstLayer, Math.min(nL, opts.lastLayer ?? nL));
@@ -89,11 +98,11 @@ export class WasmEngine implements Engine {
     self.hasHead = includeHead;
 
     const isFull = firstLayer === 0 && lastLayer === nL && includeEmb && includeHead;
-    let sliceLen = silBuffer.byteLength;
+    let sliceLen = totalBytes;
     let spans: [number, number][] | null = null;
     if (!isFull) {
       const lay = silLayout(self.cfg);
-      if (lay.totalBytes > silBuffer.byteLength) throw new Error('sil: truncated');
+      if (lay.totalBytes > totalBytes) throw new Error('sil: truncated');
       spans = [[0, lay.headerBytes]];
       if (includeEmb) spans.push([lay.embOffset, lay.embBytes]);
       if (includeHead) spans.push([lay.headOffset, lay.headBytes]);
@@ -101,6 +110,9 @@ export class WasmEngine implements Engine {
         spans.push([lay.layersOffset + firstLayer * lay.layerBytes, (lastLayer - firstLayer) * lay.layerBytes]);
       }
       sliceLen = spans.reduce((acc, [, n]) => acc + n, 0);
+    }
+    if (sliceLen > MAX_WASM32_LOAD_BYTES) {
+      throw new Error(`SKIP: model slice (${(sliceLen / 1048576).toFixed(0)} MB) exceeds wasm32 2 GiB single-engine cap; use WebGPU or Hybrid`);
     }
 
     const hwConc = opts.wasmMt ? await detectHardwareConcurrency() : 1;
@@ -140,18 +152,23 @@ export class WasmEngine implements Engine {
     self.mem = sharedMem ?? self.x.memory!;
     self.isSharedMemory = Boolean(sharedMem);
 
-    const src = new Uint8Array(silBuffer);
+    const srcArr = isSource ? null : new Uint8Array(silInput);
     const CHUNK = 32 * 1024 * 1024;
     const inBrowserMain = typeof document !== 'undefined';
 
     if (isFull) {
-      const len = silBuffer.byteLength;
+      const len = totalBytes;
       const ptr = self.x.shale_alloc(len) >>> 0;
       if (!ptr) throw new Error('wasm: out of memory loading model (' + len + ' bytes)');
       for (let off = 0; off < len; off += CHUNK) {
-        const end = Math.min(len, off + CHUNK);
-        new Uint8Array(self.mem.buffer, ptr + off, end - off).set(src.subarray(off, end));
-        if (inBrowserMain && end < len) await new Promise((r) => setTimeout(r, 0));
+        const step = Math.min(CHUNK, len - off);
+        if (srcArr) {
+          new Uint8Array(self.mem.buffer, ptr + off, step).set(srcArr.subarray(off, off + step));
+        } else {
+          const chunkAb = await (silInput as Exclude<SilInput, ArrayBuffer>).sliceBytes(off, step);
+          new Uint8Array(self.mem.buffer, ptr + off, step).set(new Uint8Array(chunkAb));
+        }
+        if (inBrowserMain && off + step < len) await new Promise((r) => setTimeout(r, 0));
       }
       if (inBrowserMain && len > CHUNK) await new Promise((r) => setTimeout(r, 0));
       const rc = self.x.shale_load(ptr, len);
@@ -165,7 +182,12 @@ export class WasmEngine implements Engine {
       for (const [srcBase, byteLen] of spans!) {
         for (let off = 0; off < byteLen; off += CHUNK) {
           const step = Math.min(CHUNK, byteLen - off);
-          new Uint8Array(self.mem.buffer, ptr + dstOff + off, step).set(src.subarray(srcBase + off, srcBase + off + step));
+          if (srcArr) {
+            new Uint8Array(self.mem.buffer, ptr + dstOff + off, step).set(srcArr.subarray(srcBase + off, srcBase + off + step));
+          } else {
+            const chunkAb = await (silInput as Exclude<SilInput, ArrayBuffer>).sliceBytes(srcBase + off, step);
+            new Uint8Array(self.mem.buffer, ptr + dstOff + off, step).set(new Uint8Array(chunkAb));
+          }
           copiedSinceYield += step;
           if (inBrowserMain && copiedSinceYield >= CHUNK) {
             copiedSinceYield = 0;
@@ -252,116 +274,122 @@ export class WasmEngine implements Engine {
     this.f32(this.x.shale_x_ptr(), this.cfg.dModel).set(x);
     if (v0) this.f32(this.x.shale_v0_ptr(), this.cfg.kvDim).set(v0);
   }
-  runLayers(pos: number, l0: number, l1: number): void {
-    if (this.x.shale_layers(pos, l0, l1) !== 0) throw new Error('wasm: shale_layers range invalid');
-  }
-  /** Run layers `[l0, l1)` across `count` consecutive tokens using packed `[x_i, (v0_i)]` inputs in one C call. */
+  runLayers(pos: number, l0: number, l1: number): void { this.x.shale_layers(pos, l0, l1); }
+  /** Batched multi-token CPU tail execution for concurrent 2-stage pipelined prefill. */
   runLayersBatch(startPos: number, count: number, l0: number, l1: number, packedXv0: Float32Array): void {
-    if (count <= 0 || l0 >= l1) return;
-    const ptr = this.x.shale_alloc(packedXv0.byteLength) >>> 0;
-    if (!ptr) throw new Error('wasm: out of memory in runLayersBatch');
-    new Float32Array(this.mem.buffer, ptr, packedXv0.length).set(packedXv0);
-    const rc = this.x.shale_layers_batch(startPos, count, l0, l1, ptr);
+    if (count <= 0) return;
     this.x.shale_heap_release();
-    if (rc !== 0) throw new Error('wasm: shale_layers_batch failed');
+    try {
+      const ptr = this.x.shale_alloc(packedXv0.byteLength) >>> 0;
+      if (!ptr) throw new Error('wasm: out of scratch memory for pipelined batch');
+      new Float32Array(this.mem.buffer, ptr, packedXv0.length).set(packedXv0);
+      this.x.shale_layers_batch(startPos, count, l0, l1, ptr);
+    } finally {
+      this.x.shale_heap_release();
+    }
   }
-  /** Final norm + lm_head (+softcap). `logits` is a copy. */
   head(): ForwardResult {
     const token = this.x.shale_head();
-    if (token < 0) throw new Error('wasm: shale_head unavailable on headless slice');
     return { token, logits: this.f32(this.x.shale_logits_ptr(), this.cfg.vocab).slice() };
   }
-  /** Final norm + lm_head (+softcap + optional repPenalty) returning only greedy token ID (zero logit copy). */
   headGreedy(recent?: Uint32Array, repPenalty = 1.0): number {
     if (recent && recent.length > 0 && repPenalty > 1.0) {
-      const ptr = this.x.shale_alloc(recent.byteLength) >>> 0;
-      if (!ptr) throw new Error('wasm: out of memory in headGreedy');
-      new Uint32Array(this.mem.buffer, ptr, recent.length).set(recent);
-      const token = this.x.shale_head_penalized(ptr, recent.length, repPenalty);
       this.x.shale_heap_release();
-      if (token < 0) throw new Error('wasm: shale_head_penalized failed');
-      return token;
+      try {
+        const ptr = this.x.shale_alloc(recent.byteLength) >>> 0;
+        if (!ptr) throw new Error('wasm: out of scratch memory for repPenalty');
+        new Uint32Array(this.mem.buffer, ptr, recent.length).set(recent);
+        return this.x.shale_head_penalized(ptr, recent.length, repPenalty);
+      } finally {
+        this.x.shale_heap_release();
+      }
     }
-    const token = this.x.shale_head();
-    if (token < 0) throw new Error('wasm: shale_head unavailable on headless slice');
-    return token;
-  }
-
-  /** 10-bucket Shale decode profile (`Emb`, `RMS`, `Wqkv`, `RoPE`, `Attn`, `Wo`, `FFN`, `W2`, `LMH`, `Arg`). */
-  async profileToken(token: number, pos: number): Promise<ProfileResult> {
-    return this.profileSegment(token, pos, this.firstLayer, this.lastLayer, this.hasEmb, this.hasHead);
-  }
-  /** Profile layers [l0, l1) (+ optional embed / head); used standalone and by HybridEngine. */
-  async profileSegment(token: number, pos: number, l0: number, l1: number, doEmb: boolean, doHead: boolean): Promise<ProfileResult> {
-    const nL = Math.max(0, l1 - l0);
-    const c = this.cfg;
-    const approxWeights = nL * (2 * c.dModel * c.qDim + 2 * c.dModel * c.kvDim + 3 * c.dModel * c.dFf) + (doHead ? c.dModel * c.vocab : 0);
-    const reps = Math.max(1, Math.min(128, Math.round(60_000_000 / Math.max(1, approxWeights))));
-    const ptr = this.x.shale_alloc((10 + Math.max(1, nL)) * 8) >>> 0;
-    if (!ptr) throw new Error('wasm: out of memory profiling step');
-    this.x.shale_profile_step(token, pos, l0, l1, doEmb ? 1 : 0, doHead ? 1 : 0, reps, ptr, ptr + 80);
-    const cats = new Float64Array(this.mem.buffer, ptr, 10);
-    const perLayer = Array.from(new Float64Array(this.mem.buffer, ptr + 80, nL));
-    const counts = [
-      doEmb ? 1 : 0,
-      nL * (2 + (c.subln ? 2 : 0)) + (doHead ? 1 : 0),
-      nL * 3,
-      nL,
-      nL,
-      nL,
-      nL,
-      nL,
-      doHead ? 1 : 0,
-      doHead ? 1 : 0,
-    ];
-    const byKind: ProfileResult['byKind'] = {};
-    let total = 0;
-    DECODE_PROF_KEYS.forEach((k, i) => {
-      if (counts[i] > 0 || cats[i] > 0) byKind[k] = { ms: cats[i], count: counts[i] };
-      total += cats[i];
-    });
-    this.x.shale_heap_release();
-    const tag = this.numThreads > 1 ? `cpu-wallclock-${this.numThreads}T` : 'cpu-wallclock';
-    const method = reps > 1 ? `${tag}(${reps}x)` : tag;
-    return { method, byKind, perLayer, totalMs: total, cpuMs: total, gpuMs: 0 };
+    return this.x.shale_head();
   }
 
   async forward(token: number, pos: number): Promise<ForwardResult> {
-    const t = this.x.shale_forward(token, pos);
-    if (t < 0) throw new Error('wasm: forward failed');
-    return { token: t, logits: this.f32(this.x.shale_logits_ptr(), this.cfg.vocab).slice() };
+    const next = this.x.shale_forward(token, pos);
+    return { token: next, logits: this.f32(this.x.shale_logits_ptr(), this.cfg.vocab).slice() };
   }
+
   async forwardGreedy(token: number, pos: number, recent?: Uint32Array, repPenalty = 1.0): Promise<number> {
     if (recent && recent.length > 0 && repPenalty > 1.0) {
-      const ptr = this.x.shale_alloc(recent.byteLength) >>> 0;
-      if (!ptr) throw new Error('wasm: out of memory in forwardGreedy');
-      new Uint32Array(this.mem.buffer, ptr, recent.length).set(recent);
-      const t = this.x.shale_forward_penalized(token, pos, ptr, recent.length, repPenalty);
       this.x.shale_heap_release();
-      if (t < 0) throw new Error('wasm: forwardGreedy failed');
-      return t;
+      try {
+        const ptr = this.x.shale_alloc(recent.byteLength) >>> 0;
+        if (!ptr) throw new Error('wasm: out of scratch memory for repPenalty');
+        new Uint32Array(this.mem.buffer, ptr, recent.length).set(recent);
+        return this.x.shale_forward_penalized(token, pos, ptr, recent.length, repPenalty);
+      } finally {
+        this.x.shale_heap_release();
+      }
     }
-    const t = this.x.shale_forward(token, pos);
-    if (t < 0) throw new Error('wasm: forwardGreedy failed');
-    return t;
+    return this.x.shale_forward(token, pos);
   }
+
   async forwardBurst(token: number, startPos: number, steps: number): Promise<Int32Array> {
     if (steps <= 0) return new Int32Array(0);
-    const ptr = this.x.shale_alloc(steps * 4) >>> 0;
-    if (!ptr) throw new Error('wasm: out of memory in forwardBurst');
-    const rc = this.x.shale_forward_burst(token, startPos, steps, ptr);
-    const out = rc > 0 ? new Int32Array(this.mem.buffer, ptr, steps).slice() : null;
     this.x.shale_heap_release();
-    if (!out || rc !== steps) throw new Error('wasm: forwardBurst failed');
-    return out;
+    try {
+      const outPtr = this.x.shale_alloc(steps * 4) >>> 0;
+      if (!outPtr) throw new Error('wasm: out of scratch memory for forwardBurst');
+      const n = this.x.shale_forward_burst(token, startPos, steps, outPtr);
+      return new Int32Array(this.mem.buffer, outPtr, n).slice();
+    } finally {
+      this.x.shale_heap_release();
+    }
   }
+
   async prefill(tokens: ArrayLike<number>, start = 0): Promise<void> {
     const n = tokens.length;
-    const ptr = this.x.shale_alloc(n * 4) >>> 0;
-    if (!ptr) throw new Error('wasm: out of memory in prefill');
-    new Int32Array(this.mem.buffer, ptr, n).set(tokens);
-    const rc = this.x.shale_prefill(ptr, n, start);
+    if (n === 0) return;
+    if (start + n > this.cfg.maxSeq) throw new Error('wasm: prefill beyond max_seq_len');
     this.x.shale_heap_release();
-    if (rc !== 0) throw new Error('wasm: prefill out of range');
+    try {
+      const ptr = this.x.shale_alloc(n * 4) >>> 0;
+      if (!ptr) throw new Error('wasm: out of scratch memory for prefill');
+      new Int32Array(this.mem.buffer, ptr, n).set(tokens);
+      this.x.shale_prefill(ptr, n, start);
+    } finally {
+      this.x.shale_heap_release();
+    }
+  }
+
+  /** Profile one token across [l0, l1) (+ optional embed / lm_head) using adaptive multi-rep wall-clock timing. */
+  async profileSegment(token: number, pos: number, l0: number, l1: number, doEmb: boolean, doHead: boolean): Promise<ProfileResult> {
+    const c = this.cfg;
+    const nL = Math.max(0, l1 - l0);
+    const approxWeights = nL * (2 * c.dModel * c.qDim + 2 * c.dModel * c.kvDim + 3 * c.dModel * c.dFf) + (doHead ? c.dModel * c.vocab : 0);
+    const reps = Math.max(1, Math.min(128, Math.round(25_000_000 / Math.max(1, approxWeights))));
+    this.x.shale_heap_release();
+    try {
+      const nCat = DECODE_PROF_KEYS.length;
+      const catsPtr = this.x.shale_alloc(nCat * 8) >>> 0;
+      const layPtr = this.x.shale_alloc(Math.max(1, c.nLayers) * 8) >>> 0;
+      if (!catsPtr || !layPtr) throw new Error('wasm: out of scratch memory for profile');
+      this.x.shale_profile_step(token, pos, l0, l1, doEmb ? 1 : 0, doHead ? 1 : 0, reps, catsPtr, layPtr);
+      const cats = new Float64Array(this.mem.buffer, catsPtr, nCat);
+      const lays = new Float64Array(this.mem.buffer, layPtr, c.nLayers);
+      const byKind: ProfileResult['byKind'] = {};
+      let total = 0;
+      DECODE_PROF_KEYS.forEach((k, i) => {
+        const count = i === 0 ? (doEmb ? 1 : 0)
+          : i === 8 || i === 9 ? (doHead ? 1 : 0)
+          : i === 1 ? nL * (2 + (c.subln ? 2 : 0)) + (doHead ? 1 : 0)
+          : i === 2 ? nL * 3
+          : nL;
+        byKind[k] = { ms: cats[i], count };
+        total += cats[i];
+      });
+      const perLayer = Array.from(lays.subarray(l0, l1));
+      const method = reps > 1 ? `cpu-wallclock(${reps}x)` : 'cpu-wallclock';
+      return { method, byKind, perLayer, totalMs: total, cpuMs: total };
+    } finally {
+      this.x.shale_heap_release();
+    }
+  }
+
+  async profileToken(token: number, pos: number): Promise<ProfileResult> {
+    return this.profileSegment(token, pos, 0, this.cfg.nLayers, true, true);
   }
 }

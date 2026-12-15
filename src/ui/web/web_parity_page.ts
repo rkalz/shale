@@ -1,6 +1,7 @@
 import { canUseSharedWasmMemory } from '../../backends/wasm/wasm_pool.js';
 import { runParity } from '../../bench/web_parity.js';
 import type { Backend } from '../../backends/web_backend.js';
+import { createEngine } from '../../backends/web_registry.js';
 import { WebTokenizer } from '../../backends/wasm/wasm_tokenizer.js';
 import { probeWebNnDevices } from '../../backends/webnn/webnn_device.js';
 import { browserEngineFactory, loadAssets, requestDevice, URLS } from './web_host.js';
@@ -74,6 +75,10 @@ try {
   const res = await runParity({
     load,
     createEngine: browserEngineFactory(assets, device),
+    createWave6Engine: (backend, sil, opts) => createEngine({
+      backend, sil, wasm: assets.wasm, wasmMt: assets.wasmMt, kernels: assets.kernels, device,
+      split: opts.split, kvFp16: opts.kvFp16, maxBindingBytes: opts.maxBindingBytes, telemetry: opts.telemetry,
+    }),
     backends,
     tol: 2e-3,
     log,
@@ -84,7 +89,7 @@ try {
       createEngine: browserEngineFactory(assets, device, 4),
       backends: ['wasm'],
       tol: 2e-3,
-      log: (l) => log(l.replace('/wasm ', '/wasm-4T-SAB ')),
+      log: (l) => log(l.replace('/wasm', '/wasm-4T-SAB')),
     });
     res.push(...resMt);
   }

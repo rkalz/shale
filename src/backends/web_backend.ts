@@ -1,4 +1,4 @@
-import type { SilConfig } from '../core/web_silicon_format.js';
+import type { SilConfig, SilInput } from '../core/web_silicon_format.js';
 import type { Telemetry } from '../runtime/web_telemetry.js';
 
 export type WebNnBackend = 'webnn-cpu' | 'webnn-gpu' | 'webnn-npu';
@@ -55,7 +55,7 @@ export interface Engine {
   tel?: Telemetry;
   resetKv(): void;
   forward(token: number, pos: number): Promise<ForwardResult>;
-  /** Greedy single-step decode returning only the next token ID (avoids 16-196 KB logit readback/Worker copy). */
+  /** Greedy single-step decode returning only the next token ID (avoids 16-512 KB logit readback/Worker copy). */
   forwardGreedy?(token: number, pos: number, recent?: Uint32Array, repPenalty?: number): Promise<number>;
   /** Multi-token greedy decode burst executing `steps` consecutive greedy tokens in one device submission / RPC. */
   forwardBurst?(token: number, startPos: number, steps: number): Promise<Int32Array>;
@@ -67,10 +67,11 @@ export interface Engine {
   profileToken?(token: number, pos: number): Promise<ProfileResult>;
   /** Release GPU buffers / linear memory references when an engine is replaced. */
   destroy?(): void;
-  /** Copy `token_emb` into a compact standalone Float32Array so the caller's `.sil` ArrayBuffer can be freed. */
-  detachHostBuffer?(): Float32Array;
+  /** Detach `token_emb` into a compact standalone table (FP16 above 64 MiB) so the caller's `.sil` buffer can be freed. */
+  detachHostBuffer?(): unknown;
 }
 
 /** How a host creates an engine for a backend. Hosts (browser page, Node CLI) provide this so the
- * benchmark / parity code stays free of platform APIs. */
-export type EngineFactory = (backend: Backend, sil: ArrayBuffer, split: HybridSplit | undefined, tel: Telemetry) => Promise<Engine>;
+ * benchmark / parity code stays free of platform APIs. Accepts either an in-memory ArrayBuffer or a
+ * range-sliced SilByteSource (enabling >2 GiB 1.7B–3B+ models without allocating a single multi-GB ArrayBuffer). */
+export type EngineFactory = (backend: Backend, sil: SilInput, split?: HybridSplit, tel?: Telemetry) => Promise<Engine>;

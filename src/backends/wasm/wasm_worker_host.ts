@@ -1,13 +1,17 @@
 // Main-thread Engine proxy around wasm_worker.ts (+ optional top-level wasm_pool_worker.ts helpers):
-// streams .sil bytes in 16 MiB transferable slices with frame yields so loading & running 805+ MiB
-// WASM models never blocks the browser UI, coordinates N-worker SharedArrayBuffer SIMD128 execution
-// with zero weight duplication, and immediately reclaims all workers + RAM on model switch.
-import { parseSil, probeSilHeader, type SilConfig } from '../../core/web_silicon_format.js';
+// streams .sil bytes in 16 MiB transferable slices (from ArrayBuffer or SilByteSource) with frame yields
+// so loading & running 805 MiB – 1.4 GiB WASM models never blocks the browser UI or duplicates JS heap buffers.
+import {
+  isSilByteSource, parseSil, probeSilHeader, readSilConfig,
+  type SilConfig, type SilInput,
+} from '../../core/web_silicon_format.js';
 import type { Engine, ForwardResult, ProfileResult } from '../web_backend.js';
 import {
   canUseSharedWasmMemory, chooseWasmThreads, computeSharedMemoryPages, detectHardwareConcurrency,
   spawnPoolHelpers, toUnsharedArrayBuffer, type PoolHelpersHandle,
 } from './wasm_pool.js';
+
+const MAX_WASM32_LOAD_BYTES = 2048 * 1024 * 1024 - 64 * 1024 * 1024;
 
 type Pending = { resolve: (v: Record<string, unknown>) => void; reject: (e: Error) => void };
 
@@ -31,11 +35,18 @@ export class WasmWorkerEngine implements Engine {
 
   static async create(
     wasm: BufferSource | WebAssembly.Module,
-    silBuffer: ArrayBuffer,
+    silInput: SilInput,
     opts: WasmWorkerOptions = {},
   ): Promise<WasmWorkerEngine> {
     const self = new WasmWorkerEngine();
-    self.cfg = probeSilHeader(silBuffer) ?? parseSil(silBuffer).cfg;
+    const isSource = isSilByteSource(silInput);
+    const totalLen = silInput.byteLength;
+    if (totalLen > MAX_WASM32_LOAD_BYTES) {
+      throw new Error(`SKIP: model (${(totalLen / 1048576).toFixed(0)} MB) exceeds wasm32 2 GiB single-engine cap; use WebGPU or Hybrid`);
+    }
+    self.cfg = isSource
+      ? await readSilConfig(silInput)
+      : (probeSilHeader(silInput) ?? parseSil(silInput).cfg);
 
     const hwConc = opts.wasmMt ? await detectHardwareConcurrency() : 1;
     const targetThreads = opts.wasmMt
@@ -46,7 +57,7 @@ export class WasmWorkerEngine implements Engine {
     let sharedMemory: WebAssembly.Memory | null = null;
     let wasmMtBytes: ArrayBuffer | null = null;
     if (useSharedPool) {
-      const pages = computeSharedMemoryPages(silBuffer.byteLength, self.cfg, self.cfg.nLayers, true, targetThreads);
+      const pages = computeSharedMemoryPages(totalLen, self.cfg, self.cfg.nLayers, true, targetThreads);
       sharedMemory = new WebAssembly.Memory({ initial: pages.initial, maximum: pages.maximum, shared: true });
       wasmMtBytes = toUnsharedArrayBuffer(opts.wasmMt!);
     }
@@ -75,18 +86,20 @@ export class WasmWorkerEngine implements Engine {
         : (wasm instanceof WebAssembly.Module
             ? wasm
             : toUnsharedArrayBuffer(wasm));
-      await self.rpc({ cmd: 'alloc', wasm: wasmPayload, totalLen: silBuffer.byteLength, sharedMemory });
+      await self.rpc({ cmd: 'alloc', wasm: wasmPayload, totalLen, sharedMemory });
 
-      const len = silBuffer.byteLength;
       const CHUNK = 16 * 1024 * 1024;
-      for (let off = 0; off < len; off += CHUNK) {
-        const slice = silBuffer.slice(off, Math.min(len, off + CHUNK));
+      for (let off = 0; off < totalLen; off += CHUNK) {
+        const step = Math.min(CHUNK, totalLen - off);
+        const slice = isSource
+          ? await silInput.sliceBytes(off, step)
+          : silInput.slice(off, off + step);
         w.postMessage({ cmd: 'chunk', off, slice }, [slice]);
-        if (off + CHUNK < len) await new Promise((r) => setTimeout(r, 0));
+        if (off + step < totalLen) await new Promise((r) => setTimeout(r, 0));
       }
 
       const fin = await self.rpc({ cmd: 'finalize', targetThreads: useSharedPool ? targetThreads : 1, hwConcurrency: hwConc });
-      self.memBytes = (fin.memBytes as number) ?? len;
+      self.memBytes = (fin.memBytes as number) ?? totalLen;
       const stackTops = (fin.stackTops as number[] | undefined) ?? [];
       if (useSharedPool && sharedMemory && wasmMtBytes && stackTops.length > 0) {
         self.poolHelpers = await spawnPoolHelpers(wasmMtBytes, sharedMemory, stackTops);

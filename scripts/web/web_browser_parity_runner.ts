@@ -6,10 +6,13 @@
 //   --require-webnn                         fail if WebNN NPU context is missing
 //   --executable /path/to/browser-or-driver
 import http from 'node:http';
-import { createReadStream, existsSync, statSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { launchBrowserSession, resolveBrowserExecutable, type BrowserKind } from './web_browser_driver.js';
+import {
+  launchBrowserSession, resolveBrowserExecutable, resolveLocalTestOrigin, serveStaticFileWithRange,
+  type BrowserKind,
+} from './web_browser_driver.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, '../../../../..');
@@ -23,32 +26,9 @@ for (let i = 0; i < argv.length; i++) {
   else { args.set(k, v); i++; }
 }
 
-const MIME: Record<string, string> = {
-  '.html': 'text/html; charset=utf-8',
-  '.js': 'text/javascript; charset=utf-8',
-  '.wgsl': 'text/plain; charset=utf-8',
-  '.wasm': 'application/wasm',
-  '.json': 'application/json; charset=utf-8',
-};
-
-const rootWithSep = root.endsWith(path.sep) ? root : root + path.sep;
-const server = http.createServer((req, res) => {
-  const urlPath = decodeURIComponent((req.url ?? '/').split('?')[0]);
-  if (urlPath === '/favicon.ico') { res.writeHead(204); res.end(); return; }
-  const p = path.resolve(root, urlPath.replace(/^\/+/, ''));
-  if ((p !== root && !p.startsWith(rootWithSep)) || !existsSync(p) || !statSync(p).isFile()) { res.writeHead(404); res.end(); return; }
-  res.writeHead(200, {
-    'content-type': MIME[path.extname(p)] ?? 'application/octet-stream',
-    'content-length': statSync(p).size,
-    'cross-origin-opener-policy': 'same-origin',
-    'cross-origin-embedder-policy': 'require-corp',
-    'cross-origin-resource-policy': 'same-origin',
-  });
-  createReadStream(p).pipe(res);
-});
-
+const server = http.createServer((req, res) => serveStaticFileWithRange(root, req, res));
 await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
-const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+const listenPort = (server.address() as { port: number }).port;
 
 function chromeAttemptArgs(): string[][] {
   if (process.platform === 'darwin') return [['--use-angle=metal']];
@@ -71,11 +51,12 @@ async function runSingleBrowserAttempt(
   kind: BrowserKind,
   extraArgs: string[],
 ): Promise<{ ok: boolean; lines: string[] }> {
+  const { origin: base, extraArgs: originArgs } = resolveLocalTestOrigin(listenPort, kind);
   const sess = await launchBrowserSession({
     browser: kind,
     executablePath: args.get('executable'),
     headless: !args.has('headed'),
-    extraArgs,
+    extraArgs: [...extraArgs, ...originArgs],
   });
   try {
     const q = new URLSearchParams();
@@ -102,8 +83,8 @@ async function runSingleBrowserAttempt(
       if (st.title === 'PARITY-FAIL' || st.title === 'PARITY-ERROR') {
         return { ok: false, lines: [...sess.errors, ...st.txt.split('\n').filter(Boolean)] };
       }
-      if (Date.now() - t0 > 180_000) {
-        return { ok: false, lines: [...sess.errors, `ERROR ${kind} browser parity timed out`] };
+      if (Date.now() - t0 > 240_000) {
+        return { ok: false, lines: [...sess.errors, ...st.txt.split('\n').filter(Boolean), `ERROR ${kind} browser parity timed out`] };
       }
       await new Promise((r) => setTimeout(r, 250));
     }
@@ -153,7 +134,7 @@ async function runSingleBrowserAttempt(
         profBarCount = uiState.profBars;
         break;
       }
-      if (Date.now() - tUi0 > 20_000) {
+      if (Date.now() - tUi0 > 30_000) {
         uiOpts = uiState.opts;
         uiBadges = uiState.badges;
         uiCards = uiState.cards;

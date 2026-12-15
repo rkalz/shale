@@ -1,6 +1,6 @@
 // Engine registry for the web backends (WebAssembly, WebGPU, Hybrid, WebNN CPU/GPU/NPU): the TypeScript counterpart of
-// src/backends/backend.c. Only this file and the per-backend directories know which engines exist.
-import { parseSil, FLAG, QUANT_NAMES } from '../core/web_silicon_format.js';
+// src/backends/backend.c. Supports both in-memory ArrayBuffers and range-streamed SilByteSource (>2 GiB 1.7B–3.2B+ models).
+import { isSilByteSource, parseSil, readSilConfig, FLAG, QUANT_NAMES, type SilInput } from '../core/web_silicon_format.js';
 import { WasmEngine } from './wasm/wasm_host.js';
 import { WasmWorkerEngine } from './wasm/wasm_worker_host.js';
 import { HybridEngine } from './web_hybrid/web_hybrid_engine.js';
@@ -15,7 +15,7 @@ const hookedDevices = new WeakSet<GPUDevice>();
 
 export interface CreateEngineOptions {
   backend: Backend;
-  sil: ArrayBuffer;
+  sil: SilInput;
   wasm: BufferSource | WebAssembly.Module;
   /** Optional SharedArrayBuffer multi-worker WASM binary (`build/web/shale_mt.wasm`). */
   wasmMt?: BufferSource | null;
@@ -28,14 +28,18 @@ export interface CreateEngineOptions {
   kernels?: string;
   /** Run standalone WASM in a dedicated Web Worker when available in the browser (default true). */
   useWorker?: boolean;
-  /** Detach `token_emb` into a compact Float32Array so the caller can drop the full `.sil` ArrayBuffer. */
+  /** Detach `token_emb` into a compact table (FP16 above 64 MiB) so the caller can drop the full `.sil` buffer. */
   detachHostBuffer?: boolean;
+  /** WebGPU KV cache precision (`'auto'`, `true` = FP16, `false` = FP32). */
+  kvFp16?: boolean | 'auto';
+  /** Optional WebGPU max storage buffer binding override (for row-chunked split-binding tests). */
+  maxBindingBytes?: number;
 }
 
 export async function createEngine(o: CreateEngineOptions): Promise<Engine> {
   const tel = o.telemetry ?? silent;
-  const model = parseSil(o.sil);
-  const c = model.cfg;
+  const silIn = o.sil;
+  const c = isSilByteSource(silIn) ? await readSilConfig(silIn) : parseSil(silIn).cfg;
   tel.info(`loading model: ${c.nLayers} layers, d=${c.dModel}, heads=${c.nHeads}/${c.nKvHeads}, ff=${c.dFf}, vocab=${c.vocab}, quant=${QUANT_NAMES[c.quant]}, flags=0x${c.flags.toString(16)}`);
   tel.gauge('model.bytes', o.sil.byteLength);
   if (c.flags & FLAG.SILU) tel.debug('SwiGLU (external-model) FFN');
@@ -47,6 +51,11 @@ export async function createEngine(o: CreateEngineOptions): Promise<Engine> {
       ? await WasmWorkerEngine.create(o.wasm, o.sil, { wasmMt: o.wasmMt, threads: o.threads })
       : await WasmEngine.create(o.wasm, o.sil, { wasmMt: o.wasmMt, threads: o.threads });
   } else if (isWebNnBackend(o.backend)) {
+    if (o.sil.byteLength > 2048 * 1024 * 1024 - 64 * 1024 * 1024) {
+      throw new Error(`SKIP: model (${(o.sil.byteLength / 1048576).toFixed(0)} MB) exceeds WebNN graph constant cap; use WebGPU or Hybrid`);
+    }
+    const rawBuf = isSilByteSource(silIn) ? await silIn.sliceBytes(0, silIn.byteLength) : silIn;
+    const model = parseSil(rawBuf);
     const devType = webNnDeviceType(o.backend);
     const ctx = await requestWebNnContext(devType);
     eng = await WebNnEngine.create(ctx, model, { deviceType: devType, detachHostBuffer: o.detachHostBuffer });
@@ -58,7 +67,12 @@ export async function createEngine(o: CreateEngineOptions): Promise<Engine> {
       void device.lost.then((i) => tel.error('WebGPU device lost: ' + i.message));
     }
     if (o.backend === 'webgpu') {
-      eng = await WebGpuEngine.create(device, model, { kernels: o.kernels, detachHostBuffer: o.detachHostBuffer });
+      eng = await WebGpuEngine.create(device, o.sil, {
+        kernels: o.kernels,
+        detachHostBuffer: o.detachHostBuffer,
+        kvFp16: o.kvFp16,
+        maxBindingBytes: o.maxBindingBytes,
+      });
     } else if (o.backend === 'hybrid') {
       eng = await HybridEngine.create(o.wasm, device, o.sil, {
         split: o.split,
@@ -67,6 +81,7 @@ export async function createEngine(o: CreateEngineOptions): Promise<Engine> {
         detachHostBuffer: o.detachHostBuffer,
         wasmMt: o.wasmMt,
         threads: o.threads,
+        kvFp16: o.kvFp16,
       });
     } else {
       throw new Error('unknown backend ' + String(o.backend));
@@ -76,7 +91,7 @@ export async function createEngine(o: CreateEngineOptions): Promise<Engine> {
   tel.info(`engine ready: ${eng.name}${poolT > 1 ? ` (${poolT}T SharedArrayBuffer)` : ''} in ${(performance.now() - t0).toFixed(0)} ms`);
   if (eng instanceof WebGpuEngine) {
     await eng.warm();
-    tel.gauge('host.emb_bytes', eng.tokEmb.byteLength);
+    tel.gauge('host.emb_bytes', eng.tokEmbBytes);
   } else if (eng instanceof WebNnEngine) {
     await eng.warm();
     tel.gauge('host.emb_bytes', eng.tokEmb.byteLength);

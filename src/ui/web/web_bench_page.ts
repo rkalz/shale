@@ -4,6 +4,7 @@ import {
 } from '../../bench/web_bench.js';
 import { renderReport } from '../../bench/web_report.js';
 import type { Backend } from '../../backends/web_backend.js';
+import { silSourceFromUrl } from '../../core/web_silicon_format.js';
 import { describeWebGpuEnv } from '../../backends/webgpu/webgpu_device.js';
 import { probeWebNnDevices } from '../../backends/webnn/webnn_device.js';
 import { browserEngineFactory, loadAssets, requestDevice, URLS } from './web_host.js';
@@ -25,11 +26,11 @@ const defaults = {
   label: q.get('label') ?? 'browser',
 };
 for (const [k, v] of Object.entries(defaults)) $<HTMLInputElement>(k).value = v;
-$<HTMLInputElement>('adaptive').checked = q.get('adaptive') === '1' || ['suite', 'canonical', 'all'].includes(defaults.models);
+$<HTMLInputElement>('adaptive').checked = q.get('adaptive') === '1' || ['suite', 'canonical', 'extended', 'all'].includes(defaults.models);
 
 async function resolveModelList(raw: string): Promise<string[]> {
   const tok = raw.trim();
-  if (tok === 'suite' || tok === 'canonical' || tok === 'shale' || tok === 'all') {
+  if (tok === 'suite' || tok === 'canonical' || tok === 'extended' || tok === 'shale' || tok === 'all') {
     const preset: SuitePreset = tok === 'suite' ? 'canonical' : tok;
     try {
       const r = await fetch(`${URLS.models}manifest.json`, { cache: 'no-store' });
@@ -74,10 +75,8 @@ async function run(): Promise<void> {
     const models: ModelInput[] = names.map((name, idx) => ({
       name,
       load: async () => {
-        log(`[${idx + 1}/${names.length}] fetching ${name}.sil`);
-        const resp = await fetch(`${URLS.models}${name}.sil`);
-        if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching ${name}.sil`);
-        const sil = await resp.arrayBuffer();
+        log(`[${idx + 1}/${names.length}] opening ${name}.sil`);
+        const sil = await silSourceFromUrl(`${URLS.models}${name}.sil`);
         const r = await fetch(`${URLS.refs}${name}.ref.json`);
         const ref = r.ok ? ((await r.json()) as Ref) : undefined;
         log(`  ${(sil.byteLength / 1048576).toFixed(1)} MiB, reference ${r.ok ? 'found (native scalar)' : 'auto (WASM C99)'}`);

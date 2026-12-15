@@ -1,7 +1,8 @@
 // Unified cross-browser headless automation driver for Chrome (CDP/Puppeteer + WebGPU + WebNN),
 // Firefox (WebDriver BiDi / Puppeteer), and Ladybird (`ladybird-driver` W3C WebDriver HTTP).
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { createReadStream, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import type http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -26,6 +27,110 @@ export interface BrowserSession {
   goto(url: string): Promise<void>;
   evalSync<T>(puppeteerFn: () => T, webdriverReturnBody: string): Promise<T>;
   close(): Promise<void>;
+}
+
+const STATIC_MIME: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.wgsl': 'text/plain; charset=utf-8',
+  '.wasm': 'application/wasm',
+  '.json': 'application/json; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
+  '.sil': 'application/octet-stream',
+  '.silbpe': 'application/octet-stream',
+};
+
+/**
+ * Serve static repository files with COOP/COEP headers (`SharedArrayBuffer` enabled) and
+ * RFC 7233 `Range: bytes=start-end` (`206 Partial Content`) for >2 GiB `.sil` model streaming.
+ */
+export function serveStaticFileWithRange(root: string, req: http.IncomingMessage, res: http.ServerResponse): void {
+  const rootWithSep = root.endsWith(path.sep) ? root : root + path.sep;
+  const urlPath = decodeURIComponent((req.url ?? '/').split('?')[0]);
+  if (urlPath === '/favicon.ico') { res.writeHead(204); res.end(); return; }
+  const p = path.resolve(root, urlPath.replace(/^\/+/, ''));
+  if ((p !== root && !p.startsWith(rootWithSep)) || !existsSync(p) || !statSync(p).isFile()) {
+    res.writeHead(404);
+    res.end();
+    return;
+  }
+  const total = statSync(p).size;
+  const baseHeaders: Record<string, string | number> = {
+    'content-type': STATIC_MIME[path.extname(p)] ?? 'application/octet-stream',
+    'accept-ranges': 'bytes',
+    'cross-origin-opener-policy': 'same-origin',
+    'cross-origin-embedder-policy': 'require-corp',
+    'cross-origin-resource-policy': 'same-origin',
+  };
+  const rangeHdr = req.headers.range;
+  if (typeof rangeHdr === 'string') {
+    const m = /^bytes=(\d+)-(\d*)$/.exec(rangeHdr.trim());
+    if (m) {
+      const start = Number(m[1]);
+      const end = m[2] ? Math.min(total - 1, Number(m[2])) : (total - 1);
+      if (start >= total || start > end) {
+        res.writeHead(416, { ...baseHeaders, 'content-range': `bytes */${total}` });
+        res.end();
+        return;
+      }
+      res.writeHead(206, {
+        ...baseHeaders,
+        'content-range': `bytes ${start}-${end}/${total}`,
+        'content-length': end - start + 1,
+      });
+      createReadStream(p, { start, end }).pipe(res);
+      return;
+    }
+  }
+  res.writeHead(200, { ...baseHeaders, 'content-length': total });
+  createReadStream(p).pipe(res);
+}
+
+function chromeManagedPolicyBlocksLoopback(): boolean {
+  if (process.platform !== 'linux') return false;
+  for (const dir of ['/etc/chromium/policies/managed', '/etc/opt/chrome/policies/managed']) {
+    if (!existsSync(dir)) continue;
+    try {
+      for (const f of readdirSync(dir)) {
+        if (!f.endsWith('.json')) continue;
+        const txt = readFileSync(path.join(dir, f), 'utf8');
+        if (txt.includes('URLBlocklist') && (txt.includes('127.0.0.1') || txt.includes('localhost'))) {
+          return true;
+        }
+      }
+    } catch { /* ignore */ }
+  }
+  return false;
+}
+
+/**
+ * Return the loopback origin + any browser flags required to reach `127.0.0.1:<port>` as a Secure Context.
+ * Automatically maps `shale.test -> 127.0.0.1` when managed Linux Chrome policy blocks `localhost`/`127.0.0.1`.
+ */
+export function resolveLocalTestOrigin(port: number, kind: BrowserKind): { origin: string; extraArgs: string[] } {
+  if (kind === 'chrome' && chromeManagedPolicyBlocksLoopback()) {
+    const origin = `http://shale.test:${port}`;
+    return {
+      origin,
+      extraArgs: [
+        '--host-resolver-rules=MAP shale.test 127.0.0.1',
+        `--unsafely-treat-insecure-origin-as-secure=${origin}`,
+      ],
+    };
+  }
+  return { origin: `http://127.0.0.1:${port}`, extraArgs: [] };
+}
+
+function detectHeadlessLinuxVulkanIcd(): string | undefined {
+  if (process.platform !== 'linux' || process.env.VK_ICD_FILENAMES || existsSync('/dev/dri')) return undefined;
+  for (const icd of [
+    '/usr/share/vulkan/icd.d/lvp_icd.x86_64.json',
+    '/usr/share/vulkan/icd.d/lvp_icd.aarch64.json',
+    '/usr/share/vulkan/icd.d/lvp_icd.json',
+  ]) {
+    if (existsSync(icd)) return icd;
+  }
+  return undefined;
 }
 
 function tryWhich(cmd: string): string | null {
@@ -129,10 +234,13 @@ async function launchPuppeteerSession(
       '--disable_webnn_for_npu=0',
       `--enable-features=PdfOopif,WebGPU${vulkanFeat},${CHROME_WEBNN_FEATURES}`,
     ];
+    const lvpIcd = detectHeadlessLinuxVulkanIcd();
+    const launchEnv = lvpIcd ? { ...process.env, VK_ICD_FILENAMES: lvpIcd } : process.env;
     browser = await puppeteer.launch({
       browser: 'chrome',
       executablePath: exe,
       headless,
+      env: launchEnv,
       ignoreDefaultArgs: ['--enable-features=PdfOopif'],
       args: [...baseArgs, ...extraArgs],
     });

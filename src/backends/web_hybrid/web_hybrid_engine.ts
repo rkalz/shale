@@ -1,15 +1,11 @@
-// Hybrid engine (Wave 1): zero-regret phase-aware WebGPU + WASM runtime with load-time sub-layer
-// micro-calibration, concurrent 2-stage GPU+CPU pipelined prefill, single-submit batched KV migration,
-// direct zero-overhead endpoint fast-paths (s = 0 and s = N), and passive thermal-drift monitoring.
-//
-// Layers [0, s) run on the GPU, layers [s, N) (+ lm_head) on the CPU, so a token crosses the device
-// boundary at most once (hidden state, plus V0 for value-residual models). Both devices hold weights
-// and a KV cache for every layer; when `s` changes, the KV rows of the layers that change owner are
-// migrated in a single batched transfer, so any split can be used at any time. s = N runs everything
-// (incl. lm_head) directly on WebGPU and s = 0 runs everything directly in WASM, guaranteeing at worst
-// the faster of exclusive WebGPU or WASM while beating both whenever concurrent pipelining or phase
-// specialization wins.
-import { parseSil, softcapAndArgmax, type SilConfig, type SilMatrix, type SilModel } from '../../core/web_silicon_format.js';
+// Hybrid engine (Waves 1–6): zero-regret phase-aware WebGPU + WASM runtime with load-time sub-layer
+// micro-calibration, concurrent 2-stage GPU+CPU pipelined prefill, single-submit batched KV migration
+// (supporting both KV-FP32 and KV-FP16), direct zero-overhead endpoint fast-paths (s = 0 and s = N),
+// passive thermal-drift monitoring, and >2 GiB SilByteSource layer-by-layer streaming + FP16 TokenEmbedTable.
+import {
+  activeBytesFromConfig, isSilByteSource, parseSil, readSilConfig, silLayout, softcapAndArgmax, TokenEmbedTable,
+  type SilConfig, type SilInput,
+} from '../../core/web_silicon_format.js';
 import { WasmEngine } from '../wasm/wasm_host.js';
 import { WebGpuEngine } from '../webgpu/webgpu_engine.js';
 import { Telemetry, silent } from '../../runtime/web_telemetry.js';
@@ -18,46 +14,31 @@ import { DECODE_PROF_KEYS, type Engine, type ForwardResult, type HybridSplit, ty
 export type PrefillMode = 'gpu' | 'cpu' | 'pipe';
 export type HybridResidency = 'gpu-only' | 'wasm-only' | 'partitioned' | 'sliced-pipe' | 'dual';
 
-function matBytes(m: SilMatrix): number {
-  return (m.f32?.byteLength ?? 0) + (m.qs?.byteLength ?? 0) + (m.sc?.byteLength ?? 0);
-}
-
-function modelStreamedBytes(m: SilModel): { total: number; perLayer: number; head: number } {
-  const head = m.rmsFinal.byteLength + matBytes(m.head);
-  let layersBytes = 0;
-  for (const L of m.layers) {
-    layersBytes += L.rmsAtt.byteLength + L.rmsFfn.byteLength + (L.rmsSubAtt?.byteLength ?? 0) + (L.rmsSubFfn?.byteLength ?? 0);
-    layersBytes += matBytes(L.wq) + matBytes(L.wk) + matBytes(L.wv) + matBytes(L.wo) + matBytes(L.w1) + matBytes(L.w3) + matBytes(L.w2);
-  }
-  const perLayer = m.layers.length > 0 ? layersBytes / m.layers.length : 1;
-  return { total: m.cfg.dModel * 4 + head + layersBytes, perLayer, head };
+function modelStreamedBytesFromCfg(cfg: SilConfig): { total: number; perLayer: number; head: number } {
+  const lay = silLayout(cfg);
+  const total = activeBytesFromConfig(cfg);
+  return { total, perLayer: Math.max(1, lay.layerBytes), head: lay.headBytes };
 }
 
 function trimmedMean(vals: number[]): number {
   if (!vals.length) return NaN;
   if (vals.length <= 2) return Math.min(...vals);
   const s = [...vals].sort((a, b) => a - b);
-  // Drop the single highest sample to filter out one-off GC / OS scheduling spikes
   const keep = s.slice(0, s.length - 1);
   return keep.reduce((a, b) => a + b, 0) / keep.length;
 }
 
-/**
- * Online + load-calibrated cost model and phase-aware split selector.
- * Eliminates blind runtime probes that previously stalled GPU-bound models on CPU layers, while
- * passively monitoring active step latency so genuine thermal throttling triggers a 1-token re-probe.
- */
 export class LoadBalancer {
-  gpuFullMs = NaN;          // s = N decode (incl. GPU lm_head + logits readback)
-  cpuFullMs = NaN;          // s = 0 decode (direct WASM shale_forward)
-  gpuA = 0;                 // GPU segment fixed handoff/readback overhead (ms)
-  gpuB = NaN;               // GPU marginal ms per layer (decode)
-  bC = NaN;                 // CPU ms per layer
-  hC = NaN;                 // CPU lm_head ms
-  gpuPrefillTokMs = NaN;    // Pure GPU batched prefill ms/token
-  cpuPrefillTokMs = NaN;    // Pure CPU native prefill ms/token
-  pipeSplit = 0;            // Throughput-balanced GPU layer count for 2-stage pipelined prefill
-  pipePrefillTokMs = NaN;   // Empirically measured pipelined prefill ms/token (incl. KV sync)
+  gpuFullMs = NaN;
+  cpuFullMs = NaN;
+  gpuA = 0;
+  gpuB = NaN;
+  bC = NaN;
+  hC = NaN;
+  gpuPrefillTokMs = NaN;
+  cpuPrefillTokMs = NaN;
+  pipeSplit = 0;
+  pipePrefillTokMs = NaN;
   migGpuToCpuPerLayerMs = 0.025;
   migCpuToGpuPerLayerMs = 0.004;
 
@@ -110,7 +91,6 @@ export class LoadBalancer {
       this.migGpuToCpuPerLayerMs = cal.migGpuToCpuPerLayerMs;
     }
 
-    // Fit linear GPU segment cost T_gpu_seg(s) = gpuA + gpuB * s from mid-segment readback + full pass
     const estGpuLayer = Math.max(0.001, Math.min(cal.gpuFullMs, cal.gpuPrefillTokMs) / Math.max(1, N));
     const aEst = Math.max(0, cal.gpuMidMs - estGpuLayer * cal.midLayers);
     this.gpuA = aEst;
@@ -119,7 +99,6 @@ export class LoadBalancer {
     this.baselineSplitMs.set(0, cal.cpuFullMs);
     this.baselineSplitMs.set(N, cal.gpuFullMs);
 
-    // Pick lowest-latency decode split; interior splits must beat both endpoints by >= 4% to justify boundary copy
     let bestSplit = cal.gpuFullMs <= cal.cpuFullMs ? N : 0;
     let bestMs = Math.min(cal.gpuFullMs, cal.cpuFullMs);
     for (let s = 1; s < N; s++) {
@@ -134,7 +113,6 @@ export class LoadBalancer {
     this.activeEmaMs = bestMs;
   }
 
-  /** Predicted ms per decode token for split `s`. */
   predict(s: number, head: boolean): number {
     const N = this.nLayers;
     if (s === 0) return head ? this.cpuFullMs : N * this.bC;
@@ -146,11 +124,9 @@ export class LoadBalancer {
   private estMigrateMs(from: number, to: number): number {
     if (from === to) return 0;
     const layers = Math.abs(to - from);
-    // GPU -> CPU requires 1 batched mapAsync (~0.14 ms fence + per-layer DMA); CPU -> GPU is async writeBuffer
     return to < from ? 0.14 + layers * this.migGpuToCpuPerLayerMs : layers * this.migCpuToGpuPerLayerMs;
   }
 
-  /** Choose the fastest prefill execution strategy ('gpu' | 'cpu' | 'pipe') for `nTokens`. */
   pickPrefill(nTokens: number, curSplit: number, targetSplit: number): { mode: PrefillMode; pipeSplit: number } {
     const N = this.nLayers;
     if (this.minSplit === N) return { mode: 'gpu', pipeSplit: N };
@@ -194,10 +170,8 @@ export class LoadBalancer {
     return { mode: bestMode, pipeSplit: this.pipeSplit };
   }
 
-  /** Observe an actual decode step duration on `split` and update passive drift detector. */
   observeDecodeStep(split: number, ms: number): void {
     if (this.probeSplit === split && this.probeReturnSplit !== null) {
-      // Single-token probe completed: commit only if it genuinely beat the degraded active EMA by >= 5%
       this.baselineSplitMs.set(split, ms);
       if (split === 0) this.cpuFullMs = ms;
       else if (split === this.nLayers) this.gpuFullMs = ms;
@@ -217,11 +191,9 @@ export class LoadBalancer {
     this.activeEmaMs = Number.isNaN(this.activeEmaMs) ? ms : this.activeEmaMs * 0.82 + ms * 0.18;
     const base = this.baselineSplitMs.get(split);
     if (base !== undefined && ms < base) {
-      // Track best observed steady-state speed smoothly
       this.baselineSplitMs.set(split, base * 0.9 + ms * 0.1);
     }
 
-    // Passive drift detection: only consider re-probing if latency sustained > 1.45x over baseline for 8+ steps
     if (base !== undefined && this.activeEmaMs > base * 1.45 && ms > base * 1.35) {
       this.driftStreak++;
     } else {
@@ -229,7 +201,6 @@ export class LoadBalancer {
     }
   }
 
-  /** Pick the split for the next decode step (zero spurious probes in steady state). */
   pickDecode(cur: number): { split: number; reason: string } {
     if (this.probeSplit !== null) return { split: this.probeSplit, reason: 'probe' };
 
@@ -238,14 +209,12 @@ export class LoadBalancer {
       if (this.minSplit < this.maxSplit) {
         const alt = cur === this.maxSplit ? this.minSplit : this.maxSplit;
         const altPred = this.predict(alt, true);
-        // Never probe an alternative device predicted to be much slower than even the drifted latency
         if (Number.isFinite(altPred) && altPred < this.activeEmaMs * 1.15) {
           this.probeReturnSplit = cur;
           this.probeSplit = alt;
           return { split: alt, reason: 'drift-probe' };
         }
       }
-      // Re-anchor baseline to current thermal regime so we don't spin
       this.baselineSplitMs.set(cur, this.activeEmaMs);
     }
 
@@ -265,11 +234,10 @@ export class LoadBalancer {
 export class HybridEngine implements Engine {
   name = '';
   cfg!: SilConfig;
-  /** Current number of layers resident/active on the GPU. */
   split = 0;
   gpu: WebGpuEngine | null = null;
   wasm: WasmEngine | null = null;
-  tokEmb!: Float32Array;
+  embTable!: TokenEmbedTable;
   residency: HybridResidency = 'dual';
   tel: Telemetry = silent;
   warmedUp = false;
@@ -280,14 +248,28 @@ export class HybridEngine implements Engine {
   private schedule: number[] = [];
   private balancer!: LoadBalancer;
 
+  get tokEmbBytes(): number {
+    return this.embTable.byteLength;
+  }
+
   static async create(
     wasmModule: BufferSource | WebAssembly.Module,
     device: GPUDevice,
-    sil: ArrayBuffer,
-    opts: { split?: HybridSplit; telemetry?: Telemetry; kernels?: string; detachHostBuffer?: boolean; wasmMt?: BufferSource | null; threads?: number | 'auto' } = {},
+    sil: SilInput,
+    opts: {
+      split?: HybridSplit;
+      telemetry?: Telemetry;
+      kernels?: string;
+      detachHostBuffer?: boolean;
+      wasmMt?: BufferSource | null;
+      threads?: number | 'auto';
+      kvFp16?: boolean | 'auto';
+    } = {},
   ): Promise<HybridEngine> {
-    const model = parseSil(sil);
-    const n = model.cfg.nLayers;
+    const isSource = isSilByteSource(sil);
+    const parsedModel = isSource ? null : parseSil(sil);
+    const cfg = parsedModel ? parsedModel.cfg : await readSilConfig(sil);
+    const n = cfg.nLayers;
     const spec = opts.split ?? 'auto';
     const self = new HybridEngine();
     if (Array.isArray(spec)) {
@@ -302,32 +284,44 @@ export class HybridEngine implements Engine {
       self.fixed = spec;
     }
     self.tel = opts.telemetry ?? silent;
-    self.cfg = model.cfg;
-    self.tokEmb = model.tokEmb;
+    self.cfg = cfg;
+    self.embTable = parsedModel
+      ? new TokenEmbedTable(cfg.vocab, cfg.dModel, parsedModel.tokEmb)
+      : await TokenEmbedTable.fromSource(sil as Exclude<SilInput, ArrayBuffer>, cfg);
     self.balancer = new LoadBalancer(n);
-    const streamed = modelStreamedBytes(model);
+    const streamed = modelStreamedBytesFromCfg(cfg);
+    const gpuInput = parsedModel ?? sil;
 
     if (self.mode === 'auto') {
-      self.gpu = await WebGpuEngine.create(device, model, { nLayers: n, head: true, kernels: opts.kernels, tokEmb: self.tokEmb });
-      await self.calibrateAtLoad(wasmModule, sil, streamed);
+      self.gpu = await WebGpuEngine.create(device, gpuInput, {
+        nLayers: n, head: true, kernels: opts.kernels, tokEmb: self.embTable, kvFp16: opts.kvFp16,
+      });
+      await self.calibrateAtLoad(wasmModule, sil, streamed, opts);
       self.split = self.balancer.decodeSplit;
     } else if (self.mode === 'fixed') {
       const s = self.fixed;
       if (s === n) {
-        self.gpu = await WebGpuEngine.create(device, model, { nLayers: n, head: true, kernels: opts.kernels, tokEmb: self.tokEmb });
+        self.gpu = await WebGpuEngine.create(device, gpuInput, {
+          nLayers: n, head: true, kernels: opts.kernels, tokEmb: self.embTable, kvFp16: opts.kvFp16,
+        });
         await self.gpu.warm();
         self.wasm = null;
         self.residency = 'gpu-only';
         self.balancer.setBounds(n, n, 'gpu-only');
       } else if (s === 0) {
         self.gpu = null;
-        self.wasm = await WasmEngine.create(wasmModule, sil, { firstLayer: 0, lastLayer: n, includeEmb: true, includeHead: true, wasmMt: opts.wasmMt, threads: opts.threads });
+        self.wasm = await WasmEngine.create(wasmModule, sil, {
+          firstLayer: 0, lastLayer: n, includeEmb: true, includeHead: true, wasmMt: opts.wasmMt, threads: opts.threads,
+        });
         self.residency = 'wasm-only';
         self.balancer.setBounds(0, 0, 'wasm-only');
       } else {
-        // Disjoint 1.0x single-copy partition: GPU owns [0, s) only; WASM owns [s, n) + head (no tok_emb, no lower layers)
-        self.gpu = await WebGpuEngine.create(device, model, { nLayers: s, head: false, kernels: opts.kernels, tokEmb: self.tokEmb });
-        self.wasm = await WasmEngine.create(wasmModule, sil, { firstLayer: s, lastLayer: n, includeEmb: false, includeHead: true, wasmMt: opts.wasmMt, threads: opts.threads });
+        self.gpu = await WebGpuEngine.create(device, gpuInput, {
+          nLayers: s, head: false, kernels: opts.kernels, tokEmb: self.embTable, kvFp16: opts.kvFp16,
+        });
+        self.wasm = await WasmEngine.create(wasmModule, sil, {
+          firstLayer: s, lastLayer: n, includeEmb: false, includeHead: true, wasmMt: opts.wasmMt, threads: opts.threads,
+        });
         await self.gpu.warm();
         self.residency = 'partitioned';
         self.balancer.setBounds(s, s, `part[0..${s}|${s}..${n})`);
@@ -335,15 +329,15 @@ export class HybridEngine implements Engine {
       self.warmedUp = true;
       self.split = s;
     } else {
-      // Schedule mode: allocate only the [minS, maxS] envelope required by the schedule
       const minS = Math.min(...self.schedule);
       const maxS = Math.max(...self.schedule);
       if (maxS > 0) {
-        self.gpu = await WebGpuEngine.create(device, model, {
+        self.gpu = await WebGpuEngine.create(device, gpuInput, {
           nLayers: maxS,
           head: self.schedule.includes(n),
           kernels: opts.kernels,
-          tokEmb: self.tokEmb,
+          tokEmb: self.embTable,
+          kvFp16: opts.kvFp16,
         });
         await self.gpu.warm();
       }
@@ -369,33 +363,26 @@ export class HybridEngine implements Engine {
         ? `hybrid(gpu 0-${self.fixed - 1} | wasm ${self.fixed}-${n - 1})`
         : 'hybrid(schedule)';
     self.tel.gauge('hybrid.split', self.split);
-    self.tel.gauge('host.emb_bytes', self.tokEmb.byteLength);
+    self.tel.gauge('host.emb_bytes', self.embTable.byteLength);
     return self;
   }
 
-  /** Copy `tokEmb` into a standalone Float32Array (shared with WebGpuEngine) so raw `.sil` layer bytes can be GC'd. */
-  detachHostBuffer(): Float32Array {
+  /** Detach `embTable` from any raw `.sil` ArrayBuffer (compressing >64 MiB tables to FP16 automatically). */
+  detachHostBuffer(): TokenEmbedTable {
     if (this.gpu) {
-      this.tokEmb = this.gpu.detachHostBuffer();
-    } else if (this.tokEmb.byteOffset !== 0 || this.tokEmb.buffer.byteLength !== this.tokEmb.byteLength) {
-      this.tokEmb = this.tokEmb.slice();
+      this.embTable = this.gpu.detachHostBuffer();
+    } else {
+      this.embTable.detach();
     }
-    this.tel.gauge('host.emb_bytes', this.tokEmb.byteLength);
-    return this.tokEmb;
+    this.tel.gauge('host.emb_bytes', this.embTable.byteLength);
+    return this.embTable;
   }
 
-  /**
-   * Sub-layer load-time micro-calibration + Wave 2 single/sliced weight residency optimization:
-   * - On > 20 MiB models, benchmarks CPU per-layer cost on a tiny 1-layer WASM probe (~8-26 MiB)
-   *   instead of allocating the full .sil image in WASM linear memory (saving up to 826 MiB peak RAM).
-   * - Once decode & prefill splits are calibrated, evicts redundant WASM or WebGPU memory whenever
-   *   one device wins by >= 2.5x (or > 20 MiB single-device convergence), or replaces WASM with a
-   *   compact [s_min, N) tail slice when concurrent `pipe@s` prefill is active.
-   */
   private async calibrateAtLoad(
     wasmModule: BufferSource | WebAssembly.Module,
-    sil: ArrayBuffer,
+    sil: SilInput,
     streamed: { total: number; perLayer: number; head: number },
+    opts: { wasmMt?: BufferSource | null; threads?: number | 'auto' },
   ): Promise<void> {
     const c = this.cfg;
     const N = c.nLayers;
@@ -403,11 +390,9 @@ export class HybridEngine implements Engine {
     const activeMB = streamed.total / 1048576;
     const gpu = this.gpu!;
 
-    // 1. Untimed GPU pipeline compilation warmup
     await gpu.forwardGreedy(0, 0);
     this.warmedUp = true;
 
-    // 2. GPU full decode (s = N, head = true, 4-byte GPU ARGMAX)
     const gpuReps = activeMB <= 6 ? 5 : activeMB <= 20 ? 3 : 2;
     const gpuSamples: number[] = [];
     for (let r = 0; r < gpuReps; r++) {
@@ -417,7 +402,6 @@ export class HybridEngine implements Engine {
     }
     const gpuFullMs = trimmedMean(gpuSamples);
 
-    // 3. GPU mid-segment readback (s = mid, head = false, read = true)
     const emb0 = this.embed(1 % Math.max(1, c.vocab));
     let gpuMidMs = gpuFullMs * (mid / Math.max(1, N));
     if (N >= 2) {
@@ -426,24 +410,24 @@ export class HybridEngine implements Engine {
       gpuMidMs = performance.now() - t0;
     }
 
-    // 4. Batched GPU prefill per-token cost
-    const preBatch = Math.max(1, Math.min(c.maxSeq - 1, activeMB <= 20 ? 8 : activeMB <= 200 ? 4 : 2));
-    const calToks = new Int32Array(Math.max(12, preBatch));
+    const preBatch = Math.max(1, Math.min(c.maxSeq - 1, activeMB <= 200 ? 16 : 8));
+    const calToks = new Int32Array(Math.max(16, preBatch));
     for (let i = 0; i < calToks.length; i++) calToks[i] = (i + 1) % Math.max(1, c.vocab);
     const tGp0 = performance.now();
     await gpu.prefill(calToks.subarray(0, preBatch), 0);
     const gpuPrefillTokMs = (performance.now() - tGp0) / preBatch;
 
-    // 5. Peak-safe CPU decode & prefill calibration:
-    //    <= 20 MiB models instantiate full WASM (~4-16 MiB); > 20 MiB models probe a single layer (~8-26 MiB).
     let cpuFullMs: number;
     let bC: number;
     let hC: number;
     let cpuPrefillTokMs: number;
+    const canFitFullWasm = sil.byteLength <= 2048 * 1024 * 1024 - 64 * 1024 * 1024;
 
-    if (activeMB <= 20) {
-      this.wasm = await WasmEngine.create(wasmModule, sil, { firstLayer: 0, lastLayer: N, includeEmb: true, includeHead: true });
-      // Trigger V8 TurboFan / SpiderMonkey Ion WASM tier-up before timing
+    if (activeMB <= 20 && canFitFullWasm) {
+      this.wasm = await WasmEngine.create(wasmModule, sil, {
+        firstLayer: 0, lastLayer: N, includeEmb: true, includeHead: true,
+        wasmMt: opts.wasmMt, threads: opts.threads,
+      });
       await this.wasm.forwardGreedy(0, 0);
       if (activeMB <= 4) await this.wasm.forwardGreedy(1 % Math.max(1, c.vocab), 1 % Math.max(1, c.maxSeq));
 
@@ -477,7 +461,7 @@ export class HybridEngine implements Engine {
         includeHead: includeProbeHead,
       });
       probe.setHidden(emb0, null);
-      if (activeMB <= 100) probe.runLayers(0, 0, Math.min(1, N)); // quick 1-layer JIT warm on medium models
+      if (activeMB <= 100) probe.runLayers(0, 0, Math.min(1, N));
       const tL0 = performance.now();
       probe.runLayers(0, 0, Math.min(1, N));
       bC = performance.now() - tL0;
@@ -488,24 +472,25 @@ export class HybridEngine implements Engine {
       } else {
         hC = bC * (streamed.head / Math.max(1, streamed.perLayer));
       }
-      probe = null; // Release 1-layer probe WebAssembly.Memory immediately
-      cpuFullMs = N * bC + hC;
-      cpuPrefillTokMs = N * bC;
+      probe.destroy();
+      probe = null;
+      cpuFullMs = canFitFullWasm ? (N * bC + hC) : Infinity;
+      cpuPrefillTokMs = canFitFullWasm ? (N * bC) : Infinity;
     }
 
-    // 6. When CPU and GPU prefill rates are within 4.5x (and model <= 32 MiB), empirically benchmark
-    // concurrent 2-stage GPU+CPU pipelined prefill on an 8..12 token micro-prompt.
     let pipeSplit: number | undefined;
     let pipePrefillTokMs: number | undefined;
     let migGpuToCpuPerLayerMs: number | undefined;
     const ratio = Math.max(gpuPrefillTokMs, cpuPrefillTokMs) / Math.max(1e-4, Math.min(gpuPrefillTokMs, cpuPrefillTokMs));
     const pipeTestN = Math.min(12, c.maxSeq - 1);
-    if (N >= 4 && activeMB <= 32 && ratio <= 4.5 && pipeTestN >= 6) {
+    if (N >= 4 && activeMB <= 32 && ratio <= 4.5 && pipeTestN >= 6 && Number.isFinite(cpuPrefillTokMs)) {
       const candSplit = Math.max(1, Math.min(N - 1, Math.round((N * cpuPrefillTokMs) / (gpuPrefillTokMs + cpuPrefillTokMs))));
       if (!this.wasm) {
-        this.wasm = await WasmEngine.create(wasmModule, sil, { firstLayer: candSplit, lastLayer: N, includeEmb: false, includeHead: true });
+        this.wasm = await WasmEngine.create(wasmModule, sil, {
+          firstLayer: candSplit, lastLayer: N, includeEmb: false, includeHead: true,
+          wasmMt: opts.wasmMt, threads: opts.threads,
+        });
       }
-      // Warm pipeline staging buffers once, then measure pure pipelined ms/token + batched GPU->CPU KV sync
       this.split = candSplit;
       await this.runPipelinedPrefill(calToks.subarray(0, 4), 0, candSplit, candSplit, false);
       const tPipe0 = performance.now();
@@ -536,8 +521,6 @@ export class HybridEngine implements Engine {
       migGpuToCpuPerLayerMs,
     });
 
-    // 7. Determine exact active split envelope [sMin, sMax] across decode + all prompt lengths
-    //    and evict or slice unused WASM / WebGPU weight backing.
     const decSplit = this.balancer.decodeSplit;
     let sMin = decSplit;
     let sMax = decSplit;
@@ -554,31 +537,34 @@ export class HybridEngine implements Engine {
     const cpuToGpu = cpuFullMs / Math.max(1e-4, gpuFullMs);
     const gpuToCpu = gpuFullMs / Math.max(1e-4, cpuFullMs);
 
-    if (sMin === N && (cpuToGpu >= 1.35 || activeMB > 20)) {
-      // GPU dominates both decode and prefill: evict WASM linear memory completely (0 B WASM steady-state)
+    if (sMin === N && (cpuToGpu >= 1.35 || activeMB > 20 || !canFitFullWasm)) {
       this.wasm?.destroy();
       this.wasm = null;
       this.residency = 'gpu-only';
       this.balancer.setBounds(N, N, 'gpu-only');
-    } else if (sMax === 0 && (gpuToCpu >= 1.35 || activeMB > 20)) {
-      // CPU dominates both decode and prefill: ensure full WASM is loaded and destroy all GPU weight/KV buffers
+    } else if (sMax === 0 && canFitFullWasm && (gpuToCpu >= 1.35 || activeMB > 20)) {
       if (!this.wasm || this.wasm.firstLayer > 0 || !this.wasm.hasEmb) {
-        this.wasm = await WasmEngine.create(wasmModule, sil, { firstLayer: 0, lastLayer: N, includeEmb: true, includeHead: true });
+        this.wasm?.destroy();
+        this.wasm = await WasmEngine.create(wasmModule, sil, {
+          firstLayer: 0, lastLayer: N, includeEmb: true, includeHead: true,
+          wasmMt: opts.wasmMt, threads: opts.threads,
+        });
       }
       this.gpu?.destroy();
       this.gpu = null;
       this.residency = 'wasm-only';
       this.balancer.setBounds(0, 0, 'wasm-only');
     } else if ((sMin > 0 && sMin < N) || (sMax > 0 && sMax < N)) {
-      // Phase-specialized / concurrent pipelined residency (e.g. Shale-13M pipe@5 + decode@10):
-      // trim GPU upper layers above sMax and keep only WASM tail layers [sMin, N) (no tok_emb, no lower layers).
       if (sMax < N) this.gpu?.trimLayers(sMax, false);
       if (!this.wasm || this.wasm.firstLayer !== sMin || this.wasm.hasEmb !== (sMin === 0)) {
+        this.wasm?.destroy();
         this.wasm = await WasmEngine.create(wasmModule, sil, {
           firstLayer: sMin,
           lastLayer: N,
           includeEmb: sMin === 0,
           includeHead: true,
+          wasmMt: opts.wasmMt,
+          threads: opts.threads,
         });
       }
       this.residency = sMin > 0 && sMax === N ? 'sliced-pipe' : sMin > 0 && sMax < N ? 'partitioned' : 'dual';
@@ -589,12 +575,15 @@ export class HybridEngine implements Engine {
           : `dual[${sMin}..${sMax}]`;
       this.balancer.setBounds(sMin, sMax, tag);
     } else {
-      // Low-margin small model (< 20 MiB, < 2.5x margin): keep full dual fallback armed for thermal drift
-      if (!this.wasm || this.wasm.firstLayer > 0 || !this.wasm.hasEmb) {
-        this.wasm = await WasmEngine.create(wasmModule, sil, { firstLayer: 0, lastLayer: N, includeEmb: true, includeHead: true });
+      if (canFitFullWasm && (!this.wasm || this.wasm.firstLayer > 0 || !this.wasm.hasEmb)) {
+        this.wasm?.destroy();
+        this.wasm = await WasmEngine.create(wasmModule, sil, {
+          firstLayer: 0, lastLayer: N, includeEmb: true, includeHead: true,
+          wasmMt: opts.wasmMt, threads: opts.threads,
+        });
       }
       this.residency = 'dual';
-      this.balancer.setBounds(0, N, 'dual');
+      this.balancer.setBounds(canFitFullWasm ? 0 : N, N, canFitFullWasm ? 'dual' : 'gpu-only');
     }
 
     this.resetKv();
@@ -626,9 +615,7 @@ export class HybridEngine implements Engine {
   }
 
   private embed(token: number): Float32Array {
-    const c = this.cfg;
-    if (token < 0 || token >= c.vocab) token = 0;
-    return this.tokEmb.subarray(token * c.dModel, (token + 1) * c.dModel);
+    return this.embTable.row(token);
   }
 
   private requireGpu(): WebGpuEngine {
@@ -640,10 +627,6 @@ export class HybridEngine implements Engine {
     return this.wasm;
   }
 
-  /**
-   * Batched KV migration of `[startPos, startPos + count)` across layers `[min(from,to), max(from,to))`.
-   * CPU -> GPU uses zero-wait `queue.writeBuffer`; GPU -> CPU uses a single batched `readKvRange` DMA.
-   */
   private async migrateSlice(from: number, to: number, startPos: number, count: number, recordTel = true): Promise<void> {
     if (count <= 0 || from === to) return;
     const gpu = this.requireGpu();
@@ -687,10 +670,6 @@ export class HybridEngine implements Engine {
     return d.split;
   }
 
-  /**
-   * Concurrent 2-stage pipelined prefill: double-buffers WebGPU layers `[0, pipeSplit)` on micro-batch
-   * `m + 1` in hardware while CPU WASM simultaneously executes layers `[pipeSplit, N)` on micro-batch `m`.
-   */
   private async runPipelinedPrefill(
     tokens: ArrayLike<number>,
     start: number,
@@ -729,7 +708,6 @@ export class HybridEngine implements Engine {
       if (nextIdx < P) {
         const nextCount = Math.min(B, P - nextIdx);
         const nextSlot = (curSlot ^ 1) as 0 | 1;
-        // Dispatch next micro-batch to GPU hardware BEFORE starting synchronous CPU WASM execution
         inflight = gpu.submitPrefillChunk(nextSlot, tokens, nextIdx, nextCount, start + nextIdx, pipeSplit);
         curSlot = nextSlot;
         curCount = nextCount;
@@ -743,7 +721,6 @@ export class HybridEngine implements Engine {
     }
 
     if (targetSplit !== pipeSplit) {
-      // Sync newly computed KV slice [start, start + P) so targetSplit owns [0, start + P)
       await this.migrateSlice(pipeSplit, targetSplit, start, P, recordTel);
       this.split = targetSplit;
     }
@@ -821,7 +798,6 @@ export class HybridEngine implements Engine {
     this.splitHistogram.set(s, (this.splitHistogram.get(s) ?? 0) + 1);
     this.tel.gauge('hybrid.split', s);
 
-    // Endpoint fast-paths: zero wrapper overhead, identical call depth to exclusive WebGPU / WASM
     if (s === N) {
       const gpu = this.requireGpu();
       const t0 = performance.now();
@@ -930,7 +906,6 @@ export class HybridEngine implements Engine {
     const N = this.cfg.nLayers;
     if (start + P > this.cfg.maxSeq) throw new Error('prefill beyond max_seq_len');
 
-    // Deterministic per-position schedule mode (used by bidirectional KV-migration parity tests)
     if (this.mode === 'schedule') {
       for (let i = 0; i < P; i++) {
         const pos = start + i;
@@ -948,7 +923,6 @@ export class HybridEngine implements Engine {
       return;
     }
 
-    // Fixed split mode: direct endpoint delegation or concurrent 2-stage pipelined prefill
     if (this.mode === 'fixed') {
       const s = this.fixed;
       if (s !== this.split) {
@@ -981,7 +955,6 @@ export class HybridEngine implements Engine {
       return;
     }
 
-    // Auto mode: phase-aware choice between batched GPU prefill, native WASM prefill, and 2-stage pipeline
     const targetSplit = this.balancer.decodeSplit;
     const plan = this.balancer.pickPrefill(P, this.split, targetSplit);
 
@@ -1010,7 +983,6 @@ export class HybridEngine implements Engine {
       return;
     }
 
-    // plan.mode === 'cpu'
     const wasm = this.requireWasm();
     if (start > 0 && this.split !== 0) {
       await this.migrateSlice(this.split, 0, 0, start, true);

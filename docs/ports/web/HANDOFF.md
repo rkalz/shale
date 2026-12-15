@@ -1,18 +1,18 @@
-# Web Port (`WebAssembly SIMD128` + `SharedArrayBuffer` Pool + `WebGPU` + `Hybrid` + `WebNN`): Handoff (as of Wave 5)
+# Web Port (`WebAssembly SIMD128` + `SharedArrayBuffer` Pool + `WebGPU` + `Hybrid` + `WebNN`): Handoff (as of Wave 6)
 
 ## 1. Current State
 
 - **Active Branch**: `web` (tracking `origin/web`). **Do not merge into `main` until explicitly instructed.**
 - **CI & Deployment Status**:
-  - **`Shale CI` (`10/10` green on `346b313`)**: `Windows MinGW`, `Xbox One S UWP`, unified `macOS ARM64 (Portable + Xbox UWP + Web Chrome/Firefox/Ladybird)`, `Linux Web (Node WASM + BPE + Smoke Bench)`, parallel `Linux Web (Headless chrome, firefox, ladybird)`, parallel `Windows Web (Headless chrome, firefox)`, and `Mermaid Chart Syntax Lint`.
-  - **`Deploy Shale Web to GitHub Pages` (`2/2` green)**: Live over HTTPS at `https://rkalz.github.io/shale/` (plus `/bench.html` and `/parity.html`), bundling `shale.wasm` (`96.6 KB` unshared fallback), `shale_mt.wasm` (`111.2 KB` `SharedArrayBuffer` multi-worker SIMD128), `shale_bpe.wasm` (`18.6 KB`), `kernels/webgpu_infer.wgsl`, `coi_sw.js`, and all 6 SHA256-verified Shale `v1.0.0` release `.sil` models + `.silbpe` tokenizers + native C99 scalar `.ref.json` files (`~74 MiB` staged, all files `< 14 MiB`).
-- **Local Dev Server**: `python3 scripts/web/serve_web.py` running on `http://localhost:8137/src/ui/web/index.html` and `https://localhost:8443/src/ui/web/index.html` (`COOP`/`COEP` `Cross-Origin-Isolated` headers enabled by default for `SharedArrayBuffer` + Secure Context for LAN / iPhone Safari WebGPU).
-- **Local Untracked Assets (`/Users/rofael/gemini/shale/models/`)**: All 6 Shale release `.sil` models (`2M`, `13M`, `25M`), 3 external GGUF conversions (`smollm2_135m_q4`, `smollm2_360m_q4`, `tinyllama_1b_q4`), 9 `.silbpe` tokenizers (`81/81` byte-exact BPE parity), `models/manifest.json`, and 9 native scalar reference files in `build/web/refs/`.
-- **Documentation**: [`docs/ports/web.md`](../web.md), [`BENCHMARKS.md`](BENCHMARKS.md), [`01-wave1-zero-regret-hybrid-and-pipelined-prefill.md`](01-wave1-zero-regret-hybrid-and-pipelined-prefill.md), [`02-wave2-single-residency-and-sliced-streaming.md`](02-wave2-single-residency-and-sliced-streaming.md), [`03-wave3-webnn-multi-browser-and-ci.md`](03-wave3-webnn-multi-browser-and-ci.md), [`04-wave4-wasm-simd128-fused-webgpu-and-decode-burst.md`](04-wave4-wasm-simd128-fused-webgpu-and-decode-burst.md), and [`05-wave5-sharedarraybuffer-multiworker-wasm-simd128-pool.md`](05-wave5-sharedarraybuffer-multiworker-wasm-simd128-pool.md), indexed in [`docs/TOC.md`](../../TOC.md).
+  - **`Shale CI` (`10/10` green on `75da6da`)**: `Windows MinGW`, `Xbox One S UWP`, unified `macOS ARM64 (Portable + Xbox UWP + Web Chrome/Firefox/Ladybird)`, `Linux Web (Node WASM + BPE + Smoke Bench)`, parallel `Linux Web (Headless chrome, firefox, ladybird)`, parallel `Windows Web (Headless chrome, firefox)`, and `Mermaid Chart Syntax Lint`.
+  - **`Deploy Shale Web to GitHub Pages` (`2/2` green on `75da6da`)**: Live over HTTPS at `https://rkalz.github.io/shale/` (plus `/bench.html` and `/parity.html`), bundling `shale.wasm` (`98.9 KB` unshared fallback), `shale_mt.wasm` (`114.0 KB` `SharedArrayBuffer` multi-worker SIMD128), `shale_bpe.wasm` (`18.6 KB`), `kernels/webgpu_infer.wgsl` (`26` device-cached WGSL compute shaders), `coi_sw.js`, and all 6 SHA256-verified Shale `v1.0.0` release `.sil` models + `.silbpe` tokenizers + native C99 scalar `.ref.json` files (`~74 MiB` staged, all files `< 14 MiB`).
+- **Local Dev Server**: `python3 scripts/web/serve_web.py` running on `http://localhost:8137/src/ui/web/index.html` and `https://localhost:8443/src/ui/web/index.html` (`COOP`/`COEP` `Cross-Origin-Isolated` headers + RFC 7233 `Range: bytes=start-end` `206 Partial Content` streaming for `1.7B–3.2B+` `.sil` models + Secure Context for LAN / iPhone Safari WebGPU).
+- **Local Untracked Assets (`models/`)**: All 6 Shale release `.sil` models (`2M`, `13M`, `25M`), 4 external GGUF conversions (`smollm2_135m_q4`, `smollm2_360m_q4`, `tinyllama_1b_q4`, and `smollm2_1_7b_q4` via `scripts/web/fetch_external_models.sh --large`), 10 `.silbpe` tokenizers (`90/90` byte-exact BPE parity), `models/manifest.json`, and native scalar reference files in `build/web/refs/`.
+- **Documentation**: [`docs/ports/web.md`](../web.md), [`BENCHMARKS.md`](BENCHMARKS.md), [`01-wave1-zero-regret-hybrid-and-pipelined-prefill.md`](01-wave1-zero-regret-hybrid-and-pipelined-prefill.md), [`02-wave2-single-residency-and-sliced-streaming.md`](02-wave2-single-residency-and-sliced-streaming.md), [`03-wave3-webnn-multi-browser-and-ci.md`](03-wave3-webnn-multi-browser-and-ci.md), [`04-wave4-wasm-simd128-fused-webgpu-and-decode-burst.md`](04-wave4-wasm-simd128-fused-webgpu-and-decode-burst.md), [`05-wave5-sharedarraybuffer-multiworker-wasm-simd128-pool.md`](05-wave5-sharedarraybuffer-multiworker-wasm-simd128-pool.md), and [`06-wave6-webgpu-multirow-batched-prefill-kv-fp16-and-large-models.md`](06-wave6-webgpu-multirow-batched-prefill-kv-fp16-and-large-models.md), indexed in [`docs/TOC.md`](../../TOC.md).
 
 ---
 
-## 2. Observed Baselines to Beat (Apple M4 Pro `10P+4E` `SharedArrayBuffer` `WASM SIMD128` + `Metal-3` / `CoreML ANE`)
+## 2. Observed Baselines & Wave 6 Large-Model / WebGPU Verification
 
 | Model (`.sil` Split-SoA) | **Wave 5 `SAB` `WASM SIMD128`** (`auto` / peak, **`burst8`**, Prefill) | Wave 4 `1T` `WASM SIMD128` | Wave 3 `webgpu` Decode / Prefill | Wave 3 `hybrid (auto)` | Wave 3 `webnn` (`cpu` / `gpu` / `npu`) |
 |---|---:|---:|---:|---:|---:|
@@ -22,8 +22,10 @@
 | **`smollm2_135m_q4`** | **`544.9–563.9` (`10T`)** (`663.9` pre, **`42.73 GB/s`**, `213.8 MiB`) | `121.7–122.3` (`181.2` pre) | `232.4` / `363.6` | `237.3` / `353.9` | `149.4` / `141.4` / `131.8`* |
 | **`smollm2_360m_q4`** | **`265.2–269.4` (`10T`)** (`311.9` pre, **`54.90 GB/s`**, `430.1 MiB`) | `45.7–46.0` (`62.5` pre) | `168.1` / `229.9` | `163.8` / `225.7` | `77.1` / `80.2` / `76.1` |
 | **`tinyllama_1b_q4`** | **`119.6–120.2` (`10T`)** (`140.5` pre, **`69.96 GB/s`**, `842.1 MiB`) | `16.0–16.2` (`20.9` pre) | `107.0` / `120.5` | `103.9` / `122.5` | `40.0` / `39.5` / `38.7` |
+| **`smollm2_1_7b_q4`** *(Wave 6 `1.7B`)* | Verified `8/8` exact via 64-bit `FileHandle` `SilByteSource` (`1.27 GiB`) | – | Verified **`3/3` exact (`relErr <= 5.8e-4`)** via HTTP `206` `webgpu(kv-fp16)` (`1,016.2 MiB` VRAM, `-50%` KV) | Auto `KV-FP16 <-> FP32` migration ready | – |
+| **`Llama-3.2-3B` Shape** *(Wave 6 `3.2B`)* | `>2 GiB` (`wasm32` `4 GiB` heap guard -> `gpu-only`) | – | Verified **`3.151 GiB` `.sil` streaming** (`751.5 MiB` `FP16` `tokEmb`, `hd=128` Online FlashDecoding) | Auto `gpu-only` + 1-layer WASM probe | – |
 
-*\*Wave 5 `SAB` `WASM SIMD128` measured on Apple M4 Pro (`Node v26.15.0`, `16/16` `100%` greedy parity, `0.00e+0` bit-exact multi-thread determinism); run `make web-bench-suite` in a regular macOS Terminal (outside `/Applications` sandbox restrictions) to refresh Chrome `webgpu` + `hybrid` columns with Wave 4/5 improvements.*
+*\*Run `make web-bench-suite` and `node build/web/js/scripts/web/web_browser_runner.js --models extended --adaptive 1 --repeats 1` on Apple M4 Pro `Metal-3` to capture hardware `Metal-3` `tok/s` numbers for Wave 6's 4-row `vec4<f32>` GEMV, 1-pass `SwiGLU`, `B <= 16` batched prefill, Online FlashDecoding `KV-FP16`, and `SmolLM2-1.7B`.*
 
 ---
 
@@ -32,21 +34,23 @@
 ```sh
 cd /Users/rofael/gemini/shale
 
-# 1. Build freestanding shale.wasm + shale_mt.wasm (-Werror; WASM_SIMD=0 for scalar) + TypeScript & run 12/12 1T+4T parity CI gate
+# 1. Build freestanding shale.wasm + shale_mt.wasm (-Werror; WASM_SIMD=0 for scalar) + TypeScript & run 16/16 1T+4T parity CI gate
 make web-ci
 
-# 2. Run parallel headless Chrome + Firefox + Ladybird engine parity (incl. 4T SAB), BPE parity & UI DOM/badge audit
+# 2. Run parallel headless Chrome (62/62 WebGPU + KV-FP16 + B=16 prefill + rowchunk + stream) + Firefox + Ladybird parity & UI audit
 make web-test-browsers
 
-# 3. Run full 6-model Node SharedArrayBuffer WASM SIMD128 suite (or pass --threads 1|2|4|6|8|10) or Chrome 6-backend suite
+# 3. (Optional) Fetch & convert SmolLM2-1.7B-Instruct-Q4_0 (1.27 GiB .sil) alongside 135M / 360M / 1.1B
+./scripts/web/fetch_external_models.sh --large
+./build/web/gen_reference --model models/smollm2_1_7b_q4.sil build/web/refs/smollm2_1_7b_q4.ref.json 16
+
+# 4. Run full Node SharedArrayBuffer WASM SIMD128 suite or Chrome 6-backend suite (use --models extended to include SmolLM2-1.7B)
 make web-bench-node-suite
-node build/web/js/scripts/web/web_bench_cli.js --suite --threads 10
 make web-bench-suite
+node build/web/js/scripts/web/web_browser_runner.js --models extended --adaptive 1 --repeats 1 --label wave6-metal3
 
-# 4. Stage & verify static GitHub Pages bundle (build/web/pages, < 95 MiB per file)
+# 5. Stage & verify static GitHub Pages bundle (build/web/pages, < 95 MiB per file) & start HTTP/HTTPS dev server
 make web-pages
-
-# 5. Start dual HTTP (:8137) + HTTPS (:8443) local dev server (COOP/COEP Cross-Origin-Isolated enabled)
 make web-serve
 ```
 
@@ -59,22 +63,23 @@ make web-serve
 
 ---
 
-## 4. Hardware & Browser Lessons That Mattered (Waves 1–5)
+## 4. Hardware & Browser Lessons That Mattered (Waves 1–6)
 
-- **Wave 5 Inter-Token XNU `ulock_wake` Trap & `10P + 4E` Efficiency-Core Cliff**:
-  - Sleeping helper workers immediately after `shale_forward` (`spin_limit = 0` when `active == 0`) incurred `T - 1` macOS XNU kernel `ulock_wait`/`ulock_wake` syscalls (`~20–40 µs`/thread) across the `5–20 µs` JS `await` gap between consecutive tokens. Adding a `131K`-iteration (`~55 µs`) post-token grace spin when `n_threads <= hwConcurrency` jumped `SmolLM2-135M` `8T` **`187.8 -> 525.1 tok/s` (`2.80x`)** and `Shale-13M` `4T` **`1,180.2 -> 3,478.0 tok/s` (`2.95x`)**, while oversubscribed 2-vCPU CI VMs (`n_threads > hwConcurrency`) use `512`-spin + `1 ms` `atomic_wait32` yields.
-  - On heterogeneous `10P + 4E` Apple M4 Pro silicon, scaling peaks cleanly at **`10T` (`120.2 tok/s` `1.1B` / `69.96 GB/s`, `269.4` `360M`, `563.9` `135M`)** and drops at `12T` (`116.6` / `235.0` / `476.6`) once 2 workers spill onto Efficiency cores; `chooseWasmThreads` (`Math.min(10, Math.floor(hc * 0.75))`) saturates P-cores without E-core stragglers.
-  - Exporting `--export=__stack_pointer` (`-mmutable-globals`) and assigning each helper worker a disjoint `64 KiB` bump-allocated C stack prevents silent C stack corruption across instances sharing one `WebAssembly.Memory({ shared: true })`.
-- **Wave 4 `T158` `20-Col` Full-16-Bit `i8x16.swizzle` & WGSL Coalesced `Q4_0`**: Dual-byte `lo`/`hi` 16-bit (`[-32767, +32767]`) swizzle tables widened into `i32x4` + active-row FP32 `W3` achieved `max|Δlogit| <= 4.77e-5` (`< 0.5 × 1e-4`), while coalesced `u32` `nw = pcols/8` WGSL `Q4_0` loads eliminated 72% lane idleness at `d = 576`.
-- **Firefox `10.0 tok/s` WebGPU Cap (Mozilla Bug 1870699) & Wave 2/3 Residency/WebNN Lessons**: `MessageChannel` `queue.submit([])` pumping in `awaitGpu()` bypasses Firefox's 10 Hz `mapAsync` timer; 1-layer `shale_load_slice` probes + `detachHostBuffer()` cut `1.1B` UI RAM `-62.6%`; and LUT-unpacked `float16` WebNN constants compile `53x` faster on CoreML MIL.
+- **Wave 6 `TokenEmbedTable` FP16 Threshold (`512 MiB` vs `64 MiB`), Transferable `SilByteSource` Slices, & Per-`GPUDevice` Pipeline Caching**:
+  - Quantizing `Q4_0`-derived `token_emb` tables to FP16 at `> 64 MiB` introduced `6.5–9.3%` relative logit drift across 24 deep `SwiGLU` layers on `SmolLM2-1.7B` (`384 MiB` `token_emb`), flipping greedy argmax at `pos = 2`. Raising `COMPACT_EMB_THRESHOLD_BYTES` to `512 MiB` keeps `135M`–`1.7B` models in exact standalone FP32 (`relErr = 2.9e-4 .. 5.8e-4`, `100%` greedy parity even with `KV-FP16` cutting KV VRAM `-50%`) while still auto-compressing `> 512 MiB` ultra-large-vocab `3B+` tables (`Llama-3.2-3B` `1,503 -> 751.5 MiB` FP16).
+  - Because `WasmWorkerEngine` transfers chunks returned by `SilByteSource.sliceBytes()` to a Web Worker via `postMessage(..., [chunk])`, `silSourceFromBuffer()` must always return a freshly sliced `ArrayBuffer` (`buf.slice(s, e)`), never the caller's backing buffer reference.
+  - Caching compiled WGSL `GPUComputePipeline` maps per `GPUDevice` (`WeakMap<GPUDevice, ...>`) avoids recompiling 26 shaders across model switches, `Hybrid` split sweeps, and `62`-check parity suites.
+  - Using WGSL 1.0 core builtins `pack2x16float` / `unpack2x16float` over `array<u32>` delivers `50%` `KV-FP16` VRAM and bandwidth savings on every WebGPU adapter without requiring the optional `shader-f16` device extension.
+- **Wave 5 Inter-Token XNU `ulock_wake` Trap & `10P + 4E` Efficiency-Core Cliff**: `131K`-iteration (`~55 µs`) post-token grace spinning when `n_threads <= hwConcurrency` jumped `SmolLM2-135M` `8T` `2.80x` (`525.1 tok/s`) and `Shale-13M` `4T` `2.95x` (`3,478.0 tok/s`), while `chooseWasmThreads` (`<= 10T` on `14`-core M4 Pro) avoids spilling onto E-cores.
+- **Wave 4 `T158` `20-Col` Full-16-Bit `i8x16.swizzle` & Firefox `10.0 tok/s` WebGPU Cap (Bug 1870699)**: Dual-byte `INT16` swizzle tables widened to `i32x4` hold `max|Δlogit| <= 4.77e-5`; `MessageChannel` `queue.submit([])` pumping in `awaitGpu()` bypasses Firefox's 10 Hz `mapAsync` timer.
 
 ---
 
-## 5. Candidate Next Steps (Wave 6 Compute Roadmap, Ranked)
+## 5. Candidate Next Steps (Wave 7 Compute Roadmap, Ranked)
 
-1. **WebGPU `shader-f16` & `KV-FP16` / `KV-INT8` Split-K FlashDecoding**:
-   - Adding `f16` / `int8` KV cache storage modes and multi-workgroup Split-K FlashDecoding for `pos >= 256` will halve or quarter KV VRAM and eliminate single-workgroup-per-head attention serialization at long context (`ctx = 512..2048`).
-2. **In-Browser Speculative Decoding (`SSD`: Multi-Worker `WASM SIMD128` Draft -> `WebGPU` Target)**:
-   - Using `13,594 tok/s` `Shale-2M` `burst8` (or `3,522 tok/s` `Shale-13M` `4T`) CPU bursts to draft `K = 4..6` candidate tokens verified in a single batched `B = K + 1` WebGPU target pass.
-3. **True Batched `B = 4..16` WebGPU WGSL Prefill GEMM**:
-   - Replacing per-token compute-pass loops inside `WebGpuEngine.prefill`'s 32-token single-submit encoder with tiled 2D `[B, Rows]` WGSL `GEMM_Q4` / `GEMM_T158` shaders so GPU prefill reuses weight reads across `B` prompt tokens simultaneously.
+1. **In-Browser Speculative Decoding (`SSD`: Multi-Worker `WASM SIMD128` Draft -> `WebGPU` `B <= 16` Batched Target Verify)**:
+   - Use `13,594 tok/s` `Shale-2M` `burst8` (or `3,522 tok/s` `Shale-13M` `4T`) CPU bursts to draft `K = 4..8` candidate tokens and verify all `K + 1` tokens in a single Wave 6 `GEMM_BATCH` WebGPU pass (`1x` weight read instead of `(K + 1)x`).
+2. **Multi-Workgroup Split-K FlashDecoding (`pos >= 256`) & WGSL `KV-INT8` Cache**:
+   - Split long-context (`ctx = 512..4096`) single-query attention across multiple workgroups per head (eliminating low-head-count GPU under-utilization at long context) and add symmetric `INT8` KV cache storage (`4x` lower KV VRAM than `FP32`).
+3. **Browser Cache API / OPFS Persistent Sliced Weight Caching for `1.1B–3.2B+` Models**:
+   - Persist streamed `SilByteSource` layer slices in Origin Private File System (OPFS) so second-visit loads of `1.3–3.2 GiB` models stream from local NVMe at `2+ GB/s` with zero network re-fetch.

@@ -36,9 +36,26 @@ export async function loadAssets(): Promise<Assets> {
   return { wasm, wasmMt, bpeWasm, kernels };
 }
 
-export function browserEngineFactory(a: Assets, device: GPUDevice | null, threads?: number | 'auto'): EngineFactory {
+export interface BrowserEngineFactoryOpts {
+  threads?: number | 'auto';
+  kvFp16?: boolean | 'auto';
+  maxBindingBytes?: number;
+}
+
+export function browserEngineFactory(
+  a: Assets,
+  device: GPUDevice | null,
+  threadsOrOpts?: number | 'auto' | BrowserEngineFactoryOpts,
+): EngineFactory {
+  const opts: BrowserEngineFactoryOpts = typeof threadsOrOpts === 'object' && threadsOrOpts !== null
+    ? threadsOrOpts
+    : { threads: threadsOrOpts };
   return (backend, sil, split, telemetry) => createEngine({
-    backend, sil, wasm: a.wasm, wasmMt: a.wasmMt, threads, kernels: a.kernels, device, split, telemetry,
+    backend, sil, wasm: a.wasm, wasmMt: a.wasmMt,
+    threads: opts.threads,
+    kvFp16: opts.kvFp16,
+    maxBindingBytes: opts.maxBindingBytes,
+    kernels: a.kernels, device, split, telemetry,
   });
 }
 

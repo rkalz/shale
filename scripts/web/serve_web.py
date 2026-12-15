@@ -4,6 +4,9 @@
 Browsers only expose `navigator.gpu` (WebGPU) inside a Secure Context (`https://` or `http://localhost`).
 Opening `http://<LAN-IP>:8137` on an iPhone or another LAN device hides WebGPU; opening
 `https://<LAN-IP>:8443/src/ui/web/index.html` provides a Secure Context so WebGPU works on iOS Safari & mobile Chrome.
+
+Supports RFC 7233 `Range: bytes=start-end` (`206 Partial Content`) so large 1.7B–3.2B+ `.sil` models (>2 GiB)
+stream layer-by-layer into WebGPU / WASM without allocating a multi-GB ArrayBuffer in JS.
 """
 from __future__ import annotations
 
@@ -11,6 +14,7 @@ import argparse
 import functools
 import http.server
 import os
+import re
 import socket
 import ssl
 import subprocess
@@ -26,6 +30,8 @@ MIME_OVERRIDES = {
     ".sil": "application/octet-stream",
     ".silbpe": "application/octet-stream",
 }
+
+RANGE_RE = re.compile(r"^bytes=(\d+)-(\d*)$")
 
 
 def detect_lan_ip() -> str:
@@ -74,6 +80,7 @@ class ShaleRequestHandler(http.server.SimpleHTTPRequestHandler):
     extensions_map = {**http.server.SimpleHTTPRequestHandler.extensions_map, **MIME_OVERRIDES}
 
     def end_headers(self) -> None:
+        self.send_header("Accept-Ranges", "bytes")
         self.send_header("Cross-Origin-Opener-Policy", "same-origin")
         self.send_header("Cross-Origin-Embedder-Policy", "require-corp")
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
@@ -87,6 +94,39 @@ class ShaleRequestHandler(http.server.SimpleHTTPRequestHandler):
             self.send_response(204)
             self.end_headers()
             return
+        range_hdr = self.headers.get("Range")
+        if range_hdr:
+            m = RANGE_RE.match(range_hdr.strip())
+            local_path = self.translate_path(self.path)
+            if m and os.path.isfile(local_path):
+                size = os.path.getsize(local_path)
+                start = int(m.group(1))
+                end = int(m.group(2)) if m.group(2) else (size - 1)
+                if start >= size or start > end:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{size}")
+                    self.end_headers()
+                    return
+                end = min(end, size - 1)
+                length = end - start + 1
+                try:
+                    self.send_response(206)
+                    self.send_header("Content-Type", self.guess_type(local_path))
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                    self.send_header("Content-Length", str(length))
+                    self.end_headers()
+                    with open(local_path, "rb") as f:
+                        f.seek(start)
+                        rem = length
+                        while rem > 0:
+                            buf = f.read(min(262144, rem))
+                            if not buf:
+                                break
+                            self.wfile.write(buf)
+                            rem -= len(buf)
+                except (BrokenPipeError, ConnectionResetError, ssl.SSLEOFError):
+                    pass
+                return
         try:
             super().do_GET()
         except (BrokenPipeError, ConnectionResetError, ssl.SSLEOFError):
