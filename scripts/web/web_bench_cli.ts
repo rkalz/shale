@@ -56,7 +56,9 @@ const inputs: ModelInput[] = modelPaths.map((p) => {
 
 const rep = await runBench({
   models: inputs,
-  createEngine: nodeEngineFactory(),
+  createEngine: nodeEngineFactory({
+    threads: a.has('threads') ? (a.get('threads') === 'auto' ? 'auto' : Number(a.get('threads'))) : 'auto',
+  }),
   env: nodeEnv(),
   backends: (a.get('backends') ?? 'wasm').split(',') as Backend[],
   promptTokens: Number(a.get('prompt') ?? 32),

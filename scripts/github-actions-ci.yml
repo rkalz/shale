@@ -206,6 +206,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & "$llvmBin\wasm-ld.exe" -m wasm32 --no-entry --export-dynamic --allow-undefined "--initial-memory=1048576" -z "stack-size=65536" build/web/wasm_engine.o -o build/web/shale.wasm
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$llvmBin\clang.exe" -O3 -Wall -Wextra -Werror "--target=wasm32" -nostdlib -ffreestanding -fno-builtin -mbulk-memory -msimd128 -matomics -mmutable-globals -c src/backends/wasm/wasm_engine.c -o build/web/wasm_engine_mt.o
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$llvmBin\wasm-ld.exe" -m wasm32 --no-entry --export-dynamic --allow-undefined --import-memory --shared-memory "--initial-memory=1048576" "--max-memory=2147483648" -z "stack-size=65536" "--export=__stack_pointer" build/web/wasm_engine_mt.o -o build/web/shale_mt.wasm
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $bpeFlags = @("-O2", "-Wall", "-Wextra", "-Werror", "--target=wasm32", "-nostdlib", "-ffreestanding", "-nostdlibinc", "-fno-builtin", "-isystem", "src/backends/wasm/libc", "-Isrc", "-DSIL_NO_OPENCL", "-DSIL_NO_X86_SIMD", "-DSIL_SINGLE_THREAD")
           & "$llvmBin\clang.exe" @bpeFlags -c src/backends/wasm/wasm_bpe.c -o build/web/wasm_bpe.o
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

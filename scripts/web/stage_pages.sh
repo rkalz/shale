@@ -27,6 +27,9 @@ done
 
 # 2. Freestanding WASM modules, WGSL kernels, and browser ES modules (excluding Node-only scripts/)
 cp build/web/shale.wasm build/web/shale_bpe.wasm "$OUT/build/web/"
+if [ -f build/web/shale_mt.wasm ]; then
+  cp build/web/shale_mt.wasm "$OUT/build/web/"
+fi
 cp kernels/webgpu_infer.wgsl "$OUT/kernels/"
 cp -R build/web/js/src "$OUT/build/web/js/src"
 

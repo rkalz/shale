@@ -660,15 +660,16 @@ static void build_t158_i16_lut(const float* x, int32_t cols, uint8_t* lut_out, f
     f3 = wasm_f32x4_add(f3, wasm_f32x4_mul(wasm_f32x4_convert_i32x4(i3), vsc)); \
 } while (0)
 
-static void eval_t158_packed_mat(const Mat* w, const uint8_t* lut_i16, const float* act_scales, float* y) {
+static void eval_t158_packed_range(const Mat* w, const uint8_t* lut_i16, const float* act_scales, float* y, int32_t rb_start, int32_t rb_end) {
     const PackedT158* pm = &w->pk;
     const v128_t mask0f = wasm_i8x16_splat(0x0F);
-    int32_t n_rb = pm->n_rb, n_blocks = pm->n_blocks, n_quads = pm->n_quads, rows = w->rows;
+    int32_t n_blocks = pm->n_blocks, n_quads = pm->n_quads, rows = w->rows;
+    if (rb_end > pm->n_rb) rb_end = pm->n_rb;
     float tmp[32];
 
-    int32_t rb = 0;
+    int32_t rb = rb_start;
     /* 2-row-block (32 rows) inner loop sharing LUT vector loads */
-    for (; rb + 1 < n_rb; rb += 2) {
+    for (; rb + 1 < rb_end; rb += 2) {
         const uint8_t* base0 = pm->qs + (size_t)rb * (size_t)n_quads * 16u;
         const uint8_t* base1 = base0 + (size_t)n_quads * 16u;
         v128_t a0 = wasm_f32x4_splat(0.0f), a1 = wasm_f32x4_splat(0.0f), a2 = wasm_f32x4_splat(0.0f), a3 = wasm_f32x4_splat(0.0f);
@@ -703,7 +704,7 @@ static void eval_t158_packed_mat(const Mat* w, const uint8_t* lut_i16, const flo
         for (int32_t i = 0; i < rn; i++) y[rbase + i] = tmp[i] * fp16_to_fp32(w->sc[rbase + i]);
     }
 
-    for (; rb < n_rb; rb++) {
+    for (; rb < rb_end; rb++) {
         const uint8_t* base0 = pm->qs + (size_t)rb * (size_t)n_quads * 16u;
         v128_t a0 = wasm_f32x4_splat(0.0f), a1 = wasm_f32x4_splat(0.0f), a2 = wasm_f32x4_splat(0.0f), a3 = wasm_f32x4_splat(0.0f);
         for (int32_t blk = 0; blk < n_blocks; blk++) {
@@ -730,13 +731,49 @@ static void eval_t158_packed_mat(const Mat* w, const uint8_t* lut_i16, const flo
     }
 }
 
+static inline void eval_t158_packed_mat(const Mat* w, const uint8_t* lut_i16, const float* act_scales, float* y) {
+    eval_t158_packed_range(w, lut_i16, act_scales, y, 0, w->pk.n_rb);
+}
+
 /* Exact ReLU^2 gate-driven sparse W3 evaluation: compacts active rows (`hb[r] > 0`) into 32-row batches
  * and runs 4-row-unrolled 16 KB L1d-blocked T-MAC lookups, skipping 100% of dead W3 rows (~80% on Shale). */
+static void eval_t158_sparse_w3_batch(const Mat* w3, const float* lut, float* hb, const int32_t* act, int32_t na) {
+    int32_t ng = w3->pcols / 5;
+    float acc[32];
+    for (int32_t i = 0; i < na; i++) acc[i] = 0.0f;
+    for (int32_t g0 = 0; g0 < ng; g0 += 16) {
+        int32_t g_end = (g0 + 16 <= ng) ? (g0 + 16) : ng;
+        int32_t i = 0;
+        for (; i + 3 < na; i += 4) {
+            const uint8_t* q0 = w3->qs + (size_t)act[i + 0] * (size_t)ng;
+            const uint8_t* q1 = w3->qs + (size_t)act[i + 1] * (size_t)ng;
+            const uint8_t* q2 = w3->qs + (size_t)act[i + 2] * (size_t)ng;
+            const uint8_t* q3 = w3->qs + (size_t)act[i + 3] * (size_t)ng;
+            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+            for (int32_t g = g0; g < g_end; g++) {
+                const float* lg = lut + ((size_t)g << 8);
+                a0 += lg[q0[g]]; a1 += lg[q1[g]]; a2 += lg[q2[g]]; a3 += lg[q3[g]];
+            }
+            acc[i + 0] += a0; acc[i + 1] += a1; acc[i + 2] += a2; acc[i + 3] += a3;
+        }
+        for (; i < na; i++) {
+            const uint8_t* qr = w3->qs + (size_t)act[i] * (size_t)ng;
+            float s = 0.0f;
+            for (int32_t g = g0; g < g_end; g++) s += lut[((size_t)g << 8) + qr[g]];
+            acc[i] += s;
+        }
+    }
+    for (int32_t i = 0; i < na; i++) {
+        int32_t r = act[i];
+        float g = hb[r];
+        hb[r] = (g * g) * (acc[i] * fp16_to_fp32(w3->sc[r]));
+    }
+}
+
 static uint64_t eval_t158_sparse_w3_lut(const Mat* w3, const float* xb, float* lut, float* hb) {
-    int32_t rows = w3->rows, ng = w3->pcols / 5;
+    int32_t rows = w3->rows;
     uint64_t zeros = 0;
     int32_t act[32];
-    float acc[32];
     int32_t na = 0;
     int lut_ready = 0;
 
@@ -748,46 +785,19 @@ static uint64_t eval_t158_sparse_w3_lut(const Mat* w3, const float* xb, float* l
         }
         if (na == 0) continue;
         if (!lut_ready) { build_lut(xb, w3->cols, lut); lut_ready = 1; }
-        for (int32_t i = 0; i < na; i++) acc[i] = 0.0f;
-        for (int32_t g0 = 0; g0 < ng; g0 += 16) {
-            int32_t g_end = (g0 + 16 <= ng) ? (g0 + 16) : ng;
-            int32_t i = 0;
-            for (; i + 3 < na; i += 4) {
-                const uint8_t* q0 = w3->qs + (size_t)act[i + 0] * (size_t)ng;
-                const uint8_t* q1 = w3->qs + (size_t)act[i + 1] * (size_t)ng;
-                const uint8_t* q2 = w3->qs + (size_t)act[i + 2] * (size_t)ng;
-                const uint8_t* q3 = w3->qs + (size_t)act[i + 3] * (size_t)ng;
-                float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-                for (int32_t g = g0; g < g_end; g++) {
-                    const float* lg = lut + ((size_t)g << 8);
-                    a0 += lg[q0[g]]; a1 += lg[q1[g]]; a2 += lg[q2[g]]; a3 += lg[q3[g]];
-                }
-                acc[i + 0] += a0; acc[i + 1] += a1; acc[i + 2] += a2; acc[i + 3] += a3;
-            }
-            for (; i < na; i++) {
-                const uint8_t* qr = w3->qs + (size_t)act[i] * (size_t)ng;
-                float s = 0.0f;
-                for (int32_t g = g0; g < g_end; g++) s += lut[((size_t)g << 8) + qr[g]];
-                acc[i] += s;
-            }
-        }
-        for (int32_t i = 0; i < na; i++) {
-            int32_t r = act[i];
-            float g = hb[r];
-            hb[r] = (g * g) * (acc[i] * fp16_to_fp32(w3->sc[r]));
-        }
+        eval_t158_sparse_w3_batch(w3, lut, hb, act, na);
         na = 0;
     }
     return zeros;
 }
 
 /* Exact FP32 Dual-Side Sparse W2^T column accumulation (`hb` has `na` active non-zeros). */
-static void gemv_w2_sparse_col_simd(const int8_t* w2t, const uint16_t* scales,
-                                    const int32_t* nz_idx, const float* nz_val, int32_t na,
-                                    int32_t d_model, int32_t stride, float* y_out) {
+static void gemv_w2_sparse_col_range(const int8_t* w2t, const uint16_t* scales,
+                                     const int32_t* nz_idx, const float* nz_val, int32_t na,
+                                     int32_t r_start, int32_t r_end, int32_t stride, float* y_out) {
     float tmp[64];
-    int32_t rb = 0;
-    for (; rb + 63 < d_model; rb += 64) {
+    int32_t rb = r_start;
+    for (; rb + 63 < r_end; rb += 64) {
         v128_t a0 = wasm_f32x4_splat(0.0f), a1 = wasm_f32x4_splat(0.0f), a2 = wasm_f32x4_splat(0.0f), a3 = wasm_f32x4_splat(0.0f);
         v128_t a4 = wasm_f32x4_splat(0.0f), a5 = wasm_f32x4_splat(0.0f), a6 = wasm_f32x4_splat(0.0f), a7 = wasm_f32x4_splat(0.0f);
         v128_t a8 = wasm_f32x4_splat(0.0f), a9 = wasm_f32x4_splat(0.0f), a10 = wasm_f32x4_splat(0.0f), a11 = wasm_f32x4_splat(0.0f);
@@ -815,7 +825,7 @@ static void gemv_w2_sparse_col_simd(const int8_t* w2t, const uint16_t* scales,
         wasm_v128_store(tmp + 48, a12); wasm_v128_store(tmp + 52, a13); wasm_v128_store(tmp + 56, a14); wasm_v128_store(tmp + 60, a15);
         for (int32_t i = 0; i < 64; i++) y_out[rb + i] = tmp[i] * fp16_to_fp32(scales[rb + i]);
     }
-    for (; rb < d_model; rb += 16) {
+    for (; rb < r_end; rb += 16) {
         v128_t a0 = wasm_f32x4_splat(0.0f), a1 = wasm_f32x4_splat(0.0f), a2 = wasm_f32x4_splat(0.0f), a3 = wasm_f32x4_splat(0.0f);
         for (int32_t k = 0; k < na; k++) {
             const int8_t* col = w2t + (size_t)nz_idx[k] * (size_t)stride + rb;
@@ -825,9 +835,15 @@ static void gemv_w2_sparse_col_simd(const int8_t* w2t, const uint16_t* scales,
         #undef SPW2_16
         wasm_v128_store(tmp + 0, a0); wasm_v128_store(tmp + 4, a1);
         wasm_v128_store(tmp + 8, a2); wasm_v128_store(tmp + 12, a3);
-        int32_t rn = (rb + 16 <= d_model) ? 16 : (d_model - rb);
+        int32_t rn = (rb + 16 <= r_end) ? 16 : (r_end - rb);
         for (int32_t i = 0; i < rn; i++) y_out[rb + i] = tmp[i] * fp16_to_fp32(scales[rb + i]);
     }
+}
+
+static inline void gemv_w2_sparse_col_simd(const int8_t* w2t, const uint16_t* scales,
+                                           const int32_t* nz_idx, const float* nz_val, int32_t na,
+                                           int32_t d_model, int32_t stride, float* y_out) {
+    gemv_w2_sparse_col_range(w2t, scales, nz_idx, nz_val, na, 0, d_model, stride, y_out);
 }
 
 /* Quantize activation `x` into per-32-element deinterleaved 15-bit `int16_t` blocks for `i32x4.dot_i16x8_s` Q4_0 GEMV/GEMM. */
@@ -884,13 +900,14 @@ static void quantize_q4_act(const float* x, int32_t cols, int32_t pcols,
         wasm_i32x4_add(wasm_i32x4_dot_i16x8(wasm_i16x8_extend_low_i8x16(hi), qxo0), \
                        wasm_i32x4_dot_i16x8(wasm_i16x8_extend_high_i8x16(hi), qxo1)))
 
-static void gemv_q4_prequant(const Mat* w, const int16_t* qxe, const int16_t* qxo, const float* xsc, float* y) {
-    int32_t rows = w->rows, nb = w->pcols / 32, row_qb = w->pcols / 2;
+static void gemv_q4_prequant_range(const Mat* w, const int16_t* qxe, const int16_t* qxo, const float* xsc, float* y, int32_t r_start, int32_t r_end) {
+    int32_t nb = w->pcols / 32, row_qb = w->pcols / 2;
+    if (r_end > w->rows) r_end = w->rows;
     const v128_t mask0f = wasm_i8x16_splat(0x0F);
     const v128_t bias8  = wasm_i8x16_splat(8);
 
-    int32_t r = 0;
-    for (; r + 3 < rows; r += 4) {
+    int32_t r = r_start;
+    for (; r + 3 < r_end; r += 4) {
         const uint8_t* qr0 = w->qs + (size_t)r * (size_t)row_qb;
         const uint8_t* qr1 = qr0 + row_qb;
         const uint8_t* qr2 = qr1 + row_qb;
@@ -929,7 +946,7 @@ static void gemv_q4_prequant(const Mat* w, const int16_t* qxe, const int16_t* qx
         y[r + 2] = hsum_f32x4(acc2);
         y[r + 3] = hsum_f32x4(acc3);
     }
-    for (; r < rows; r++) {
+    for (; r < r_end; r++) {
         const uint8_t* qr = w->qs + (size_t)r * (size_t)row_qb;
         const uint16_t* sr = w->sc + (size_t)r * (size_t)nb;
         v128_t acc = wasm_f32x4_splat(0.0f);
@@ -948,6 +965,10 @@ static void gemv_q4_prequant(const Mat* w, const int16_t* qxe, const int16_t* qx
         }
         y[r] = hsum_f32x4(acc);
     }
+}
+
+static inline void gemv_q4_prequant(const Mat* w, const int16_t* qxe, const int16_t* qxo, const float* xsc, float* y) {
+    gemv_q4_prequant_range(w, qxe, qxo, xsc, y, 0, w->rows);
 }
 
 static float gemv_q4_single_row(const Mat* w, const int16_t* qxe, const int16_t* qxo, const float* xsc, int32_t r) {
@@ -973,10 +994,11 @@ static float gemv_q4_single_row(const Mat* w, const int16_t* qxe, const int16_t*
     return hsum_f32x4(acc);
 }
 
-static void gemv_fp32_simd(const Mat* w, const float* x, float* y) {
-    int32_t rows = w->rows, cols = w->cols;
-    int32_t r = 0;
-    for (; r + 3 < rows; r += 4) {
+static void gemv_fp32_simd_range(const Mat* w, const float* x, float* y, int32_t r_start, int32_t r_end) {
+    int32_t cols = w->cols;
+    if (r_end > w->rows) r_end = w->rows;
+    int32_t r = r_start;
+    for (; r + 3 < r_end; r += 4) {
         const float* r0 = w->f32 + (size_t)(r + 0) * cols;
         const float* r1 = r0 + cols;
         const float* r2 = r1 + cols;
@@ -998,7 +1020,7 @@ static void gemv_fp32_simd(const Mat* w, const float* x, float* y) {
         }
         y[r + 0] = s0; y[r + 1] = s1; y[r + 2] = s2; y[r + 3] = s3;
     }
-    for (; r < rows; r++) {
+    for (; r < r_end; r++) {
         const float* row = w->f32 + (size_t)r * cols;
         v128_t a0 = wasm_f32x4_splat(0.0f);
         int32_t c = 0;
@@ -1008,14 +1030,19 @@ static void gemv_fp32_simd(const Mat* w, const float* x, float* y) {
         y[r] = s;
     }
 }
+
+static inline void gemv_fp32_simd(const Mat* w, const float* x, float* y) {
+    gemv_fp32_simd_range(w, x, y, 0, w->rows);
+}
 #endif /* __wasm_simd128__ */
 
 /* L1d-blocked 32-row x 16-group T158 FP32 LUT GEMV (fallback when T158 packed tiles are omitted or WASM_SIMD=0) */
-static void gemv_t158_lut_blocked(const Mat* w, const float* lut, float* y) {
-    int32_t rows = w->rows, ng = w->pcols / 5;
+static void gemv_t158_lut_range(const Mat* w, const float* lut, float* y, int32_t r_start, int32_t r_end) {
+    int32_t ng = w->pcols / 5;
+    if (r_end > w->rows) r_end = w->rows;
     float acc[32];
-    for (int32_t rb = 0; rb < rows; rb += 32) {
-        int32_t rn = (rb + 32 <= rows) ? 32 : (rows - rb);
+    for (int32_t rb = r_start; rb < r_end; rb += 32) {
+        int32_t rn = (rb + 32 <= r_end) ? 32 : (r_end - rb);
         for (int32_t i = 0; i < rn; i++) acc[i] = 0.0f;
         for (int32_t g0 = 0; g0 < ng; g0 += 16) {
             int32_t g_end = (g0 + 16 <= ng) ? (g0 + 16) : ng;
@@ -1041,6 +1068,10 @@ static void gemv_t158_lut_blocked(const Mat* w, const float* lut, float* y) {
         }
         for (int32_t i = 0; i < rn; i++) y[rb + i] = acc[i] * fp16_to_fp32(w->sc[rb + i]);
     }
+}
+
+static inline void gemv_t158_lut_blocked(const Mat* w, const float* lut, float* y) {
+    gemv_t158_lut_range(w, lut, y, 0, w->rows);
 }
 
 static float gemv_row_fallback(const Mat* w, const float* x, const float* lut, int32_t r) {
@@ -1087,7 +1118,360 @@ static float gemv_row_fallback(const Mat* w, const float* x, const float* lut, i
     }
 }
 
+
+/* ---------------- SharedArrayBuffer Multi-Worker Thread Pool (-matomics) ---------------- */
+#ifdef __wasm_atomics__
+#define MAX_POOL_THREADS 16
+#define POOL_UNIT_ROWS   32
+
+enum {
+    POOL_JOB_NONE           = 0,
+    POOL_JOB_GEMV           = 1,
+    POOL_JOB_QKV            = 2,
+    POOL_JOB_FFN_SWIGLU     = 3,
+    POOL_JOB_W3_SPARSE_T158 = 4,
+    POOL_JOB_W2_SPARSE_COL  = 5,
+    POOL_JOB_GEMM_BATCH     = 6,
+    POOL_JOB_ATTN           = 7
+};
+
+typedef struct __attribute__((aligned(64))) {
+    int32_t active;
+    int32_t shutdown;
+    int32_t seq;
+    int32_t sleeping_workers;
+    int32_t master_waiting;
+    int32_t can_master_wait;
+    int32_t oversubscribed;
+    int32_t n_threads;
+    int32_t _pad0[8];
+
+    /* Hot work-stealing counter on its own 64B cache line */
+    int32_t next_unit;
+    int32_t total_units;
+    int32_t done_workers;
+    int32_t job_kind;
+    int32_t _pad1[12];
+
+    /* Job descriptor (written by coordinator before bumping `seq`) */
+    const Mat*   w0;
+    const Mat*   w1;
+    const Mat*   w2;
+    const Layer* layer;
+    const float* x0;
+    float*       y0;
+    float*       y1;
+    float*       y2;
+    int32_t      uq, uk, uv;
+    int32_t      na;
+    int32_t      x_stride, y_stride, cnt;
+    int32_t      pos;
+    size_t       layer_off;
+
+    /* Per-worker claimed-unit counters (64B strided to prevent false sharing) */
+    uint32_t     worker_units[MAX_POOL_THREADS * 16];
+} PoolState;
+
+static PoolState g_pool;
+static int32_t   g_pool_depth = 0;
+
+static inline void pool_enter(void) {
+    if (g_pool.n_threads <= 1) return;
+    if (g_pool_depth++ == 0) {
+        __atomic_store_n(&g_pool.active, 1, __ATOMIC_RELEASE);
+    }
+}
+
+static inline void pool_leave(void) {
+    if (g_pool.n_threads <= 1) return;
+    if (--g_pool_depth <= 0) {
+        g_pool_depth = 0;
+        __atomic_store_n(&g_pool.active, 0, __ATOMIC_RELEASE);
+    }
+}
+
+static void prep_mat_act(const Mat* w, const float* x, int need_lut_fallback) {
+    if (w->qt == QUANT_T158) {
+#ifdef __wasm_simd128__
+        if (w->pk.qs) build_t158_i16_lut(x, w->cols, g_t158_i16_lut, g_t158_act_sc);
+        if (!w->pk.qs || need_lut_fallback) build_lut(x, w->cols, g_lut);
+#else
+        (void)need_lut_fallback;
+        build_lut(x, w->cols, g_lut);
+#endif
+    } else if (w->qt == QUANT_Q4_0) {
+        (void)need_lut_fallback;
+#ifdef __wasm_simd128__
+        quantize_q4_act(x, w->cols, w->pcols, g_q4_qxe, g_q4_qxo, g_q4_xsc);
+#endif
+    } else {
+        (void)x;
+        (void)need_lut_fallback;
+    }
+}
+
+static void eval_mat_range_prepped(const Mat* w, const float* x, float* y, int32_t r0, int32_t r1) {
+    if (r0 >= w->rows) return;
+    if (r1 > w->rows) r1 = w->rows;
+#ifdef __wasm_simd128__
+    if (w->qt == QUANT_T158) {
+        if (w->pk.qs) eval_t158_packed_range(w, g_t158_i16_lut, g_t158_act_sc, y, r0 >> 4, (r1 + 15) >> 4);
+        else gemv_t158_lut_range(w, g_lut, y, r0, r1);
+        return;
+    }
+    if (w->qt == QUANT_Q4_0) {
+        gemv_q4_prequant_range(w, g_q4_qxe, g_q4_qxo, g_q4_xsc, y, r0, r1);
+        return;
+    }
+    gemv_fp32_simd_range(w, x, y, r0, r1);
+#else
+    if (w->qt == QUANT_T158) {
+        gemv_t158_lut_range(w, g_lut, y, r0, r1);
+        return;
+    }
+    for (int32_t r = r0; r < r1; r++) y[r] = gemv_row_fallback(w, x, g_lut, r);
+#endif
+}
+
+static void attention_head(int32_t h, int32_t pos, size_t layer_off, const float* q_in, float* out_xb2);
+#ifdef __wasm_simd128__
+static void gemm_batch_range_prepped(const Mat* w, const float* x_batch, int32_t x_stride,
+                                     float* y_batch, int32_t y_stride, int32_t cnt,
+                                     int32_t r0, int32_t r1);
+#endif
+
+static void pool_exec_unit(int32_t job, int32_t u) {
+    switch (job) {
+        case POOL_JOB_GEMV: {
+            int32_t r0 = u * POOL_UNIT_ROWS;
+            eval_mat_range_prepped(g_pool.w0, g_pool.x0, g_pool.y0, r0, r0 + POOL_UNIT_ROWS);
+            break;
+        }
+        case POOL_JOB_QKV: {
+            if (u < g_pool.uq) {
+                int32_t r0 = u * POOL_UNIT_ROWS;
+                eval_mat_range_prepped(g_pool.w0, g_pool.x0, g_pool.y0, r0, r0 + POOL_UNIT_ROWS);
+            } else if (u < g_pool.uq + g_pool.uk) {
+                int32_t r0 = (u - g_pool.uq) * POOL_UNIT_ROWS;
+                eval_mat_range_prepped(g_pool.w1, g_pool.x0, g_pool.y1, r0, r0 + POOL_UNIT_ROWS);
+            } else {
+                int32_t r0 = (u - g_pool.uq - g_pool.uk) * POOL_UNIT_ROWS;
+                eval_mat_range_prepped(g_pool.w2, g_pool.x0, g_pool.y2, r0, r0 + POOL_UNIT_ROWS);
+            }
+            break;
+        }
+        case POOL_JOB_FFN_SWIGLU: {
+            int32_t r0 = u * POOL_UNIT_ROWS;
+            int32_t r1 = r0 + POOL_UNIT_ROWS;
+            if (r1 > g_pool.w0->rows) r1 = g_pool.w0->rows;
+            eval_mat_range_prepped(g_pool.w0, g_pool.x0, g_pool.y0, r0, r1);
+            eval_mat_range_prepped(g_pool.w1, g_pool.x0, g_pool.y1, r0, r1);
+            float* hb = g_pool.y0;
+            const float* hb2 = g_pool.y1;
+            for (int32_t i = r0; i < r1; i++) {
+                float g = hb[i];
+                hb[i] = (g / (1.0f + js_expf(-g))) * hb2[i];
+            }
+            break;
+        }
+        case POOL_JOB_W3_SPARSE_T158: {
+#ifdef __wasm_simd128__
+            int32_t base = u * 32;
+            int32_t cnt = (base + 32 <= g_pool.na) ? 32 : (g_pool.na - base);
+            if (cnt > 0) eval_t158_sparse_w3_batch(g_pool.w0, g_lut, g_pool.y0, g_nz_idx + base, cnt);
+#endif
+            break;
+        }
+        case POOL_JOB_W2_SPARSE_COL: {
+#ifdef __wasm_simd128__
+            int32_t r0 = u * 64;
+            int32_t r1 = r0 + 64;
+            if (r1 > g_cfg.d_model) r1 = g_cfg.d_model;
+            gemv_w2_sparse_col_range(g_pool.layer->w2_col, g_pool.layer->w2.sc,
+                                     g_nz_idx, g_nz_val, g_pool.na, r0, r1, g_w2_stride, g_pool.y0);
+#endif
+            break;
+        }
+        case POOL_JOB_GEMM_BATCH: {
+#ifdef __wasm_simd128__
+            int32_t r0 = u * POOL_UNIT_ROWS;
+            int32_t r1 = r0 + POOL_UNIT_ROWS;
+            if (r1 > g_pool.w0->rows) r1 = g_pool.w0->rows;
+            gemm_batch_range_prepped(g_pool.w0, g_pool.x0, g_pool.x_stride,
+                                     g_pool.y0, g_pool.y_stride, g_pool.cnt, r0, r1);
+#endif
+            break;
+        }
+        case POOL_JOB_ATTN: {
+            attention_head(u, g_pool.pos, g_pool.layer_off, g_pool.x0, g_pool.y0);
+            break;
+        }
+        default: break;
+    }
+}
+
+static void pool_drain(int32_t tid) {
+    int32_t job = g_pool.job_kind;
+    int32_t tot = g_pool.total_units;
+    uint32_t claimed = 0;
+    for (;;) {
+        int32_t u = __atomic_fetch_add(&g_pool.next_unit, 1, __ATOMIC_RELAXED);
+        if (u >= tot) break;
+        pool_exec_unit(job, u);
+        claimed++;
+    }
+    if (claimed && tid >= 0 && tid < MAX_POOL_THREADS) {
+        g_pool.worker_units[tid * 16] += claimed;
+    }
+}
+
+static void pool_dispatch(int32_t job_kind, int32_t total_units) {
+    if (total_units <= 0) return;
+    if (g_pool.n_threads <= 1 || total_units == 1) {
+        g_pool.job_kind = job_kind;
+        g_pool.total_units = total_units;
+        for (int32_t u = 0; u < total_units; u++) pool_exec_unit(job_kind, u);
+        g_pool.worker_units[0] += (uint32_t)total_units;
+        return;
+    }
+    int was_inactive = (g_pool_depth == 0);
+    if (was_inactive) pool_enter();
+
+    int32_t need = g_pool.n_threads - 1;
+    g_pool.job_kind = job_kind;
+    g_pool.total_units = total_units;
+    __atomic_store_n(&g_pool.next_unit, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_pool.done_workers, 0, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g_pool.seq, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&g_pool.sleeping_workers, __ATOMIC_SEQ_CST) > 0) {
+        __builtin_wasm_memory_atomic_notify(&g_pool.seq, (uint32_t)need);
+    }
+
+    pool_drain(0);
+
+    for (;;) {
+        int32_t d = __atomic_load_n(&g_pool.done_workers, __ATOMIC_ACQUIRE);
+        if (d >= need) break;
+        int spins = 0;
+        int m_limit = g_pool.oversubscribed ? 512 : 262144;
+        while (spins < m_limit) {
+            d = __atomic_load_n(&g_pool.done_workers, __ATOMIC_ACQUIRE);
+            if (d >= need) break;
+            spins++;
+        }
+        if (d >= need) break;
+        if (g_pool.can_master_wait) {
+            __atomic_store_n(&g_pool.master_waiting, 1, __ATOMIC_SEQ_CST);
+            d = __atomic_load_n(&g_pool.done_workers, __ATOMIC_SEQ_CST);
+            if (d < need) {
+                __builtin_wasm_memory_atomic_wait32(&g_pool.done_workers, d, 1000000LL);
+            }
+            __atomic_store_n(&g_pool.master_waiting, 0, __ATOMIC_SEQ_CST);
+            /* Also poke any worker that might have gone to sleep right before seq incremented */
+            if (__atomic_load_n(&g_pool.sleeping_workers, __ATOMIC_SEQ_CST) > 0) {
+                __builtin_wasm_memory_atomic_notify(&g_pool.seq, (uint32_t)need);
+            }
+        }
+    }
+
+    if (was_inactive) pool_leave();
+}
+
+/* Allocate 64-KiB disjoint C stacks for helper workers 1..n_threads-1 and configure pool size. */
+EXPORT int32_t shale_pool_init(int32_t n_threads, uint32_t* out_stack_tops) {
+    if (n_threads <= 1) {
+        g_pool.n_threads = 1;
+        return 1;
+    }
+    if (n_threads > MAX_POOL_THREADS) n_threads = MAX_POOL_THREADS;
+    for (int32_t t = 1; t < n_threads; t++) {
+        uint8_t* stk = (uint8_t*)bump(65536u);
+        if (!stk) return -1;
+        uintptr_t top = ((uintptr_t)stk + 65536u) & ~(uintptr_t)15u;
+        if (out_stack_tops) out_stack_tops[t - 1] = (uint32_t)top;
+    }
+    zero(&g_pool, sizeof(g_pool));
+    g_pool.n_threads = n_threads;
+    g_pool.can_master_wait = 1;
+    g_pool_depth = 0;
+    return n_threads;
+}
+
+EXPORT void shale_pool_set_master_wait(int32_t can_wait) {
+    g_pool.can_master_wait = can_wait ? 1 : 0;
+}
+
+EXPORT void shale_pool_set_oversubscribed(int32_t over) {
+    g_pool.oversubscribed = over ? 1 : 0;
+}
+
+EXPORT int32_t shale_pool_threads(void) {
+    return g_pool.n_threads > 1 ? g_pool.n_threads : 1;
+}
+
+EXPORT uint32_t shale_pool_worker_units(int32_t tid) {
+    if (tid < 0 || tid >= MAX_POOL_THREADS) return 0;
+    return g_pool.worker_units[tid * 16];
+}
+
+EXPORT void shale_pool_reset_stats(void) {
+    for (int32_t t = 0; t < MAX_POOL_THREADS; t++) g_pool.worker_units[t * 16] = 0;
+}
+
+EXPORT void shale_pool_shutdown(void) {
+    __atomic_store_n(&g_pool.shutdown, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&g_pool.active, 0, __ATOMIC_SEQ_CST);
+    __atomic_add_fetch(&g_pool.seq, 1, __ATOMIC_SEQ_CST);
+    __builtin_wasm_memory_atomic_notify(&g_pool.seq, (uint32_t)MAX_POOL_THREADS);
+}
+
+EXPORT void shale_worker_loop(int32_t tid) {
+    int32_t last_seq = 0;
+    for (;;) {
+        int32_t cur_seq = __atomic_load_n(&g_pool.seq, __ATOMIC_ACQUIRE);
+        if (cur_seq == last_seq) {
+            int is_over = g_pool.oversubscribed;
+            int is_act = __atomic_load_n(&g_pool.active, __ATOMIC_RELAXED);
+            int spin_limit = is_over ? (is_act ? 512 : 0) : (is_act ? 262144 : 131072);
+            for (int s = 0; s < spin_limit; s++) {
+                if (__atomic_load_n(&g_pool.shutdown, __ATOMIC_RELAXED)) return;
+                cur_seq = __atomic_load_n(&g_pool.seq, __ATOMIC_ACQUIRE);
+                if (cur_seq != last_seq) break;
+            }
+            if (cur_seq == last_seq) {
+                if (__atomic_load_n(&g_pool.shutdown, __ATOMIC_ACQUIRE)) return;
+                __atomic_add_fetch(&g_pool.sleeping_workers, 1, __ATOMIC_SEQ_CST);
+                cur_seq = __atomic_load_n(&g_pool.seq, __ATOMIC_SEQ_CST);
+                if (cur_seq == last_seq && !__atomic_load_n(&g_pool.shutdown, __ATOMIC_SEQ_CST)) {
+                    __builtin_wasm_memory_atomic_wait32(&g_pool.seq, last_seq, -1);
+                }
+                __atomic_sub_fetch(&g_pool.sleeping_workers, 1, __ATOMIC_SEQ_CST);
+                if (__atomic_load_n(&g_pool.shutdown, __ATOMIC_ACQUIRE)) return;
+                continue;
+            }
+        }
+        if (__atomic_load_n(&g_pool.shutdown, __ATOMIC_ACQUIRE)) return;
+        last_seq = cur_seq;
+        pool_drain(tid);
+        int32_t d = __atomic_add_fetch(&g_pool.done_workers, 1, __ATOMIC_SEQ_CST);
+        if (d >= g_pool.n_threads - 1 && __atomic_load_n(&g_pool.master_waiting, __ATOMIC_SEQ_CST)) {
+            __builtin_wasm_memory_atomic_notify(&g_pool.done_workers, 1u);
+        }
+    }
+}
+#endif /* __wasm_atomics__ */
+
 static void gemv(const Mat* w, const float* x, float* y) {
+#ifdef __wasm_atomics__
+    if (g_pool.n_threads > 1 && w->rows > POOL_UNIT_ROWS && (int64_t)w->rows * (int64_t)w->cols >= 4096) {
+        prep_mat_act(w, x, 0);
+        g_pool.w0 = w;
+        g_pool.x0 = x;
+        g_pool.y0 = y;
+        pool_dispatch(POOL_JOB_GEMV, (w->rows + POOL_UNIT_ROWS - 1) / POOL_UNIT_ROWS);
+        return;
+    }
+#endif
 #ifdef __wasm_simd128__
     if (w->qt == QUANT_T158) {
         if (w->pk.qs) {
@@ -1116,6 +1500,23 @@ static void gemv(const Mat* w, const float* x, float* y) {
 }
 
 static void gemv_qkv(const Layer* L, const float* xb, float* q, float* k, float* v) {
+#ifdef __wasm_atomics__
+    if (g_pool.n_threads > 1) {
+        int32_t uq = (L->wq.rows + POOL_UNIT_ROWS - 1) / POOL_UNIT_ROWS;
+        int32_t uk = (L->wk.rows + POOL_UNIT_ROWS - 1) / POOL_UNIT_ROWS;
+        int32_t uv = (L->wv.rows + POOL_UNIT_ROWS - 1) / POOL_UNIT_ROWS;
+        if (uq + uk + uv >= 2 && (int64_t)(L->wq.rows + L->wk.rows + L->wv.rows) * L->wq.cols >= 4096) {
+            int need_lut = (L->wq.qt == QUANT_T158 && (!L->wq.pk.qs || !L->wk.pk.qs || !L->wv.pk.qs)) ? 1 : 0;
+            prep_mat_act(&L->wq, xb, need_lut);
+            g_pool.w0 = &L->wq; g_pool.w1 = &L->wk; g_pool.w2 = &L->wv;
+            g_pool.x0 = xb;
+            g_pool.y0 = q; g_pool.y1 = k; g_pool.y2 = v;
+            g_pool.uq = uq; g_pool.uk = uk; g_pool.uv = uv;
+            pool_dispatch(POOL_JOB_QKV, uq + uk + uv);
+            return;
+        }
+    }
+#endif
 #ifdef __wasm_simd128__
     if (L->wq.qt == QUANT_T158 && L->wq.pk.qs && L->wk.pk.qs && L->wv.pk.qs) {
         build_t158_i16_lut(xb, L->wq.cols, g_t158_i16_lut, g_t158_act_sc);
@@ -1146,23 +1547,18 @@ static void gemv_qkv(const Layer* L, const float* xb, float* q, float* k, float*
 
 #ifdef __wasm_simd128__
 /* Multi-token batched GEMM (`cnt` tokens <= PREFILL_B) sharing weight loads across tokens during prefill. */
-static void gemm_batch(const Mat* w, const float* x_batch, int32_t x_stride, float* y_batch, int32_t y_stride, int32_t cnt) {
-    if (cnt == 1) {
-        gemv(w, x_batch, y_batch);
-        return;
-    }
+static void gemm_batch_range_prepped(const Mat* w, const float* x_batch, int32_t x_stride,
+                                     float* y_batch, int32_t y_stride, int32_t cnt,
+                                     int32_t r0, int32_t r1) {
+    if (r0 >= w->rows) return;
+    if (r1 > w->rows) r1 = w->rows;
     if (w->qt == QUANT_Q4_0) {
-        int32_t rows = w->rows, nb = w->pcols / 32, row_qb = w->pcols / 2;
+        int32_t nb = w->pcols / 32, row_qb = w->pcols / 2;
         size_t q_stride = (size_t)g_max_q4_blks * 16u;
         size_t s_stride = (size_t)g_max_q4_blks;
-        for (int32_t t = 0; t < cnt; t++) {
-            quantize_q4_act(x_batch + (size_t)t * x_stride, w->cols, w->pcols,
-                            g_q4_qxe + (size_t)t * q_stride, g_q4_qxo + (size_t)t * q_stride,
-                            g_q4_xsc + (size_t)t * s_stride);
-        }
         const v128_t mask0f = wasm_i8x16_splat(0x0F);
         const v128_t bias8  = wasm_i8x16_splat(8);
-        for (int32_t r = 0; r < rows; r++) {
+        for (int32_t r = r0; r < r1; r++) {
             const uint8_t* qr = w->qs + (size_t)r * (size_t)row_qb;
             const uint16_t* sr = w->sc + (size_t)r * (size_t)nb;
             v128_t acc[PREFILL_B];
@@ -1193,14 +1589,12 @@ static void gemm_batch(const Mat* w, const float* x_batch, int32_t x_stride, flo
         const PackedT158* pm = &w->pk;
         size_t l_stride = (size_t)g_max_t158_blks * 320u;
         size_t s_stride = (size_t)g_max_t158_blks;
-        for (int32_t t = 0; t < cnt; t++) {
-            build_t158_i16_lut(x_batch + (size_t)t * x_stride, w->cols,
-                               g_t158_i16_lut + (size_t)t * l_stride, g_t158_act_sc + (size_t)t * s_stride);
-        }
         const v128_t mask0f = wasm_i8x16_splat(0x0F);
-        int32_t n_rb = pm->n_rb, n_blocks = pm->n_blocks, n_quads = pm->n_quads, rows = w->rows;
+        int32_t rb0 = r0 >> 4, rb1 = (r1 + 15) >> 4;
+        if (rb1 > pm->n_rb) rb1 = pm->n_rb;
+        int32_t n_blocks = pm->n_blocks, n_quads = pm->n_quads, rows = w->rows;
         float tmp[16];
-        for (int32_t rb = 0; rb < n_rb; rb++) {
+        for (int32_t rb = rb0; rb < rb1; rb++) {
             const uint8_t* base0 = pm->qs + (size_t)rb * (size_t)n_quads * 16u;
             v128_t f0[PREFILL_B], f1[PREFILL_B], f2[PREFILL_B], f3[PREFILL_B];
             for (int32_t t = 0; t < cnt; t++) {
@@ -1251,8 +1645,8 @@ static void gemm_batch(const Mat* w, const float* x_batch, int32_t x_stride, flo
         return;
     }
     if (w->qt == QUANT_FP32) {
-        int32_t rows = w->rows, cols = w->cols;
-        for (int32_t r = 0; r < rows; r++) {
+        int32_t cols = w->cols;
+        for (int32_t r = r0; r < r1; r++) {
             const float* row = w->f32 + (size_t)r * cols;
             v128_t acc[PREFILL_B];
             for (int32_t t = 0; t < cnt; t++) acc[t] = wasm_f32x4_splat(0.0f);
@@ -1271,9 +1665,48 @@ static void gemm_batch(const Mat* w, const float* x_batch, int32_t x_stride, flo
         }
         return;
     }
-    for (int32_t t = 0; t < cnt; t++) {
-        gemv(w, x_batch + (size_t)t * x_stride, y_batch + (size_t)t * y_stride);
+    (void)x_batch; (void)x_stride; (void)y_batch; (void)y_stride; (void)cnt;
+}
+
+static void gemm_batch(const Mat* w, const float* x_batch, int32_t x_stride, float* y_batch, int32_t y_stride, int32_t cnt) {
+    if (cnt == 1) {
+        gemv(w, x_batch, y_batch);
+        return;
     }
+    if (w->qt == QUANT_Q4_0) {
+        size_t q_stride = (size_t)g_max_q4_blks * 16u;
+        size_t s_stride = (size_t)g_max_q4_blks;
+        for (int32_t t = 0; t < cnt; t++) {
+            quantize_q4_act(x_batch + (size_t)t * x_stride, w->cols, w->pcols,
+                            g_q4_qxe + (size_t)t * q_stride, g_q4_qxo + (size_t)t * q_stride,
+                            g_q4_xsc + (size_t)t * s_stride);
+        }
+    } else if (w->qt == QUANT_T158 && w->pk.qs) {
+        size_t l_stride = (size_t)g_max_t158_blks * 320u;
+        size_t s_stride = (size_t)g_max_t158_blks;
+        for (int32_t t = 0; t < cnt; t++) {
+            build_t158_i16_lut(x_batch + (size_t)t * x_stride, w->cols,
+                               g_t158_i16_lut + (size_t)t * l_stride, g_t158_act_sc + (size_t)t * s_stride);
+        }
+    } else if (w->qt != QUANT_FP32) {
+        for (int32_t t = 0; t < cnt; t++) {
+            gemv(w, x_batch + (size_t)t * x_stride, y_batch + (size_t)t * y_stride);
+        }
+        return;
+    }
+#ifdef __wasm_atomics__
+    if (g_pool.n_threads > 1 && w->rows > POOL_UNIT_ROWS) {
+        g_pool.w0 = w;
+        g_pool.x0 = x_batch;
+        g_pool.y0 = y_batch;
+        g_pool.x_stride = x_stride;
+        g_pool.y_stride = y_stride;
+        g_pool.cnt = cnt;
+        pool_dispatch(POOL_JOB_GEMM_BATCH, (w->rows + POOL_UNIT_ROWS - 1) / POOL_UNIT_ROWS);
+        return;
+    }
+#endif
+    gemm_batch_range_prepped(w, x_batch, x_stride, y_batch, y_stride, cnt, 0, w->rows);
 }
 #endif
 
@@ -1326,12 +1759,11 @@ static void qknorm(float* vec, int32_t nh, int32_t hd, float eps) {
     }
 }
 
-static void attention_step(int32_t pos, size_t layer_off, const float* q_in, float* out_xb2) {
+static void attention_head(int32_t h, int32_t pos, size_t layer_off, const float* q_in, float* out_xb2) {
     const Cfg* c = &g_cfg;
     int32_t hd = c->head_dim, kvdim = c->n_kv_heads * hd, kv_mul = c->n_heads / c->n_kv_heads;
     float inv_sqrt_hd = 1.0f / SQRTF((float)hd);
-
-    for (int32_t h = 0; h < c->n_heads; h++) {
+    {
         const float* qh = q_in + (size_t)h * hd;
         int32_t kvh = h / kv_mul;
         float* ah = g_att + (size_t)h * c->max_seq_len;
@@ -1381,11 +1813,39 @@ static void attention_step(int32_t pos, size_t layer_off, const float* q_in, flo
     }
 }
 
+static void attention_step(int32_t pos, size_t layer_off, const float* q_in, float* out_xb2) {
+    const Cfg* c = &g_cfg;
+#ifdef __wasm_atomics__
+    if (g_pool.n_threads > 1 && c->n_heads >= 4 && pos >= 32) {
+        g_pool.pos = pos;
+        g_pool.layer_off = layer_off;
+        g_pool.x0 = q_in;
+        g_pool.y0 = out_xb2;
+        pool_dispatch(POOL_JOB_ATTN, c->n_heads);
+        return;
+    }
+#endif
+    for (int32_t h = 0; h < c->n_heads; h++) {
+        attention_head(h, pos, layer_off, q_in, out_xb2);
+    }
+}
+
 /* Evaluate W1 + W3 + GLU into `hb` using `xb` (reusing the activation LUT / Q4 quantization across W1 & W3!). */
 static uint64_t ffn_up_glu(const Layer* L, const float* xb, float* hb, float* hb2, int record_sparsity) {
     const Cfg* c = &g_cfg;
     int32_t d = c->d_model, ff = c->d_ff;
     if (c->arch_flags & FLAG_SILU) {
+#ifdef __wasm_atomics__
+        if (g_pool.n_threads > 1 && ff > POOL_UNIT_ROWS && (int64_t)ff * d >= 4096) {
+            int need_lut = (L->w1.qt == QUANT_T158 && (!L->w1.pk.qs || !L->w3.pk.qs)) ? 1 : 0;
+            prep_mat_act(&L->w1, xb, need_lut);
+            g_pool.w0 = &L->w1; g_pool.w1 = &L->w3;
+            g_pool.x0 = xb;
+            g_pool.y0 = hb; g_pool.y1 = hb2;
+            pool_dispatch(POOL_JOB_FFN_SWIGLU, (ff + POOL_UNIT_ROWS - 1) / POOL_UNIT_ROWS);
+            return 0;
+        }
+#endif
 #ifdef __wasm_simd128__
         if (L->w1.qt == QUANT_Q4_0) {
             quantize_q4_act(xb, d, L->w1.pcols, g_q4_qxe, g_q4_qxo, g_q4_xsc);
@@ -1411,9 +1871,32 @@ static uint64_t ffn_up_glu(const Layer* L, const float* xb, float* hb, float* hb
     uint64_t zeros = 0;
 #ifdef __wasm_simd128__
     if (L->w1.qt == QUANT_T158 && L->w1.pk.qs) {
-        build_t158_i16_lut(xb, d, g_t158_i16_lut, g_t158_act_sc);
-        eval_t158_packed_mat(&L->w1, g_t158_i16_lut, g_t158_act_sc, hb);
-        zeros = eval_t158_sparse_w3_lut(&L->w3, xb, g_lut, hb);
+#ifdef __wasm_atomics__
+        if (g_pool.n_threads > 1 && ff > POOL_UNIT_ROWS) {
+            gemv(&L->w1, xb, hb);
+            int32_t na = 0;
+            for (int32_t rr = 0; rr < ff; rr++) {
+                if (hb[rr] <= 0.0f) { hb[rr] = 0.0f; zeros++; }
+                else g_nz_idx[na++] = rr;
+            }
+            if (na > 0) {
+                build_lut(xb, L->w3.cols, g_lut);
+                if (na > 32) {
+                    g_pool.w0 = &L->w3;
+                    g_pool.y0 = hb;
+                    g_pool.na = na;
+                    pool_dispatch(POOL_JOB_W3_SPARSE_T158, (na + 31) / 32);
+                } else {
+                    eval_t158_sparse_w3_batch(&L->w3, g_lut, hb, g_nz_idx, na);
+                }
+            }
+        } else
+#endif
+        {
+            build_t158_i16_lut(xb, d, g_t158_i16_lut, g_t158_act_sc);
+            eval_t158_packed_mat(&L->w1, g_t158_i16_lut, g_t158_act_sc, hb);
+            zeros = eval_t158_sparse_w3_lut(&L->w3, xb, g_lut, hb);
+        }
     } else if (L->w1.qt == QUANT_Q4_0) {
         quantize_q4_act(xb, d, L->w1.pcols, g_q4_qxe, g_q4_qxo, g_q4_xsc);
         gemv_q4_prequant(&L->w1, g_q4_qxe, g_q4_qxo, g_q4_xsc, hb);
@@ -1463,6 +1946,15 @@ static void ffn_down_w2(const Layer* L, const float* hb, float* xb_out) {
         }
         /* Take exact FP32 sparse W2^T column kernel when >= 60% sparse (na * 5 <= d_ff * 2) */
         if (na * 5 <= c->d_ff * 2) {
+#ifdef __wasm_atomics__
+            if (g_pool.n_threads > 1 && c->d_model > 64) {
+                g_pool.layer = L;
+                g_pool.y0 = xb_out;
+                g_pool.na = na;
+                pool_dispatch(POOL_JOB_W2_SPARSE_COL, (c->d_model + 63) / 64);
+                return;
+            }
+#endif
             gemv_w2_sparse_col_simd(L->w2_col, L->w2.sc, g_nz_idx, g_nz_val, na, c->d_model, g_w2_stride, xb_out);
             return;
         }
@@ -1498,6 +1990,9 @@ EXPORT void shale_embed(int32_t token) {
 EXPORT int32_t shale_layers(int32_t pos, int32_t l0, int32_t l1) {
     const Cfg* c = &g_cfg;
     if (l0 < g_first_layer || l1 > g_last_layer || l0 > l1) return -1;
+#ifdef __wasm_atomics__
+    pool_enter();
+#endif
     pos = clamp_pos(pos);
     int32_t d = c->d_model, hd = c->head_dim;
     int32_t kvdim = c->n_kv_heads * hd;
@@ -1540,6 +2035,9 @@ EXPORT int32_t shale_layers(int32_t pos, int32_t l0, int32_t l1) {
         vec_add_inplace(g_x, g_xb, d);
         ffn(L);
     }
+#ifdef __wasm_atomics__
+    pool_leave();
+#endif
     return 0;
 }
 
@@ -1603,29 +2101,50 @@ EXPORT int32_t shale_head_penalized(const int32_t* recent, int32_t n_recent, flo
 
 EXPORT int32_t shale_forward(int32_t token, int32_t pos) {
     if (!g_has_emb || !g_has_head) return -1;
+#ifdef __wasm_atomics__
+    pool_enter();
+#endif
     shale_embed(token);
-    if (shale_layers(pos, g_first_layer, g_last_layer)) return -1;
-    return shale_head();
+    int32_t rc = shale_layers(pos, g_first_layer, g_last_layer);
+    int32_t out = rc ? -1 : shale_head();
+#ifdef __wasm_atomics__
+    pool_leave();
+#endif
+    return out;
 }
 
 EXPORT int32_t shale_forward_penalized(int32_t token, int32_t pos, const int32_t* recent, int32_t n_recent, float rep_pen) {
     if (!g_has_emb || !g_has_head) return -1;
+#ifdef __wasm_atomics__
+    pool_enter();
+#endif
     shale_embed(token);
-    if (shale_layers(pos, g_first_layer, g_last_layer)) return -1;
-    return shale_head_penalized(recent, n_recent, rep_pen);
+    int32_t rc = shale_layers(pos, g_first_layer, g_last_layer);
+    int32_t out = rc ? -1 : shale_head_penalized(recent, n_recent, rep_pen);
+#ifdef __wasm_atomics__
+    pool_leave();
+#endif
+    return out;
 }
 
 /* Multi-token greedy decode burst: executes `steps` consecutive greedy tokens inside one WASM call. */
 EXPORT int32_t shale_forward_burst(int32_t first_token, int32_t start_pos, int32_t steps, int32_t* out_tokens) {
     if (!g_has_emb || !g_has_head || !out_tokens || steps <= 0) return -1;
     if (start_pos < 0 || start_pos + steps > g_cfg.max_seq_len) return -1;
+#ifdef __wasm_atomics__
+    pool_enter();
+#endif
     int32_t tok = first_token;
+    int32_t res = steps;
     for (int32_t s = 0; s < steps; s++) {
         tok = shale_forward(tok, start_pos + s);
-        if (tok < 0) return -1;
+        if (tok < 0) { res = -1; break; }
         out_tokens[s] = tok;
     }
-    return steps;
+#ifdef __wasm_atomics__
+    pool_leave();
+#endif
+    return res;
 }
 
 #ifdef __wasm_simd128__
@@ -1734,9 +2253,7 @@ static void run_layers_chunk_simd(int32_t start_pos, int32_t cnt, int32_t l0, in
 #endif
 
 /* Prefill: run all layers for n tokens without computing logits. */
-EXPORT int32_t shale_prefill(const int32_t* tokens, int32_t n, int32_t start) {
-    if (!g_has_emb) return -1;
-    if (start < 0 || start + n > g_cfg.max_seq_len) return -1;
+static int32_t shale_prefill_inner(const int32_t* tokens, int32_t n, int32_t start) {
 #ifdef __wasm_simd128__
     const Cfg* c = &g_cfg;
     int32_t d = c->d_model, kvdim = c->n_kv_heads * c->head_dim;
@@ -1769,12 +2286,23 @@ EXPORT int32_t shale_prefill(const int32_t* tokens, int32_t n, int32_t start) {
 #endif
 }
 
+EXPORT int32_t shale_prefill(const int32_t* tokens, int32_t n, int32_t start) {
+    if (!g_has_emb) return -1;
+    if (start < 0 || start + n > g_cfg.max_seq_len) return -1;
+#ifdef __wasm_atomics__
+    pool_enter();
+#endif
+    int32_t rc = shale_prefill_inner(tokens, n, start);
+#ifdef __wasm_atomics__
+    pool_leave();
+#endif
+    return rc;
+}
+
 /* Hybrid pipelined prefill: run layers [l0, l1) across `count` consecutive positions starting at
  * `start_pos`, reading packed per-token hidden states [x_0, (v0_0), x_1, (v0_1), ...] from `packed_xv0`. */
-EXPORT int32_t shale_layers_batch(int32_t start_pos, int32_t count, int32_t l0, int32_t l1, const float* packed_xv0) {
+static int32_t shale_layers_batch_inner(int32_t start_pos, int32_t count, int32_t l0, int32_t l1, const float* packed_xv0) {
     const Cfg* c = &g_cfg;
-    if (count < 0 || start_pos < 0 || start_pos + count > c->max_seq_len) return -1;
-    if (l0 < g_first_layer || l1 > g_last_layer || l0 > l1) return -1;
     int32_t d = c->d_model;
     int32_t kvdim = c->n_kv_heads * c->head_dim;
     int32_t vres = (c->arch_flags & FLAG_VRES) ? 1 : 0;
@@ -1812,6 +2340,20 @@ EXPORT int32_t shale_layers_batch(int32_t start_pos, int32_t count, int32_t l0, 
     return 0;
 }
 
+EXPORT int32_t shale_layers_batch(int32_t start_pos, int32_t count, int32_t l0, int32_t l1, const float* packed_xv0) {
+    const Cfg* c = &g_cfg;
+    if (count < 0 || start_pos < 0 || start_pos + count > c->max_seq_len) return -1;
+    if (l0 < g_first_layer || l1 > g_last_layer || l0 > l1) return -1;
+#ifdef __wasm_atomics__
+    pool_enter();
+#endif
+    int32_t rc = shale_layers_batch_inner(start_pos, count, l0, l1, packed_xv0);
+#ifdef __wasm_atomics__
+    pool_leave();
+#endif
+    return rc;
+}
+
 /* Decode profiler using Shale's 10-bucket keys:
  *   0=Emb, 1=RMS, 2=Wqkv, 3=RoPE, 4=Attn, 5=Wo, 6=FFN, 7=W2, 8=LMH, 9=Arg */
 EXPORT int32_t shale_profile_step(int32_t token, int32_t pos, int32_t l0, int32_t l1,
@@ -1840,6 +2382,9 @@ EXPORT int32_t shale_profile_step(int32_t token, int32_t pos, int32_t l0, int32_
     float* logits_save = (do_head && (c->arch_flags & FLAG_SOFTCAP) && reps > 1)
         ? (float*)bump((size_t)c->vocab_size * 4u) : 0;
     if (!x_save || !q_save || !k_save || !v_save || (c->use_subln && !sub_save)) return -1;
+#ifdef __wasm_atomics__
+    pool_enter();
+#endif
 
     double t0, dt;
     if (do_emb) {
@@ -1950,7 +2495,13 @@ EXPORT int32_t shale_profile_step(int32_t token, int32_t pos, int32_t l0, int32_
             best = argmax_f32(g_logits, c->vocab_size);
         }
         out_cats[9] += (js_now_ms() - t0) * inv_reps;
+#ifdef __wasm_atomics__
+        pool_leave();
+#endif
         return best;
     }
+#ifdef __wasm_atomics__
+    pool_leave();
+#endif
     return 0;
 }

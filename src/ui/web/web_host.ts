@@ -9,6 +9,7 @@ export const SITE_ROOT = new URL('../../../../../../', import.meta.url).href;
 
 export const URLS = {
   wasm: new URL('build/web/shale.wasm', SITE_ROOT).href,
+  wasmMt: new URL('build/web/shale_mt.wasm', SITE_ROOT).href,
   bpeWasm: new URL('build/web/shale_bpe.wasm', SITE_ROOT).href,
   kernels: new URL('kernels/webgpu_infer.wgsl', SITE_ROOT).href,
   models: new URL('models/', SITE_ROOT).href,
@@ -18,19 +19,27 @@ export const URLS = {
   tokRefs: new URL('build/web/tokenizer_refs/', SITE_ROOT).href,
 };
 
-export interface Assets { wasm: ArrayBuffer; bpeWasm: ArrayBuffer; kernels: string }
+export interface Assets {
+  wasm: ArrayBuffer;
+  wasmMt: ArrayBuffer | null;
+  bpeWasm: ArrayBuffer;
+  kernels: string;
+}
 
 export async function loadAssets(): Promise<Assets> {
-  const [wasm, bpeWasm, kernels] = await Promise.all([
+  const [wasm, wasmMt, bpeWasm, kernels] = await Promise.all([
     fetch(URLS.wasm).then((r) => r.arrayBuffer()),
+    fetch(URLS.wasmMt).then((r) => (r.ok ? r.arrayBuffer() : null)).catch(() => null),
     fetch(URLS.bpeWasm).then((r) => r.arrayBuffer()),
     fetch(URLS.kernels).then((r) => r.text()),
   ]);
-  return { wasm, bpeWasm, kernels };
+  return { wasm, wasmMt, bpeWasm, kernels };
 }
 
-export function browserEngineFactory(a: Assets, device: GPUDevice | null): EngineFactory {
-  return (backend, sil, split, telemetry) => createEngine({ backend, sil, wasm: a.wasm, kernels: a.kernels, device, split, telemetry });
+export function browserEngineFactory(a: Assets, device: GPUDevice | null, threads?: number | 'auto'): EngineFactory {
+  return (backend, sil, split, telemetry) => createEngine({
+    backend, sil, wasm: a.wasm, wasmMt: a.wasmMt, threads, kernels: a.kernels, device, split, telemetry,
+  });
 }
 
 export { requestDevice };

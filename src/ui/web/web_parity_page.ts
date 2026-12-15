@@ -1,3 +1,4 @@
+import { canUseSharedWasmMemory } from '../../backends/wasm/wasm_pool.js';
 import { runParity } from '../../bench/web_parity.js';
 import type { Backend } from '../../backends/web_backend.js';
 import { WebTokenizer } from '../../backends/wasm/wasm_tokenizer.js';
@@ -77,6 +78,16 @@ try {
     tol: 2e-3,
     log,
   });
+  if (backends.includes('wasm') && assets.wasmMt && canUseSharedWasmMemory()) {
+    const resMt = await runParity({
+      load,
+      createEngine: browserEngineFactory(assets, device, 4),
+      backends: ['wasm'],
+      tol: 2e-3,
+      log: (l) => log(l.replace('/wasm ', '/wasm-4T-SAB ')),
+    });
+    res.push(...resMt);
+  }
   const tokBad = q.get('tok') === '0' ? 0 : await runInBrowserTokenizerParity(assets.bpeWasm);
   const bad = res.filter((r) => !r.pass).length + tokBad + reqFail;
   log(`RESULT ${res.length - res.filter((r) => !r.pass).length}/${res.length} engine checks passed${tokBad ? ` (${tokBad} tokenizer failures)` : ''}`);

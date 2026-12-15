@@ -17,6 +17,10 @@ export interface CreateEngineOptions {
   backend: Backend;
   sil: ArrayBuffer;
   wasm: BufferSource | WebAssembly.Module;
+  /** Optional SharedArrayBuffer multi-worker WASM binary (`build/web/shale_mt.wasm`). */
+  wasmMt?: BufferSource | null;
+  /** Optional WASM thread pool count (`'auto'` or `1..16`). */
+  threads?: number | 'auto';
   device?: GPUDevice | null;
   split?: HybridSplit;
   telemetry?: Telemetry;
@@ -39,7 +43,9 @@ export async function createEngine(o: CreateEngineOptions): Promise<Engine> {
   let eng: Engine;
   if (o.backend === 'wasm') {
     const canWorker = o.useWorker !== false && typeof Worker !== 'undefined' && typeof document !== 'undefined';
-    eng = canWorker ? await WasmWorkerEngine.create(o.wasm, o.sil) : await WasmEngine.create(o.wasm, o.sil);
+    eng = canWorker
+      ? await WasmWorkerEngine.create(o.wasm, o.sil, { wasmMt: o.wasmMt, threads: o.threads })
+      : await WasmEngine.create(o.wasm, o.sil, { wasmMt: o.wasmMt, threads: o.threads });
   } else if (isWebNnBackend(o.backend)) {
     const devType = webNnDeviceType(o.backend);
     const ctx = await requestWebNnContext(devType);
@@ -59,12 +65,15 @@ export async function createEngine(o: CreateEngineOptions): Promise<Engine> {
         telemetry: tel,
         kernels: o.kernels,
         detachHostBuffer: o.detachHostBuffer,
+        wasmMt: o.wasmMt,
+        threads: o.threads,
       });
     } else {
       throw new Error('unknown backend ' + String(o.backend));
     }
   }
-  tel.info(`engine ready: ${eng.name} in ${(performance.now() - t0).toFixed(0)} ms`);
+  const poolT = wasmPoolThreads(eng);
+  tel.info(`engine ready: ${eng.name}${poolT > 1 ? ` (${poolT}T SharedArrayBuffer)` : ''} in ${(performance.now() - t0).toFixed(0)} ms`);
   if (eng instanceof WebGpuEngine) {
     await eng.warm();
     tel.gauge('host.emb_bytes', eng.tokEmb.byteLength);
@@ -99,9 +108,23 @@ export async function createEngine(o: CreateEngineOptions): Promise<Engine> {
 
 function wasmMemoryBytes(eng: Engine): number {
   if (eng instanceof WasmWorkerEngine) return eng.memBytes;
-  if (eng instanceof HybridEngine) return eng.wasm ? eng.wasm.x.memory.buffer.byteLength : 0;
-  if (eng instanceof WasmEngine) return eng.x.memory.buffer.byteLength;
+  if (eng instanceof HybridEngine) return eng.wasm ? eng.wasm.memoryBytes() : 0;
+  if (eng instanceof WasmEngine) return eng.memoryBytes();
   return 0;
+}
+
+function wasmPoolThreads(eng: Engine): number {
+  if (eng instanceof WasmWorkerEngine) return eng.numThreads;
+  if (eng instanceof WasmEngine) return eng.numThreads;
+  if (eng instanceof HybridEngine) return eng.wasm ? eng.wasm.numThreads : 1;
+  return 1;
+}
+
+function wasmThreadShares(eng: Engine): number[] {
+  if (eng instanceof WasmWorkerEngine) return eng.lastWorkerShares;
+  if (eng instanceof WasmEngine) return eng.consumeWorkerShares();
+  if (eng instanceof HybridEngine && eng.wasm) return eng.wasm.consumeWorkerShares();
+  return [1];
 }
 
 function gpuMemoryBytes(eng: Engine): number {
@@ -118,16 +141,25 @@ function instrument(eng: Engine, tel: Telemetry): Engine {
   const hasGpu = eng instanceof WebGpuEngine || eng instanceof HybridEngine;
   eng.tel = tel;
   tel.gauge('wasm.worker_active', isWorker ? 1 : 0);
+  tel.gauge('wasm.pool_threads', wasmPoolThreads(eng));
   tel.gauge('wasm.memory_bytes', wasmMemoryBytes(eng));
+
+  const syncWasmGauges = (): void => {
+    const pt = wasmPoolThreads(eng);
+    tel.gauge('wasm.pool_threads', pt);
+    if (isWorker) tel.gauge('wasm.worker_cpu_ms', eng.lastCpuMs);
+    if (pt > 1) tel.gauge('wasm.thread_shares', wasmThreadShares(eng).map((v) => v.toFixed(4)).join(','));
+    tel.gauge('ffn.sparsity_pct', eng.ffnSparsity ? eng.ffnSparsity() : 0);
+    tel.gauge('wasm.memory_bytes', wasmMemoryBytes(eng));
+    if (hasGpu) tel.gauge('gpu.buffer_bytes', gpuMemoryBytes(eng));
+  };
+
   eng.forward = async (token, pos) => {
     const s = performance.now();
     const r = await fwd(token, pos);
     const ms = performance.now() - s;
     tel.record('forward', ms); tel.token(ms);
-    if (isWorker) tel.gauge('wasm.worker_cpu_ms', eng.lastCpuMs);
-    tel.gauge('ffn.sparsity_pct', eng.ffnSparsity ? eng.ffnSparsity() : 0);
-    tel.gauge('wasm.memory_bytes', wasmMemoryBytes(eng));
-    if (hasGpu) tel.gauge('gpu.buffer_bytes', gpuMemoryBytes(eng));
+    syncWasmGauges();
     tel.debug(`forward tok=${token} pos=${pos} -> ${r.token} (${ms.toFixed(2)} ms)`);
     return r;
   };
@@ -137,10 +169,7 @@ function instrument(eng: Engine, tel: Telemetry): Engine {
       const next = await fwdGreedy(token, pos, recent, repPenalty);
       const ms = performance.now() - s;
       tel.record('forward', ms); tel.token(ms);
-      if (isWorker) tel.gauge('wasm.worker_cpu_ms', eng.lastCpuMs);
-      tel.gauge('ffn.sparsity_pct', eng.ffnSparsity ? eng.ffnSparsity() : 0);
-      tel.gauge('wasm.memory_bytes', wasmMemoryBytes(eng));
-      if (hasGpu) tel.gauge('gpu.buffer_bytes', gpuMemoryBytes(eng));
+      syncWasmGauges();
       tel.debug(`forwardGreedy tok=${token} pos=${pos} -> ${next} (${ms.toFixed(2)} ms)`);
       return next;
     };
@@ -152,10 +181,7 @@ function instrument(eng: Engine, tel: Telemetry): Engine {
       const ms = performance.now() - s;
       const perTok = toks.length > 0 ? ms / toks.length : ms;
       for (let i = 0; i < toks.length; i++) { tel.record('forward', perTok); tel.token(perTok); }
-      if (isWorker) tel.gauge('wasm.worker_cpu_ms', eng.lastCpuMs);
-      tel.gauge('ffn.sparsity_pct', eng.ffnSparsity ? eng.ffnSparsity() : 0);
-      tel.gauge('wasm.memory_bytes', wasmMemoryBytes(eng));
-      if (hasGpu) tel.gauge('gpu.buffer_bytes', gpuMemoryBytes(eng));
+      syncWasmGauges();
       return toks;
     };
   }
@@ -164,7 +190,7 @@ function instrument(eng: Engine, tel: Telemetry): Engine {
     await pre(tokens, start);
     const ms = performance.now() - s;
     tel.record('prefill', ms);
-    if (isWorker) tel.gauge('wasm.worker_cpu_ms', eng.lastCpuMs);
+    syncWasmGauges();
     tel.info(`prefill ${tokens.length} tokens in ${ms.toFixed(1)} ms (${(1000 * tokens.length / ms).toFixed(1)} tok/s)`);
   };
   return eng;

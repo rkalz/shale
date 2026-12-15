@@ -169,7 +169,7 @@ export interface BenchRecord {
   repeatsTokPerSec?: number[];
   ffnSparsityPct?: number;
   loadMs?: number;
-  gpuBufferBytes?: number; wasmMemoryBytes?: number; webnnBufferBytes?: number;
+  gpuBufferBytes?: number; wasmMemoryBytes?: number; wasmPoolThreads?: number; webnnBufferBytes?: number;
   phases?: Record<string, { meanMs: number; count: number }>;
   profile?: ProfileResult;
   verify?: { maxAbsDiff: number; argmaxMatch: number; total: number; pass: boolean };
@@ -400,6 +400,7 @@ export async function runBench(o: BenchOptions): Promise<BenchReport> {
         const snap = tel.snapshot();
         rec.gpuBufferBytes = snap.gauges['gpu.buffer_bytes'] as number | undefined;
         rec.wasmMemoryBytes = snap.gauges['wasm.memory_bytes'] as number | undefined;
+        rec.wasmPoolThreads = snap.gauges['wasm.pool_threads'] as number | undefined;
         rec.webnnBufferBytes = snap.gauges['webnn.buffer_bytes'] as number | undefined;
         rec.phases = Object.fromEntries(Object.entries(snap.phases).map(([k, v]) => [k, { meanMs: v.total / v.count, count: v.count }]));
 

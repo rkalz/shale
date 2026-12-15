@@ -106,12 +106,13 @@ export function renderReport(rep: BenchReport, baseline?: BenchReport, threshold
     if (memRecs.length) {
       const parts = memRecs.map((r) => {
         const wMb = (r.wasmMemoryBytes ?? 0) / 1048576;
+        const tNote = r.wasmPoolThreads && r.wasmPoolThreads > 1 ? `, ${r.wasmPoolThreads}T SAB` : '';
         const gMb = (r.gpuBufferBytes ?? 0) / 1048576;
         const nMb = (r.webnnBufferBytes ?? 0) / 1048576;
         const tot = wMb + gMb + nMb;
         return nMb > 0
           ? `${label(r)}: ${tot.toFixed(1)} MiB (webnn ${nMb.toFixed(1)})`
-          : `${label(r)}: ${tot.toFixed(1)} MiB (wasm ${wMb.toFixed(1)} + gpu ${gMb.toFixed(1)})`;
+          : `${label(r)}: ${tot.toFixed(1)} MiB (wasm ${wMb.toFixed(1)} + gpu ${gMb.toFixed(1)}${tNote})`;
       });
       out.push(`**Device memory** — ${parts.join(' · ')}`, '');
     }

@@ -228,12 +228,24 @@ function recordComputeStep(backend: Backend, stepWallMs: number, streamedBytes: 
   accMemBytes += streamedBytes;
   if (backend === 'wasm') {
     const onWorker = (srcTel.gauges.get('wasm.worker_active') ?? 0) === 1 && displayThreads >= 2;
+    const poolT = Math.max(1, Number(srcTel.gauges.get('wasm.pool_threads') ?? 1));
+    const sharesRaw = String(srcTel.gauges.get('wasm.thread_shares') ?? '');
+    const shares = sharesRaw ? sharesRaw.split(',').map(Number).filter((v) => Number.isFinite(v) && v >= 0) : [];
     if (onWorker) {
-      const workerMs = Math.min(stepWallMs, Number(srcTel.gauges.get('wasm.worker_cpu_ms') ?? stepWallMs * 0.94));
-      const uiMs = Math.max(0.02, Math.min(stepWallMs * 0.12, stepWallMs - workerMs));
-      accThreadMs[1] += workerMs > 0 ? workerMs : stepWallMs * 0.94;
+      const rawWorkerMs = Math.min(stepWallMs, Number(srcTel.gauges.get('wasm.worker_cpu_ms') ?? stepWallMs * 0.94));
+      const baseMs = rawWorkerMs > 0 ? rawWorkerMs : stepWallMs * 0.94;
+      const uiMs = Math.max(0.02, Math.min(stepWallMs * 0.12, stepWallMs - baseMs));
       accThreadMs[0] += uiMs;
-      accCpuMs += (workerMs > 0 ? workerMs : stepWallMs * 0.94) + uiMs;
+      const nSlots = Math.max(1, Math.min(displayThreads - 1, poolT));
+      const maxShare = shares.length > 0 ? Math.max(1e-6, ...shares) : 1;
+      let totalWorkerCpu = 0;
+      for (let w = 0; w < nSlots; w++) {
+        const rel = shares.length > w ? (shares[w] / maxShare) : 1;
+        const wMs = baseMs * Math.min(1, Math.max(0.05, rel));
+        accThreadMs[1 + w] += wMs;
+        totalWorkerCpu += wMs;
+      }
+      accCpuMs += totalWorkerCpu + uiMs;
     } else {
       accThreadMs[0] += stepWallMs;
       accCpuMs += stepWallMs;
@@ -1058,7 +1070,7 @@ async function instantiateActiveEngine(passedBuf?: ArrayBuffer): Promise<void> {
     await yieldFrame();
     const t0 = performance.now();
     eng = await createEngine({
-      backend: bk, sil: buf, wasm: assets.wasm, kernels: assets.kernels,
+      backend: bk, sil: buf, wasm: assets.wasm, wasmMt: assets.wasmMt, kernels: assets.kernels,
       split: splitSpec, telemetry: tel, detachHostBuffer: shouldDetach,
     });
     if (shouldDetach) {
@@ -1442,7 +1454,7 @@ async function runModelBench(): Promise<void> {
         const hdr = probeSilHeader(sil);
         liveDispatch = { backend, nLayers: hdr?.nLayers ?? model!.cfg.nLayers, quant: hdr?.quant, split, eng: null, modelName: modelBase, tel: t };
         drawLayers();
-        const created = await createEngine({ backend, sil, wasm: assets!.wasm, kernels: assets!.kernels, device, split, telemetry: t });
+        const created = await createEngine({ backend, sil, wasm: assets!.wasm, wasmMt: assets!.wasmMt, kernels: assets!.kernels, device, split, telemetry: t });
         liveDispatch.eng = created;
         drawLayers();
         return created;
@@ -1570,7 +1582,7 @@ async function runFullModelSuite(): Promise<void> {
         const hdr = probeSilHeader(sil);
         liveDispatch = { backend, nLayers: hdr?.nLayers ?? 0, quant: hdr?.quant, split, eng: null, modelName: curSuiteModel, tel: t };
         drawLayers();
-        const created = await createEngine({ backend, sil, wasm: assets!.wasm, kernels: assets!.kernels, device, split, telemetry: t });
+        const created = await createEngine({ backend, sil, wasm: assets!.wasm, wasmMt: assets!.wasmMt, kernels: assets!.kernels, device, split, telemetry: t });
         liveDispatch.eng = created;
         drawLayers();
         return created;
@@ -1694,7 +1706,7 @@ async function runVerifyParity(): Promise<void> {
         try {
           liveDispatch = { backend: c.backend, nLayers: nL, quant: curCfg.quant, split: c.split, eng: null, modelName: silName.replace(/\.sil$/, '') };
           drawLayers();
-          testEng = await createEngine({ backend: c.backend, sil: verifyBuf, wasm: assets.wasm, kernels: assets.kernels, device, split: c.split });
+          testEng = await createEngine({ backend: c.backend, sil: verifyBuf, wasm: assets.wasm, wasmMt: assets.wasmMt, kernels: assets.kernels, device, split: c.split });
           liveDispatch.eng = testEng;
           liveDispatch.tel = testEng.tel;
           drawLayers();
@@ -1788,7 +1800,7 @@ async function runSelfTest(): Promise<void> {
         total++;
         liveDispatch = { backend: m.backend, nLayers: 3, quant: sp.quant, split: m.split, eng: null, modelName: sp.name };
         drawLayers();
-        const e = await createEngine({ backend: m.backend, sil, wasm: assets.wasm, kernels: assets.kernels, device, split: m.split });
+        const e = await createEngine({ backend: m.backend, sil, wasm: assets.wasm, wasmMt: assets.wasmMt, kernels: assets.kernels, device, split: m.split });
         liveDispatch.eng = e;
         liveDispatch.tel = e.tel;
         drawLayers();
@@ -1950,7 +1962,7 @@ async function runBenchShapes(): Promise<void> {
           createEngine: async (backend, s, split, t) => {
             liveDispatch = { backend, nLayers: sp.nLayers, quant: q, split, eng: null, modelName: label, tel: t };
             drawLayers();
-            const created = await createEngine({ backend, sil: s, wasm: assets!.wasm, kernels: assets!.kernels, device, split, telemetry: t });
+            const created = await createEngine({ backend, sil: s, wasm: assets!.wasm, wasmMt: assets!.wasmMt, kernels: assets!.kernels, device, split, telemetry: t });
             liveDispatch.eng = created;
             drawLayers();
             return created;
@@ -1991,7 +2003,7 @@ async function runBenchShapes(): Promise<void> {
             const lcTel = new Telemetry({ level: 'warn' });
             liveDispatch = { backend: bk, nLayers: lcSpec.nLayers, quant: QUANT.Q4_0, eng: null, modelName: label, tel: lcTel };
             drawLayers();
-            lcEng = await createEngine({ backend: bk, sil, wasm: assets.wasm, kernels: assets.kernels, device, telemetry: lcTel });
+            lcEng = await createEngine({ backend: bk, sil, wasm: assets.wasm, wasmMt: assets.wasmMt, kernels: assets.kernels, device, telemetry: lcTel });
             liveDispatch.eng = lcEng;
             drawLayers();
             lcEng.resetKv();

@@ -284,7 +284,7 @@ export class HybridEngine implements Engine {
     wasmModule: BufferSource | WebAssembly.Module,
     device: GPUDevice,
     sil: ArrayBuffer,
-    opts: { split?: HybridSplit; telemetry?: Telemetry; kernels?: string; detachHostBuffer?: boolean } = {},
+    opts: { split?: HybridSplit; telemetry?: Telemetry; kernels?: string; detachHostBuffer?: boolean; wasmMt?: BufferSource | null; threads?: number | 'auto' } = {},
   ): Promise<HybridEngine> {
     const model = parseSil(sil);
     const n = model.cfg.nLayers;
@@ -321,13 +321,13 @@ export class HybridEngine implements Engine {
         self.balancer.setBounds(n, n, 'gpu-only');
       } else if (s === 0) {
         self.gpu = null;
-        self.wasm = await WasmEngine.create(wasmModule, sil, { firstLayer: 0, lastLayer: n, includeEmb: true, includeHead: true });
+        self.wasm = await WasmEngine.create(wasmModule, sil, { firstLayer: 0, lastLayer: n, includeEmb: true, includeHead: true, wasmMt: opts.wasmMt, threads: opts.threads });
         self.residency = 'wasm-only';
         self.balancer.setBounds(0, 0, 'wasm-only');
       } else {
         // Disjoint 1.0x single-copy partition: GPU owns [0, s) only; WASM owns [s, n) + head (no tok_emb, no lower layers)
         self.gpu = await WebGpuEngine.create(device, model, { nLayers: s, head: false, kernels: opts.kernels, tokEmb: self.tokEmb });
-        self.wasm = await WasmEngine.create(wasmModule, sil, { firstLayer: s, lastLayer: n, includeEmb: false, includeHead: true });
+        self.wasm = await WasmEngine.create(wasmModule, sil, { firstLayer: s, lastLayer: n, includeEmb: false, includeHead: true, wasmMt: opts.wasmMt, threads: opts.threads });
         await self.gpu.warm();
         self.residency = 'partitioned';
         self.balancer.setBounds(s, s, `part[0..${s}|${s}..${n})`);
@@ -556,6 +556,7 @@ export class HybridEngine implements Engine {
 
     if (sMin === N && (cpuToGpu >= 1.35 || activeMB > 20)) {
       // GPU dominates both decode and prefill: evict WASM linear memory completely (0 B WASM steady-state)
+      this.wasm?.destroy();
       this.wasm = null;
       this.residency = 'gpu-only';
       this.balancer.setBounds(N, N, 'gpu-only');
@@ -608,6 +609,7 @@ export class HybridEngine implements Engine {
   }
   destroy(): void {
     this.gpu?.destroy();
+    this.wasm?.destroy();
   }
   ffnSparsity(): number {
     return this.wasm ? this.wasm.ffnSparsity() : 0;

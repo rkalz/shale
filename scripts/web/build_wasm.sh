@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build the freestanding WebAssembly engine -> build/web/shale.wasm + shale_bpe.wasm
+# Build the freestanding WebAssembly engines -> build/web/shale.wasm + shale_mt.wasm + shale_bpe.wasm
 # Needs clang with the wasm32 target and wasm-ld (e.g. `apt install clang lld` or `brew install llvm lld`).
 # Env: WASM_LD=/path/to/wasm-ld  CLANG=clang  WASM_SIMD=0|1 (default 1)
 set -e
@@ -39,13 +39,25 @@ fi
 
 FLAGS="-O3 -Wall -Wextra -Werror --target=wasm32 -nostdlib -ffreestanding -fno-builtin -mbulk-memory"
 [ "${WASM_SIMD:-1}" = 1 ] && FLAGS="$FLAGS -msimd128"
+
+# 1. Standalone unshared-memory WASM module (works everywhere, including non-Cross-Origin-Isolated pages)
 # shellcheck disable=SC2086
 "$CLANG_BIN" $FLAGS -fuse-ld="$WASMLD" -Wl,--no-entry -Wl,--export-dynamic -Wl,--allow-undefined \
   -Wl,--initial-memory=1048576 -Wl,-z,stack-size=65536 \
   -o build/web/shale.wasm src/backends/wasm/wasm_engine.c
 ls -l build/web/shale.wasm
 
-# tokenizer: the unmodified src/core/bpe.c + a tiny libc shim (src/backends/wasm/libc)
+# 2. SharedArrayBuffer multi-worker WASM module (-matomics + imported shared memory + exported __stack_pointer)
+# shellcheck disable=SC2086
+"$CLANG_BIN" $FLAGS -matomics -mmutable-globals -fuse-ld="$WASMLD" \
+  -Wl,--no-entry -Wl,--export-dynamic -Wl,--allow-undefined \
+  -Wl,--import-memory -Wl,--shared-memory \
+  -Wl,--initial-memory=1048576 -Wl,--max-memory=2147483648 \
+  -Wl,-z,stack-size=65536 -Wl,--export=__stack_pointer \
+  -o build/web/shale_mt.wasm src/backends/wasm/wasm_engine.c
+ls -l build/web/shale_mt.wasm
+
+# 3. Tokenizer: the unmodified src/core/bpe.c + a tiny libc shim (src/backends/wasm/libc)
 "$CLANG_BIN" -O2 -Wall -Wextra -Werror --target=wasm32 -nostdlib -ffreestanding -nostdlibinc -fno-builtin \
   -isystem src/backends/wasm/libc -Isrc -DSIL_NO_OPENCL -DSIL_NO_X86_SIMD -DSIL_SINGLE_THREAD \
   -fuse-ld="$WASMLD" -Wl,--no-entry -Wl,--export-dynamic -Wl,--initial-memory=1048576 -Wl,-z,stack-size=65536 \
