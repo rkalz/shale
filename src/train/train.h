@@ -18,6 +18,7 @@ typedef struct {
     float   grad_clip;      /* e.g. 1.0f */
     int     qat_t158;       /* 1 = BitNet b1.58 STE QAT */
     int     qat_after;      /* skip STE QAT for step <= qat_after (0 = always QAT) */
+    int     qat_warmup;     /* RelaxQAT continuous annealing steps 0->1 after qat_after (0 = instant STE) */
     int     grad_accum;     /* micro-batches per optimizer step (default 1) */
     int     dual_gpu;       /* 1 = split grad_accum microbatches across GT 740M + Intel HD 4000 */
     int     hd4000_ga;      /* microbatches assigned to HD 4000 when dual_gpu=1 (0 = auto) */

@@ -794,6 +794,8 @@ int main(int argc, char** argv) {
   #if SIL_HAVE_VULKAN_WMMA && defined(_WIN32)
         int wrc = vk_wmma_sanity_check("build/spv");
         if (wrc != 0) rc = wrc;
+        int wtrc = vk_wmma_train_sanity_check("build/spv");
+        if (wtrc != 0) rc = wtrc;
   #endif
         return rc == 0 ? 0 : 1;
 #else
@@ -803,7 +805,9 @@ int main(int argc, char** argv) {
 
     if (strcmp(argv[1], "--wmma-check") == 0) {
 #if SIL_HAVE_VULKAN_WMMA && defined(_WIN32)
-        return vk_wmma_sanity_check("build/spv") == 0 ? 0 : 1;
+        int wrc = vk_wmma_sanity_check("build/spv");
+        int wtrc = vk_wmma_train_sanity_check("build/spv");
+        return (wrc == 0 && wtrc == 0) ? 0 : 1;
 #else
         printf("[VK-WMMA] Windows-only Vulkan VK_KHR_cooperative_matrix backend not compiled in this build.\n");
         return 1;
@@ -829,6 +833,8 @@ int main(int argc, char** argv) {
         int grad_ckpt = 0;
         int qat = 0;
         int qat_after = 0;
+        int qat_warmup = 0;
+        const char* train_backend = "auto";
         int sft_mode = 0;
         int orpo_mode = 0;
         float orpo_lambda = 0.1f;
@@ -881,6 +887,8 @@ int main(int argc, char** argv) {
             else if (strcmp(argv[i], "--grad-ckpt") == 0) { grad_ckpt = 1; }
             else if (strcmp(argv[i], "--qat") == 0) { qat = 1; }
             else if (strcmp(argv[i], "--qat-after") == 0 && i + 1 < argc) { qat_after = atoi(argv[++i]); qat = 1; }
+            else if (strcmp(argv[i], "--qat-warmup") == 0 && i + 1 < argc) { qat_warmup = atoi(argv[++i]); qat = 1; }
+            else if (strcmp(argv[i], "--train-backend") == 0 && i + 1 < argc) { train_backend = argv[++i]; }
             else if (strcmp(argv[i], "--sft") == 0) { sft_mode = 1; }
             else if (strcmp(argv[i], "--orpo") == 0) { orpo_mode = 1; }
             else if (strcmp(argv[i], "--orpo-lambda") == 0 && i + 1 < argc) { orpo_mode = 1; orpo_lambda = (float)atof(argv[++i]); }
@@ -890,7 +898,10 @@ int main(int argc, char** argv) {
             else if (strcmp(argv[i], "--softcap") == 0) { arch_flags |= SIL_FLAG_SOFTCAP; }
             else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) { custom_seed = (uint32_t)strtoul(argv[++i], NULL, 10); }
             else if (strcmp(argv[i], "--opt") == 0 && i + 1 < argc) {
-                use_muon = (strcmp(argv[++i], "muon") == 0) ? 1 : 0;
+                const char* opt_s = argv[++i];
+                if (strcmp(opt_s, "normuon") == 0) use_muon = 2;
+                else if (strcmp(opt_s, "muon") == 0) use_muon = 1;
+                else use_muon = 0;
             }
             else if (strcmp(argv[i], "--ckpt-every") == 0 && i + 1 < argc) { ckpt_every = atoi(argv[++i]); }
             else if (strcmp(argv[i], "--eval-every") == 0 && i + 1 < argc) { eval_every = atoi(argv[++i]); }
@@ -988,6 +999,7 @@ int main(int argc, char** argv) {
         opts.grad_clip    = 1.0f;
         opts.qat_t158     = qat;
         opts.qat_after    = qat_after;
+        opts.qat_warmup   = qat_warmup;
         opts.grad_accum   = grad_accum;
         opts.dual_gpu     = dual_gpu;
         opts.hd4000_ga    = hd4000_ga;
@@ -1018,8 +1030,22 @@ int main(int argc, char** argv) {
         opts.orpo_n_pairs = orpo_n;
 
 #if SIL_HAVE_D3D12_PC
-        SilModel* fp32 = d3d12_pc_train_model(&cfg, toks, n_toks, &opts, "kernels");
+        SilModel* fp32 = NULL;
+  #if SIL_HAVE_VULKAN_WMMA && defined(_WIN32)
+        if (strcmp(train_backend, "d3d12") != 0 && vk_wmma_is_available()) {
+            fp32 = vk_wmma_train_model(&cfg, toks, n_toks, &opts, "build/spv");
+            if (!fp32 && strcmp(train_backend, "auto") == 0) {
+                printf("[TRAIN] Falling back to D3D12-PC trainer.\n");
+            }
+        }
+  #else
+        (void)train_backend;
+  #endif
+        if (!fp32 && strcmp(train_backend, "vk_wmma") != 0) {
+            fp32 = d3d12_pc_train_model(&cfg, toks, n_toks, &opts, "kernels");
+        }
 #else
+        (void)train_backend;
         SilModel* fp32 = train_model_gt740m(&cfg, toks, n_toks, &opts, "kernels");
 #endif
         free(toks);

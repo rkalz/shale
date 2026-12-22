@@ -1,0 +1,824 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+/* Shale Pure Native Vulkan 1.3 Training & Research Ops (RDNA 3 / gfx1100)
+ * Multi-op shader compiled with -DOP_<NAME> -> build/spv/tr_<name>.spv.
+ * Unified descriptor layout across ALL ops:
+ *   set 0, bindings 0..7 : SSBOs (uint[])
+ *   push_constant        : 16 x uint32 (64 B)
+ */
+
+layout(push_constant) uniform Push {
+    uint p0, p1, p2, p3;
+    uint p4, p5, p6, p7;
+    uint p8, p9, p10, p11;
+    uint p12, p13, p14, p15;
+} pc;
+
+layout(std430, set = 0, binding = 0) buffer B0 { uint u[]; } b0;
+layout(std430, set = 0, binding = 1) buffer B1 { uint u[]; } b1;
+layout(std430, set = 0, binding = 2) buffer B2 { uint u[]; } b2;
+layout(std430, set = 0, binding = 3) buffer B3 { uint u[]; } b3;
+layout(std430, set = 0, binding = 4) buffer B4 { uint u[]; } b4;
+layout(std430, set = 0, binding = 5) buffer B5 { uint u[]; } b5;
+layout(std430, set = 0, binding = 6) buffer B6 { uint u[]; } b6;
+layout(std430, set = 0, binding = 7) buffer B7 { uint u[]; } b7;
+
+#define LD_F(buf, idx) uintBitsToFloat(buf.u[idx])
+#define ST_F(buf, idx, val) buf.u[idx] = floatBitsToUint(val)
+
+void atomic_add_f_b2(uint idx, float val) {
+    uint old = b2.u[idx];
+    for (uint iter = 0u; iter < 64u; iter++) {
+        uint next = floatBitsToUint(uintBitsToFloat(old) + val);
+        uint res = atomicCompSwap(b2.u[idx], old, next);
+        if (res == old) break;
+        old = res;
+    }
+}
+
+void atomic_add_f_b1(uint idx, float val) {
+    uint old = b1.u[idx];
+    for (uint iter = 0u; iter < 64u; iter++) {
+        uint next = floatBitsToUint(uintBitsToFloat(old) + val);
+        uint res = atomicCompSwap(b1.u[idx], old, next);
+        if (res == old) break;
+        old = res;
+    }
+}
+
+shared float g_wave[16];
+
+float wg_sum(float v, uint tid, uint nthreads) {
+    float ws = subgroupAdd(v);
+    if (subgroupElect()) g_wave[gl_SubgroupID] = ws;
+    barrier();
+    uint nw = (nthreads + gl_SubgroupSize - 1u) / gl_SubgroupSize;
+    if (tid == 0u) {
+        float t = 0.0;
+        for (uint i = 0u; i < nw; i++) t += g_wave[i];
+        g_wave[0] = t;
+    }
+    barrier();
+    return g_wave[0];
+}
+
+float wg_max(float v, uint tid, uint nthreads) {
+    float wm = subgroupMax(v);
+    if (subgroupElect()) g_wave[gl_SubgroupID] = wm;
+    barrier();
+    uint nw = (nthreads + gl_SubgroupSize - 1u) / gl_SubgroupSize;
+    if (tid == 0u) {
+        float mx = -1e30;
+        for (uint i = 0u; i < nw; i++) mx = max(mx, g_wave[i]);
+        g_wave[0] = mx;
+    }
+    barrier();
+    return g_wave[0];
+}
+
+/* ============================================================================
+ * 1. OP_CAST_F16: FP32 [R, C] -> packed FP16 [R_pad, C_pad] (uint stride C_pad/2)
+ *    p0 = R, p1 = C, p2 = R_pad, p3 = C_pad. b0 = src_f32, b1 = dst_f16_u32
+ * ============================================================================ */
+#if defined(OP_CAST_F16)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+void main() {
+    uint R = pc.p0, C = pc.p1, R_pad = pc.p2, C_pad = pc.p3;
+    uint C2 = C_pad >> 1;
+    uint total = R_pad * C2;
+    uint gid = gl_GlobalInvocationID.x;
+    if (gid >= total) return;
+    uint r = gid / C2;
+    uint c = (gid - r * C2) << 1;
+    float v0 = 0.0, v1 = 0.0;
+    if (r < R) {
+        if (c < C) v0 = LD_F(b0, r * C + c);
+        if (c + 1u < C) v1 = LD_F(b0, r * C + c + 1u);
+    }
+    b1.u[gid] = packHalf2x16(vec2(v0, v1));
+}
+
+/* ============================================================================
+ * 2. OP_STE_F16: Fused BitNet b1.58 STE + RelaxQAT continuous annealing -> FP16
+ *    p0 = R, p1 = C, p2 = R_pad, p3 = C_pad, p4 = asuint(alpha)
+ *    alpha = 0.0 -> pure FP32->FP16; alpha = 1.0 -> exact BitNet b1.58 STE
+ *    b0 = W_f32 [R, C], b1 = W_f16_u32 [R_pad, C_pad/2]
+ *    Dispatch: (R_pad, 1, 1)
+ * ============================================================================ */
+#elif defined(OP_STE_F16)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+void main() {
+    uint R = pc.p0, C = pc.p1, R_pad = pc.p2, C_pad = pc.p3;
+    float alpha = uintBitsToFloat(pc.p4);
+    uint r = gl_WorkGroupID.x;
+    if (r >= R_pad) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint C2 = C_pad >> 1;
+    uint dbase = r * C2;
+
+    if (r >= R) {
+        for (uint i = tid; i < C2; i += 256u) b1.u[dbase + i] = 0u;
+        return;
+    }
+
+    uint sbase = r * C;
+    float gamma = 1.0;
+    if (alpha > 0.0) {
+        float abs_sum = 0.0;
+        for (uint i = tid; i < C; i += 256u) {
+            abs_sum += abs(LD_F(b0, sbase + i));
+        }
+        gamma = max(wg_sum(abs_sum, tid, 256u) / float(C), 1e-6);
+    }
+    float inv_g = 1.0 / gamma;
+
+    for (uint i = tid; i < C2; i += 256u) {
+        uint c = i << 1;
+        float v0 = 0.0, v1 = 0.0;
+        if (c < C) {
+            float w = LD_F(b0, sbase + c);
+            if (alpha > 0.0) {
+                float q = clamp(round(w * inv_g), -1.0, 1.0) * gamma;
+                v0 = mix(w, q, alpha);
+            } else {
+                v0 = w;
+            }
+        }
+        if (c + 1u < C) {
+            float w = LD_F(b0, sbase + c + 1u);
+            if (alpha > 0.0) {
+                float q = clamp(round(w * inv_g), -1.0, 1.0) * gamma;
+                v1 = mix(w, q, alpha);
+            } else {
+                v1 = w;
+            }
+        }
+        b1.u[dbase + i] = packHalf2x16(vec2(v0, v1));
+    }
+}
+
+/* ============================================================================
+ * 3. OP_ZERO: b0[0..p0-1] = 0
+ * ============================================================================ */
+#elif defined(OP_ZERO)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < pc.p0) b0.u[i] = 0u;
+}
+
+/* ============================================================================
+ * 4. OP_ADD: b0[i] += asfloat(p1) * b1[i]
+ * ============================================================================ */
+#elif defined(OP_ADD)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < pc.p0) {
+        float sc = uintBitsToFloat(pc.p1);
+        ST_F(b0, i, LD_F(b0, i) + sc * LD_F(b1, i));
+    }
+}
+
+/* ============================================================================
+ * 5. OP_AXPBY: b0[i] = asfloat(p1) * b1[i] + asfloat(p2) * b2[i]
+ * ============================================================================ */
+#elif defined(OP_AXPBY)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < pc.p0) {
+        float a = uintBitsToFloat(pc.p1);
+        float b = uintBitsToFloat(pc.p2);
+        ST_F(b0, i, a * LD_F(b1, i) + b * LD_F(b2, i));
+    }
+}
+
+/* ============================================================================
+ * 6. OP_EMBED_FWD: b0 = Emb[V,d], b1 = ids[BS], b2 = out[BS,d]
+ *    p0 = BS, p1 = d. Dispatch: (BS, 1, 1)
+ * ============================================================================ */
+#elif defined(OP_EMBED_FWD)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+void main() {
+    uint BS = pc.p0, d = pc.p1;
+    uint t = gl_WorkGroupID.x;
+    if (t >= BS) return;
+    uint tok = b1.u[t];
+    uint src = tok * d;
+    uint dst = t * d;
+    for (uint i = gl_LocalInvocationID.x; i < d; i += 256u) {
+        b2.u[dst + i] = b0.u[src + i];
+    }
+}
+
+/* ============================================================================
+ * 7. OP_EMBED_BWD: b0 = dX[BS,d], b1 = ids[BS], b2 = dEmb[V,d]
+ *    p0 = BS, p1 = d. Dispatch: (BS, 1, 1)
+ * ============================================================================ */
+#elif defined(OP_EMBED_BWD)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+void main() {
+    uint BS = pc.p0, d = pc.p1;
+    uint t = gl_WorkGroupID.x;
+    if (t >= BS) return;
+    uint tok = b1.u[t];
+    uint src = t * d;
+    uint dst = tok * d;
+    for (uint i = gl_LocalInvocationID.x; i < d; i += 256u) {
+        atomic_add_f_b2(dst + i, LD_F(b0, src + i));
+    }
+}
+
+/* ============================================================================
+ * 8. OP_RMS_FWD: p0 = BS, p1 = n, p2 = asuint(eps), p3 = has_weight (0 for QKNorm)
+ *    b0 = X, b1 = W, b2 = Y, b3 = inv_rms[BS]. Dispatch: (BS, 1, 1)
+ * ============================================================================ */
+#elif defined(OP_RMS_FWD)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+void main() {
+    uint BS = pc.p0, n = pc.p1, has_w = pc.p3;
+    float eps = uintBitsToFloat(pc.p2);
+    uint r = gl_WorkGroupID.x;
+    if (r >= BS) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint base = r * n;
+    float ss = 0.0;
+    for (uint i = tid; i < n; i += 256u) {
+        float v = LD_F(b0, base + i);
+        ss += v * v;
+    }
+    float inv = inversesqrt(wg_sum(ss, tid, 256u) / float(n) + eps);
+    if (tid == 0u) ST_F(b3, r, inv);
+    for (uint i = tid; i < n; i += 256u) {
+        float v = LD_F(b0, base + i);
+        float w = (has_w != 0u) ? LD_F(b1, i) : 1.0;
+        ST_F(b2, base + i, v * inv * w);
+    }
+}
+
+/* ============================================================================
+ * 9. OP_RMS_BWD_DX: p0 = BS, p1 = n, p2 = accum, p3 = has_weight
+ *    b0 = dY, b1 = X, b2 = W, b3 = inv_rms, b4 = dX. Dispatch: (BS, 1, 1)
+ * ============================================================================ */
+#elif defined(OP_RMS_BWD_DX)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+void main() {
+    uint BS = pc.p0, n = pc.p1, accum = pc.p2, has_w = pc.p3;
+    uint r = gl_WorkGroupID.x;
+    if (r >= BS) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint base = r * n;
+    float inv = LD_F(b3, r);
+    float dot_s = 0.0;
+    for (uint i = tid; i < n; i += 256u) {
+        float dy = LD_F(b0, base + i);
+        float xv = LD_F(b1, base + i);
+        float wv = (has_w != 0u) ? LD_F(b2, i) : 1.0;
+        dot_s += (dy * wv) * (xv * inv);
+    }
+    float mean_d = wg_sum(dot_s, tid, 256u) / float(n);
+    for (uint i = tid; i < n; i += 256u) {
+        float dy = LD_F(b0, base + i);
+        float xv = LD_F(b1, base + i);
+        float wv = (has_w != 0u) ? LD_F(b2, i) : 1.0;
+        float dx = inv * (dy * wv - (xv * inv) * mean_d);
+        if (accum != 0u) dx += LD_F(b4, base + i);
+        ST_F(b4, base + i, dx);
+    }
+}
+
+/* ============================================================================
+ * 10. OP_RMS_BWD_DW: Coalesced 2D [32, 8] tile (128 B burst per Wave32, zero atomics!)
+ *     p0 = BS, p1 = n. b0 = dY, b1 = X, b2 = inv_rms, b3 = dW (accum +=)
+ *     Dispatch: ((n + 31) / 32, 1, 1)
+ * ============================================================================ */
+#elif defined(OP_RMS_BWD_DW)
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+shared float s_col[8][32];
+void main() {
+    uint BS = pc.p0, n = pc.p1;
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint c = gl_WorkGroupID.x * 32u + lx;
+    float acc = 0.0;
+    if (c < n) {
+        for (uint r = ly; r < BS; r += 8u) {
+            float inv = LD_F(b2, r);
+            acc += LD_F(b0, r * n + c) * (LD_F(b1, r * n + c) * inv);
+        }
+    }
+    s_col[ly][lx] = acc;
+    barrier();
+    if (ly == 0u && c < n) {
+        float tot = s_col[0][lx] + s_col[1][lx] + s_col[2][lx] + s_col[3][lx]
+                  + s_col[4][lx] + s_col[5][lx] + s_col[6][lx] + s_col[7][lx];
+        ST_F(b3, c, LD_F(b3, c) + tot);
+    }
+}
+
+/* ============================================================================
+ * 11. OP_ROPE: p0 = BS, p1 = S, p2 = nh, p3 = hd, p4 = is_bwd
+ *     b0 = cos, b1 = sin, b2 = QK (in-place). Dispatch: (nh, BS, 1)
+ * ============================================================================ */
+#elif defined(OP_ROPE)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+void main() {
+    uint BS = pc.p0, S = pc.p1, nh = pc.p2, hd = pc.p3, is_bwd = pc.p4;
+    uint row = gl_WorkGroupID.y;
+    uint h = gl_WorkGroupID.x;
+    if (row >= BS || h >= nh) return;
+    uint pos = row % S;
+    uint half_hd = hd >> 1;
+    uint rbase = pos * half_hd;
+    uint base = (row * nh + h) * hd;
+    float sgn = (is_bwd != 0u) ? -1.0 : 1.0;
+    for (uint i = gl_LocalInvocationID.x; i < half_hd; i += 64u) {
+        float v0 = LD_F(b2, base + i);
+        float v1 = LD_F(b2, base + i + half_hd);
+        float cs = LD_F(b0, rbase + i);
+        float sn = LD_F(b1, rbase + i) * sgn;
+        ST_F(b2, base + i,           v0 * cs - v1 * sn);
+        ST_F(b2, base + i + half_hd, v0 * sn + v1 * cs);
+    }
+}
+
+/* ============================================================================
+ * 12. OP_ATTN_FWD: Tiled Multi-Wave32 LDS FlashAttention (4 Wave32s x 16-key tile)
+ *     4 queries share each K/V tile in LDS (4x less VRAM traffic, 16x fewer barriers!)
+ *     p0 = B, p1 = S, p2 = nh, p3 = n_kv, p4 = hd (<= 128)
+ *     b0 = Q, b1 = K, b2 = V, b3 = O, b4 = LSE. Dispatch: ((S + 3) / 4, nh, B)
+ * ============================================================================ */
+#elif defined(OP_ATTN_FWD)
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+shared float sK[16][128];
+shared float sV[16][128];
+void main() {
+    uint B = pc.p0, S = pc.p1, nh = pc.p2, n_kv = pc.p3, hd = pc.p4;
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint b = gl_WorkGroupID.z, h = gl_WorkGroupID.y;
+    uint q_base = gl_WorkGroupID.x * 4u;
+    uint qpos = q_base + ly;
+    bool is_active = (b < B && h < nh && qpos < S);
+    uint q_max = min(q_base + 3u, S - 1u);
+    uint kvh = h / (nh / n_kv);
+    uint qdim = nh * hd;
+    uint kvdim = n_kv * hd;
+    float inv_sqrt_hd_l2 = inversesqrt(float(hd)) * 1.4426950408889634;
+    uint qrow = (b * S + min(qpos, S - 1u)) * qdim + h * hd;
+
+    float qreg[4], oreg[4];
+    for (uint j = 0u; j < 4u; j++) {
+        uint idx = lx + j * 32u;
+        qreg[j] = (is_active && idx < hd) ? LD_F(b0, qrow + idx) : 0.0;
+        oreg[j] = 0.0;
+    }
+
+    float m_max = -1e30, l_sum = 0.0;
+    for (uint t0 = 0u; t0 <= q_max; t0 += 16u) {
+        uint t_end = min(16u, q_max - t0 + 1u);
+        for (uint tt = ly; tt < t_end; tt += 4u) {
+            uint krow = (b * S + t0 + tt) * kvdim + kvh * hd;
+            for (uint j = 0u; j < 4u; j++) {
+                uint c = lx + j * 32u;
+                if (c >= hd) break;
+                sK[tt][c] = LD_F(b1, krow + c);
+                sV[tt][c] = LD_F(b2, krow + c);
+            }
+        }
+        barrier();
+        if (is_active) {
+            uint lim = (t0 + t_end <= qpos + 1u) ? t_end : ((qpos >= t0) ? (qpos - t0 + 1u) : 0u);
+            for (uint tt = 0u; tt < lim; tt++) {
+                float dot_p = 0.0;
+                for (uint j = 0u; j < 4u; j++) {
+                    if (j * 32u >= hd) break;
+                    dot_p += qreg[j] * sK[tt][lx + j * 32u];
+                }
+                float sc = subgroupAdd(dot_p) * inv_sqrt_hd_l2;
+                float nm = max(m_max, sc);
+                float a = exp2(m_max - nm);
+                float bt = exp2(sc - nm);
+                l_sum = l_sum * a + bt;
+                m_max = nm;
+                for (uint j = 0u; j < 4u; j++) {
+                    if (j * 32u >= hd) break;
+                    oreg[j] = oreg[j] * a + bt * sV[tt][lx + j * 32u];
+                }
+            }
+        }
+        barrier();
+    }
+    if (is_active) {
+        float inv_l = 1.0 / l_sum;
+        if (lx == 0u) ST_F(b4, (b * S + qpos) * nh + h, (m_max * 0.6931471805599453) + log(l_sum));
+        for (uint j = 0u; j < 4u; j++) {
+            uint idx = lx + j * 32u;
+            if (idx < hd) ST_F(b3, qrow + idx, oreg[j] * inv_l);
+        }
+    }
+}
+
+/* ============================================================================
+ * 13. OP_ATTN_BWD_DQ: Tiled Multi-Wave32 LDS FlashAttention dQ (4 Wave32s x 16-key tile)
+ *     b0=Q, b1=K, b2=V, b3=O, b4=dO, b5=LSE, b6=dQ, b7=D_vec. Dispatch: ((S + 3) / 4, nh, B)
+ * ============================================================================ */
+#elif defined(OP_ATTN_BWD_DQ)
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+shared float sK[16][128];
+shared float sV[16][128];
+void main() {
+    uint B = pc.p0, S = pc.p1, nh = pc.p2, n_kv = pc.p3, hd = pc.p4;
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint b = gl_WorkGroupID.z, h = gl_WorkGroupID.y;
+    uint q_base = gl_WorkGroupID.x * 4u;
+    uint qpos = q_base + ly;
+    bool is_active = (b < B && h < nh && qpos < S);
+    uint q_max = min(q_base + 3u, S - 1u);
+    uint kvh = h / (nh / n_kv);
+    uint qdim = nh * hd;
+    uint kvdim = n_kv * hd;
+    float inv_sqrt_hd = inversesqrt(float(hd));
+    float inv_sqrt_hd_l2 = inv_sqrt_hd * 1.4426950408889634;
+    uint qrow = (b * S + min(qpos, S - 1u)) * qdim + h * hd;
+    float lse_l2 = is_active ? (LD_F(b5, (b * S + qpos) * nh + h) * 1.4426950408889634) : 0.0;
+
+    float doreg[4], oreg[4], dqreg[4], qreg[4];
+    float dp = 0.0;
+    for (uint j = 0u; j < 4u; j++) {
+        uint idx = lx + j * 32u;
+        doreg[j] = (is_active && idx < hd) ? LD_F(b4, qrow + idx) : 0.0;
+        oreg[j]  = (is_active && idx < hd) ? LD_F(b3, qrow + idx) : 0.0;
+        qreg[j]  = (is_active && idx < hd) ? LD_F(b0, qrow + idx) : 0.0;
+        dqreg[j] = 0.0;
+        dp += doreg[j] * oreg[j];
+    }
+    float D = subgroupAdd(dp);
+    if (is_active && lx == 0u) ST_F(b7, (b * S + qpos) * nh + h, D);
+
+    for (uint t0 = 0u; t0 <= q_max; t0 += 16u) {
+        uint t_end = min(16u, q_max - t0 + 1u);
+        for (uint tt = ly; tt < t_end; tt += 4u) {
+            uint krow = (b * S + t0 + tt) * kvdim + kvh * hd;
+            for (uint j = 0u; j < 4u; j++) {
+                uint c = lx + j * 32u;
+                if (c >= hd) break;
+                sK[tt][c] = LD_F(b1, krow + c);
+                sV[tt][c] = LD_F(b2, krow + c);
+            }
+        }
+        barrier();
+        if (is_active) {
+            uint lim = (t0 + t_end <= qpos + 1u) ? t_end : ((qpos >= t0) ? (qpos - t0 + 1u) : 0u);
+            for (uint tt = 0u; tt < lim; tt++) {
+                float dot_qk = 0.0, dot_dv = 0.0;
+                for (uint j = 0u; j < 4u; j++) {
+                    if (j * 32u >= hd) break;
+                    uint c = lx + j * 32u;
+                    dot_qk += qreg[j] * sK[tt][c];
+                    dot_dv += doreg[j] * sV[tt][c];
+                }
+                float p_val = exp2(subgroupAdd(dot_qk) * inv_sqrt_hd_l2 - lse_l2);
+                float ds = p_val * (subgroupAdd(dot_dv) - D) * inv_sqrt_hd;
+                for (uint j = 0u; j < 4u; j++) {
+                    if (j * 32u >= hd) break;
+                    dqreg[j] += ds * sK[tt][lx + j * 32u];
+                }
+            }
+        }
+        barrier();
+    }
+    if (is_active) {
+        for (uint j = 0u; j < 4u; j++) {
+            uint idx = lx + j * 32u;
+            if (idx < hd) ST_F(b6, qrow + idx, dqreg[j]);
+        }
+    }
+}
+
+/* ============================================================================
+ * 14. OP_ATTN_BWD_DKV: Tiled Multi-Wave32 LDS FlashAttention dK/dV (4 keys/WG x 16-query tile)
+ *     b0=Q, b1=K, b2=V, b3=dO, b4=LSE, b5=D_vec, b6=dK, b7=dV. Dispatch: ((S + 3) / 4, n_kv, B)
+ * ============================================================================ */
+#elif defined(OP_ATTN_BWD_DKV)
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
+shared float sQ[16][128];
+shared float sdO[16][128];
+shared float sLSE[16];
+shared float sD[16];
+void main() {
+    uint B = pc.p0, S = pc.p1, nh = pc.p2, n_kv = pc.p3, hd = pc.p4;
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint b = gl_WorkGroupID.z, kvh = gl_WorkGroupID.y;
+    uint k_base = gl_WorkGroupID.x * 4u;
+    uint kpos = k_base + ly;
+    bool is_active = (b < B && kvh < n_kv && kpos < S);
+    uint kv_mul = nh / n_kv;
+    uint qdim = nh * hd;
+    uint kvdim = n_kv * hd;
+    float inv_sqrt_hd = inversesqrt(float(hd));
+    float inv_sqrt_hd_l2 = inv_sqrt_hd * 1.4426950408889634;
+    uint krow = (b * S + min(kpos, S - 1u)) * kvdim + kvh * hd;
+
+    float kreg[4], vreg[4], dkreg[4], dvreg[4];
+    for (uint j = 0u; j < 4u; j++) {
+        uint idx = lx + j * 32u;
+        kreg[j]  = (is_active && idx < hd) ? LD_F(b1, krow + idx) : 0.0;
+        vreg[j]  = (is_active && idx < hd) ? LD_F(b2, krow + idx) : 0.0;
+        dkreg[j] = 0.0;
+        dvreg[j] = 0.0;
+    }
+
+    for (uint g = 0u; g < kv_mul; g++) {
+        uint h = kvh * kv_mul + g;
+        for (uint q0 = k_base; q0 < S; q0 += 16u) {
+            uint q_end = min(16u, S - q0);
+            for (uint qq = ly; qq < q_end; qq += 4u) {
+                uint qp = q0 + qq;
+                uint qrow = (b * S + qp) * qdim + h * hd;
+                if (lx == 0u) {
+                    sLSE[qq] = LD_F(b4, (b * S + qp) * nh + h) * 1.4426950408889634;
+                    sD[qq]   = LD_F(b5, (b * S + qp) * nh + h);
+                }
+                for (uint j = 0u; j < 4u; j++) {
+                    uint c = lx + j * 32u;
+                    if (c >= hd) break;
+                    sQ[qq][c]  = LD_F(b0, qrow + c);
+                    sdO[qq][c] = LD_F(b3, qrow + c);
+                }
+            }
+            barrier();
+            if (is_active) {
+                uint start_q = (kpos > q0) ? (kpos - q0) : 0u;
+                for (uint qq = start_q; qq < q_end; qq++) {
+                    float dot_qk = 0.0, dot_dv = 0.0;
+                    for (uint j = 0u; j < 4u; j++) {
+                        if (j * 32u >= hd) break;
+                        uint c = lx + j * 32u;
+                        dot_qk += sQ[qq][c] * kreg[j];
+                        dot_dv += sdO[qq][c] * vreg[j];
+                    }
+                    float p_val = exp2(subgroupAdd(dot_qk) * inv_sqrt_hd_l2 - sLSE[qq]);
+                    float ds = p_val * (subgroupAdd(dot_dv) - sD[qq]) * inv_sqrt_hd;
+                    for (uint j = 0u; j < 4u; j++) {
+                        if (j * 32u >= hd) break;
+                        uint c = lx + j * 32u;
+                        dkreg[j] += ds * sQ[qq][c];
+                        dvreg[j] += p_val * sdO[qq][c];
+                    }
+                }
+            }
+            barrier();
+        }
+    }
+    if (is_active) {
+        for (uint j = 0u; j < 4u; j++) {
+            uint idx = lx + j * 32u;
+            if (idx < hd) {
+                ST_F(b6, krow + idx, dkreg[j]);
+                ST_F(b7, krow + idx, dvreg[j]);
+            }
+        }
+    }
+}
+
+/* ============================================================================
+ * 15. OP_GLU_FWD: p0 = n, p1 = use_silu (0=ReLU^2-GLU, 1=SiLU-GLU)
+ *     b0 = gate, b1 = up, b2 = out
+ * ============================================================================ */
+#elif defined(OP_GLU_FWD)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.p0) return;
+    float g = LD_F(b0, i);
+    float u = LD_F(b1, i);
+    float act;
+    if (pc.p1 != 0u) {
+        float sg = 1.0 / (1.0 + exp(-g));
+        act = g * sg * u;
+    } else {
+        act = (g > 0.0) ? (g * g * u) : 0.0;
+    }
+    ST_F(b2, i, act);
+}
+
+/* ============================================================================
+ * 16. OP_GLU_BWD: p0 = n, p1 = use_silu
+ *     b0 = dOut, b1 = gate, b2 = up, b3 = dGate, b4 = dUp
+ * ============================================================================ */
+#elif defined(OP_GLU_BWD)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.p0) return;
+    float dout = LD_F(b0, i);
+    float g = LD_F(b1, i);
+    float u = LD_F(b2, i);
+    float dg, du;
+    if (pc.p1 != 0u) {
+        float sg = 1.0 / (1.0 + exp(-g));
+        float si = g * sg;
+        du = dout * si;
+        dg = dout * u * (sg + si * (1.0 - sg));
+    } else {
+        dg = (g > 0.0) ? (dout * (2.0 * g) * u) : 0.0;
+        du = (g > 0.0) ? (dout * (g * g)) : 0.0;
+    }
+    ST_F(b3, i, dg);
+    ST_F(b4, i, du);
+}
+
+/* ============================================================================
+ * 17. OP_CE: Cross-Entropy Fwd + Bwd (masked target < 0, V_stride, optional softcap)
+ *     p0 = BS, p1 = V, p2 = V_stride, p3 = asuint(scale), p4 = write_grad, p5 = use_softcap
+ *     b0 = logits[BS, V_stride], b1 = targets[BS], b2 = dLogits[BS, V_stride], b3 = losses[BS]
+ *     Dispatch: (BS, 1, 1)
+ * ============================================================================ */
+#elif defined(OP_CE)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+void main() {
+    uint BS = pc.p0, V = pc.p1, V_st = pc.p2, write_g = pc.p4, scap = pc.p5;
+    float scale = uintBitsToFloat(pc.p3);
+    uint r = gl_WorkGroupID.x;
+    if (r >= BS) return;
+    uint tid = gl_LocalInvocationID.x;
+    int tgt = int(b1.u[r]);
+    uint base = r * V_st;
+
+    if (tgt < 0 || uint(tgt) >= V) {
+        if (tid == 0u) b3.u[r] = 0u;
+        if (write_g != 0u) {
+            for (uint i = tid; i < V_st; i += 256u) b2.u[base + i] = 0u;
+        }
+        return;
+    }
+
+    float lm = -1e30;
+    for (uint i = tid; i < V; i += 256u) {
+        float z = LD_F(b0, base + i);
+        if (scap != 0u) z = 30.0 * tanh(z * (1.0 / 30.0));
+        lm = max(lm, z);
+    }
+    float max_l = wg_max(lm, tid, 256u);
+
+    float ls = 0.0;
+    for (uint i = tid; i < V; i += 256u) {
+        float z = LD_F(b0, base + i);
+        if (scap != 0u) z = 30.0 * tanh(z * (1.0 / 30.0));
+        ls += exp(z - max_l);
+    }
+    float sum_e = wg_sum(ls, tid, 256u);
+    float inv_s = 1.0 / sum_e;
+
+    if (tid == 0u) {
+        float tl = LD_F(b0, base + uint(tgt));
+        if (scap != 0u) tl = 30.0 * tanh(tl * (1.0 / 30.0));
+        ST_F(b3, r, -(tl - max_l - log(sum_e)));
+    }
+    if (write_g != 0u) {
+        for (uint i = tid; i < V; i += 256u) {
+            float raw_z = LD_F(b0, base + i);
+            float t_sc = 0.0;
+            float z = raw_z;
+            if (scap != 0u) {
+                t_sc = tanh(raw_z * (1.0 / 30.0));
+                z = 30.0 * t_sc;
+            }
+            float p = exp(z - max_l) * inv_s;
+            if (int(i) == tgt) p -= 1.0;
+            if (scap != 0u) p *= (1.0 - t_sc * t_sc);
+            ST_F(b2, base + i, p * scale);
+        }
+        for (uint i = V + tid; i < V_st; i += 256u) b2.u[base + i] = 0u;
+    }
+}
+
+/* ============================================================================
+ * 18. OP_ADAMW: p0=n, p1=lr, p2=b1, p3=b2, p4=eps, p5=wd, p6=bc1, p7=bc2, p8=gs
+ *     b0=G, b1=W, b2=M, b3=V
+ * ============================================================================ */
+#elif defined(OP_ADAMW)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.p0) return;
+    float lr = uintBitsToFloat(pc.p1), beta1 = uintBitsToFloat(pc.p2), beta2 = uintBitsToFloat(pc.p3);
+    float eps = uintBitsToFloat(pc.p4), wd = uintBitsToFloat(pc.p5);
+    float bc1 = uintBitsToFloat(pc.p6), bc2 = uintBitsToFloat(pc.p7), gs = uintBitsToFloat(pc.p8);
+    float g = LD_F(b0, i) * gs;
+    float w = LD_F(b1, i);
+    float m = LD_F(b2, i);
+    float v = LD_F(b3, i);
+    m = beta1 * m + (1.0 - beta1) * g;
+    v = beta2 * v + (1.0 - beta2) * g * g;
+    float mh = m / bc1;
+    float vh = v / bc2;
+    w = w * (1.0 - lr * wd) - lr * (mh / (sqrt(vh) + eps));
+    ST_F(b1, i, w);
+    ST_F(b2, i, m);
+    ST_F(b3, i, v);
+}
+
+/* ============================================================================
+ * 19. OP_GNORM: p0 = n. b0 = G, b1 = partial_sum[1] (atomic CAS add)
+ * ============================================================================ */
+#elif defined(OP_GNORM)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+void main() {
+    uint n = pc.p0;
+    uint tid = gl_LocalInvocationID.x;
+    uint gid = gl_GlobalInvocationID.x;
+    float v = (gid < n) ? LD_F(b0, gid) : 0.0;
+    float tot = wg_sum(v * v, tid, 256u);
+    if (tid == 0u) atomic_add_f_b1(0u, tot);
+}
+
+/* ============================================================================
+ * 20. OP_MUON_PREP: Nesterov momentum for Muon/NorMuon
+ *     p0 = n, p1 = asuint(beta), p2 = asuint(grad_scale)
+ *     b0 = G, b1 = M (in/out), b2 = X_out
+ * ============================================================================ */
+#elif defined(OP_MUON_PREP)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.p0) return;
+    float beta = uintBitsToFloat(pc.p1);
+    float gs = uintBitsToFloat(pc.p2);
+    float g = LD_F(b0, i) * gs;
+    float m = beta * LD_F(b1, i) + g;
+    ST_F(b1, i, m);
+    ST_F(b2, i, g + beta * m);
+}
+
+/* ============================================================================
+ * 21. OP_MUON_SCALE: Divide X by safety * sqrt(frob_sq[0]) + 1e-7
+ *     p0 = n, p1 = asuint(safety). b0 = frob_sq[1], b1 = X (in-place)
+ * ============================================================================ */
+#elif defined(OP_MUON_SCALE)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.p0) return;
+    float safety = uintBitsToFloat(pc.p1);
+    float inv = 1.0 / (safety * sqrt(max(LD_F(b0, 0u), 0.0)) + 1e-7);
+    ST_F(b1, i, LD_F(b1, i) * inv);
+}
+
+/* ============================================================================
+ * 22. OP_NORMUON_APPLY: NorMuon (arXiv:2510.05491) row-wise variance normalization
+ *     + Muon aspect-ratio scaling + decoupled weight decay
+ *     p0 = M, p1 = N, p2 = asuint(lr), p3 = asuint(wd), p4 = asuint(beta2),
+ *     p5 = use_normuon (0=raw Muon, 1=NorMuon), p6 = asuint(muon_scale)
+ *     b0 = O[M,N] (orthogonalized), b1 = W[M,N], b2 = v_row[M]
+ *     Dispatch: (M, 1, 1)
+ * ============================================================================ */
+#elif defined(OP_NORMUON_APPLY)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+void main() {
+    uint M = pc.p0, N = pc.p1, use_nm = pc.p5;
+    float lr = uintBitsToFloat(pc.p2);
+    float wd = uintBitsToFloat(pc.p3);
+    float beta2 = uintBitsToFloat(pc.p4);
+    float ms = uintBitsToFloat(pc.p6);
+    float bc2 = uintBitsToFloat(pc.p7);
+    if (bc2 <= 1e-6) bc2 = 1.0;
+    uint r = gl_WorkGroupID.x;
+    if (r >= M) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint base = r * N;
+
+    float scale_r = ms;
+    if (use_nm != 0u) {
+        float ss = 0.0;
+        for (uint c = tid; c < N; c += 256u) {
+            float ov = LD_F(b0, base + c);
+            ss += ov * ov;
+        }
+        float row_ms = wg_sum(ss, tid, 256u) / float(N);
+        float vr = beta2 * LD_F(b2, r) + (1.0 - beta2) * row_ms;
+        if (tid == 0u) ST_F(b2, r, vr);
+        float vr_hat = vr / bc2;
+        /* Match expected semi-orthogonal row RMS: sqrt(1 / max(M, N)), clamped to prevent dead-row spikes */
+        float rms_ref = inversesqrt(float(max(M, N)));
+        float ratio = clamp(rms_ref / (sqrt(max(vr_hat, 0.0)) + 1e-6), 0.25, 2.0);
+        scale_r = ms * ratio;
+    }
+
+    float decay = 1.0 - lr * wd;
+    for (uint c = tid; c < N; c += 256u) {
+        float w = LD_F(b1, base + c);
+        float u = LD_F(b0, base + c) * scale_r;
+        ST_F(b1, base + c, w * decay - lr * u);
+    }
+}
+
+#else
+#error "Define one OP_* macro"
+#endif

@@ -50,10 +50,30 @@ foreach ($e in $trainEntries) {
 }
 Write-Host "  Compiled $(($inferEntries.Count + $trainEntries.Count) * 2) DXIL objects -> build\dxil\"
 
-# 2. Compile RDNA 3 Vulkan WMMA SPIR-V shader
-Write-Host "[2/4] Compiling RDNA 3 WMMA SPIR-V shader (glslang)..."
-& $glslang -V --target-env vulkan1.3 kernels\rdna3_wmma.comp -o "$spvDir\rdna3_wmma.spv"
+# 2. Compile RDNA 3 Vulkan WMMA + Training SPIR-V shaders
+Write-Host "[2/4] Compiling RDNA 3 WMMA & training SPIR-V shaders (glslang)..."
+& $glslang -V --target-env vulkan1.3 -DWMMA_MODE=0 kernels\rdna3_wmma.comp -o "$spvDir\rdna3_wmma_nn.spv" | Out-Null
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& $glslang -V --target-env vulkan1.3 -DWMMA_MODE=1 kernels\rdna3_wmma.comp -o "$spvDir\rdna3_wmma_nt.spv" | Out-Null
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& $glslang -V --target-env vulkan1.3 -DWMMA_MODE=2 kernels\rdna3_wmma.comp -o "$spvDir\rdna3_wmma_tn.spv" | Out-Null
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+$vkOps = @(
+    @("OP_CAST_F16","tr_cast_f16"), @("OP_STE_F16","tr_ste_f16"),
+    @("OP_ZERO","tr_zero"), @("OP_ADD","tr_add"), @("OP_AXPBY","tr_axpby"),
+    @("OP_EMBED_FWD","tr_embed_fwd"), @("OP_EMBED_BWD","tr_embed_bwd"),
+    @("OP_RMS_FWD","tr_rms_fwd"), @("OP_RMS_BWD_DX","tr_rms_bwd_dx"), @("OP_RMS_BWD_DW","tr_rms_bwd_dw"),
+    @("OP_ROPE","tr_rope"),
+    @("OP_ATTN_FWD","tr_attn_fwd"), @("OP_ATTN_BWD_DQ","tr_attn_bwd_dq"), @("OP_ATTN_BWD_DKV","tr_attn_bwd_dkv"),
+    @("OP_GLU_FWD","tr_glu_fwd"), @("OP_GLU_BWD","tr_glu_bwd"),
+    @("OP_CE","tr_ce"), @("OP_ADAMW","tr_adamw"), @("OP_GNORM","tr_gnorm"),
+    @("OP_MUON_PREP","tr_muon_prep"), @("OP_MUON_SCALE","tr_muon_scale"), @("OP_NORMUON_APPLY","tr_normuon_apply")
+)
+foreach ($p in $vkOps) {
+    & $glslang -V --target-env vulkan1.3 "-D$($p[0])" kernels\rdna3_vk_train_ops.comp -o "$spvDir\$($p[1]).spv" | Out-Null
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+Write-Host "  Compiled $(3 + $vkOps.Count) SPIR-V shader objects -> build\spv\"
 
 # 3. Compile C/C++ objects (-O3 -march=raptorlake -Werror)
 $cflags = @(
@@ -78,7 +98,8 @@ $cxxSrcs = @(
     "src/backends/d3d12_pc/d3d12_pc_guids.cpp",
     "src/backends/d3d12_pc/d3d12_pc_engine.cpp",
     "src/backends/d3d12_pc/d3d12_pc_train.cpp",
-    "src/backends/vulkan_wmma/vk_wmma_engine.cpp"
+    "src/backends/vulkan_wmma/vk_wmma_engine.cpp",
+    "src/backends/vulkan_wmma/vk_wmma_train.cpp"
 )
 
 Write-Host "[3/4] Compiling C/C++ objects (-O3 -march=raptorlake -Werror)..."
