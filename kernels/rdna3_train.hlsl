@@ -52,11 +52,11 @@ float wg_sum(float v, uint tid, uint nthreads) {
     return g_wave[0];
 }
 
-/* ---------------- 1. Tiled 128x128 SGEMM (8x8 per thread, BK=8, bank-conflict-free LDS) ----------------
+/* ---------------- 1. Tiled 128x128 SGEMM (float4 vectorized, 8x8/thread, BK=16, bank-conflict-free LDS) ----------------
  * p0 = M, p1 = N, p2 = K, p3 = mode (0=NN: A*B, 1=NT: A*B^T, 2=TN: A^T*B), p4 = accum (1: C += AB)
  * t0 = A, t1 = B, u0 = C [M, N] row-major */
-groupshared float sA[8][132];
-groupshared float sB[8][132];
+groupshared float sA[16][132];
+groupshared float sB[16][132];
 
 SIL_WAVESIZE_ATTR
 [numthreads(16, 16, 1)]
@@ -72,35 +72,69 @@ void sgemm_128_rdna3(uint3 gtid : SV_GroupThreadID, uint3 gpid : SV_GroupID) {
         [unroll] for (uint j = 0u; j < 8u; j++)
             acc[i][j] = 0.0f;
 
-    for (uint k0 = 0u; k0 < K; k0 += 8u) {
-        /* 256 threads cooperatively load 128 x 8 = 1024 floats for A and B (4 loads/thread) */
-        [unroll]
-        for (uint l = 0u; l < 4u; l++) {
-            uint idx = tid + l * 256u;
-            uint r = idx >> 3;      /* 0..127 */
-            uint c = idx & 7u;      /* 0..7 */
-            float av = 0.0f, bv = 0.0f;
-            uint kk = k0 + c;
-            if (mode == 2u) {
-                /* TN: A is [K, M], B is [K, N] */
-                if (kk < K && (m0 + r) < M) av = asfloat(t0.Load((kk * M + m0 + r) << 2));
-                if (kk < K && (n0 + r) < N) bv = asfloat(t1.Load((kk * N + n0 + r) << 2));
-            } else if (mode == 1u) {
-                /* NT: A is [M, K], B is [N, K] */
-                if ((m0 + r) < M && kk < K) av = asfloat(t0.Load(((m0 + r) * K + kk) << 2));
-                if ((n0 + r) < N && kk < K) bv = asfloat(t1.Load(((n0 + r) * K + kk) << 2));
-            } else {
-                /* NN: A is [M, K], B is [K, N] */
-                if ((m0 + r) < M && kk < K) av = asfloat(t0.Load(((m0 + r) * K + kk) << 2));
-                if (kk < K && (n0 + r) < N) bv = asfloat(t1.Load((kk * N + n0 + r) << 2));
+    bool dims_aligned4 = ((M & 3u) == 0u) && ((N & 3u) == 0u) && ((K & 3u) == 0u);
+
+    for (uint k0 = 0u; k0 < K; k0 += 16u) {
+        if (dims_aligned4 && (m0 + 128u <= M) && (n0 + 128u <= N) && (k0 + 16u <= K)) {
+            /* Fast 128-bit float4 loads: 256 threads x 2 loads = 512 float4 = 128x16 floats */
+            [unroll]
+            for (uint l = 0u; l < 2u; l++) {
+                uint idx4 = tid + l * 256u;
+                float4 av, bv;
+                if (mode == 2u) {
+                    uint kr = idx4 >> 5;
+                    uint r4 = (idx4 & 31u) << 2;
+                    av = asfloat(t0.Load4(((k0 + kr) * M + m0 + r4) << 2));
+                    sA[kr][r4 + 0u] = av.x; sA[kr][r4 + 1u] = av.y;
+                    sA[kr][r4 + 2u] = av.z; sA[kr][r4 + 3u] = av.w;
+                } else {
+                    uint r = idx4 >> 2;
+                    uint c4 = (idx4 & 3u) << 2;
+                    av = asfloat(t0.Load4(((m0 + r) * K + k0 + c4) << 2));
+                    sA[c4 + 0u][r] = av.x; sA[c4 + 1u][r] = av.y;
+                    sA[c4 + 2u][r] = av.z; sA[c4 + 3u][r] = av.w;
+                }
+                if (mode == 1u) {
+                    uint r = idx4 >> 2;
+                    uint c4 = (idx4 & 3u) << 2;
+                    bv = asfloat(t1.Load4(((n0 + r) * K + k0 + c4) << 2));
+                    sB[c4 + 0u][r] = bv.x; sB[c4 + 1u][r] = bv.y;
+                    sB[c4 + 2u][r] = bv.z; sB[c4 + 3u][r] = bv.w;
+                } else {
+                    uint kr = idx4 >> 5;
+                    uint r4 = (idx4 & 31u) << 2;
+                    bv = asfloat(t1.Load4(((k0 + kr) * N + n0 + r4) << 2));
+                    sB[kr][r4 + 0u] = bv.x; sB[kr][r4 + 1u] = bv.y;
+                    sB[kr][r4 + 2u] = bv.z; sB[kr][r4 + 3u] = bv.w;
+                }
             }
-            sA[c][r] = av;
-            sB[c][r] = bv;
+        } else {
+            /* Safe scalar fallback for unaligned dimensions or partial edge tiles */
+            [unroll]
+            for (uint l = 0u; l < 8u; l++) {
+                uint idx = tid + l * 256u;
+                uint r = idx >> 4;
+                uint c = idx & 15u;
+                float av = 0.0f, bv = 0.0f;
+                uint kk = k0 + c;
+                if (mode == 2u) {
+                    if (kk < K && (m0 + r) < M) av = asfloat(t0.Load((kk * M + m0 + r) << 2));
+                    if (kk < K && (n0 + r) < N) bv = asfloat(t1.Load((kk * N + n0 + r) << 2));
+                } else if (mode == 1u) {
+                    if ((m0 + r) < M && kk < K) av = asfloat(t0.Load(((m0 + r) * K + kk) << 2));
+                    if ((n0 + r) < N && kk < K) bv = asfloat(t1.Load(((n0 + r) * K + kk) << 2));
+                } else {
+                    if ((m0 + r) < M && kk < K) av = asfloat(t0.Load(((m0 + r) * K + kk) << 2));
+                    if (kk < K && (n0 + r) < N) bv = asfloat(t1.Load((kk * N + n0 + r) << 2));
+                }
+                sA[c][r] = av;
+                sB[c][r] = bv;
+            }
         }
         GroupMemoryBarrierWithGroupSync();
 
         [unroll]
-        for (uint kk = 0u; kk < 8u; kk++) {
+        for (uint kk = 0u; kk < 16u; kk++) {
             float a_reg[8], b_reg[8];
             [unroll] for (uint i = 0u; i < 8u; i++) a_reg[i] = sA[kk][ty * 8u + i];
             [unroll] for (uint j = 0u; j < 8u; j++) b_reg[j] = sB[kk][tx * 8u + j];
@@ -111,18 +145,30 @@ void sgemm_128_rdna3(uint3 gtid : SV_GroupThreadID, uint3 gpid : SV_GroupID) {
         GroupMemoryBarrierWithGroupSync();
     }
 
-    [unroll]
-    for (uint i = 0u; i < 8u; i++) {
-        uint row = m0 + ty * 8u + i;
-        if (row >= M) continue;
+    if (accum == 0u && ((N & 3u) == 0u) && (n0 + tx * 8u + 8u <= N)) {
+        uint col0 = n0 + tx * 8u;
         [unroll]
-        for (uint j = 0u; j < 8u; j++) {
-            uint col = n0 + tx * 8u + j;
-            if (col >= N) continue;
-            uint off = (row * N + col) << 2;
-            float val = acc[i][j];
-            if (accum != 0u) val += asfloat(u0.Load(off));
-            u0.Store(off, asuint(val));
+        for (uint i = 0u; i < 8u; i++) {
+            uint row = m0 + ty * 8u + i;
+            if (row >= M) continue;
+            uint base = (row * N + col0) << 2;
+            u0.Store4(base,       asuint(float4(acc[i][0], acc[i][1], acc[i][2], acc[i][3])));
+            u0.Store4(base + 16u, asuint(float4(acc[i][4], acc[i][5], acc[i][6], acc[i][7])));
+        }
+    } else {
+        [unroll]
+        for (uint i = 0u; i < 8u; i++) {
+            uint row = m0 + ty * 8u + i;
+            if (row >= M) continue;
+            [unroll]
+            for (uint j = 0u; j < 8u; j++) {
+                uint col = n0 + tx * 8u + j;
+                if (col >= N) continue;
+                uint off = (row * N + col) << 2;
+                float val = acc[i][j];
+                if (accum != 0u) val += asfloat(u0.Load(off));
+                u0.Store(off, asuint(val));
+            }
         }
     }
 }

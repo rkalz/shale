@@ -4,7 +4,7 @@
 > **Hardware**: **Intel Core i7-13700K** (`8P+8E` / `24T`, `AVX2` + `FMA3` + `F16C` + `AVX-VNNI` `vpdpbusd`), **AMD Radeon RX 7900 XTX** (`RDNA 3` / `gfx1100`, `96 CUs` / `6,144` lanes, `24 GB GDDR6 @ 960 GB/s`, `Wave32`/`Wave64`, hardware `WMMA 16x16x16`), and **Intel UHD Graphics 770** (`Xe-LP`, `32 EUs` / `512` lanes, `Wave16`)  
 > **Code Overlap**: `~93%` shared C/C++/HLSL/DXIL across Native Windows & WSL2 (only `vulkan_wmma/` is Windows-only for hardware `VK_KHR_cooperative_matrix` WMMA Tensor Cores)  
 > **Branch**: `desktop-rdna3` (isolated from `main`)  
-> **Peak Observed Performance**: **`49.22 TFLOP/s` (`NN`) / `45.97 TFLOP/s` (`NT`)** (`2048x2048` FP16->FP32 Vulkan WMMA Tensor Cores on RX 7900 XTX), **`19,685.9 tok/s` peak / `18,232.8 tok/s` sustained** (`Shale-13M QAT` training on RX 7900 XTX), **`5,532.86 tok/s`** (`13M T158` Win `SSSE3 INT8 2T`) / **`5,797.94 tok/s`** (WSL2 `4T`), **`4,238.10 tok/s`** (`13M T158` Win `AVX2/VNNI INT8 8T`), **`2,265.60 tok/s`** (`Stress-110M Q4_0` RX 7900 XTX Burst), **`954.40 tok/s`** (`Qwen2.5-0.5B Q4_0` WSL2 Burst) / **`817.57 tok/s`** (Win), **`795.49 tok/s`** (`SmolLM2-360M Q4_0` Burst), **`615.89 tok/s` (`358.59 GB/s`, `37.4%` BW)** (`TinyLlama-1.1B Q4_0` Win Burst) / **`615.00 tok/s`** (WSL2), **`722.13 tok/s` (`54.73 GB/s`)** (`SmolLM2-135M Q4_0` Win `AVX2 16T`), **`135.59 tok/s`** (`Stress-110M Q4_0` Intel UHD 770 `Wave16`), **`100% EXACT` cross-OS parity (`0.000000` max logit error on both GPUs)**
+> **Peak Observed Performance (Wave 2)**: **`59.62 TFLOP/s` (`NT`) / `50.46 TFLOP/s` (`NN`)** (`4096x4096` FP16->FP32 Vulkan `128x128` WMMA Tensor Cores on RX 7900 XTX), **`19.23 TFLOP/s` (`TN`) / `14.48 TFLOP/s` (`NN`)** (`2048x2048` D3D12 `float4` SGEMM), **`11,641.3 tok/s`** (`Shale-125M QAT` `B=16, S=256`) / **`10,488.3 tok/s`** (`Shale-85M QAT`), **`5,710.80 tok/s`** (`13M T158` Win `SSSE3 INT8 2T`) / **`5,124.09 tok/s`** (`AVX-VNNI 4P`), **`2,939.25 tok/s`** (`13M T158` RX Burst, `1.97x`), **`2,540.23 tok/s`** (`Stress-110M Q4_0` RX Burst), **`1,097.57 tok/s` (`305.16 GB/s`)** (`Qwen2.5-0.5B Q4_0` Win Burst), **`696.14 tok/s` (`405.32 GB/s`, `42.2%` BW)** (`TinyLlama-1.1B Q4_0` WSL2 Burst), **`704.71 tok/s`** (`13M T158` UHD 770 `Wave16`, `11.7x`), **`100% EXACT` cross-OS parity (`0.000000` max logit error on both GPUs)**
 
 ---
 
@@ -16,7 +16,7 @@ flowchart LR
     REG --> CPU["cpu_avx2.c (100% Shared C99)<br/>AVX2 + FMA3 + F16C + AVX-VNNI"]
     REG --> D12["d3d12_pc_{engine,train}.cpp<br/>(~95% Shared C++17 + DXCore)"]
     D12 --> HAL["d3d12_pc_hal.h<br/>Win d3d12.dll | WSL2 libd3d12.so"]
-    HAL --> DXIL["kernels/rdna3_{infer,train}.hlsl<br/>(66 SM 6.6 DXIL: w32 & wave)"]
+    HAL --> DXIL["kernels/rdna3_{infer,train}.hlsl<br/>(70 SM 6.6 DXIL: w32 & wave)"]
     DXIL --> RX["AMD RX 7900 XTX (Wave32, 6144 lanes)"]
     DXIL --> XE["Intel UHD 770 (Wave16, 512 lanes)"]
     REG --> VK["vk_wmma_engine.cpp (Windows-Only)<br/>Dynamic vulkan-1.dll + rdna3_wmma.comp"]
@@ -25,10 +25,10 @@ flowchart LR
 
 | Subsystem | Files | Win / WSL2 Overlap | Key Hardware Feature |
 | :--- | :--- | :---: | :--- |
-| **CPU `avx2` / `avx2_vnni`** | `src/backends/cpu/cpu_avx2.{h,c}` | **100% Shared** | 8P-core spin-barrier pool, FMA3/F16C, `32 KB` L1d-blocked T-MAC, sparse `W2^T`, 32-row 256-bit `vpshufb` INT8 LUT, hardware **`AVX-VNNI vpdpbusd`** `Q4_0` |
-| **D3D12 SM 6.6 Inference (`rdna3`, `rdna3_burst`, `xe`)** | `src/backends/d3d12_pc/d3d12_pc_{hal.h,engine.h,engine.cpp,guids.cpp}`, `kernels/rdna3_infer.hlsl` | **~95% Shared C++ / 100% Shared HLSL+DXIL** | Dynamic DXCore enumeration (`0x1002` RX 7900 XTX / `0x8086` UHD 770), raw GPU VA root signature (zero descriptor heap churn), zero-barrier Wave32 4-row/WG GEMV, division-free base-3 split, `KV-FP32`/`FP16`/`INT8`, multi-step GPU burst, `B=16` prefill |
-| **D3D12 SM 6.6 Trainer** | `src/backends/d3d12_pc/d3d12_pc_train.cpp`, `kernels/rdna3_train.hlsl` | **~95% Shared C++ / 100% Shared HLSL+DXIL** | `128x128` NN/NT/TN SGEMM (`4.67 TFLOP/s`), FlashAttention Fwd+Bwd, RMSNorm, RoPE, ReLU^2-GLU, BitNet STE QAT, AdamW |
-| **Vulkan `VK_KHR_cooperative_matrix` (`vk_wmma`)** | `src/backends/vulkan_wmma/vk_wmma_engine.{h,cpp}`, `kernels/rdna3_wmma.comp` | **Windows-Only** *(WSL2 lacks hardware `dzn` Vulkan ICD)* | Dynamic `vulkan-1.dll`, forced `subgroupSize=32`, `uvec4` 128-bit coalesced loads, `DEVICE_LOCAL` VRAM, **RDNA 3 WMMA `16x16x16` Tensor Cores** |
+| **CPU `avx2` / `avx2_vnni`** | `src/backends/cpu/cpu_avx2.{h,c}`, `src/core/platform.h` | **100% Shared** | `P -> P-SMT -> E` topology pinning (`EfficiencyClass` Win / `thread_siblings_list` Linux), static slicing on P-cores / atomic work-stealing on WSL2 & P+E, `64`-pbyte 256-bit `vpshufb` INT8 LUT, hardware **`AVX-VNNI vpdpbusd`** `Q4_0` |
+| **D3D12 SM 6.6 Inference (`rdna3`, `rdna3_burst`, `xe`)** | `src/backends/d3d12_pc/d3d12_pc_{hal.h,engine.h,engine.cpp,guids.cpp}`, `kernels/rdna3_infer.hlsl` | **~95% Shared C++ / 100% Shared HLSL+DXIL** | Dynamic DXCore (`0x1002` / `0x8086`), raw GPU VA root sig, **`T2+T3` split-byte LDS `T158`**, arch-matched `Q4_0` (zero-barrier Wave32 on RDNA 3 / `sX[512]` LDS on Xe-LP), fused `Wqkv` + `gemv_glu_*` (`12 -> 7` dispatches/layer), `KV-FP32`/`FP16`/`INT8`, GPU burst, `B=16` prefill |
+| **D3D12 SM 6.6 Trainer** | `src/backends/d3d12_pc/d3d12_pc_train.cpp`, `kernels/rdna3_train.hlsl` | **~95% Shared C++ / 100% Shared HLSL+DXIL** | **`float4` `128x128` (`BK=16`) SGEMM (`19.23 TFLOP/s`)**, FlashAttn Fwd+Bwd, tied embeddings, `--sft`, `--init-from`, coalesced CL submits, `--ckpt-every`, GPU `--eval-every`, `--size 125m` preset |
+| **Vulkan `VK_KHR_cooperative_matrix` (`vk_wmma`)** | `src/backends/vulkan_wmma/vk_wmma_engine.{h,cpp}`, `kernels/rdna3_wmma.comp` | **Windows-Only** *(WSL2 lacks hardware `dzn` Vulkan ICD)* | Dynamic `vulkan-1.dll`, `128x128` (8 Wave32 subgroups, `2x4` tiles, `20 KB` LDS), `uvec4` coalesced loads, `DEVICE_LOCAL` VRAM (**`59.62 TFLOP/s`** @ `4096^2`) |
 
 > [!NOTE]
 > Standalone Windows linking (`-static` on `llvm-mingw` UCRT): `llvm-readobj --coff-imports build\win\shale.exe` shows **only `KERNEL32.dll` + UCRT** — zero hard imports on `d3d12.dll`, `dxcore.dll`, `vulkan-1.dll`, `libc++.dll`, or `libunwind.dll`.
@@ -117,4 +117,5 @@ bash scripts/desktop/build_desktop.sh
 
 ## 4. Per-Wave Porting Logs
 - [01 — Bring-Up, Wave-1 RDNA 3 / WMMA Tuning & Baselines](desktop-rdna3/01-bringup-and-baselines.md)
-- [Handoff & Next Optimization Waves](desktop-rdna3/HANDOFF.md)
+- [02 — Wave 2: `T2+T3` Split-Byte LDS, `Wqkv`/GLU Fusion, Hybrid P+E Pinning, `float4` SGEMM & `128x128` WMMA](desktop-rdna3/02-wave2-t23-lds-fusion-and-sgemm-rocket.md)
+- [Handoff & Next Steps (Phase C: Mildly Viable Model)](desktop-rdna3/HANDOFF.md)

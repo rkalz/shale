@@ -24,6 +24,7 @@ New-Item -ItemType Directory -Force -Path $dxilDir, $spvDir, $objDir, $outDir | 
 # 1. Compile SM 6.6 DXIL shaders (Wave32 for RX 7900 XTX, wave-agnostic for Intel UHD 770)
 $inferEntries = @(
     "embed_lookup_rdna3", "rmsnorm_rdna3", "gemv_fp32_rdna3", "gemv_q4_0_rdna3", "gemv_t158_rdna3",
+    "gemv_glu_q4_0_rdna3", "gemv_glu_t158_rdna3",
     "gemm_fp32_rdna3", "gemm_q4_0_rdna3", "gemm_t158_rdna3", "ffn_act_rdna3", "vec_add_rdna3",
     "rope_qk_kv_rdna3", "kv_pack_rdna3", "gqa_attn_rdna3", "softcap_rdna3", "argmax_rdna3"
 )

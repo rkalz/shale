@@ -749,7 +749,7 @@ int main(int argc, char** argv) {
                "  --train-bpe <corpus> <out_bpe> [vocab=4096] [max_mb=4]\n"
                "  --train-check\n"
                "  --train-check-dual\n"
-               "  --train <corpus> <bpe> <out_prefix> [--size 2m|13m|25m|50m|85m] [--steps N] [--batch N] [--seq-len N] [--max-seq N]\n"
+               "  --train <corpus> <bpe> <out_prefix> [--size 2m|13m|25m|50m|85m|125m] [--steps N] [--batch N] [--seq-len N] [--max-seq N]\n"
                "          [--grad-accum K] [--dual-gpu] [--hd4000-ga M] [--dual-fp16] [--grad-ckpt] [--qat] [--qat-after N] [--sft] [--orpo] [--orpo-lambda F]\n"
                "          [--subln] [--opt adamw|muon] [--qknorm] [--vres] [--softcap] [--seed U] [--lr-sched wsd|cosine] [--lr F] [--min-lr F]\n"
                "          [--ckpt-every N] [--eval-every N] [--eval-corpus path] [--resume file.silckpt]\n"
@@ -851,7 +851,8 @@ int main(int argc, char** argv) {
         for (int i = 5; i < argc; i++) {
             if (strcmp(argv[i], "--size") == 0 && i + 1 < argc) {
                 const char* sz = argv[++i];
-                if (strcmp(sz, "85m") == 0) model_size = 85;
+                if (strcmp(sz, "125m") == 0) model_size = 125;
+                else if (strcmp(sz, "85m") == 0) model_size = 85;
                 else if (strcmp(sz, "50m") == 0) model_size = 50;
                 else if (strcmp(sz, "25m") == 0) model_size = 25;
                 else if (strcmp(sz, "2m") == 0) model_size = 2;
@@ -961,12 +962,12 @@ int main(int argc, char** argv) {
 
         SilConfig cfg = {0};
         cfg.vocab_size = bpe->vocab_size;
-        cfg.d_model    = (model_size == 85) ? 704  : ((model_size == 50) ? 576  : ((model_size == 25) ? 448  : ((model_size == 13) ? 320 : 160)));
-        cfg.n_layers   = (model_size == 85) ? 16   : ((model_size == 50) ? 14   : ((model_size == 25) ? 12   : ((model_size == 13) ? 10  : 4)));
-        cfg.n_heads    = (model_size == 85) ? 22   : ((model_size == 50) ? 18   : ((model_size == 25) ? 14   : ((model_size == 13) ? 10  : 5)));
-        cfg.n_kv_heads = (model_size == 2)  ? 1    : 2;
-        cfg.head_dim   = 32;
-        cfg.d_ff       = (model_size == 85) ? 1920 : ((model_size == 50) ? 1664 : ((model_size == 25) ? 1280 : ((model_size == 13) ? 960 : 480)));
+        cfg.d_model    = (model_size == 125) ? 768  : ((model_size == 85) ? 704  : ((model_size == 50) ? 576  : ((model_size == 25) ? 448  : ((model_size == 13) ? 320 : 160))));
+        cfg.n_layers   = (model_size == 125) ? 18   : ((model_size == 85) ? 16   : ((model_size == 50) ? 14   : ((model_size == 25) ? 12   : ((model_size == 13) ? 10  : 4))));
+        cfg.n_heads    = (model_size == 125) ? 12   : ((model_size == 85) ? 22   : ((model_size == 50) ? 18   : ((model_size == 25) ? 14   : ((model_size == 13) ? 10  : 5))));
+        cfg.n_kv_heads = (model_size == 125) ? 4    : ((model_size == 2)  ? 1    : 2);
+        cfg.head_dim   = (model_size == 125) ? 64   : 32;
+        cfg.d_ff       = (model_size == 125) ? 2048 : ((model_size == 85) ? 1920 : ((model_size == 50) ? 1664 : ((model_size == 25) ? 1280 : ((model_size == 13) ? 960 : 480))));
         cfg.max_seq_len = max_seq;
         cfg.rope_theta = 10000.0f;
         cfg.rms_eps    = 1e-5f;
@@ -975,8 +976,8 @@ int main(int argc, char** argv) {
         cfg.use_subln = use_subln;
         cfg.arch_flags = arch_flags;
 
-        float def_lr = (model_size == 85) ? 3e-4f : ((model_size == 50) ? 4e-4f : ((model_size == 25) ? 5e-4f : ((model_size == 13) ? 8e-4f : 1.5e-3f)));
-        uint32_t def_seed = (model_size == 85) ? 8526u : ((model_size == 50) ? 5026u : ((model_size == 25) ? 3026u : ((model_size == 13) ? 2026u : 1337u)));
+        float def_lr = (model_size == 125) ? 3e-4f : ((model_size == 85) ? 3e-4f : ((model_size == 50) ? 4e-4f : ((model_size == 25) ? 5e-4f : ((model_size == 13) ? 8e-4f : 1.5e-3f))));
+        uint32_t def_seed = (model_size == 125) ? 12526u : ((model_size == 85) ? 8526u : ((model_size == 50) ? 5026u : ((model_size == 25) ? 3026u : ((model_size == 13) ? 2026u : 1337u))));
         SilTrainOpts opts = {0};
         opts.batch_size   = batch_size;
         opts.seq_len      = seq_len;

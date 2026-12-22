@@ -816,6 +816,7 @@ static void bench_one_model(const SilModel* m, const char* label, int n_tokens) 
     {
 #if SIL_HAVE_X86_AVX2
         int nt_list[2] = { 8, 16 };
+        const char* nt_tags[2] = { " 8P", "16T" };
         for (int ni = 0; ni < 2; ni++) {
             SilAvx2State* a2 = avx2_state_create_opts(m, nt_list[ni], 0, SIL_KV_FP32);
             if (a2) {
@@ -825,22 +826,26 @@ static void bench_one_model(const SilModel* m, const char* label, int n_tokens) 
                 for (int i = 0; i < n_tokens; i++) tk = avx2_forward_token(a2, tk, i % (m->cfg.max_seq_len - 1), NULL);
                 double dt = wall_sec() - t0;
                 double tps = (double)n_tokens / (dt > 1e-9 ? dt : 1e-9);
-                printf("  AVX2 FMA3/F16C (%2dT)             | %7.2f tok/s | %6.2f ms/tok | %5.2f GB/s\n",
-                       nt_list[ni], tps, 1000.0 / tps, tps * active_gb);
+                printf("  AVX2 FMA3/F16C (%s)             | %7.2f tok/s | %6.2f ms/tok | %5.2f GB/s\n",
+                       nt_tags[ni], tps, 1000.0 / tps, tps * active_gb);
                 avx2_state_free(a2);
             }
         }
-        SilAvx2State* av = avx2_state_create_opts(m, 8, 1, SIL_KV_FP32);
-        if (av) {
-            for (int w = 0; w < 3; w++) avx2_forward_token(av, w + 1, w, NULL);
-            double t0 = wall_sec();
-            int32_t tk = 1;
-            for (int i = 0; i < n_tokens; i++) tk = avx2_forward_token(av, tk, i % (m->cfg.max_seq_len - 1), NULL);
-            double dt = wall_sec() - t0;
-            double tps = (double)n_tokens / (dt > 1e-9 ? dt : 1e-9);
-            printf("  AVX-VNNI / vpshufb INT8 (8T)     | %7.2f tok/s | %6.2f ms/tok | %5.2f GB/s\n",
-                   tps, 1000.0 / tps, tps * active_gb);
-            avx2_state_free(av);
+        int vt_list[3] = { 4, 8, 16 };
+        const char* vt_tags[3] = { " 4P", " 8P", "16T" };
+        for (int ni = 0; ni < 3; ni++) {
+            SilAvx2State* av = avx2_state_create_opts(m, vt_list[ni], 1, SIL_KV_FP32);
+            if (av) {
+                for (int w = 0; w < 3; w++) avx2_forward_token(av, w + 1, w, NULL);
+                double t0 = wall_sec();
+                int32_t tk = 1;
+                for (int i = 0; i < n_tokens; i++) tk = avx2_forward_token(av, tk, i % (m->cfg.max_seq_len - 1), NULL);
+                double dt = wall_sec() - t0;
+                double tps = (double)n_tokens / (dt > 1e-9 ? dt : 1e-9);
+                printf("  AVX-VNNI / vpshufb INT8 (%s)    | %7.2f tok/s | %6.2f ms/tok | %5.2f GB/s\n",
+                       vt_tags[ni], tps, 1000.0 / tps, tps * active_gb);
+                avx2_state_free(av);
+            }
         }
 #endif
         SilD3d12PcState* xe = d3d12_pc_state_create_kv(m, SIL_D3D12_PC_XE, SIL_KV_FP16, 0, "kernels");
@@ -1599,6 +1604,7 @@ int cmd_bench_shapes(void) {
   #if SIL_HAVE_X86_AVX2
                 {
                     int nt_list[2] = { 8, 16 };
+                    const char* nt_tags[2] = { " 8P", "16T" };
                     for (int ni = 0; ni < 2; ni++) {
                         SilAvx2State* a2 = avx2_state_create_opts(m, nt_list[ni], 0, SIL_KV_FP32);
                         if (a2) {
@@ -1608,22 +1614,26 @@ int cmd_bench_shapes(void) {
                             for (int j = 0; j < sp->n_toks; j++) tk = avx2_forward_token(a2, tk, j % (m->cfg.max_seq_len - 1), NULL);
                             double dt = wall_sec() - t0;
                             double tps = (double)sp->n_toks / (dt > 1e-9 ? dt : 1e-9);
-                            printf("  AVX2 FMA3/F16C (%2dT)             | %7.2f tok/s | %6.2f ms/tok | %5.2f GB/s\n",
-                                   nt_list[ni], tps, 1000.0 / tps, tps * active_gb);
+                            printf("  AVX2 FMA3/F16C (%s)             | %7.2f tok/s | %6.2f ms/tok | %5.2f GB/s\n",
+                                   nt_tags[ni], tps, 1000.0 / tps, tps * active_gb);
                             avx2_state_free(a2);
                         }
                     }
-                    SilAvx2State* av = avx2_state_create_opts(m, 8, 1, SIL_KV_FP32);
-                    if (av) {
-                        for (int w = 0; w < 2; w++) avx2_forward_token(av, w + 1, w, NULL);
-                        double t0 = wall_sec();
-                        int32_t tk = 1;
-                        for (int j = 0; j < sp->n_toks; j++) tk = avx2_forward_token(av, tk, j % (m->cfg.max_seq_len - 1), NULL);
-                        double dt = wall_sec() - t0;
-                        double tps = (double)sp->n_toks / (dt > 1e-9 ? dt : 1e-9);
-                        printf("  AVX-VNNI / vpshufb INT8 (8T)     | %7.2f tok/s | %6.2f ms/tok | %5.2f GB/s\n",
-                               tps, 1000.0 / tps, tps * active_gb);
-                        avx2_state_free(av);
+                    int vt_list[2] = { 8, 16 };
+                    const char* vt_tags[2] = { " 8P", "16T" };
+                    for (int ni = 0; ni < 2; ni++) {
+                        SilAvx2State* av = avx2_state_create_opts(m, vt_list[ni], 1, SIL_KV_FP32);
+                        if (av) {
+                            for (int w = 0; w < 2; w++) avx2_forward_token(av, w + 1, w, NULL);
+                            double t0 = wall_sec();
+                            int32_t tk = 1;
+                            for (int j = 0; j < sp->n_toks; j++) tk = avx2_forward_token(av, tk, j % (m->cfg.max_seq_len - 1), NULL);
+                            double dt = wall_sec() - t0;
+                            double tps = (double)sp->n_toks / (dt > 1e-9 ? dt : 1e-9);
+                            printf("  AVX-VNNI / vpshufb INT8 (%s)    | %7.2f tok/s | %6.2f ms/tok | %5.2f GB/s\n",
+                                   vt_tags[ni], tps, 1000.0 / tps, tps * active_gb);
+                            avx2_state_free(av);
+                        }
                     }
                 }
   #endif

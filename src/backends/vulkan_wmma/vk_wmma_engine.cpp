@@ -69,6 +69,7 @@ struct VkWmmaCtx {
     PFN_vkDestroyPipeline vkDestroyPipeline = nullptr;
     PFN_vkCreateDescriptorPool vkCreateDescriptorPool = nullptr;
     PFN_vkDestroyDescriptorPool vkDestroyDescriptorPool = nullptr;
+    PFN_vkResetDescriptorPool vkResetDescriptorPool = nullptr;
     PFN_vkAllocateDescriptorSets vkAllocateDescriptorSets = nullptr;
     PFN_vkUpdateDescriptorSets vkUpdateDescriptorSets = nullptr;
     PFN_vkCreateCommandPool vkCreateCommandPool = nullptr;
@@ -224,7 +225,7 @@ struct VkWmmaCtx {
         LOAD_D(vkCreateDescriptorSetLayout); LOAD_D(vkDestroyDescriptorSetLayout);
         LOAD_D(vkCreatePipelineLayout); LOAD_D(vkDestroyPipelineLayout);
         LOAD_D(vkCreateComputePipelines); LOAD_D(vkDestroyPipeline);
-        LOAD_D(vkCreateDescriptorPool); LOAD_D(vkDestroyDescriptorPool);
+        LOAD_D(vkCreateDescriptorPool); LOAD_D(vkDestroyDescriptorPool); LOAD_D(vkResetDescriptorPool);
         LOAD_D(vkAllocateDescriptorSets); LOAD_D(vkUpdateDescriptorSets);
         LOAD_D(vkCreateCommandPool); LOAD_D(vkDestroyCommandPool);
         LOAD_D(vkAllocateCommandBuffers); LOAD_D(vkBeginCommandBuffer); LOAD_D(vkEndCommandBuffer);
@@ -397,7 +398,7 @@ extern "C" int vk_wmma_gemm_fp16(const uint16_t* a_f16, const uint16_t* b_f16, f
     ctx.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, ctx.pl, 0, 1, &ds, 0, nullptr);
     VkWmmaPush pc = { M, N, K, mode_nt ? 1u : 0u };
     ctx.vkCmdPushConstants(cb, ctx.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-    ctx.vkCmdDispatch(cb, (N + 63u) / 64u, (M + 63u) / 64u, 1);
+    ctx.vkCmdDispatch(cb, (N + 127u) / 128u, (M + 127u) / 128u, 1);
     ctx.vkEndCommandBuffer(cb);
 
     VkSubmitInfo si = {}; si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -418,132 +419,139 @@ extern "C" int vk_wmma_sanity_check(const char* spv_dir) {
         fprintf(stderr, "[VK-WMMA] Unavailable or missing SPIR-V.\n");
         return -1;
     }
-    printf("[VK-WMMA] Device: %s (VK_KHR_cooperative_matrix 16x16x16 FP16->FP32 Wave32)\n",
+    printf("[VK-WMMA] Device: %s (VK_KHR_cooperative_matrix 16x16x16 FP16->FP32 Wave32 128x128)\n",
            ctx.dev_props.deviceName);
 
-    const uint32_t M = 2048, N = 2048, K = 2048;
-    size_t sz = (size_t)M * K;
-    uint16_t* hA = (uint16_t*)malloc(sz * 2u);
-    uint16_t* hB = (uint16_t*)malloc(sz * 2u);
-    float* hC = (float*)malloc((size_t)M * N * 4u);
-    uint32_t rng = 0x51A1E123u;
-    for (size_t i = 0; i < sz; i++) {
-        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
-        float a = ((float)(rng & 0xFFFu) / 2047.5f - 1.0f) * 0.25f;
-        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
-        float b = ((float)(rng & 0xFFFu) / 2047.5f - 1.0f) * 0.25f;
-        hA[i] = sil_fp32_to_fp16(a);
-        hB[i] = sil_fp32_to_fp16(b);
-    }
-
-    VkDeviceSize sa = (VkDeviceSize)sz * 2u, sb = sa, sc = (VkDeviceSize)M * N * 4u;
-    VkBuffer sA = 0, sB = 0, sC = 0, bA = 0, bB = 0, bC = 0;
-    VkDeviceMemory smA = 0, smB = 0, smC = 0, mA = 0, mB = 0, mC = 0;
-    if (!ctx.make_buf(sa, &sA, &smA, true) || !ctx.make_buf(sb, &sB, &smB, true) || !ctx.make_buf(sc, &sC, &smC, true) ||
-        !ctx.make_buf(sa, &bA, &mA, false) || !ctx.make_buf(sb, &bB, &mB, false) || !ctx.make_buf(sc, &bC, &mC, false)) {
-        return -1;
-    }
-    void* ptr = nullptr;
-    ctx.vkMapMemory(ctx.dev, smA, 0, sa, 0, &ptr); memcpy(ptr, hA, (size_t)sa); ctx.vkUnmapMemory(ctx.dev, smA);
-    ctx.vkMapMemory(ctx.dev, smB, 0, sb, 0, &ptr); memcpy(ptr, hB, (size_t)sb); ctx.vkUnmapMemory(ctx.dev, smB);
-
-    VkCommandBufferAllocateInfo cbai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, ctx.cpool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1 };
-    VkCommandBuffer cb = 0;
-    ctx.vkAllocateCommandBuffers(ctx.dev, &cbai, &cb);
-
-    /* Upload staging -> DEVICE_LOCAL GDDR6/Infinity Cache */
-    {
-        VkCommandBufferBeginInfo bci = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr };
-        ctx.vkBeginCommandBuffer(cb, &bci);
-        VkBufferCopy cpA = { 0, 0, sa }, cpB = { 0, 0, sb };
-        ctx.vkCmdCopyBuffer(cb, sA, bA, 1, &cpA);
-        ctx.vkCmdCopyBuffer(cb, sB, bB, 1, &cpB);
-        ctx.vkEndCommandBuffer(cb);
-        VkSubmitInfo si = {}; si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-        si.commandBufferCount = 1; si.pCommandBuffers = &cb;
-        ctx.vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE);
-        ctx.vkQueueWaitIdle(ctx.queue);
-    }
-
-    VkDescriptorSetAllocateInfo dsai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, ctx.dpool, 1, &ctx.dsl };
-    VkDescriptorSet ds = 0;
-    ctx.vkAllocateDescriptorSets(ctx.dev, &dsai, &ds);
-    VkDescriptorBufferInfo bi[3] = { { bA, 0, sa }, { bB, 0, sb }, { bC, 0, sc } };
-    VkWriteDescriptorSet ws[3] = {};
-    for (uint32_t i = 0; i < 3; i++) {
-        ws[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-        ws[i].dstSet = ds; ws[i].dstBinding = i;
-        ws[i].descriptorCount = 1; ws[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-        ws[i].pBufferInfo = &bi[i];
-    }
-    ctx.vkUpdateDescriptorSets(ctx.dev, 3, ws, 0, nullptr);
-
     int fails = 0;
-    const char* modes[2] = { "NN", "NT" };
-    for (uint32_t mode = 0; mode < 2; mode++) {
-        auto run_n = [&](int iters) {
+    uint32_t dims[2]  = { 2048u, 4096u };
+    int      iters[2] = { 50, 20 };
+    for (int di = 0; di < 2; di++) {
+        const uint32_t M = dims[di], N = dims[di], K = dims[di];
+        size_t sz = (size_t)M * K;
+        uint16_t* hA = (uint16_t*)malloc(sz * 2u);
+        uint16_t* hB = (uint16_t*)malloc(sz * 2u);
+        float* hC = (float*)malloc((size_t)M * N * 4u);
+        uint32_t rng = 0x51A1E123u + (uint32_t)di * 97u;
+        for (size_t i = 0; i < sz; i++) {
+            rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+            float a = ((float)(rng & 0xFFFu) / 2047.5f - 1.0f) * 0.25f;
+            rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+            float b = ((float)(rng & 0xFFFu) / 2047.5f - 1.0f) * 0.25f;
+            hA[i] = sil_fp32_to_fp16(a);
+            hB[i] = sil_fp32_to_fp16(b);
+        }
+
+        VkDeviceSize sa = (VkDeviceSize)sz * 2u, sb = sa, sc = (VkDeviceSize)M * N * 4u;
+        VkBuffer sA = 0, sB = 0, sC = 0, bA = 0, bB = 0, bC = 0;
+        VkDeviceMemory smA = 0, smB = 0, smC = 0, mA = 0, mB = 0, mC = 0;
+        if (!ctx.make_buf(sa, &sA, &smA, true) || !ctx.make_buf(sb, &sB, &smB, true) || !ctx.make_buf(sc, &sC, &smC, true) ||
+            !ctx.make_buf(sa, &bA, &mA, false) || !ctx.make_buf(sb, &bB, &mB, false) || !ctx.make_buf(sc, &bC, &mC, false)) {
+            free(hA); free(hB); free(hC);
+            return -1;
+        }
+        void* ptr = nullptr;
+        ctx.vkMapMemory(ctx.dev, smA, 0, sa, 0, &ptr); memcpy(ptr, hA, (size_t)sa); ctx.vkUnmapMemory(ctx.dev, smA);
+        ctx.vkMapMemory(ctx.dev, smB, 0, sb, 0, &ptr); memcpy(ptr, hB, (size_t)sb); ctx.vkUnmapMemory(ctx.dev, smB);
+
+        VkCommandBufferAllocateInfo cbai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, ctx.cpool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1 };
+        VkCommandBuffer cb = 0;
+        ctx.vkAllocateCommandBuffers(ctx.dev, &cbai, &cb);
+
+        /* Upload staging -> DEVICE_LOCAL GDDR6/Infinity Cache */
+        {
             ctx.vkResetCommandPool(ctx.dev, ctx.cpool, 0);
             VkCommandBufferBeginInfo bci = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr };
             ctx.vkBeginCommandBuffer(cb, &bci);
-            ctx.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, ctx.pipe);
-            ctx.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, ctx.pl, 0, 1, &ds, 0, nullptr);
-            VkWmmaPush pc = { M, N, K, mode };
-            ctx.vkCmdPushConstants(cb, ctx.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-            for (int i = 0; i < iters; i++) ctx.vkCmdDispatch(cb, (N + 63u) / 64u, (M + 63u) / 64u, 1);
+            VkBufferCopy cpA = { 0, 0, sa }, cpB = { 0, 0, sb };
+            ctx.vkCmdCopyBuffer(cb, sA, bA, 1, &cpA);
+            ctx.vkCmdCopyBuffer(cb, sB, bB, 1, &cpB);
             ctx.vkEndCommandBuffer(cb);
             VkSubmitInfo si = {}; si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
             si.commandBufferCount = 1; si.pCommandBuffers = &cb;
             ctx.vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE);
             ctx.vkQueueWaitIdle(ctx.queue);
-        };
-        run_n(2);
-        const int ITERS = 50;
-        double t0 = sil_now_sec();
-        run_n(ITERS);
-        double dt = sil_now_sec() - t0;
-        double tflops = (2.0 * (double)M * N * K * ITERS) / (dt * 1e12);
-
-        /* Copy DEVICE_LOCAL C -> staging sC for parity check */
-        ctx.vkResetCommandPool(ctx.dev, ctx.cpool, 0);
-        VkCommandBufferBeginInfo bci = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr };
-        ctx.vkBeginCommandBuffer(cb, &bci);
-        VkBufferCopy cpC = { 0, 0, sc };
-        ctx.vkCmdCopyBuffer(cb, bC, sC, 1, &cpC);
-        ctx.vkEndCommandBuffer(cb);
-        VkSubmitInfo si = {}; si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-        si.commandBufferCount = 1; si.pCommandBuffers = &cb;
-        ctx.vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE);
-        ctx.vkQueueWaitIdle(ctx.queue);
-
-        ctx.vkMapMemory(ctx.dev, smC, 0, sc, 0, &ptr); memcpy(hC, ptr, (size_t)sc); ctx.vkUnmapMemory(ctx.dev, smC);
-        float max_err = 0.0f;
-        for (uint32_t s = 0; s < 64; s++) {
-            uint32_t r = (s * 37u) % M;
-            uint32_t c = (s * 53u) % N;
-            double ref = 0.0;
-            for (uint32_t k = 0; k < K; k++) {
-                float av = sil_fp16_to_fp32(hA[(size_t)r * K + k]);
-                float bv = (mode == 1u)
-                    ? sil_fp16_to_fp32(hB[(size_t)c * K + k])
-                    : sil_fp16_to_fp32(hB[(size_t)k * N + c]);
-                ref += (double)av * (double)bv;
-            }
-            float err = fabsf(hC[(size_t)r * N + c] - (float)ref);
-            if (err > max_err) max_err = err;
         }
-        int ok = (max_err <= 2e-2f);
-        if (!ok) fails++;
-        printf("  [%s] WMMA 2048x2048 %-2s (VRAM) | max_err=%.6f | %.2f TFLOP/s (%.3f ms/iter)\n",
-               ok ? "PASS" : "FAIL", modes[mode], max_err, tflops, (dt * 1000.0) / ITERS);
-    }
 
-    ctx.vkDestroyBuffer(ctx.dev, sA, nullptr); ctx.vkFreeMemory(ctx.dev, smA, nullptr);
-    ctx.vkDestroyBuffer(ctx.dev, sB, nullptr); ctx.vkFreeMemory(ctx.dev, smB, nullptr);
-    ctx.vkDestroyBuffer(ctx.dev, sC, nullptr); ctx.vkFreeMemory(ctx.dev, smC, nullptr);
-    ctx.vkDestroyBuffer(ctx.dev, bA, nullptr); ctx.vkFreeMemory(ctx.dev, mA, nullptr);
-    ctx.vkDestroyBuffer(ctx.dev, bB, nullptr); ctx.vkFreeMemory(ctx.dev, mB, nullptr);
-    ctx.vkDestroyBuffer(ctx.dev, bC, nullptr); ctx.vkFreeMemory(ctx.dev, mC, nullptr);
-    free(hA); free(hB); free(hC);
+        ctx.vkResetDescriptorPool(ctx.dev, ctx.dpool, 0);
+        VkDescriptorSetAllocateInfo dsai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, ctx.dpool, 1, &ctx.dsl };
+        VkDescriptorSet ds = 0;
+        ctx.vkAllocateDescriptorSets(ctx.dev, &dsai, &ds);
+        VkDescriptorBufferInfo bi[3] = { { bA, 0, sa }, { bB, 0, sb }, { bC, 0, sc } };
+        VkWriteDescriptorSet ws[3] = {};
+        for (uint32_t i = 0; i < 3; i++) {
+            ws[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            ws[i].dstSet = ds; ws[i].dstBinding = i;
+            ws[i].descriptorCount = 1; ws[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            ws[i].pBufferInfo = &bi[i];
+        }
+        ctx.vkUpdateDescriptorSets(ctx.dev, 3, ws, 0, nullptr);
+
+        const char* modes[2] = { "NN", "NT" };
+        for (uint32_t mode = 0; mode < 2; mode++) {
+            auto run_n = [&](int it_n) {
+                ctx.vkResetCommandPool(ctx.dev, ctx.cpool, 0);
+                VkCommandBufferBeginInfo bci = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr };
+                ctx.vkBeginCommandBuffer(cb, &bci);
+                ctx.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, ctx.pipe);
+                ctx.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, ctx.pl, 0, 1, &ds, 0, nullptr);
+                VkWmmaPush pc = { M, N, K, mode };
+                ctx.vkCmdPushConstants(cb, ctx.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
+                for (int i = 0; i < it_n; i++) ctx.vkCmdDispatch(cb, (N + 127u) / 128u, (M + 127u) / 128u, 1);
+                ctx.vkEndCommandBuffer(cb);
+                VkSubmitInfo si = {}; si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+                si.commandBufferCount = 1; si.pCommandBuffers = &cb;
+                ctx.vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE);
+                ctx.vkQueueWaitIdle(ctx.queue);
+            };
+            run_n(2);
+            const int ITERS = iters[di];
+            double t0 = sil_now_sec();
+            run_n(ITERS);
+            double dt = sil_now_sec() - t0;
+            double tflops = (2.0 * (double)M * N * K * ITERS) / (dt * 1e12);
+
+            /* Copy DEVICE_LOCAL C -> staging sC for parity check */
+            ctx.vkResetCommandPool(ctx.dev, ctx.cpool, 0);
+            VkCommandBufferBeginInfo bci = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, nullptr };
+            ctx.vkBeginCommandBuffer(cb, &bci);
+            VkBufferCopy cpC = { 0, 0, sc };
+            ctx.vkCmdCopyBuffer(cb, bC, sC, 1, &cpC);
+            ctx.vkEndCommandBuffer(cb);
+            VkSubmitInfo si = {}; si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            si.commandBufferCount = 1; si.pCommandBuffers = &cb;
+            ctx.vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE);
+            ctx.vkQueueWaitIdle(ctx.queue);
+
+            ctx.vkMapMemory(ctx.dev, smC, 0, sc, 0, &ptr); memcpy(hC, ptr, (size_t)sc); ctx.vkUnmapMemory(ctx.dev, smC);
+            float max_err = 0.0f;
+            for (uint32_t s = 0; s < 64; s++) {
+                uint32_t r = (s * 37u) % M;
+                uint32_t c = (s * 53u) % N;
+                double ref = 0.0;
+                for (uint32_t k = 0; k < K; k++) {
+                    float av = sil_fp16_to_fp32(hA[(size_t)r * K + k]);
+                    float bv = (mode == 1u)
+                        ? sil_fp16_to_fp32(hB[(size_t)c * K + k])
+                        : sil_fp16_to_fp32(hB[(size_t)k * N + c]);
+                    ref += (double)av * (double)bv;
+                }
+                float err = fabsf(hC[(size_t)r * N + c] - (float)ref);
+                if (err > max_err) max_err = err;
+            }
+            int ok = (max_err <= 2e-2f);
+            if (!ok) fails++;
+            printf("  [%s] WMMA %4ux%4u %-2s (VRAM) | max_err=%.6f | %.2f TFLOP/s (%.3f ms/iter)\n",
+                   ok ? "PASS" : "FAIL", M, N, modes[mode], max_err, tflops, (dt * 1000.0) / ITERS);
+        }
+
+        ctx.vkDestroyBuffer(ctx.dev, sA, nullptr); ctx.vkFreeMemory(ctx.dev, smA, nullptr);
+        ctx.vkDestroyBuffer(ctx.dev, sB, nullptr); ctx.vkFreeMemory(ctx.dev, smB, nullptr);
+        ctx.vkDestroyBuffer(ctx.dev, sC, nullptr); ctx.vkFreeMemory(ctx.dev, smC, nullptr);
+        ctx.vkDestroyBuffer(ctx.dev, bA, nullptr); ctx.vkFreeMemory(ctx.dev, mA, nullptr);
+        ctx.vkDestroyBuffer(ctx.dev, bB, nullptr); ctx.vkFreeMemory(ctx.dev, mB, nullptr);
+        ctx.vkDestroyBuffer(ctx.dev, bC, nullptr); ctx.vkFreeMemory(ctx.dev, mC, nullptr);
+        free(hA); free(hB); free(hC);
+    }
     return fails ? -1 : 0;
 }
 

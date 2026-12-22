@@ -19,6 +19,7 @@ mkdir -p "$DXIL_DIR" "$OBJ_DIR" "$ROOT/build/wsl"
 # 1. Compile SM 6.6 DXIL shaders (dual variant: Wave32 for RX 7900 XTX, Wave-agnostic for Intel UHD 770)
 INFER_ENTRIES=(
     embed_lookup_rdna3 rmsnorm_rdna3 gemv_fp32_rdna3 gemv_q4_0_rdna3 gemv_t158_rdna3
+    gemv_glu_q4_0_rdna3 gemv_glu_t158_rdna3
     gemm_fp32_rdna3 gemm_q4_0_rdna3 gemm_t158_rdna3 ffn_act_rdna3 vec_add_rdna3
     rope_qk_kv_rdna3 kv_pack_rdna3 gqa_attn_rdna3 softcap_rdna3 argmax_rdna3
 )
@@ -43,8 +44,8 @@ if [ "${SKIP_DXIL:-0}" != "1" ]; then
 fi
 
 # 2. Compile C (AVX2 + FMA3 + F16C + AVX-VNNI) & C++17 (D3D12-PC)
-CFLAGS=(-O3 -march=raptorlake -mavx2 -mfma -mf16c -mavxvnni -Wall -Wextra -Werror -Isrc -DSIL_HAVE_X86_AVX2=1 -DSIL_HAVE_D3D12_PC=1 -DSIL_HAVE_VULKAN_WMMA=0 -DSIL_NO_OPENCL)
-CXXFLAGS=(-O3 -std=c++17 -march=raptorlake -mavx2 -mfma -mf16c -mavxvnni -Wall -Wextra -Werror -Isrc -I"$DXINC" -I"$DXINC/wsl/stubs" -D__STDC_FORMAT_MACROS -DSIL_HAVE_X86_AVX2=1 -DSIL_HAVE_D3D12_PC=1 -DSIL_HAVE_VULKAN_WMMA=0 -DSIL_NO_OPENCL)
+CFLAGS=(-O3 -D_GNU_SOURCE -march=raptorlake -mavx2 -mfma -mf16c -mavxvnni -Wall -Wextra -Werror -Isrc -DSIL_HAVE_X86_AVX2=1 -DSIL_HAVE_D3D12_PC=1 -DSIL_HAVE_VULKAN_WMMA=0 -DSIL_NO_OPENCL)
+CXXFLAGS=(-O3 -D_GNU_SOURCE -std=c++17 -march=raptorlake -mavx2 -mfma -mf16c -mavxvnni -Wall -Wextra -Werror -Isrc -I"$DXINC" -I"$DXINC/wsl/stubs" -D__STDC_FORMAT_MACROS -DSIL_HAVE_X86_AVX2=1 -DSIL_HAVE_D3D12_PC=1 -DSIL_HAVE_VULKAN_WMMA=0 -DSIL_NO_OPENCL)
 
 C_SRCS=(
     src/core/silicon_format.c src/core/bpe.c src/compat/gguf.c
