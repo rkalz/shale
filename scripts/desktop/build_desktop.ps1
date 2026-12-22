@@ -58,15 +58,21 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $glslang -V --target-env vulkan1.3 -DWMMA_MODE=2 kernels\rdna3_wmma.comp -o "$spvDir\rdna3_wmma_tn.spv" | Out-Null
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& $glslang -V --target-env vulkan1.3 -DWMMA_TILE64 -DWMMA_MODE=0 kernels\rdna3_wmma.comp -o "$spvDir\rdna3_wmma64_nn.spv" | Out-Null
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& $glslang -V --target-env vulkan1.3 -DWMMA_TILE64 -DWMMA_MODE=1 kernels\rdna3_wmma.comp -o "$spvDir\rdna3_wmma64_nt.spv" | Out-Null
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& $glslang -V --target-env vulkan1.3 -DWMMA_TILE64 -DWMMA_MODE=2 kernels\rdna3_wmma.comp -o "$spvDir\rdna3_wmma64_tn.spv" | Out-Null
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $vkOps = @(
     @("OP_CAST_F16","tr_cast_f16"), @("OP_STE_F16","tr_ste_f16"),
     @("OP_ZERO","tr_zero"), @("OP_ADD","tr_add"), @("OP_AXPBY","tr_axpby"),
     @("OP_EMBED_FWD","tr_embed_fwd"), @("OP_EMBED_BWD","tr_embed_bwd"),
     @("OP_RMS_FWD","tr_rms_fwd"), @("OP_RMS_BWD_DX","tr_rms_bwd_dx"), @("OP_RMS_BWD_DW","tr_rms_bwd_dw"),
-    @("OP_ROPE","tr_rope"),
+    @("OP_ROPE","tr_rope"), @("OP_ATTN_PRE_D","tr_attn_pre_d"),
     @("OP_ATTN_FWD","tr_attn_fwd"), @("OP_ATTN_BWD_DQ","tr_attn_bwd_dq"), @("OP_ATTN_BWD_DKV","tr_attn_bwd_dkv"),
     @("OP_GLU_FWD","tr_glu_fwd"), @("OP_GLU_BWD","tr_glu_bwd"),
-    @("OP_CE","tr_ce"), @("OP_ADAMW","tr_adamw"), @("OP_GNORM","tr_gnorm"), @("OP_ADD_RMS_FWD","tr_add_rms_fwd"),
+    @("OP_CE","tr_ce"), @("OP_ADAMW","tr_adamw"), @("OP_GNORM","tr_gnorm"), @("OP_REDUCE_SUM","tr_reduce_sum"), @("OP_ADD_RMS_FWD","tr_add_rms_fwd"),
     @("OP_MUON_PREP","tr_muon_prep"), @("OP_MUON_SCALE","tr_muon_scale"), @("OP_NORMUON_APPLY","tr_normuon_apply")
 )
 foreach ($p in $vkOps) {
@@ -81,7 +87,7 @@ foreach ($fm in $faModes) {
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
 }
-Write-Host "  Compiled $(3 + $vkOps.Count + 9) SPIR-V shader objects -> build\spv\"
+Write-Host "  Compiled $(6 + $vkOps.Count + 9) SPIR-V shader objects -> build\spv\"
 
 # 3. Compile C/C++ objects (-O3 -march=raptorlake -Werror)
 $cflags = @(
