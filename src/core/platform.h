@@ -21,6 +21,22 @@
   #endif
 #endif
 
+#ifndef SIL_HAVE_X86_AVX2
+  #if !defined(SIL_NO_X86_SIMD) && (defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)) && defined(__AVX2__)
+    #define SIL_HAVE_X86_AVX2 1
+  #else
+    #define SIL_HAVE_X86_AVX2 0
+  #endif
+#endif
+
+#ifndef SIL_HAVE_X86_AVXVNNI
+  #if SIL_HAVE_X86_AVX2 && defined(__AVXVNNI__)
+    #define SIL_HAVE_X86_AVXVNNI 1
+  #else
+    #define SIL_HAVE_X86_AVXVNNI 0
+  #endif
+#endif
+
 #ifndef SIL_HAVE_OPENCL
   #if !defined(SIL_NO_OPENCL)
     #define SIL_HAVE_OPENCL 1
@@ -31,6 +47,14 @@
 
 #ifndef SIL_HAVE_D3D12
   #define SIL_HAVE_D3D12 0
+#endif
+
+#ifndef SIL_HAVE_D3D12_PC
+  #define SIL_HAVE_D3D12_PC 0
+#endif
+
+#ifndef SIL_HAVE_VULKAN_WMMA
+  #define SIL_HAVE_VULKAN_WMMA 0
 #endif
 
 #ifndef SIL_HAVE_JAGUAR

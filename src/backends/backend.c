@@ -2,9 +2,12 @@
 #include "core/platform.h"
 #include "backends/cpu/cpu_scalar.h"
 #include "backends/cpu/cpu_avx1.h"
+#include "backends/cpu/cpu_avx2.h"
 #include "backends/cpu/cpu_jaguar.h"
 #include "backends/opencl/gpu_engine.h"
 #include "backends/d3d12/d3d12_engine.h"
+#include "backends/d3d12_pc/d3d12_pc_engine.h"
+#include "backends/vulkan_wmma/vk_wmma_engine.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -128,9 +131,71 @@ static int wrap_d3d12_prefill(void* ctx, const int32_t* tokens, int n_tokens, in
 static double wrap_d3d12_sparsity(const void* ctx) { (void)ctx; return 0.0; }
 #endif
 
+#if SIL_HAVE_X86_AVX2
+/* ---- Raptor Lake AVX2 + FMA3 + F16C + AVX-VNNI Wrappers ---- */
+static void* wrap_avx2_create(const SilModel* m, int num_threads, int fast_int8, SilKvType kv_type, const char* kernel_dir) {
+    (void)kernel_dir;
+    return avx2_state_create_opts(m, num_threads > 0 ? num_threads : 8, fast_int8, kv_type);
+}
+static void* wrap_avx2_vnni_create(const SilModel* m, int num_threads, int fast_int8, SilKvType kv_type, const char* kernel_dir) {
+    (void)fast_int8; (void)kernel_dir;
+    return avx2_state_create_opts(m, num_threads > 0 ? num_threads : 8, 1, kv_type);
+}
+static void wrap_avx2_free(void* ctx) { avx2_state_free((SilAvx2State*)ctx); }
+static void wrap_avx2_reset(void* ctx) { avx2_state_reset_kv((SilAvx2State*)ctx); }
+static int32_t wrap_avx2_fwd(void* ctx, int32_t tok, int32_t pos, float* out) {
+    return avx2_forward_token((SilAvx2State*)ctx, tok, pos, out);
+}
+static int wrap_avx2_prefill(void* ctx, const int32_t* tokens, int n_tokens, int32_t start_pos) {
+    return avx2_prefill_tokens((SilAvx2State*)ctx, tokens, n_tokens, start_pos);
+}
+static double wrap_avx2_sparsity(const void* ctx) {
+    return avx2_get_ffn_sparsity((const SilAvx2State*)ctx);
+}
+#endif
+
+#if SIL_HAVE_D3D12_PC
+/* ---- Desktop Direct3D 12 SM 6.6 Wrappers (RX 7900 XTX & Intel UHD 770, Win + WSL2) ---- */
+static void* wrap_rdna3_create(const SilModel* m, int num_threads, int fast_int8, SilKvType kv_type, const char* kernel_dir) {
+    (void)num_threads; (void)fast_int8;
+    return d3d12_pc_state_create_kv(m, SIL_D3D12_PC_RDNA3, kv_type, 0, kernel_dir);
+}
+static void* wrap_rdna3_burst_create(const SilModel* m, int num_threads, int fast_int8, SilKvType kv_type, const char* kernel_dir) {
+    (void)num_threads; (void)fast_int8;
+    return d3d12_pc_state_create_kv(m, SIL_D3D12_PC_RDNA3, kv_type, 1, kernel_dir);
+}
+static void* wrap_xe_create(const SilModel* m, int num_threads, int fast_int8, SilKvType kv_type, const char* kernel_dir) {
+    (void)num_threads; (void)fast_int8;
+    return d3d12_pc_state_create_kv(m, SIL_D3D12_PC_XE, kv_type, 0, kernel_dir);
+}
+static void wrap_d3d12_pc_free(void* ctx) { d3d12_pc_state_free((SilD3d12PcState*)ctx); }
+static void wrap_d3d12_pc_reset(void* ctx) { d3d12_pc_state_reset_kv((SilD3d12PcState*)ctx); }
+static int32_t wrap_d3d12_pc_fwd(void* ctx, int32_t tok, int32_t pos, float* out) {
+    return d3d12_pc_forward_token((SilD3d12PcState*)ctx, tok, pos, out);
+}
+static int wrap_d3d12_pc_prefill(void* ctx, const int32_t* tokens, int n_tokens, int32_t start_pos) {
+    return d3d12_pc_prefill_tokens((SilD3d12PcState*)ctx, tokens, n_tokens, start_pos);
+}
+static double wrap_d3d12_pc_sparsity(const void* ctx) { (void)ctx; return 0.0; }
+#endif
+
 static const SilBackendOps g_backends[] = {
     { "scalar", "Portable ISO C99 reference (zero SIMD/OS/GPU deps)", 0,
       wrap_scalar_create, wrap_scalar_free, wrap_scalar_reset, wrap_scalar_fwd, wrap_scalar_prefill, wrap_scalar_sparsity },
+#if SIL_HAVE_X86_AVX2
+    { "avx2", "Raptor Lake i7-13700K AVX2 + FMA3 + F16C + sparse W2^T", 1,
+      wrap_avx2_create, wrap_avx2_free, wrap_avx2_reset, wrap_avx2_fwd, wrap_avx2_prefill, wrap_avx2_sparsity },
+    { "avx2_vnni", "Raptor Lake 256-bit vpshufb INT8 + AVX-VNNI vpdpbusd", 1,
+      wrap_avx2_vnni_create, wrap_avx2_free, wrap_avx2_reset, wrap_avx2_fwd, wrap_avx2_prefill, wrap_avx2_sparsity },
+#endif
+#if SIL_HAVE_D3D12_PC
+    { "rdna3", "AMD Radeon RX 7900 XTX (D3D12 SM 6.6 Wave32 DXIL, Win+WSL2)", 1,
+      wrap_rdna3_create, wrap_d3d12_pc_free, wrap_d3d12_pc_reset, wrap_d3d12_pc_fwd, wrap_d3d12_pc_prefill, wrap_d3d12_pc_sparsity },
+    { "rdna3_burst", "AMD Radeon RX 7900 XTX (D3D12 SM 6.6 Wave32 Burst)", 1,
+      wrap_rdna3_burst_create, wrap_d3d12_pc_free, wrap_d3d12_pc_reset, wrap_d3d12_pc_fwd, wrap_d3d12_pc_prefill, wrap_d3d12_pc_sparsity },
+    { "xe", "Intel UHD Graphics 770 (D3D12 SM 6.6 Wave16 DXIL, Win+WSL2)", 1,
+      wrap_xe_create, wrap_d3d12_pc_free, wrap_d3d12_pc_reset, wrap_d3d12_pc_fwd, wrap_d3d12_pc_prefill, wrap_d3d12_pc_sparsity },
+#endif
 #if SIL_HAVE_JAGUAR
     { "jaguar", "Xbox One S AMD Jaguar 6C AVX1 + F16C + L2-Padded", 1,
       wrap_jaguar_create, wrap_jaguar_free, wrap_jaguar_reset, wrap_jaguar_fwd, wrap_jaguar_prefill, wrap_jaguar_sparsity },
@@ -177,8 +242,10 @@ static const SilBackendOps* find_backend(const char* name) {
 SilEngine* sil_engine_create_ex(const SilModel* m, const char* backend_name, int num_threads, int fast_int8, SilKvType kv_type, const char* kernel_dir) {
     const SilBackendOps* ops = find_backend(backend_name);
     if (!ops) {
-        if (!backend_name || strcmp(backend_name, "mega") == 0) {
-            ops = find_backend("cpu");
+        if (!backend_name || strcmp(backend_name, "mega") == 0 || strcmp(backend_name, "auto") == 0) {
+            ops = find_backend("rdna3");
+            if (!ops) ops = find_backend("avx2");
+            if (!ops) ops = find_backend("cpu");
             if (!ops) ops = find_backend("scalar");
         } else {
             fprintf(stderr, "[BACKEND] Backend '%s' not available in this build.\n", backend_name);
@@ -232,12 +299,17 @@ double sil_engine_ffn_sparsity(const SilEngine* e) {
 
 void sil_backend_list_print(void) {
     size_t n = sizeof(g_backends) / sizeof(g_backends[0]);
-    printf("Compiled Shale Backends (X86_AVX1=%d, JAGUAR=%d, D3D12=%d, OPENCL=%d, BIG_ENDIAN=%d):\n",
-           SIL_HAVE_X86_AVX1, SIL_HAVE_JAGUAR, SIL_HAVE_D3D12, SIL_HAVE_OPENCL, sil_is_big_endian());
+    printf("Compiled Shale Backends (AVX1=%d, AVX2=%d, AVXVNNI=%d, D3D12_PC=%d, VK_WMMA=%d, JAGUAR=%d, D3D12=%d, OPENCL=%d, BIG_ENDIAN=%d):\n",
+           SIL_HAVE_X86_AVX1, SIL_HAVE_X86_AVX2, SIL_HAVE_X86_AVXVNNI, SIL_HAVE_D3D12_PC, SIL_HAVE_VULKAN_WMMA,
+           SIL_HAVE_JAGUAR, SIL_HAVE_D3D12, SIL_HAVE_OPENCL, sil_is_big_endian());
     for (size_t i = 0; i < n; i++) {
-        printf("  %-10s | %-9s | %s\n",
+        printf("  %-12s | %-9s | %s\n",
                g_backends[i].name,
                g_backends[i].is_native_intrinsic ? "intrinsic" : "portable",
                g_backends[i].desc);
     }
+#if SIL_HAVE_VULKAN_WMMA && defined(_WIN32)
+    printf("  %-12s | %-9s | AMD RX 7900 XTX Vulkan 1.4 VK_KHR_cooperative_matrix WMMA (%s)\n",
+           "vk_wmma", "intrinsic", vk_wmma_is_available() ? "available" : "unavailable");
+#endif
 }

@@ -131,4 +131,13 @@ web-pages: web-wasm web-fixtures web-tok-refs web-ts
 web-clean:
 	rm -rf build/web
 
-.PHONY: all portable test clean web-wasm web-ts web-fixtures web-test web-test-browser web-test-firefox web-test-ladybird web-test-browsers web-tok-refs web-tok-test web-ci web-serve web-models web-external-models web-refs web-bench web-bench-browser web-bench-suite web-bench-node-suite web-analyze web-pages web-clean
+# ---- Desktop PC (i7-13700K AVX2/AVX-VNNI + RX 7900 XTX RDNA 3 + Intel UHD 770 Xe-LP) ----
+desktop-wsl:
+	./scripts/desktop/build_desktop.sh
+
+desktop-test: desktop-wsl
+	./build/wsl/shale --backends
+	./build/wsl/shale --self-test
+	./build/wsl/shale --train-check
+
+.PHONY: all portable test clean desktop-wsl desktop-test web-wasm web-ts web-fixtures web-test web-test-browser web-test-firefox web-test-ladybird web-test-browsers web-tok-refs web-tok-test web-ci web-serve web-models web-external-models web-refs web-bench web-bench-browser web-bench-suite web-bench-node-suite web-analyze web-pages web-clean

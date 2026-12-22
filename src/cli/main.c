@@ -8,6 +8,8 @@
 #include "runtime/rag.h"
 #include "train/train.h"
 #include "eval/eval.h"
+#include "backends/d3d12_pc/d3d12_pc_engine.h"
+#include "backends/vulkan_wmma/vk_wmma_engine.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -787,7 +789,25 @@ int main(int argc, char** argv) {
     }
 
     if (strcmp(argv[1], "--train-check") == 0) {
+#if SIL_HAVE_D3D12_PC
+        int rc = d3d12_pc_train_sanity_check("kernels");
+  #if SIL_HAVE_VULKAN_WMMA && defined(_WIN32)
+        int wrc = vk_wmma_sanity_check("build/spv");
+        if (wrc != 0) rc = wrc;
+  #endif
+        return rc == 0 ? 0 : 1;
+#else
         return train_sanity_check("kernels") == 0 ? 0 : 1;
+#endif
+    }
+
+    if (strcmp(argv[1], "--wmma-check") == 0) {
+#if SIL_HAVE_VULKAN_WMMA && defined(_WIN32)
+        return vk_wmma_sanity_check("build/spv") == 0 ? 0 : 1;
+#else
+        printf("[VK-WMMA] Windows-only Vulkan VK_KHR_cooperative_matrix backend not compiled in this build.\n");
+        return 1;
+#endif
     }
 
     if (strcmp(argv[1], "--train-check-dual") == 0) {
@@ -996,7 +1016,11 @@ int main(int argc, char** argv) {
         opts.orpo_l_tgt   = orpo_l_tgt;
         opts.orpo_n_pairs = orpo_n;
 
+#if SIL_HAVE_D3D12_PC
+        SilModel* fp32 = d3d12_pc_train_model(&cfg, toks, n_toks, &opts, "kernels");
+#else
         SilModel* fp32 = train_model_gt740m(&cfg, toks, n_toks, &opts, "kernels");
+#endif
         free(toks);
         free(sft_in);
         free(sft_tgt);

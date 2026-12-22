@@ -4,9 +4,12 @@
 #include "core/bpe.h"
 #include "backends/cpu/cpu_scalar.h"
 #include "backends/cpu/cpu_avx1.h"
+#include "backends/cpu/cpu_avx2.h"
 #include "backends/cpu/cpu_jaguar.h"
 #include "backends/opencl/gpu_engine.h"
 #include "backends/d3d12/d3d12_engine.h"
+#include "backends/d3d12_pc/d3d12_pc_engine.h"
+#include "backends/vulkan_wmma/vk_wmma_engine.h"
 #include "runtime/speculative.h"
 #include "runtime/rag.h"
 
@@ -179,6 +182,85 @@ int cmd_verify(const char* model_path, const char* draft_path) {
                "Portable Scalar KV-FP16", md, kmatch, N_TEST,
                (kmatch == N_TEST) ? "100% EXACT" : "fp16");
         if (md > 0.05f) failures++;
+    }
+#endif
+
+#if SIL_HAVE_X86_AVX2
+    {
+        SilAvx2State* a2 = avx2_state_create_opts(m, 8, 0, SIL_KV_FP32);
+        if (a2) {
+            cur = prompt[0];
+            for (int i = 0; i < N_TEST; i++) {
+                int32_t next = avx2_forward_token(a2, cur, i, (i == N_TEST - 1) ? test_logits : NULL);
+                test_toks[i] = next;
+                cur = (i + 1 < 4) ? prompt[i + 1] : next;
+            }
+            avx2_state_free(a2);
+            float md = 0.0f;
+            for (int v = 0; v < m->cfg.vocab_size; v++) {
+                float d = fabsf(test_logits[v] - ref_logits[v]);
+                if (d > md) md = d;
+            }
+            int match = 1;
+            for (int i = 0; i < N_TEST; i++) if (test_toks[i] != ref_toks[i]) match = 0;
+            printf("  [%s] %-26s | max_logit_err=%.6f | greedy_match=%s\n",
+                   (match && md <= 5e-3f) ? "PASS" : "WARN", "CPU AVX2 FMA3/F16C (8T)",
+                   md, match ? "100% EXACT" : "MISMATCH");
+            if (!match || md > 1e-2f) failures++;
+        }
+        SilAvx2State* av = avx2_state_create_opts(m, 8, 1, SIL_KV_FP32);
+        if (av) {
+            cur = prompt[0];
+            for (int i = 0; i < N_TEST; i++) {
+                int32_t next = avx2_forward_token(av, cur, i, (i == N_TEST - 1) ? test_logits : NULL);
+                test_toks[i] = next;
+                cur = (i + 1 < 4) ? prompt[i + 1] : next;
+            }
+            avx2_state_free(av);
+            float md = 0.0f;
+            for (int v = 0; v < m->cfg.vocab_size; v++) {
+                float d = fabsf(test_logits[v] - ref_logits[v]);
+                if (d > md) md = d;
+            }
+            int matched = 0;
+            for (int i = 0; i < N_TEST; i++) if (test_toks[i] == ref_toks[i]) matched++;
+            printf("  [%s] %-26s | max_logit_err=%.6f | greedy_match=%d/%d (%s)\n",
+                   (md <= 0.5f) ? "PASS" : "WARN", "CPU AVX2/VNNI INT8 (8T)",
+                   md, matched, N_TEST, (matched == N_TEST) ? "100% EXACT" : "avx2_vnni");
+            if (md > 0.5f) failures++;
+        }
+    }
+#endif
+
+#if SIL_HAVE_D3D12_PC
+    {
+        SilD3d12PcTarget targets[2] = { SIL_D3D12_PC_RDNA3, SIL_D3D12_PC_XE };
+        const char* tlabels[2] = { "RDNA3 D3D12 (RX 7900 XTX)", "Intel Xe D3D12 (UHD 770)" };
+        for (int ti = 0; ti < 2; ti++) {
+            SilD3d12PcState* dg = d3d12_pc_state_create_kv(m, targets[ti], SIL_KV_FP32, 0, "kernels");
+            if (!dg) {
+                printf("  [SKIP] %s (adapter unavailable)\n", tlabels[ti]);
+                continue;
+            }
+            cur = prompt[0];
+            for (int i = 0; i < N_TEST; i++) {
+                int32_t next = d3d12_pc_forward_token(dg, cur, i, (i == N_TEST - 1) ? test_logits : NULL);
+                test_toks[i] = next;
+                cur = (i + 1 < 4) ? prompt[i + 1] : next;
+            }
+            float max_diff = 0.0f;
+            for (int v = 0; v < m->cfg.vocab_size; v++) {
+                float d = fabsf(test_logits[v] - ref_logits[v]);
+                if (d > max_diff) max_diff = d;
+            }
+            int tok_match = 1;
+            for (int i = 0; i < N_TEST; i++) if (test_toks[i] != ref_toks[i]) tok_match = 0;
+            printf("  [%s] %-26s | max_logit_err=%.6f | greedy_match=%s (%s)\n",
+                   (tok_match && max_diff <= 5e-3f) ? "PASS" : "WARN",
+                   tlabels[ti], max_diff, tok_match ? "100% EXACT" : "MISMATCH", d3d12_pc_device_name(dg));
+            if (!tok_match || max_diff > 1e-2f) failures++;
+            d3d12_pc_state_free(dg);
+        }
     }
 #endif
 
@@ -728,6 +810,77 @@ static void bench_one_model(const SilModel* m, const char* label, int n_tokens) 
         }
     }
 #endif
+#endif
+
+#if SIL_HAVE_D3D12_PC
+    {
+#if SIL_HAVE_X86_AVX2
+        int nt_list[2] = { 8, 16 };
+        for (int ni = 0; ni < 2; ni++) {
+            SilAvx2State* a2 = avx2_state_create_opts(m, nt_list[ni], 0, SIL_KV_FP32);
+            if (a2) {
+                for (int w = 0; w < 3; w++) avx2_forward_token(a2, w + 1, w, NULL);
+                double t0 = wall_sec();
+                int32_t tk = 1;
+                for (int i = 0; i < n_tokens; i++) tk = avx2_forward_token(a2, tk, i % (m->cfg.max_seq_len - 1), NULL);
+                double dt = wall_sec() - t0;
+                double tps = (double)n_tokens / (dt > 1e-9 ? dt : 1e-9);
+                printf("  AVX2 FMA3/F16C (%2dT)             | %7.2f tok/s | %6.2f ms/tok | %5.2f GB/s\n",
+                       nt_list[ni], tps, 1000.0 / tps, tps * active_gb);
+                avx2_state_free(a2);
+            }
+        }
+        SilAvx2State* av = avx2_state_create_opts(m, 8, 1, SIL_KV_FP32);
+        if (av) {
+            for (int w = 0; w < 3; w++) avx2_forward_token(av, w + 1, w, NULL);
+            double t0 = wall_sec();
+            int32_t tk = 1;
+            for (int i = 0; i < n_tokens; i++) tk = avx2_forward_token(av, tk, i % (m->cfg.max_seq_len - 1), NULL);
+            double dt = wall_sec() - t0;
+            double tps = (double)n_tokens / (dt > 1e-9 ? dt : 1e-9);
+            printf("  AVX-VNNI / vpshufb INT8 (8T)     | %7.2f tok/s | %6.2f ms/tok | %5.2f GB/s\n",
+                   tps, 1000.0 / tps, tps * active_gb);
+            avx2_state_free(av);
+        }
+#endif
+        SilD3d12PcState* xe = d3d12_pc_state_create_kv(m, SIL_D3D12_PC_XE, SIL_KV_FP16, 0, "kernels");
+        if (xe) {
+            for (int w = 0; w < 3; w++) d3d12_pc_forward_token(xe, w + 1, w, NULL);
+            double t0 = wall_sec();
+            int32_t tk = 1;
+            for (int i = 0; i < n_tokens; i++) tk = d3d12_pc_forward_token(xe, tk, i % (m->cfg.max_seq_len - 1), NULL);
+            double dt = wall_sec() - t0;
+            double tps = (double)n_tokens / (dt > 1e-9 ? dt : 1e-9);
+            printf("  Intel UHD 770 (D3D12 Wave16)     | %7.2f tok/s | %6.2f ms/tok | %5.2f GB/s\n",
+                   tps, 1000.0 / tps, tps * active_gb);
+            d3d12_pc_state_free(xe);
+        }
+        SilD3d12PcState* rx = d3d12_pc_state_create_kv(m, SIL_D3D12_PC_RDNA3, SIL_KV_FP16, 0, "kernels");
+        if (rx) {
+            for (int w = 0; w < 3; w++) d3d12_pc_forward_token(rx, w + 1, w, NULL);
+            double t0 = wall_sec();
+            int32_t tk = 1;
+            for (int i = 0; i < n_tokens; i++) tk = d3d12_pc_forward_token(rx, tk, i % (m->cfg.max_seq_len - 1), NULL);
+            double dt = wall_sec() - t0;
+            double tps = (double)n_tokens / (dt > 1e-9 ? dt : 1e-9);
+            double gbps = tps * active_gb;
+            printf("  RX 7900 XTX (D3D12 Wave32)       | %7.2f tok/s | %6.2f ms/tok | %5.2f GB/s (%4.1f%% BW)\n",
+                   tps, 1000.0 / tps, gbps, (gbps / 960.0) * 100.0);
+            int bsteps = (n_tokens <= 64 && n_tokens < m->cfg.max_seq_len) ? n_tokens : 64;
+            if (bsteps < m->cfg.max_seq_len) {
+                int32_t btoks[64];
+                d3d12_pc_forward_burst(rx, 1, 0, bsteps, btoks);
+                double tb0 = wall_sec();
+                d3d12_pc_forward_burst(rx, 1, 0, bsteps, btoks);
+                double dtb = wall_sec() - tb0;
+                double tps_b = (double)bsteps / (dtb > 1e-9 ? dtb : 1e-9);
+                double gbps_b = tps_b * active_gb;
+                printf("  RX 7900 XTX (D3D12 Burst)        | %7.2f tok/s | %6.2f ms/tok | %5.2f GB/s (%4.1f%% BW)\n",
+                       tps_b, 1000.0 / tps_b, gbps_b, (gbps_b / 960.0) * 100.0);
+            }
+            d3d12_pc_state_free(rx);
+        }
+    }
 #endif
 
 #if SIL_HAVE_D3D12
@@ -1321,7 +1474,9 @@ int cmd_bench_shapes(void) {
 
     printf("==================================================================================\n");
     printf(" Shale Industry Small-LLM Shape Benchmark Suite (Synthetic T158 & Q4_0 Weights)\n");
-#if defined(SIL_XBOX_UWP)
+#if SIL_HAVE_D3D12_PC
+    printf(" Hardware: Intel i7-13700K (AVX2/AVX-VNNI) | RX 7900 XTX (960 GB/s) | UHD 770 (Xe-LP)\n");
+#elif defined(SIL_XBOX_UWP)
     printf(" Hardware: Xbox One S | AMD Jaguar 6C @ 1.75GHz | GCN 1.1 12 CU (68.3 GB/s DDR3)\n");
 #else
     printf(" Hardware: Core i5-3337U | GT 740M 2GB (12.83 GB/s) | Intel HD 4000 (12.59 GB/s)\n");
@@ -1436,6 +1591,86 @@ int cmd_bench_shapes(void) {
                 shape_bench_cpu(m, 1, 4, sp->n_toks, "CPU SSSE3 INT8 (4T HT)");
             }
 #endif
+#endif
+#if SIL_HAVE_D3D12_PC
+            {
+                double active_gb = (double)sil_model_active_bytes(m) / 1e9;
+                /* CPU AVX2 & AVX-VNNI */
+  #if SIL_HAVE_X86_AVX2
+                {
+                    int nt_list[2] = { 8, 16 };
+                    for (int ni = 0; ni < 2; ni++) {
+                        SilAvx2State* a2 = avx2_state_create_opts(m, nt_list[ni], 0, SIL_KV_FP32);
+                        if (a2) {
+                            for (int w = 0; w < 2; w++) avx2_forward_token(a2, w + 1, w, NULL);
+                            double t0 = wall_sec();
+                            int32_t tk = 1;
+                            for (int j = 0; j < sp->n_toks; j++) tk = avx2_forward_token(a2, tk, j % (m->cfg.max_seq_len - 1), NULL);
+                            double dt = wall_sec() - t0;
+                            double tps = (double)sp->n_toks / (dt > 1e-9 ? dt : 1e-9);
+                            printf("  AVX2 FMA3/F16C (%2dT)             | %7.2f tok/s | %6.2f ms/tok | %5.2f GB/s\n",
+                                   nt_list[ni], tps, 1000.0 / tps, tps * active_gb);
+                            avx2_state_free(a2);
+                        }
+                    }
+                    SilAvx2State* av = avx2_state_create_opts(m, 8, 1, SIL_KV_FP32);
+                    if (av) {
+                        for (int w = 0; w < 2; w++) avx2_forward_token(av, w + 1, w, NULL);
+                        double t0 = wall_sec();
+                        int32_t tk = 1;
+                        for (int j = 0; j < sp->n_toks; j++) tk = avx2_forward_token(av, tk, j % (m->cfg.max_seq_len - 1), NULL);
+                        double dt = wall_sec() - t0;
+                        double tps = (double)sp->n_toks / (dt > 1e-9 ? dt : 1e-9);
+                        printf("  AVX-VNNI / vpshufb INT8 (8T)     | %7.2f tok/s | %6.2f ms/tok | %5.2f GB/s\n",
+                               tps, 1000.0 / tps, tps * active_gb);
+                        avx2_state_free(av);
+                    }
+                }
+  #endif
+                /* Intel UHD 770 (Xe-LP D3D12) */
+                {
+                    SilD3d12PcState* xe = d3d12_pc_state_create_kv(m, SIL_D3D12_PC_XE, SIL_KV_FP16, 0, "kernels");
+                    if (xe) {
+                        for (int w = 0; w < 2; w++) d3d12_pc_forward_token(xe, w + 1, w, NULL);
+                        double t0 = wall_sec();
+                        int32_t tk = 1;
+                        for (int j = 0; j < sp->n_toks; j++) tk = d3d12_pc_forward_token(xe, tk, j % (m->cfg.max_seq_len - 1), NULL);
+                        double dt = wall_sec() - t0;
+                        double tps = (double)sp->n_toks / (dt > 1e-9 ? dt : 1e-9);
+                        printf("  Intel UHD 770 (D3D12 Wave16)     | %7.2f tok/s | %6.2f ms/tok | %5.2f GB/s\n",
+                               tps, 1000.0 / tps, tps * active_gb);
+                        d3d12_pc_state_free(xe);
+                    }
+                }
+                /* AMD RX 7900 XTX (RDNA 3 D3D12 Wave32 + Burst) */
+                {
+                    SilD3d12PcState* rx = d3d12_pc_state_create_kv(m, SIL_D3D12_PC_RDNA3, SIL_KV_FP16, 0, "kernels");
+                    if (rx) {
+                        for (int w = 0; w < 2; w++) d3d12_pc_forward_token(rx, w + 1, w, NULL);
+                        double t0 = wall_sec();
+                        int32_t tk = 1;
+                        for (int j = 0; j < sp->n_toks; j++) tk = d3d12_pc_forward_token(rx, tk, j % (m->cfg.max_seq_len - 1), NULL);
+                        double dt = wall_sec() - t0;
+                        double tps = (double)sp->n_toks / (dt > 1e-9 ? dt : 1e-9);
+                        double gbps = tps * active_gb;
+                        printf("  RX 7900 XTX (D3D12 Wave32)       | %7.2f tok/s | %6.2f ms/tok | %5.2f GB/s (%4.1f%% BW)\n",
+                               tps, 1000.0 / tps, gbps, (gbps / 960.0) * 100.0);
+
+                        int bsteps = sp->n_toks;
+                        if (bsteps > 64) bsteps = 64;
+                        int32_t btoks[64];
+                        d3d12_pc_forward_burst(rx, 1, 0, bsteps, btoks);
+                        double tb0 = wall_sec();
+                        d3d12_pc_forward_burst(rx, 1, 0, bsteps, btoks);
+                        double dtb = wall_sec() - tb0;
+                        double tps_b = (double)bsteps / (dtb > 1e-9 ? dtb : 1e-9);
+                        double gbps_b = tps_b * active_gb;
+                        printf("  RX 7900 XTX (D3D12 Burst)        | %7.2f tok/s | %6.2f ms/tok | %5.2f GB/s (%4.1f%% BW)\n",
+                               tps_b, 1000.0 / tps_b, gbps_b, (gbps_b / 960.0) * 100.0);
+                        d3d12_pc_state_free(rx);
+                    }
+                }
+            }
 #endif
 #if SIL_HAVE_D3D12
             {
@@ -1830,11 +2065,6 @@ int cmd_self_test(void) {
         if (!rag_ok) failures++;
         sil_rag_free(idx);
     }
-    sil_model_free(t158_flags);
-    sil_model_free(fp32_flags);
-    sil_model_free(t158);
-    sil_model_free(q4);
-    sil_model_free(fp32);
 
 #if SIL_HAVE_D3D12
     {
@@ -1891,6 +2121,176 @@ int cmd_self_test(void) {
         }
     }
 #endif
+
+#if SIL_HAVE_X86_AVX2
+    {
+        /* Verify AVX2 exact, AVX-VNNI INT8, KV-FP16, KV-INT8, SwiGLU, flags */
+        const char* names[2] = { "AVX2 FMA3/F16C T158", "AVX2 FMA3/F16C Q4_0" };
+        const SilModel* mods[2] = { t158, q4 };
+        for (int mi = 0; mi < 2; mi++) {
+            SilScalarState* sc = cpu_scalar_create_kv(mods[mi], 1, 0, SIL_KV_FP32);
+            SilAvx2State* a2 = avx2_state_create_opts(mods[mi], 8, 0, SIL_KV_FP32);
+            float* lr = (float*)malloc((size_t)mods[mi]->cfg.vocab_size * sizeof(float));
+            float* lt = (float*)malloc((size_t)mods[mi]->cfg.vocab_size * sizeof(float));
+            int32_t tr = 0, ta = 0, ok_seq = 1;
+            for (int p = 0; p < 8; p++) {
+                tr = cpu_scalar_forward_token(sc, 1 + p, p, (p == 7) ? lr : NULL);
+                ta = avx2_forward_token(a2, 1 + p, p, (p == 7) ? lt : NULL);
+                if (tr != ta) ok_seq = 0;
+            }
+            float me = 0.0f;
+            for (int v = 0; v < mods[mi]->cfg.vocab_size; v++) {
+                float d = fabsf(lt[v] - lr[v]);
+                if (d > me) me = d;
+            }
+            int ok = ok_seq && (me <= 1e-4f);
+            printf("  [%s] %-34s | max_err=%.6f | %s\n", ok ? "PASS" : "FAIL", names[mi], me, ok_seq ? "EXACT 8/8" : "DIFF");
+            if (!ok) failures++;
+            free(lr); free(lt);
+            cpu_scalar_free(sc);
+            avx2_state_free(a2);
+        }
+        /* AVX-VNNI / vpshufb INT8 fast path check */
+        for (int mi = 0; mi < 2; mi++) {
+            const SilModel* mod = (mi == 0) ? t158 : q4;
+            const char* lbl = (mi == 0) ? "AVX2 vpshufb INT8 T158" : "AVX-VNNI vpdpbusd Q4_0";
+            SilScalarState* sc = cpu_scalar_create_kv(mod, 1, 0, SIL_KV_FP32);
+            SilAvx2State* av = avx2_state_create_opts(mod, 8, 1, SIL_KV_FP32);
+            float* lr = (float*)malloc((size_t)mod->cfg.vocab_size * sizeof(float));
+            float* lt = (float*)malloc((size_t)mod->cfg.vocab_size * sizeof(float));
+            int match = 0;
+            for (int p = 0; p < 8; p++) {
+                int32_t tr = cpu_scalar_forward_token(sc, 1 + p, p, (p == 7) ? lr : NULL);
+                int32_t ta = avx2_forward_token(av, 1 + p, p, (p == 7) ? lt : NULL);
+                if (tr == ta) match++;
+            }
+            float me = 0.0f;
+            for (int v = 0; v < mod->cfg.vocab_size; v++) {
+                float d = fabsf(lt[v] - lr[v]);
+                if (d > me) me = d;
+            }
+            int ok = (me <= 0.25f && match >= 7);
+            printf("  [%s] %-34s | max_err=%.6f | match=%d/8\n", ok ? "PASS" : "FAIL", lbl, me, match);
+            if (!ok) failures++;
+            free(lr); free(lt);
+            cpu_scalar_free(sc);
+            avx2_state_free(av);
+        }
+    }
+#endif
+
+#if SIL_HAVE_D3D12_PC
+    {
+        SilD3d12PcTarget targets[2] = { SIL_D3D12_PC_RDNA3, SIL_D3D12_PC_XE };
+        const char* tnames[2] = { "RDNA3 RX7900XTX", "Intel UHD 770" };
+        const SilModel* mods[3] = { fp32, q4, t158 };
+        const char* mnames[3] = { "FP32", "Q4_0", "T158" };
+        for (int ti = 0; ti < 2; ti++) {
+            for (int mi = 0; mi < 3; mi++) {
+                SilD3d12PcState* dg = d3d12_pc_state_create_kv(mods[mi], targets[ti], SIL_KV_FP32, 0, "kernels");
+                if (!dg) {
+                    printf("  [SKIP] %-16s %-4s (adapter unavailable)\n", tnames[ti], mnames[mi]);
+                    continue;
+                }
+                SilScalarState* sc = cpu_scalar_create_kv(mods[mi], 1, 0, SIL_KV_FP32);
+                float* lr = (float*)malloc((size_t)mods[mi]->cfg.vocab_size * sizeof(float));
+                float* lt = (float*)malloc((size_t)mods[mi]->cfg.vocab_size * sizeof(float));
+                int32_t tr = 0, tg = 0, match = 0;
+                for (int p = 0; p < 8; p++) {
+                    tr = cpu_scalar_forward_token(sc, 1 + p, p, (p == 7) ? lr : NULL);
+                    tg = d3d12_pc_forward_token(dg, 1 + p, p, (p == 7) ? lt : NULL);
+                    if (tr == tg) match++;
+                }
+                float me = 0.0f;
+                for (int v = 0; v < mods[mi]->cfg.vocab_size; v++) {
+                    float d = fabsf(lt[v] - lr[v]);
+                    if (d > me) me = d;
+                }
+                int ok = (match == 8 && me <= 1e-4f);
+                printf("  [%s] %-16s %-17s | max_err=%.6f | match=%d/8\n",
+                       ok ? "PASS" : "FAIL", tnames[ti], mnames[mi], me, match);
+                if (!ok) failures++;
+                free(lr); free(lt);
+                cpu_scalar_free(sc);
+                d3d12_pc_state_free(dg);
+            }
+            /* Also test KV-FP16 & KV-INT8 & Burst & Prefill on T158 */
+            SilD3d12PcState* d16 = d3d12_pc_state_create_kv(t158, targets[ti], SIL_KV_FP16, 0, "kernels");
+            if (d16) {
+                SilScalarState* sc = cpu_scalar_create_kv(t158, 1, 0, SIL_KV_FP16);
+                float* lr = (float*)malloc((size_t)t158->cfg.vocab_size * sizeof(float));
+                float* lt = (float*)malloc((size_t)t158->cfg.vocab_size * sizeof(float));
+                int32_t toks[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+                int32_t tr = 0, tg = 0;
+                for (int p = 0; p < 8; p++) {
+                    tr = cpu_scalar_forward_token(sc, toks[p], p, (p == 7) ? lr : NULL);
+                    tg = d3d12_pc_forward_token(d16, toks[p], p, (p == 7) ? lt : NULL);
+                }
+                float me = 0.0f;
+                for (int v = 0; v < t158->cfg.vocab_size; v++) {
+                    float d = fabsf(lt[v] - lr[v]);
+                    if (d > me) me = d;
+                }
+                int ok = (tr == tg && me <= 5e-4f);
+                printf("  [%s] %-16s %-17s | max_err=%.6f | %s\n",
+                       ok ? "PASS" : "FAIL", tnames[ti], "T158 KV-FP16", me, (tr == tg) ? "EXACT" : "DIFF");
+                if (!ok) failures++;
+                free(lr); free(lt);
+                cpu_scalar_free(sc);
+                d3d12_pc_state_free(d16);
+            }
+            SilD3d12PcState* d8 = d3d12_pc_state_create_kv(t158, targets[ti], SIL_KV_INT8, 0, "kernels");
+            if (d8) {
+                SilScalarState* sc = cpu_scalar_create_kv(t158, 1, 0, SIL_KV_INT8);
+                float* lr = (float*)malloc((size_t)t158->cfg.vocab_size * sizeof(float));
+                float* lt = (float*)malloc((size_t)t158->cfg.vocab_size * sizeof(float));
+                int32_t toks[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+                int32_t tr = 0, tg = 0;
+                for (int p = 0; p < 8; p++) {
+                    tr = cpu_scalar_forward_token(sc, toks[p], p, (p == 7) ? lr : NULL);
+                    tg = d3d12_pc_forward_token(d8, toks[p], p, (p == 7) ? lt : NULL);
+                }
+                float me = 0.0f;
+                for (int v = 0; v < t158->cfg.vocab_size; v++) {
+                    float d = fabsf(lt[v] - lr[v]);
+                    if (d > me) me = d;
+                }
+                int ok = (tr == tg && me <= 5e-3f);
+                printf("  [%s] %-16s %-17s | max_err=%.6f | %s\n",
+                       ok ? "PASS" : "FAIL", tnames[ti], "T158 KV-INT8", me, (tr == tg) ? "EXACT" : "DIFF");
+                if (!ok) failures++;
+                free(lr); free(lt);
+                cpu_scalar_free(sc);
+                d3d12_pc_state_free(d8);
+            }
+        }
+        /* Burst + Prefill parity on RDNA3 T158 */
+        SilD3d12PcState* db = d3d12_pc_state_create_kv(t158, SIL_D3D12_PC_RDNA3, SIL_KV_FP32, 1, "kernels");
+        if (db) {
+            int32_t btoks[8] = {0}, rtoks[8] = {0};
+            SilScalarState* sc = cpu_scalar_create_kv(t158, 1, 0, SIL_KV_FP32);
+            int32_t cur = 1;
+            for (int p = 0; p < 8; p++) {
+                rtoks[p] = cpu_scalar_forward_token(sc, cur, p, NULL);
+                cur = rtoks[p];
+            }
+            d3d12_pc_forward_burst(db, 1, 0, 8, btoks);
+            int match = 0;
+            for (int p = 0; p < 8; p++) if (btoks[p] == rtoks[p]) match++;
+            int ok = (match == 8);
+            printf("  [%s] %-34s | match=%d/8\n", ok ? "PASS" : "FAIL", "RDNA3 Burst Decode (8 steps)", match);
+            if (!ok) failures++;
+            cpu_scalar_free(sc);
+            d3d12_pc_state_free(db);
+        }
+    }
+#endif
+
+    sil_model_free(t158_flags);
+    sil_model_free(fp32_flags);
+    sil_model_free(t158);
+    sil_model_free(q4);
+    sil_model_free(fp32);
 
     if (failures == 0) {
         printf("[SELF-TEST] ALL CHECKS PASSED\n");
