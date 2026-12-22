@@ -66,14 +66,22 @@ $vkOps = @(
     @("OP_ROPE","tr_rope"),
     @("OP_ATTN_FWD","tr_attn_fwd"), @("OP_ATTN_BWD_DQ","tr_attn_bwd_dq"), @("OP_ATTN_BWD_DKV","tr_attn_bwd_dkv"),
     @("OP_GLU_FWD","tr_glu_fwd"), @("OP_GLU_BWD","tr_glu_bwd"),
-    @("OP_CE","tr_ce"), @("OP_ADAMW","tr_adamw"), @("OP_GNORM","tr_gnorm"),
+    @("OP_CE","tr_ce"), @("OP_ADAMW","tr_adamw"), @("OP_GNORM","tr_gnorm"), @("OP_ADD_RMS_FWD","tr_add_rms_fwd"),
     @("OP_MUON_PREP","tr_muon_prep"), @("OP_MUON_SCALE","tr_muon_scale"), @("OP_NORMUON_APPLY","tr_normuon_apply")
 )
 foreach ($p in $vkOps) {
     & $glslang -V --target-env vulkan1.3 "-D$($p[0])" kernels\rdna3_vk_train_ops.comp -o "$spvDir\$($p[1]).spv" | Out-Null
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
-Write-Host "  Compiled $(3 + $vkOps.Count) SPIR-V shader objects -> build\spv\"
+$faModes = @(@(0,"fwd"), @(1,"dq"), @(2,"dkv"))
+$faHds   = @(32, 64, 128)
+foreach ($fm in $faModes) {
+    foreach ($fh in $faHds) {
+        & $glslang -V --target-env vulkan1.3 "-DFA_MODE=$($fm[0])" "-DFA_HD=$fh" kernels\rdna3_vk_flashattn_wmma.comp -o "$spvDir\tr_fa_wmma_$($fm[1])_$fh.spv" | Out-Null
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    }
+}
+Write-Host "  Compiled $(3 + $vkOps.Count + 9) SPIR-V shader objects -> build\spv\"
 
 # 3. Compile C/C++ objects (-O3 -march=raptorlake -Werror)
 $cflags = @(

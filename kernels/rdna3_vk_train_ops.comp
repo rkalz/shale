@@ -29,8 +29,9 @@ layout(std430, set = 0, binding = 7) buffer B7 { uint u[]; } b7;
 #define ST_F(buf, idx, val) buf.u[idx] = floatBitsToUint(val)
 
 void atomic_add_f_b2(uint idx, float val) {
+    if (val == 0.0) return;
     uint old = b2.u[idx];
-    for (uint iter = 0u; iter < 64u; iter++) {
+    for (;;) {
         uint next = floatBitsToUint(uintBitsToFloat(old) + val);
         uint res = atomicCompSwap(b2.u[idx], old, next);
         if (res == old) break;
@@ -39,8 +40,9 @@ void atomic_add_f_b2(uint idx, float val) {
 }
 
 void atomic_add_f_b1(uint idx, float val) {
+    if (val == 0.0) return;
     uint old = b1.u[idx];
-    for (uint iter = 0u; iter < 64u; iter++) {
+    for (;;) {
         uint next = floatBitsToUint(uintBitsToFloat(old) + val);
         uint res = atomicCompSwap(b1.u[idx], old, next);
         if (res == old) break;
@@ -79,7 +81,7 @@ float wg_max(float v, uint tid, uint nthreads) {
 }
 
 /* ============================================================================
- * 1. OP_CAST_F16: FP32 [R, C] -> packed FP16 [R_pad, C_pad] (uint stride C_pad/2)
+ * 1. OP_CAST_F16: Coalesced 2-uint (4 FP16) per thread (stride 256/WG)
  *    p0 = R, p1 = C, p2 = R_pad, p3 = C_pad. b0 = src_f32, b1 = dst_f16_u32
  * ============================================================================ */
 #if defined(OP_CAST_F16)
@@ -88,16 +90,19 @@ void main() {
     uint R = pc.p0, C = pc.p1, R_pad = pc.p2, C_pad = pc.p3;
     uint C2 = C_pad >> 1;
     uint total = R_pad * C2;
-    uint gid = gl_GlobalInvocationID.x;
-    if (gid >= total) return;
-    uint r = gid / C2;
-    uint c = (gid - r * C2) << 1;
-    float v0 = 0.0, v1 = 0.0;
-    if (r < R) {
-        if (c < C) v0 = LD_F(b0, r * C + c);
-        if (c + 1u < C) v1 = LD_F(b0, r * C + c + 1u);
+    uint wbase = gl_WorkGroupID.x * 512u + gl_LocalInvocationID.x;
+    for (uint k = 0u; k < 2u; k++) {
+        uint gid = wbase + k * 256u;
+        if (gid >= total) break;
+        uint r = gid / C2;
+        uint c = (gid - r * C2) << 1;
+        float v0 = 0.0, v1 = 0.0;
+        if (r < R) {
+            if (c < C) v0 = LD_F(b0, r * C + c);
+            if (c + 1u < C) v1 = LD_F(b0, r * C + c + 1u);
+        }
+        b1.u[gid] = packHalf2x16(vec2(v0, v1));
     }
-    b1.u[gid] = packHalf2x16(vec2(v0, v1));
 }
 
 /* ============================================================================
@@ -160,39 +165,47 @@ void main() {
 }
 
 /* ============================================================================
- * 3. OP_ZERO: b0[0..p0-1] = 0
+ * 3. OP_ZERO: Coalesced 4-float/thread (stride 256/WG) b0[0..p0-1] = 0
  * ============================================================================ */
 #elif defined(OP_ZERO)
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 void main() {
-    uint i = gl_GlobalInvocationID.x;
-    if (i < pc.p0) b0.u[i] = 0u;
-}
-
-/* ============================================================================
- * 4. OP_ADD: b0[i] += asfloat(p1) * b1[i]
- * ============================================================================ */
-#elif defined(OP_ADD)
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
-void main() {
-    uint i = gl_GlobalInvocationID.x;
-    if (i < pc.p0) {
-        float sc = uintBitsToFloat(pc.p1);
-        ST_F(b0, i, LD_F(b0, i) + sc * LD_F(b1, i));
+    uint n = pc.p0;
+    uint wbase = gl_WorkGroupID.x * 1024u + gl_LocalInvocationID.x;
+    for (uint k = 0u; k < 4u; k++) {
+        uint i = wbase + k * 256u;
+        if (i < n) b0.u[i] = 0u;
     }
 }
 
 /* ============================================================================
- * 5. OP_AXPBY: b0[i] = asfloat(p1) * b1[i] + asfloat(p2) * b2[i]
+ * 4. OP_ADD: Coalesced 4-float/thread (stride 256/WG) b0[i] += sc * b1[i]
+ * ============================================================================ */
+#elif defined(OP_ADD)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+void main() {
+    uint n = pc.p0;
+    float sc = uintBitsToFloat(pc.p1);
+    uint wbase = gl_WorkGroupID.x * 1024u + gl_LocalInvocationID.x;
+    for (uint k = 0u; k < 4u; k++) {
+        uint i = wbase + k * 256u;
+        if (i < n) ST_F(b0, i, LD_F(b0, i) + sc * LD_F(b1, i));
+    }
+}
+
+/* ============================================================================
+ * 5. OP_AXPBY: Coalesced 4-float/thread (stride 256/WG) b0[i] = a*b1[i] + b*b2[i]
  * ============================================================================ */
 #elif defined(OP_AXPBY)
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 void main() {
-    uint i = gl_GlobalInvocationID.x;
-    if (i < pc.p0) {
-        float a = uintBitsToFloat(pc.p1);
-        float b = uintBitsToFloat(pc.p2);
-        ST_F(b0, i, a * LD_F(b1, i) + b * LD_F(b2, i));
+    uint n = pc.p0;
+    float a = uintBitsToFloat(pc.p1);
+    float b = uintBitsToFloat(pc.p2);
+    uint wbase = gl_WorkGroupID.x * 1024u + gl_LocalInvocationID.x;
+    for (uint k = 0u; k < 4u; k++) {
+        uint i = wbase + k * 256u;
+        if (i < n) ST_F(b0, i, a * LD_F(b1, i) + b * LD_F(b2, i));
     }
 }
 
@@ -588,50 +601,52 @@ void main() {
 }
 
 /* ============================================================================
- * 15. OP_GLU_FWD: p0 = n, p1 = use_silu (0=ReLU^2-GLU, 1=SiLU-GLU)
+ * 15. OP_GLU_FWD: Coalesced 4-float/thread (stride 256/WG). p0 = n, p1 = use_silu
  *     b0 = gate, b1 = up, b2 = out
  * ============================================================================ */
 #elif defined(OP_GLU_FWD)
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 void main() {
-    uint i = gl_GlobalInvocationID.x;
-    if (i >= pc.p0) return;
-    float g = LD_F(b0, i);
-    float u = LD_F(b1, i);
-    float act;
-    if (pc.p1 != 0u) {
-        float sg = 1.0 / (1.0 + exp(-g));
-        act = g * sg * u;
-    } else {
-        act = (g > 0.0) ? (g * g * u) : 0.0;
+    uint n = pc.p0, us = pc.p1;
+    uint wbase = gl_WorkGroupID.x * 1024u + gl_LocalInvocationID.x;
+    for (uint k = 0u; k < 4u; k++) {
+        uint i = wbase + k * 256u;
+        if (i >= n) break;
+        float g = LD_F(b0, i);
+        float u = LD_F(b1, i);
+        float act = (us != 0u) ? (g / (1.0 + exp(-g)) * u) : ((g > 0.0) ? (g * g * u) : 0.0);
+        ST_F(b2, i, act);
     }
-    ST_F(b2, i, act);
 }
 
 /* ============================================================================
- * 16. OP_GLU_BWD: p0 = n, p1 = use_silu
+ * 16. OP_GLU_BWD: Coalesced 4-float/thread (stride 256/WG). p0 = n, p1 = use_silu
  *     b0 = dOut, b1 = gate, b2 = up, b3 = dGate, b4 = dUp
  * ============================================================================ */
 #elif defined(OP_GLU_BWD)
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 void main() {
-    uint i = gl_GlobalInvocationID.x;
-    if (i >= pc.p0) return;
-    float dout = LD_F(b0, i);
-    float g = LD_F(b1, i);
-    float u = LD_F(b2, i);
-    float dg, du;
-    if (pc.p1 != 0u) {
-        float sg = 1.0 / (1.0 + exp(-g));
-        float si = g * sg;
-        du = dout * si;
-        dg = dout * u * (sg + si * (1.0 - sg));
-    } else {
-        dg = (g > 0.0) ? (dout * (2.0 * g) * u) : 0.0;
-        du = (g > 0.0) ? (dout * (g * g)) : 0.0;
+    uint n = pc.p0, us = pc.p1;
+    uint wbase = gl_WorkGroupID.x * 1024u + gl_LocalInvocationID.x;
+    for (uint k = 0u; k < 4u; k++) {
+        uint i = wbase + k * 256u;
+        if (i >= n) break;
+        float dout = LD_F(b0, i);
+        float g = LD_F(b1, i);
+        float u = LD_F(b2, i);
+        float dg, du;
+        if (us != 0u) {
+            float sg = 1.0 / (1.0 + exp(-g));
+            float si = g * sg;
+            du = dout * si;
+            dg = dout * u * (sg + si * (1.0 - sg));
+        } else {
+            dg = (g > 0.0) ? (dout * (2.0 * g) * u) : 0.0;
+            du = (g > 0.0) ? (dout * (g * g)) : 0.0;
+        }
+        ST_F(b3, i, dg);
+        ST_F(b4, i, du);
     }
-    ST_F(b3, i, dg);
-    ST_F(b4, i, du);
 }
 
 /* ============================================================================
@@ -700,43 +715,81 @@ void main() {
 }
 
 /* ============================================================================
- * 18. OP_ADAMW: p0=n, p1=lr, p2=b1, p3=b2, p4=eps, p5=wd, p6=bc1, p7=bc2, p8=gs
+ * 18. OP_ADAMW: Coalesced 4-float/thread (stride 256/WG)
+ *     p0=n, p1=lr, p2=b1, p3=b2, p4=eps, p5=wd, p6=bc1, p7=bc2, p8=gs
  *     b0=G, b1=W, b2=M, b3=V
  * ============================================================================ */
 #elif defined(OP_ADAMW)
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 void main() {
-    uint i = gl_GlobalInvocationID.x;
-    if (i >= pc.p0) return;
+    uint n = pc.p0;
     float lr = uintBitsToFloat(pc.p1), beta1 = uintBitsToFloat(pc.p2), beta2 = uintBitsToFloat(pc.p3);
     float eps = uintBitsToFloat(pc.p4), wd = uintBitsToFloat(pc.p5);
     float bc1 = uintBitsToFloat(pc.p6), bc2 = uintBitsToFloat(pc.p7), gs = uintBitsToFloat(pc.p8);
-    float g = LD_F(b0, i) * gs;
-    float w = LD_F(b1, i);
-    float m = LD_F(b2, i);
-    float v = LD_F(b3, i);
-    m = beta1 * m + (1.0 - beta1) * g;
-    v = beta2 * v + (1.0 - beta2) * g * g;
-    float mh = m / bc1;
-    float vh = v / bc2;
-    w = w * (1.0 - lr * wd) - lr * (mh / (sqrt(vh) + eps));
-    ST_F(b1, i, w);
-    ST_F(b2, i, m);
-    ST_F(b3, i, v);
+    float inv_bc1 = 1.0 / bc1, inv_bc2 = 1.0 / bc2, decay = 1.0 - lr * wd;
+    uint wbase = gl_WorkGroupID.x * 1024u + gl_LocalInvocationID.x;
+    for (uint k = 0u; k < 4u; k++) {
+        uint i = wbase + k * 256u;
+        if (i >= n) break;
+        float g = LD_F(b0, i) * gs;
+        float w = LD_F(b1, i);
+        float m = beta1 * LD_F(b2, i) + (1.0 - beta1) * g;
+        float v = beta2 * LD_F(b3, i) + (1.0 - beta2) * g * g;
+        w = w * decay - lr * ((m * inv_bc1) / (sqrt(v * inv_bc2) + eps));
+        ST_F(b1, i, w);
+        ST_F(b2, i, m);
+        ST_F(b3, i, v);
+    }
 }
 
 /* ============================================================================
- * 19. OP_GNORM: p0 = n. b0 = G, b1 = partial_sum[1] (atomic CAS add)
+ * 19. OP_GNORM: Coalesced 4-float/thread (stride 256/WG) sum of squares
+ *     p0 = n. b0 = G, b1 = partial_sum[1]
  * ============================================================================ */
 #elif defined(OP_GNORM)
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 void main() {
     uint n = pc.p0;
     uint tid = gl_LocalInvocationID.x;
-    uint gid = gl_GlobalInvocationID.x;
-    float v = (gid < n) ? LD_F(b0, gid) : 0.0;
-    float tot = wg_sum(v * v, tid, 256u);
+    uint wbase = gl_WorkGroupID.x * 1024u + tid;
+    float s = 0.0;
+    for (uint k = 0u; k < 4u; k++) {
+        uint i = wbase + k * 256u;
+        if (i < n) {
+            float v = LD_F(b0, i);
+            s += v * v;
+        }
+    }
+    float tot = wg_sum(s, tid, 256u);
     if (tid == 0u) atomic_add_f_b1(0u, tot);
+}
+
+/* ============================================================================
+ * 23. OP_ADD_RMS_FWD: Fused Residual Add + RMSNorm Fwd (saves 1 pass + 1 barrier!)
+ *     p0 = BS, p1 = n, p2 = asuint(eps)
+ *     b0 = x_a, b1 = x_b, b2 = W, b3 = x_out, b4 = y_norm, b5 = inv_rms[BS]
+ *     Dispatch: (BS, 1, 1)
+ * ============================================================================ */
+#elif defined(OP_ADD_RMS_FWD)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+void main() {
+    uint BS = pc.p0, n = pc.p1;
+    float eps = uintBitsToFloat(pc.p2);
+    uint r = gl_WorkGroupID.x;
+    if (r >= BS) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint base = r * n;
+    float ss = 0.0;
+    for (uint i = tid; i < n; i += 256u) {
+        float v = LD_F(b0, base + i) + LD_F(b1, base + i);
+        ST_F(b3, base + i, v);
+        ss += v * v;
+    }
+    float inv = inversesqrt(wg_sum(ss, tid, 256u) / float(n) + eps);
+    if (tid == 0u) ST_F(b5, r, inv);
+    for (uint i = tid; i < n; i += 256u) {
+        ST_F(b4, base + i, LD_F(b3, base + i) * inv * LD_F(b2, i));
+    }
 }
 
 /* ============================================================================
