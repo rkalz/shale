@@ -309,6 +309,7 @@ void main() {
     }
 
     if (k_beg < k_end) {
+#if WMMA_MODE == 1
         /* Prologue: load first tile directly into LDS */
         {
             uvec4 av, bv;
@@ -321,7 +322,7 @@ void main() {
         }
         barrier();
 
-        /* Software-pipelined K-loop: prefetch next tile into registers during WMMA */
+        /* Software-pipelined K-loop (NT mode): prefetch next tile into registers during WMMA */
         for (uint k0 = k_beg; k0 < k_end; k0 += 32u) {
             uint k_next = k0 + 32u;
             bool has_next = (k_next < k_end);
@@ -338,25 +339,13 @@ void main() {
                 coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0, a1;
                 coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0, b1, b2, b3;
 
-#if WMMA_MODE == 2
-                coopMatLoad(a0, sA, ks * 17u + (sg_m >> 3),         17u, gl_CooperativeMatrixLayoutColumnMajor);
-                coopMatLoad(a1, sA, ks * 17u + ((sg_m + 16u) >> 3), 17u, gl_CooperativeMatrixLayoutColumnMajor);
-#else
                 coopMatLoad(a0, sA, sg_m * 5u + ks8,         5u, gl_CooperativeMatrixLayoutRowMajor);
                 coopMatLoad(a1, sA, (sg_m + 16u) * 5u + ks8, 5u, gl_CooperativeMatrixLayoutRowMajor);
-#endif
 
-#if WMMA_MODE == 1
                 coopMatLoad(b0, sB, (sg_n +  0u) * 5u + ks8, 5u, gl_CooperativeMatrixLayoutColumnMajor);
                 coopMatLoad(b1, sB, (sg_n + 16u) * 5u + ks8, 5u, gl_CooperativeMatrixLayoutColumnMajor);
                 coopMatLoad(b2, sB, (sg_n + 32u) * 5u + ks8, 5u, gl_CooperativeMatrixLayoutColumnMajor);
                 coopMatLoad(b3, sB, (sg_n + 48u) * 5u + ks8, 5u, gl_CooperativeMatrixLayoutColumnMajor);
-#else
-                coopMatLoad(b0, sB, ks * 17u + ((sg_n +  0u) >> 3), 17u, gl_CooperativeMatrixLayoutRowMajor);
-                coopMatLoad(b1, sB, ks * 17u + ((sg_n + 16u) >> 3), 17u, gl_CooperativeMatrixLayoutRowMajor);
-                coopMatLoad(b2, sB, ks * 17u + ((sg_n + 32u) >> 3), 17u, gl_CooperativeMatrixLayoutRowMajor);
-                coopMatLoad(b3, sB, ks * 17u + ((sg_n + 48u) >> 3), 17u, gl_CooperativeMatrixLayoutRowMajor);
-#endif
 
                 c00 = coopMatMulAdd(a0, b0, c00);
                 c01 = coopMatMulAdd(a0, b1, c01);
@@ -377,6 +366,50 @@ void main() {
                 barrier();
             }
         }
+#else
+        /* Lean lower-VGPR direct load-to-LDS K-loop (NN / TN / Split-K) */
+        for (uint k0 = k_beg; k0 < k_end; k0 += 32u) {
+            {
+                uvec4 av, bv;
+                uint idx = tid;
+                WMMA_LOAD_A(k0, av); WMMA_LOAD_B(k0, bv);
+                WMMA_STORE_SA(av);   WMMA_STORE_SB(bv);
+                idx = tid + 256u;
+                WMMA_LOAD_A(k0, av); WMMA_LOAD_B(k0, bv);
+                WMMA_STORE_SA(av);   WMMA_STORE_SB(bv);
+            }
+            barrier();
+
+            for (uint ks = 0u; ks < 32u; ks += 16u) {
+                uint ks8 = ks >> 3;
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a0, a1;
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b0, b1, b2, b3;
+
+#if WMMA_MODE == 2
+                coopMatLoad(a0, sA, ks * 17u + (sg_m >> 3),         17u, gl_CooperativeMatrixLayoutColumnMajor);
+                coopMatLoad(a1, sA, ks * 17u + ((sg_m + 16u) >> 3), 17u, gl_CooperativeMatrixLayoutColumnMajor);
+#else
+                coopMatLoad(a0, sA, sg_m * 5u + ks8,         5u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(a1, sA, (sg_m + 16u) * 5u + ks8, 5u, gl_CooperativeMatrixLayoutRowMajor);
+#endif
+
+                coopMatLoad(b0, sB, ks * 17u + ((sg_n +  0u) >> 3), 17u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(b1, sB, ks * 17u + ((sg_n + 16u) >> 3), 17u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(b2, sB, ks * 17u + ((sg_n + 32u) >> 3), 17u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(b3, sB, ks * 17u + ((sg_n + 48u) >> 3), 17u, gl_CooperativeMatrixLayoutRowMajor);
+
+                c00 = coopMatMulAdd(a0, b0, c00);
+                c01 = coopMatMulAdd(a0, b1, c01);
+                c02 = coopMatMulAdd(a0, b2, c02);
+                c03 = coopMatMulAdd(a0, b3, c03);
+                c10 = coopMatMulAdd(a1, b0, c10);
+                c11 = coopMatMulAdd(a1, b1, c11);
+                c12 = coopMatMulAdd(a1, b2, c12);
+                c13 = coopMatMulAdd(a1, b3, c13);
+            }
+            barrier();
+        }
+#endif
     }
 
     if (out_m0 + 16u <= pc.M) {

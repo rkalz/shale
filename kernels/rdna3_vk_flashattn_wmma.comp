@@ -286,14 +286,20 @@ void main() {
     }
 
     if (qpos < S) {
+        uint write_f16 = pc.p5;
         float inv_l = (l_sum > 0.0) ? (1.0 / l_sum) : 0.0;
         if (half_id == 0u) {
             ST_F(b4, (b * S + qpos) * nh + h, m_max * float(LN2) + log(max(l_sum, 1e-30)));
         }
         uint qrow = (b * S + qpos) * qdim + h * uint(FA_HD);
         uint o_base = (sg * 16u + r_sg) * uint(FA_HD);
-        for (uint j = half_id; j < uint(FA_HD); j += 2u) {
-            ST_F(b3, qrow + j, sO[o_base + j] * inv_l);
+        for (uint j2 = half_id; j2 < (uint(FA_HD) >> 1); j2 += 2u) {
+            uint j = j2 << 1;
+            float v0 = sO[o_base + j]      * inv_l;
+            float v1 = sO[o_base + j + 1u] * inv_l;
+            ST_F(b3, qrow + j,      v0);
+            ST_F(b3, qrow + j + 1u, v1);
+            if (write_f16 != 0u) b5.u[(qrow >> 1) + j2] = packHalf2x16(vec2(v0, v1));
         }
     }
 
