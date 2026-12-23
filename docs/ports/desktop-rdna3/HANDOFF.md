@@ -30,6 +30,10 @@ powershell -ExecutionPolicy Bypass -File .\scripts\desktop\build_desktop.ps1
 ssh rofael@localhost "cd /mnt/c/Users/aleez/.gemini/antigravity/scratch/shale && bash scripts/desktop/build_desktop.sh && ./build/wsl/shale --self-test && ./build/wsl/shale --train-check"
 ```
 
-## 3. Ready for Phase C — Mildly Viable Model (`Shale-125M` Organic + SFT)
-- Download large organic corpus (`FineWeb-Edu` + `WikiText-103` + human SFT) onto **`F:\shale-data\`**.
-- Train `8K` or `16K` BPE (`OP_CE` handles `>4K` via 2-pass online softmax), pretrain `Shale-125M` on Windows `VK-WMMA` at **`~236M tok/hr` (AdamW `B=32`) / `~189M tok/hr` (exact Polar Express `NorMuon` `B=32, ga=2`)** with `RelaxQAT + QKNorm/VRes/Softcap`, and run an organic A/B with `--attnres`!
+## 3. Phase C Complete — `Shale-125M` Organic v5 (`F:\shale-data\models\`)
+- **AMP Loss-Scaling Fix (`vk_wmma_train.cpp`):** Unscaled `ce_scale = 1.0f` / `fa_grad_scale = 1.0f` + FP32 `1/total_valid_toks` unscale before clip/opt eliminates FP16 cross-entropy non-target underflow on `V=8192`.
+- **Desktop Monitor (`src/ui/desktop/`):** Live Task Manager & training dashboard (`build/win/shale_monitor.exe`, `http://localhost:8138`), ADL2 RDNA 3 board power sensor `73`, DXGI/PDH GPU+VRAM+Disk, 24-thread P/E CPU grid, loss curve, models list, and log tail.
+- **3-Way Pilot (`150` steps, `B=16, ga=2, S=512`):** `NorMuon (0x7)` `4.8338` (`125.69` PPL, `46.6k tok/s`) vs `NorMuon+AttnRes (0x17)` `4.6821` (`108.00` PPL, `36.5k tok/s`) vs `AdamW (0x7)` `5.6557` (`285.92` PPL, `54.0k tok/s`).
+- **`Shale-125M-v5-Base` (`6,000` steps = `196.6M` tok, `1h 03m 56s`, `51.4k tok/s`, `47.97 MB` `T158`):** `organic_valid` **`1.376` BPB (`57.10` PPL)**, `WT-103 Test` **`31.52` PPL (`1.480` BPB)**, `BLiMP 22/24`, `Cloze 23/24`, `Gen64 53/64`.
+- **`Shale-125M-v5-SFT` (`400` steps, `17,558` pairs, `2m 2s`, `58.6k tok/s`, `47.97 MB` `T158`):** `organic_valid` **`1.408` BPB (`62.64` PPL)**, **`BLiMP 23/24 (95.8%)`**, **`Cloze 23/24 (95.8%)`**, **`Gen64 55/64 (85.9%)`**, **`RealUse 24/32 (75.0%)`**, **`Rep4 8.9%`**, `Noise 0/12`, `100% EXACT` `--verify`, **`1,157.81 tok/s`** `RX Burst` / **`1,155.15 tok/s`** `AVX-VNNI INT8`.
+- See [09 — Phase C Report](09-phase-c-shale-125m-organic-v5.md).

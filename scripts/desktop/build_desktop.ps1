@@ -140,3 +140,13 @@ Write-Host "[4/4] Linking $outExe..."
 & $clangxx -static @objs -o $outExe -lwinmm -lm -lole32 -luuid
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host "[DONE] Built $outExe cleanly (0 warnings)."
+
+# 5. Build desktop utilization & training monitor (zero hard PE imports on dxgi/pdh/atiadlxx/psapi)
+$monExe = Join-Path $outDir "shale_monitor.exe"
+$monObj = Join-Path $objDir "desktop_monitor.o"
+Write-Host "[5/5] Building $monExe..."
+& $clangxx -O3 -std=c++17 -march=raptorlake -Wall -Wextra -Werror -c "src/ui/desktop/desktop_monitor.cpp" -o $monObj
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& $clangxx -static $monObj -o $monExe -lws2_32
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+Write-Host "[DONE] Built $monExe cleanly (0 warnings)."

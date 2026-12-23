@@ -830,12 +830,10 @@ struct VkTrCtx {
         return -1;
     }
     static float fa_grad_scale(uint32_t B, uint32_t S) {
-        /* 64x keeps cross-entropy gradients well above FP16 subnormal (~1e-2)
-         * and 4000x below FP16 overflow (65504) even on aggressive NorMuon steps. */
-        float gs = (float)(B * S);
-        if (gs < 1.0f) gs = 1.0f;
-        if (gs > 64.0f) gs = 64.0f;
-        return gs;
+        /* With AMP unscaled cross-entropy (ce_scale=1.0), gradients are already
+         * O(1e-4..1e0) in FP16 range; extra pre-scaling is unnecessary. */
+        (void)B; (void)S;
+        return 1.0f;
     }
     void attn_fwd(const VkTBuf* Q, const VkTBuf* K, const VkTBuf* V, VkTBuf* O, VkTBuf* LSE,
                   uint32_t B, uint32_t S, uint32_t nh, uint32_t n_kv, uint32_t hd, VkTBuf* o_f16 = nullptr) {
@@ -1529,7 +1527,9 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
         }
         ctx.dispatch_wmma(1u, &ctx.f16_B, &lm_ptr->w16, &logits, BS, V_pad, d, 0u);
         {
-            float ce_scale = (with_loss_grad && valid_cnt > 0u) ? (1.0f / (float)(valid_cnt * (uint32_t)ga)) : 0.0f;
+            /* AMP loss scaling: keep CE grad unscaled (1.0) so FP16 non-target gradients
+             * never underflow below 5.96e-8; unscale by 1/total_valid_toks at clip/opt. */
+            float ce_scale = (with_loss_grad && valid_cnt > 0u) ? 1.0f : 0.0f;
             uint32_t p[16] = { BS, V, V_pad, vk_as_u32(ce_scale), with_loss_grad ? 1u : 0u, use_softcap };
             const VkTBuf* b[8] = { &logits, &ids_tgt, &ctx.f16_A, &losses };
             ctx.dispatch_op(ctx.p_ce, p, b, BS);
@@ -1550,6 +1550,7 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
         }
         double step_loss = 0.0;
         float sq_sum = 0.0f;
+        uint64_t total_valid_toks = 0;
 
         for (int g = 0; g < ga; g++) {
             uint32_t valid_cnt = 0;
@@ -1658,6 +1659,7 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
             ctx.copy_buf(&ctx.stage_up, &emb_pos, (VkDeviceSize)BS * 4ULL, (VkDeviceSize)(4u * BS + 516u) * 4ULL, 0);
             ctx.bar_t2c();
 
+            total_valid_toks += (uint64_t)valid_cnt;
             run_fwd_graph(valid_cnt, true);
 
             /* Backward LM head & final RMSNorm (f16_A=dlogits, f16_B=d_tmp already in FP16!) */
@@ -1881,16 +1883,26 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
         }
         last_loss = (float)(step_loss / (double)ga);
 
-        float norm = sqrtf(sq_sum);
+        float inv_tok = (total_valid_toks > 0u) ? (1.0f / (float)total_valid_toks) : 1.0f;
+        float norm = sqrtf(sq_sum) * inv_tok;
         float clip = (opts->grad_clip > 0.0f) ? opts->grad_clip : 1.0f;
-        float gscale = (norm > clip) ? (clip / (norm + 1e-6f)) : 1.0f;
+        float gscale = ((norm > clip) ? (clip / (norm + 1e-6f)) : 1.0f) * inv_tok;
 
         float lr = opts->lr > 0.0f ? opts->lr : 1e-3f;
         float min_lr = opts->min_lr > 0.0f ? opts->min_lr : lr * 0.1f;
         if (opts->steps > 1) {
-            float prog = (float)(step - 1) / (float)(opts->steps - 1);
-            if (opts->lr_sched == 0) lr = min_lr + 0.5f * (lr - min_lr) * (1.0f + cosf(3.14159265f * prog));
-            else if (prog > 0.8f) lr = lr + (min_lr - lr) * ((prog - 0.8f) / 0.2f);
+            int warmup_s = (opts->steps >= 100) ? (opts->steps / 25) : 0;
+            if (warmup_s > 200) warmup_s = 200;
+            if (warmup_s > 0 && step <= warmup_s) {
+                lr = lr * ((float)step / (float)warmup_s);
+            } else {
+                float denom = (float)(opts->steps - 1 - warmup_s);
+                float prog = (denom > 0.0f) ? ((float)(step - 1 - warmup_s) / denom) : 1.0f;
+                if (prog < 0.0f) prog = 0.0f;
+                if (prog > 1.0f) prog = 1.0f;
+                if (opts->lr_sched == 0) lr = min_lr + 0.5f * (lr - min_lr) * (1.0f + cosf(3.14159265f * prog));
+                else if (prog > 0.8f) lr = lr + (min_lr - lr) * ((prog - 0.8f) / 0.2f);
+            }
         }
         float bc1 = 1.0f - powf(0.9f, (float)step);
         float bc2 = 1.0f - powf(0.95f, (float)step);
@@ -1962,11 +1974,13 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
             }
         }
 
-        if (step == 1 || step == opts->steps || (step % 10 == 0)) {
+        int log_every = (opts->steps >= 1000) ? 50 : 10;
+        if (step == 1 || step == opts->steps || (step % log_every == 0)) {
             double dt = sil_now_sec() - t_start;
             double tok_s = ((double)step * BS * ga) / (dt > 1e-6 ? dt : 1e-6);
             printf("  [VK-TRAIN] step %4d/%4d | loss=%.4f | lr=%.5f | %.1f tok/s | qat_a=%.2f\n",
                    step, opts->steps, last_loss, lr, tok_s, qat_alpha);
+            fflush(stdout);
         }
 
         if (eval_toks && opts->eval_every > 0 && ((step % opts->eval_every == 0) || step == opts->steps)) {
@@ -2018,6 +2032,7 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
             float val_loss = (ev_cnt > 0u) ? (float)(ev_sum / (double)ev_cnt) : 0.0f;
             printf("  [EVAL]     step %4d/%4d | val_loss=%.4f | val_ppl=%.2f (%d batches)\n",
                    step, opts->steps, val_loss, expf(val_loss), n_eb);
+            fflush(stdout);
         }
 
         if (opts->ckpt_every > 0 && opts->out_prefix && (step % opts->ckpt_every == 0) && step < opts->steps) {
@@ -2028,6 +2043,7 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
                 snprintf(cdst, sizeof(cdst), "%s_ckpt_fp32.sil", opts->out_prefix);
                 if (sil_model_save(ck, ctmp) == 0 && sil_atomic_replace_file(ctmp, cdst) == 0) {
                     printf("  [CKPT]     Saved %s (step %d)\n", cdst, step);
+                    fflush(stdout);
                 }
                 sil_model_free(ck);
             }

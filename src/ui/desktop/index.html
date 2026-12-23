@@ -1,0 +1,561 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+<title>Shale // Desktop RDNA 3 Monitor</title>
+<style>
+  *{box-sizing:border-box}
+  html,body{height:100%;margin:0;overflow:hidden}
+  body{display:flex;flex-direction:column;background:#0e1117;color:#e6edf3;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px}
+  @media(max-width:1020px){html,body{height:auto;overflow:auto}.wrap{grid-template-columns:1fr!important;flex:none;height:auto}.tm{min-height:480px;height:auto;overflow:visible}}
+  @media(max-width:740px){.tm{grid-template-columns:1fr}}
+  .top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;padding:9px 14px;background:#161b22;border-bottom:1px solid #2d3542;flex-shrink:0}
+  .brand-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+  .brand{font-size:15px;font-weight:700;color:#58a6ff}
+  .hw-badges{display:flex;align-items:center;gap:5px;flex-wrap:wrap}
+  .badge{font-size:11px;font-weight:700;padding:2px 8px;border-radius:4px;border:1px solid #30363d;background:#161b22;color:#8b949e;display:inline-flex;align-items:center;gap:5px}
+  .badge::before{content:"";width:6px;height:6px;border-radius:50%;background:#484f58;flex-shrink:0}
+  .badge.on{border-color:#2ea043;background:#112d1d;color:#3fb950}
+  .badge.on::before{background:#3fb950}
+  .badge.run{border-color:#388bfd;background:#132032;color:#58a6ff}
+  .badge.run::before{background:#58a6ff}
+  .badge.warn{border-color:#d29922;background:#2d220e;color:#f0c674}
+  .badge.warn::before{background:#d29922}
+  .badge.err{border-color:#f85149;background:#2d1215;color:#ffa198}
+  .badge.err::before{background:#f85149}
+  .sub{color:#8b949e;font-size:11.5px}
+  .tabs{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+  button{background:#1c232d;color:#e6edf3;border:1px solid #30363d;border-radius:4px;padding:5px 9px;font-family:inherit;font-size:11.5px;cursor:pointer}
+  button:hover{border-color:#58a6ff}
+  button.act{background:#1f6feb;border-color:#388bfd;color:#fff}
+  .wrap{width:100%;flex:1;min-height:0;padding:10px 12px;display:grid;grid-template-columns:minmax(510px,1.25fr) minmax(420px,1fr);gap:10px}
+  .tm{display:grid;grid-template-columns:228px 1fr;gap:10px;background:#161b22;border:1px solid #2d3542;border-radius:6px;padding:10px;min-height:0;overflow:hidden}
+  .cards{display:flex;flex-direction:column;gap:6px;min-height:0;height:100%;overflow-y:auto}
+  .card{flex:0 0 auto;min-height:50px;display:flex;align-items:center;justify-content:space-between;gap:6px;padding:6px 9px;background:#0e1117;border:1px solid #2d3542;border-radius:5px;cursor:pointer}
+  .card:hover{border-color:#445063}
+  .card.sel{border-color:#58a6ff;background:#132032}
+  .card.off{opacity:.55}
+  .card-t{font-weight:700;font-size:11.5px}
+  .card-s{font-size:10.5px;color:#8b949e;margin-top:2px;white-space:nowrap}
+  .spark{width:66px;height:34px;flex-shrink:0}
+  .sys-box{flex:1;min-height:110px;background:#0e1117;border:1px solid #2d3542;border-radius:5px;padding:8px 9px;display:flex;flex-direction:column;gap:4px;overflow-y:auto;font-size:10.5px}
+  .sys-h{font-weight:700;color:#8b949e;font-size:10px;text-transform:uppercase;letter-spacing:.4px;margin-bottom:2px}
+  .sys-r{display:flex;justify-content:space-between;gap:6px;border-bottom:1px solid #161b22;padding-bottom:3px}
+  .sys-k{color:#8b949e}.sys-v{color:#e6edf3;font-weight:600;text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .det{display:flex;flex-direction:column;gap:8px;min-width:0;min-height:0;height:100%}
+  .det-hdr{display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:8px;flex-shrink:0}
+  .det-title{font-size:14.5px;font-weight:700}
+  .det-sub{color:#8b949e;font-size:11.5px}
+  .cv-wrap{position:relative;flex:1.15;min-height:130px;background:#0b0f14;border:1px solid #2d3542;border-radius:4px;overflow:hidden}
+  .main-cv{position:absolute;inset:0;width:100%;height:100%;display:block}
+  .cores{flex:1.05;min-height:150px;display:grid;grid-template-columns:repeat(6,1fr);gap:5px;overflow-y:auto}
+  .core-box{background:#0b0f14;border:1px solid #2d3542;border-radius:4px;padding:4px 6px;display:flex;flex-direction:column;min-height:48px}
+  .core-box.p{border-color:#264c7a}
+  .core-box.e{border-color:#4b356b}
+  .core-lbl{display:flex;justify-content:space-between;font-size:9.5px;color:#8b949e;margin-bottom:2px;white-space:nowrap}
+  .core-lbl .tag-p{color:#58a6ff;font-weight:700}
+  .core-lbl .tag-e{color:#d2a8ff;font-weight:700}
+  .core-cv-wrap{position:relative;flex:1;min-height:24px}
+  .core-cv{position:absolute;inset:0;width:100%;height:100%;display:block}
+  .det-extra{flex:1;min-height:130px;background:#0b0f14;border:1px solid #2d3542;border-radius:4px;padding:8px 10px;overflow-y:auto;display:flex;flex-direction:column;gap:7px}
+  .sec-lbl{display:flex;justify-content:space-between;align-items:center;font-size:10.5px;font-weight:700;color:#58a6ff;text-transform:uppercase;letter-spacing:.4px}
+  .pbar{display:flex;align-items:center;gap:8px;font-size:11px;margin:2px 0}
+  .pbar .k{width:118px;color:#8b949e;flex-shrink:0}
+  .pbar .t{flex:1;height:10px;background:#161b22;border-radius:3px;overflow:hidden;border:1px solid #21262d}
+  .pbar .t i{display:block;height:100%;background:#3fb950;transition:width .25s ease}
+  .pbar .v{width:138px;text-align:right;color:#e6edf3;flex-shrink:0;white-space:nowrap}
+  .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(112px,1fr));gap:6px;flex-shrink:0}
+  .stat{background:#0e1117;border:1px solid #2d3542;border-radius:4px;padding:6px 8px}
+  .stat-k{font-size:10px;color:#8b949e}
+  .stat-v{font-size:13px;font-weight:700;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .right-col{display:flex;flex-direction:column;gap:8px;min-height:0}
+  .panel{background:#161b22;border:1px solid #2d3542;border-radius:6px;padding:9px 11px;display:flex;flex-direction:column;gap:7px}
+  .log-panel{flex:1;min-height:0}
+  .bar{display:flex;flex-wrap:wrap;gap:6px;align-items:center;justify-content:space-between}
+  .row{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+  .ctabs{display:flex;gap:5px}
+  .ctab{padding:4px 9px;font-size:11px;background:#0e1117}
+  .ctab.act{background:#1f6feb;border-color:#388bfd;color:#fff}
+  .prog{height:14px;background:#0b0f14;border:1px solid #2d3542;border-radius:4px;overflow:hidden;position:relative}
+  .prog i{display:block;height:100%;background:linear-gradient(90deg,#1f6feb,#3fb950);transition:width .3s ease}
+  .prog span{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:700;color:#fff;text-shadow:0 1px 2px #000}
+  .loss-wrap{position:relative;height:185px;background:#0b0f14;border:1px solid #2d3542;border-radius:4px;overflow:hidden}
+  .models-box{max-height:185px;overflow-y:auto;background:#0b0f14;border:1px solid #2d3542;border-radius:4px;padding:6px 8px}
+  table{width:100%;border-collapse:collapse;font-size:11px}
+  th{color:#8b949e;text-align:left;padding:3px 6px;border-bottom:1px solid #2d3542}
+  th.r,td.r{text-align:right}
+  td{padding:3px 6px;border-bottom:1px solid #161b22}
+  pre#logs{margin:0;background:#0b0f14;border:1px solid #2d3542;border-radius:4px;padding:8px 10px;flex:1;min-height:140px;overflow-y:auto;font-size:11.2px;line-height:1.42;color:#c9d1d9;white-space:pre-wrap;word-break:break-word}
+  .ln-tr{color:#79c0ff}.ln-ev{color:#3fb950;font-weight:700}.ln-ck{color:#ffa657;font-weight:700}.ln-ex{color:#56d364;font-weight:700}.ln-dt{color:#d2a8ff}
+  .hide{display:none!important}
+</style>
+</head>
+<body>
+<div class="top">
+  <div>
+    <div class="brand-row">
+      <span class="brand">Shale // Desktop RDNA 3 Monitor</span>
+      <div class="hw-badges">
+        <span class="badge on" id="b_cpu">i7-13700K 8P+8E</span>
+        <span class="badge on" id="b_gpu0">RX 7900 XTX</span>
+        <span class="badge on" id="b_gpu1">UHD 770</span>
+        <span class="badge on" id="b_fdd">F:\ HDD</span>
+        <span class="badge" id="b_trn">Trainer: Idle</span>
+      </div>
+    </div>
+    <div class="sub" id="st">Connecting to desktop telemetry server…</div>
+  </div>
+  <div class="tabs">
+    <button id="m_split" class="act">Split (TM + Train)</button>
+    <button id="m_tm">Task Manager</button>
+    <button id="m_logs">Training &amp; Logs</button>
+  </div>
+</div>
+
+<div class="wrap" id="wrap">
+  <div class="tm" id="tmPanel">
+    <div class="cards">
+      <div class="card sel" id="c_gpu0"><div><div class="card-t">GPU 0 (RX 7900 XTX)</div><div class="card-s" id="cs_gpu0">--% | --°C | -- W</div></div><canvas class="spark" id="sp_gpu0"></canvas></div>
+      <div class="card" id="c_mem"><div><div class="card-t">VRAM &amp; RAM</div><div class="card-s" id="cs_mem">-- / -- GB</div></div><canvas class="spark" id="sp_mem"></canvas></div>
+      <div class="card" id="c_cpu"><div><div class="card-t">CPU (8P+8E)</div><div class="card-s" id="cs_cpu">--% (P:-- E:--)</div></div><canvas class="spark" id="sp_cpu"></canvas></div>
+      <div class="card" id="c_gpu1"><div><div class="card-t">GPU 1 (UHD 770)</div><div class="card-s" id="cs_gpu1">--%</div></div><canvas class="spark" id="sp_gpu1"></canvas></div>
+      <div class="card" id="c_disk"><div><div class="card-t">Storage (C: / F:)</div><div class="card-s" id="cs_disk">-- MB/s</div></div><canvas class="spark" id="sp_disk"></canvas></div>
+      <div class="card" id="c_trn"><div><div class="card-t">Shale Trainer</div><div class="card-s" id="cs_trn">Idle</div></div><canvas class="spark" id="sp_trn"></canvas></div>
+      <div class="sys-box" id="sysBox"></div>
+    </div>
+
+    <div class="det">
+      <div class="det-hdr">
+        <div class="det-title" id="dt_t">GPU 0 — AMD Radeon RX 7900 XTX</div>
+        <div class="det-sub" id="dt_s">RDNA 3 (gfx1100) • 24 GB GDDR6</div>
+      </div>
+      <div class="cv-wrap"><canvas class="main-cv" id="mainCv"></canvas></div>
+      <div class="cores hide" id="coresGrid"></div>
+      <div class="det-extra" id="detExtra"></div>
+      <div class="stats" id="statsGrid"></div>
+    </div>
+  </div>
+
+  <div class="right-col" id="rightCol">
+    <div class="panel">
+      <div class="bar">
+        <div class="row">
+          <strong style="color:#58a6ff">Phase C Training Progress</strong>
+          <span class="sub" id="trBanner">Waiting for training log…</span>
+        </div>
+        <div class="ctabs">
+          <button class="ctab act" id="ct_loss">Loss Curve</button>
+          <button class="ctab" id="ct_mod">Models (F:\)</button>
+        </div>
+      </div>
+      <div class="prog"><i id="trBar" style="width:0%"></i><span id="trBarTxt">0 / 0 (0.0%)</span></div>
+      <div class="stats" id="trStats">
+        <div class="stat"><div class="stat-k">Train Loss</div><div class="stat-v" id="ts_loss">--</div></div>
+        <div class="stat"><div class="stat-k">Val Loss / PPL</div><div class="stat-v" id="ts_val">--</div></div>
+        <div class="stat"><div class="stat-k">Throughput</div><div class="stat-v" id="ts_tps">--</div></div>
+        <div class="stat"><div class="stat-k">Learning Rate</div><div class="stat-v" id="ts_lr">--</div></div>
+        <div class="stat"><div class="stat-k">QAT Alpha</div><div class="stat-v" id="ts_qat">--</div></div>
+        <div class="stat"><div class="stat-k">Elapsed / ETA</div><div class="stat-v" id="ts_eta">--</div></div>
+      </div>
+      <div class="loss-wrap" id="lossWrap"><canvas class="main-cv" id="lossCv"></canvas></div>
+      <div class="models-box hide" id="modelsBox">
+        <table>
+          <thead><tr><th>Model File</th><th class="r">Size (MB)</th><th class="r">Modified</th></tr></thead>
+          <tbody id="modelsTb"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="panel log-panel">
+      <div class="bar">
+        <div class="row"><strong>Live Training Log</strong><span class="sub" id="logInfo">0 lines</span></div>
+        <div class="row">
+          <label class="sub" style="display:flex;align-items:center;gap:4px;cursor:pointer"><input type="checkbox" id="autoScr" checked> Auto-scroll</label>
+          <button id="btnPause">Pause</button>
+          <button id="btnBot">Bottom</button>
+        </div>
+      </div>
+      <pre id="logs"></pre>
+    </div>
+  </div>
+</div>
+
+<script>
+const HIST_N = 90;
+const H = {
+  gpu0: [], gpu0_mem: [], vram: [], ram: [], cpu: [], cpu_p: [], cpu_e: [],
+  gpu1: [], disk_r: [], disk_w: [], tps: [], threads: []
+};
+let sel = 'gpu0', paused = false, lastData = null, lossTab = 'loss';
+const pushH = (arr, v) => { arr.push(v); if (arr.length > HIST_N) arr.shift(); };
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+
+function fmtDur(sec) {
+  if (!isFinite(sec) || sec < 0) return '--';
+  sec = Math.round(sec);
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+  return h > 0 ? `${h}h ${String(m).padStart(2,'0')}m` : `${m}m ${String(s).padStart(2,'0')}s`;
+}
+
+function fitCv(cv) {
+  const r = cv.getBoundingClientRect();
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = Math.max(10, Math.round(r.width * dpr)), h = Math.max(10, Math.round(r.height * dpr));
+  if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
+  return { ctx: cv.getContext('2d'), w, h, dpr };
+}
+
+function drawSeries(cv, series, maxVal, unit, grid = true) {
+  const { ctx, w, h, dpr } = fitCv(cv);
+  ctx.clearRect(0, 0, w, h);
+  if (grid) {
+    ctx.strokeStyle = '#1c2430'; ctx.lineWidth = Math.max(1, dpr * 0.7);
+    for (let i = 1; i < 4; i++) {
+      const y = (h * i) / 4;
+      ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
+    }
+    for (let i = 1; i < 6; i++) {
+      const x = (w * i) / 6;
+      ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke();
+    }
+  }
+  const padT = grid ? 16 * dpr : 2, padB = 2;
+  const plotH = h - padT - padB;
+  for (const s of series) {
+    const data = s.data;
+    if (!data || data.length < 2) continue;
+    ctx.beginPath();
+    for (let i = 0; i < data.length; i++) {
+      const x = (w * (HIST_N - data.length + i)) / (HIST_N - 1);
+      const y = padT + plotH * (1 - Math.max(0, Math.min(1, data[i] / maxVal)));
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.strokeStyle = s.color; ctx.lineWidth = (grid ? 1.8 : 1.3) * dpr; ctx.stroke();
+    if (s.fill) {
+      const xLast = w, xFirst = (w * (HIST_N - data.length)) / (HIST_N - 1);
+      ctx.lineTo(xLast, h); ctx.lineTo(xFirst, h); ctx.closePath();
+      ctx.fillStyle = s.fill; ctx.fill();
+    }
+  }
+  if (grid && unit) {
+    ctx.fillStyle = '#8b949e'; ctx.font = `${10 * dpr}px ui-monospace,monospace`;
+    ctx.fillText(`${maxVal}${unit}`, 6 * dpr, 11 * dpr);
+  }
+}
+
+function drawLossChart(cv, tr) {
+  const { ctx, w, h, dpr } = fitCv(cv);
+  ctx.clearRect(0, 0, w, h);
+  const lh = tr.loss_hist || [], eh = tr.eval_hist || [];
+  if (lh.length < 2 && eh.length < 1) {
+    ctx.fillStyle = '#6e7681'; ctx.font = `${11.5 * dpr}px ui-monospace,monospace`;
+    ctx.fillText('Waiting for [VK-TRAIN] step loss data…', 14 * dpr, h / 2);
+    return;
+  }
+  let minY = Infinity, maxY = -Infinity, minX = Infinity, maxX = -Infinity;
+  for (const p of lh) { minX = Math.min(minX, p[0]); maxX = Math.max(maxX, p[0]); minY = Math.min(minY, p[1]); maxY = Math.max(maxY, p[1]); }
+  for (const p of eh) { minX = Math.min(minX, p[0]); maxX = Math.max(maxX, p[0]); minY = Math.min(minY, p[1]); maxY = Math.max(maxY, p[1]); }
+  if (minX === maxX) maxX = minX + 1;
+  const padY = Math.max(0.15, (maxY - minY) * 0.1);
+  minY = Math.max(0, minY - padY * 0.5); maxY = maxY + padY;
+  const L = 44 * dpr, R = 14 * dpr, T = 18 * dpr, B = 22 * dpr;
+  const pw = w - L - R, ph = h - T - B;
+  const sx = x => L + pw * ((x - minX) / (maxX - minX));
+  const sy = y => T + ph * (1 - (y - minY) / (maxY - minY));
+
+  ctx.strokeStyle = '#1c2430'; ctx.lineWidth = 1;
+  ctx.fillStyle = '#8b949e'; ctx.font = `${9.5 * dpr}px ui-monospace,monospace`;
+  for (let i = 0; i <= 4; i++) {
+    const val = minY + ((maxY - minY) * i) / 4;
+    const y = sy(val);
+    ctx.beginPath(); ctx.moveTo(L, y); ctx.lineTo(w - R, y); ctx.stroke();
+    ctx.fillText(val.toFixed(2), 4 * dpr, y + 3 * dpr);
+  }
+  ctx.fillText(`step ${minX}`, L, h - 6 * dpr);
+  ctx.fillText(`step ${maxX}`, w - R - 54 * dpr, h - 6 * dpr);
+
+  if (lh.length >= 2) {
+    ctx.beginPath();
+    lh.forEach((p, i) => { if (i === 0) ctx.moveTo(sx(p[0]), sy(p[1])); else ctx.lineTo(sx(p[0]), sy(p[1])); });
+    ctx.strokeStyle = '#58a6ff'; ctx.lineWidth = 1.9 * dpr; ctx.stroke();
+  }
+  if (eh.length >= 1) {
+    ctx.beginPath();
+    eh.forEach((p, i) => { if (i === 0) ctx.moveTo(sx(p[0]), sy(p[1])); else ctx.lineTo(sx(p[0]), sy(p[1])); });
+    ctx.strokeStyle = '#3fb950'; ctx.lineWidth = 2.0 * dpr; ctx.stroke();
+    for (const p of eh) {
+      ctx.beginPath(); ctx.arc(sx(p[0]), sy(p[1]), 3.5 * dpr, 0, Math.PI * 2);
+      ctx.fillStyle = '#3fb950'; ctx.fill();
+    }
+  }
+  ctx.fillStyle = '#58a6ff'; ctx.fillText('— Train Loss', L + 4 * dpr, 12 * dpr);
+  ctx.fillStyle = '#3fb950'; ctx.fillText('● Val Loss', L + 98 * dpr, 12 * dpr);
+}
+
+const barRow = (k, v, pct, col) =>
+  `<div class="pbar"><span class="k">${esc(k)}</span><div class="t"><i style="width:${Math.max(0,Math.min(100,pct)).toFixed(1)}%;background:${col}"></i></div><span class="v">${esc(v)}</span></div>`;
+const statBox = (k, v) => `<div class="stat"><div class="stat-k">${esc(k)}</div><div class="stat-v">${esc(v)}</div></div>`;
+
+function buildCoreGrid(cpu) {
+  const g = $('coresGrid');
+  if (g.children.length === cpu.threads) return;
+  g.innerHTML = '';
+  for (let i = 0; i < cpu.threads; i++) {
+    const isp = cpu.is_p[i] === 1;
+    const d = document.createElement('div');
+    d.className = `core-box ${isp ? 'p' : 'e'}`;
+    d.innerHTML = `<div class="core-lbl"><span class="${isp ? 'tag-p' : 'tag-e'}">${isp ? 'P' : 'E'}${i}</span><span id="ct_${i}">0%</span></div><div class="core-cv-wrap"><canvas class="core-cv" id="cc_${i}"></canvas></div>`;
+    g.appendChild(d);
+  }
+}
+
+function renderDetail(d) {
+  const g0 = d.gpus[0] || {};
+  const g1 = d.gpus[1] || null;
+  const cpu = d.cpu, ram = d.ram, tr = d.trainer;
+  const cD = d.disks[0] || {}, fD = d.disks[1] || {};
+  const isCpu = (sel === 'cpu');
+  $('coresGrid').classList.toggle('hide', !isCpu);
+  $('detExtra').classList.toggle('hide', isCpu);
+
+  if (sel === 'gpu0') {
+    $('dt_t').textContent = `GPU 0 — ${g0.name || 'No discrete GPU'}`;
+    $('dt_s').textContent = `RDNA 3 • VRAM ${(g0.vram_used_mb/1024).toFixed(2)} / ${(g0.vram_total_mb/1024).toFixed(1)} GB • ${g0.clk_gfx_mhz||0} MHz SCLK / ${g0.clk_mem_mhz||0} MHz MCLK`;
+    drawSeries($('mainCv'), [
+      { data: H.gpu0, color: '#3fb950', fill: 'rgba(63,185,80,0.16)' },
+      { data: H.gpu0_mem, color: '#d2a8ff' }
+    ], 100, '%');
+    const vpct = g0.vram_total_mb > 0 ? (100 * g0.vram_used_mb / g0.vram_total_mb) : 0;
+    const ppct = (g0.power_w || 0) / 355 * 100;
+    $('detExtra').innerHTML =
+      `<div class="sec-lbl"><span>RDNA 3 Engines &amp; Hardware Sensors ${g0.has_adl ? '(ADL2 Live)' : '(PDH)'}</span><span style="color:#8b949e;text-transform:none">Green: GFX/Compute • Purple: MemCtrl</span></div>` +
+      barRow('GFX / Compute', `${(g0.util_gfx||0).toFixed(1)}% (PDH C:${(g0.util_compute||0).toFixed(0)}%)`, g0.util_gfx||0, '#3fb950') +
+      barRow('3D / Copy', `3D:${(g0.util_3d||0).toFixed(1)}%  Copy:${(g0.util_copy||0).toFixed(1)}%`, Math.max(g0.util_3d||0, g0.util_copy||0), '#58a6ff') +
+      barRow('Mem Controller', `${(g0.util_mem||0).toFixed(1)}%`, g0.util_mem||0, '#d2a8ff') +
+      barRow('Dedicated VRAM', `${(g0.vram_used_mb/1024).toFixed(2)} / ${(g0.vram_total_mb/1024).toFixed(1)} GB`, vpct, '#58a6ff') +
+      barRow('Board Power', `${(g0.power_w||0).toFixed(0)} W / 355 W TDP`, ppct, (g0.power_w||0)>300?'#ffa657':'#3fb950') +
+      barRow('Edge / Hotspot', `${g0.temp_edge_c||0}°C / ${g0.temp_hotspot_c||0}°C`, (g0.temp_hotspot_c||g0.temp_edge_c||0)/110*100, (g0.temp_hotspot_c||0)>92?'#f85149':'#ffa657') +
+      barRow('VRAM Temp / Fan', `${g0.temp_mem_c||0}°C  •  ${g0.fan_rpm||0} RPM (${g0.fan_pct||0}%)`, g0.fan_pct||0, '#79c0ff');
+    $('statsGrid').innerHTML =
+      statBox('GFX Util', `${(g0.util_gfx||0).toFixed(1)}%`) +
+      statBox('SCLK / MCLK', `${g0.clk_gfx_mhz||0} / ${g0.clk_mem_mhz||0}`) +
+      statBox('Edge / Hot / Mem', `${g0.temp_edge_c||0}° / ${g0.temp_hotspot_c||0}° / ${g0.temp_mem_c||0}°`) +
+      statBox('Power / Volt', `${g0.power_w||0}W / ${g0.voltage_mv||0}mV`);
+  } else if (sel === 'cpu') {
+    $('dt_t').textContent = cpu.brand;
+    $('dt_s').textContent = `${cpu.p_cores}P + ${cpu.e_cores}E = ${cpu.threads} threads • Blue: P-cores • Purple: E-cores`;
+    drawSeries($('mainCv'), [
+      { data: H.cpu, color: '#58a6ff', fill: 'rgba(88,166,255,0.14)' },
+      { data: H.cpu_p, color: '#3fb950' },
+      { data: H.cpu_e, color: '#d2a8ff' }
+    ], 100, '%');
+    buildCoreGrid(cpu);
+    for (let i = 0; i < cpu.threads; i++) {
+      const el = $(`ct_${i}`); if (el) el.textContent = `${cpu.per_thread[i].toFixed(0)}%`;
+      const cc = $(`cc_${i}`);
+      if (cc) drawSeries(cc, [{ data: H.threads[i], color: cpu.is_p[i] ? '#58a6ff' : '#d2a8ff', fill: cpu.is_p[i] ? 'rgba(88,166,255,0.18)' : 'rgba(210,168,255,0.18)' }], 100, '', false);
+    }
+    $('statsGrid').innerHTML =
+      statBox('Total CPU', `${cpu.total.toFixed(1)}%`) +
+      statBox('P-Core Avg', `${cpu.p_avg.toFixed(1)}%`) +
+      statBox('E-Core Avg', `${cpu.e_avg.toFixed(1)}%`) +
+      statBox('Kernel / Shale', `${cpu.kernel.toFixed(1)}% / ${tr.proc_cpu_pct.toFixed(1)}%`);
+  } else if (sel === 'mem') {
+    $('dt_t').textContent = 'VRAM & System Memory';
+    $('dt_s').textContent = `Blue: VRAM % • Green: System RAM %`;
+    drawSeries($('mainCv'), [
+      { data: H.vram, color: '#58a6ff', fill: 'rgba(88,166,255,0.15)' },
+      { data: H.ram, color: '#3fb950' }
+    ], 100, '%');
+    const vpct = g0.vram_total_mb > 0 ? 100 * g0.vram_used_mb / g0.vram_total_mb : 0;
+    const spct = g0.shared_total_mb > 0 ? 100 * g0.shared_used_mb / g0.shared_total_mb : 0;
+    const shpct = ram.total_gb > 0 ? 100 * (tr.proc_ram_mb / 1024) / ram.total_gb : 0;
+    $('detExtra').innerHTML =
+      `<div class="sec-lbl"><span>Memory Breakdown</span></div>` +
+      barRow('GPU0 VRAM', `${(g0.vram_used_mb/1024).toFixed(2)} / ${(g0.vram_total_mb/1024).toFixed(1)} GB`, vpct, '#58a6ff') +
+      barRow('GPU0 Shared', `${(g0.shared_used_mb/1024).toFixed(2)} / ${(g0.shared_total_mb/1024).toFixed(1)} GB`, spct, '#d2a8ff') +
+      barRow('System RAM', `${ram.used_gb.toFixed(1)} / ${ram.total_gb.toFixed(1)} GB`, ram.pct, '#3fb950') +
+      barRow('shale.exe WS', `${tr.proc_ram_mb.toFixed(0)} MB (PID ${tr.pid||'-'})`, shpct * 4, '#ffa657');
+    $('statsGrid').innerHTML =
+      statBox('VRAM Used', `${(g0.vram_used_mb/1024).toFixed(2)} GB`) +
+      statBox('VRAM Budget', `${(g0.vram_budget_mb/1024).toFixed(2)} GB`) +
+      statBox('RAM Used', `${ram.used_gb.toFixed(1)} GB`) +
+      statBox('shale.exe RAM', `${tr.proc_ram_mb.toFixed(0)} MB`);
+  } else if (sel === 'gpu1') {
+    $('dt_t').textContent = `GPU 1 — ${g1 ? g1.name : 'Not detected'}`;
+    $('dt_s').textContent = g1 ? `Integrated Graphics • Shared ${(g1.shared_used_mb/1024).toFixed(2)} / ${(g1.shared_total_mb/1024).toFixed(1)} GB` : 'Unavailable';
+    drawSeries($('mainCv'), [{ data: H.gpu1, color: '#ffa657', fill: 'rgba(255,166,87,0.16)' }], 100, '%');
+    $('detExtra').innerHTML = g1 ? (
+      `<div class="sec-lbl"><span>Intel UHD 770 Engines (PDH)</span></div>` +
+      barRow('3D Engine', `${g1.util_3d.toFixed(1)}%`, g1.util_3d, '#ffa657') +
+      barRow('Compute', `${g1.util_compute.toFixed(1)}%`, g1.util_compute, '#58a6ff') +
+      barRow('Copy', `${g1.util_copy.toFixed(1)}%`, g1.util_copy, '#3fb950') +
+      barRow('Shared Memory', `${(g1.shared_used_mb/1024).toFixed(2)} / ${(g1.shared_total_mb/1024).toFixed(1)} GB`, g1.shared_total_mb>0?100*g1.shared_used_mb/g1.shared_total_mb:0, '#d2a8ff')
+    ) : '<div class="sub">No secondary GPU detected.</div>';
+    $('statsGrid').innerHTML =
+      statBox('UHD Util', g1 ? `${g1.util_gfx.toFixed(1)}%` : '--') +
+      statBox('3D', g1 ? `${g1.util_3d.toFixed(1)}%` : '--') +
+      statBox('Compute', g1 ? `${g1.util_compute.toFixed(1)}%` : '--') +
+      statBox('Shared', g1 ? `${(g1.shared_used_mb/1024).toFixed(2)} GB` : '--');
+  } else if (sel === 'disk') {
+    const mx = Math.max(50, ...H.disk_r, ...H.disk_w);
+    $('dt_t').textContent = 'Storage — C:\\ NVMe & F:\\ USB3 HDD';
+    $('dt_s').textContent = 'Green: Read MB/s • Orange: Write MB/s (combined)';
+    drawSeries($('mainCv'), [
+      { data: H.disk_r, color: '#3fb950', fill: 'rgba(63,185,80,0.14)' },
+      { data: H.disk_w, color: '#ffa657' }
+    ], Math.ceil(mx / 10) * 10, ' MB/s');
+    $('detExtra').innerHTML =
+      `<div class="sec-lbl"><span>Drives &amp; Throughput</span></div>` +
+      barRow('C:\\ Capacity', `${cD.used_gb.toFixed(0)} / ${cD.total_gb.toFixed(0)} GB (${cD.free_gb.toFixed(0)} free)`, cD.total_gb>0?100*cD.used_gb/cD.total_gb:0, '#58a6ff') +
+      barRow('C:\\ R / W', `R:${cD.read_mbs.toFixed(1)}  W:${cD.write_mbs.toFixed(1)} MB/s`, Math.min(100,(cD.read_mbs+cD.write_mbs)/5), '#3fb950') +
+      barRow('F:\\ Capacity', `${fD.used_gb.toFixed(0)} / ${fD.total_gb.toFixed(0)} GB (${fD.free_gb.toFixed(0)} free)`, fD.total_gb>0?100*fD.used_gb/fD.total_gb:0, '#d2a8ff') +
+      barRow('F:\\ R / W', `R:${fD.read_mbs.toFixed(1)}  W:${fD.write_mbs.toFixed(1)} MB/s`, Math.min(100,(fD.read_mbs+fD.write_mbs)/2), '#ffa657');
+    $('statsGrid').innerHTML =
+      statBox('C: Free', `${cD.free_gb.toFixed(0)} GB`) +
+      statBox('F: Free', `${fD.free_gb.toFixed(0)} GB`) +
+      statBox('Read', `${(cD.read_mbs+fD.read_mbs).toFixed(1)} MB/s`) +
+      statBox('Write', `${(cD.write_mbs+fD.write_mbs).toFixed(1)} MB/s`);
+  } else if (sel === 'trn') {
+    const mx = Math.max(10000, ...H.tps);
+    $('dt_t').textContent = `Shale Trainer (${tr.opt})`;
+    $('dt_s').textContent = `Throughput history • ${tr.flags || ''} • Cached tokens: ${(tr.cached_tokens/1e6).toFixed(1)}M`;
+    drawSeries($('mainCv'), [{ data: H.tps, color: '#58a6ff', fill: 'rgba(88,166,255,0.16)' }], Math.ceil(mx / 10000) * 10000, ' tok/s');
+    const pct = tr.total_steps > 0 ? 100 * tr.step / tr.total_steps : 0;
+    $('detExtra').innerHTML =
+      `<div class="sec-lbl"><span>Training Run Details</span></div>` +
+      barRow('Progress', `${tr.step} / ${tr.total_steps} (${pct.toFixed(1)}%)`, pct, '#3fb950') +
+      barRow('QAT Alpha', `${(tr.qat_a||0).toFixed(2)}`, (tr.qat_a||0)*100, '#d2a8ff') +
+      `<div class="sub" style="margin-top:4px">${esc(tr.data_info || '')}</div>` +
+      `<div class="sub">${esc(tr.eval_info || '')}</div>` +
+      `<div class="sub" style="color:#ffa657">${esc(tr.last_ckpt || '')}</div>` +
+      `<div class="sub" style="color:#3fb950">${esc(tr.last_export || '')}</div>`;
+    $('statsGrid').innerHTML =
+      statBox('Train Loss', tr.train_loss > 0 ? tr.train_loss.toFixed(4) : '--') +
+      statBox('Best Train', tr.best_train_loss > 0 ? tr.best_train_loss.toFixed(4) : '--') +
+      statBox('Best Val', tr.best_val_loss > 0 ? tr.best_val_loss.toFixed(4) : '--') +
+      statBox('ETA', fmtDur(tr.eta_s));
+  }
+}
+
+function updateUI(d) {
+  lastData = d;
+  const g0 = d.gpus[0] || {};
+  const g1 = d.gpus[1] || null;
+  const cpu = d.cpu, ram = d.ram, tr = d.trainer;
+  const cD = d.disks[0] || {}, fD = d.disks[1] || {};
+
+  pushH(H.gpu0, g0.util_gfx || 0);
+  pushH(H.gpu0_mem, g0.util_mem || 0);
+  pushH(H.vram, g0.vram_total_mb > 0 ? (100 * g0.vram_used_mb / g0.vram_total_mb) : 0);
+  pushH(H.ram, ram.pct || 0);
+  pushH(H.cpu, cpu.total || 0);
+  pushH(H.cpu_p, cpu.p_avg || 0);
+  pushH(H.cpu_e, cpu.e_avg || 0);
+  pushH(H.gpu1, g1 ? (g1.util_gfx || 0) : 0);
+  pushH(H.disk_r, (cD.read_mbs || 0) + (fD.read_mbs || 0));
+  pushH(H.disk_w, (cD.write_mbs || 0) + (fD.write_mbs || 0));
+  pushH(H.tps, tr.tok_s || 0);
+  if (H.threads.length !== cpu.threads) H.threads = Array.from({ length: cpu.threads }, () => []);
+  for (let i = 0; i < cpu.threads; i++) pushH(H.threads[i], cpu.per_thread[i] || 0);
+
+  $('st').textContent = `Live @ 1 Hz • LAN: ${d.lan_url} • Uptime: ${fmtDur(d.uptime_s)}`;
+  const bt = $('b_trn');
+  if (tr.running) { bt.className = 'badge run'; bt.textContent = `Trainer: step ${tr.step}/${tr.total_steps}`; }
+  else if (tr.finished) { bt.className = 'badge on'; bt.textContent = 'Trainer: Finished'; }
+  else { bt.className = 'badge warn'; bt.textContent = 'Trainer: Idle'; }
+
+  $('cs_gpu0').textContent = `${(g0.util_gfx||0).toFixed(0)}% | ${g0.temp_edge_c||0}°C | ${g0.power_w||0}W`;
+  $('cs_mem').textContent = `V:${(g0.vram_used_mb/1024).toFixed(1)}G R:${ram.used_gb.toFixed(1)}G`;
+  $('cs_cpu').textContent = `${cpu.total.toFixed(0)}% (P:${cpu.p_avg.toFixed(0)} E:${cpu.e_avg.toFixed(0)})`;
+  $('cs_gpu1').textContent = g1 ? `${g1.util_gfx.toFixed(0)}%` : 'N/A';
+  $('cs_disk').textContent = `R:${((cD.read_mbs||0)+(fD.read_mbs||0)).toFixed(1)} W:${((cD.write_mbs||0)+(fD.write_mbs||0)).toFixed(1)} MB/s`;
+  $('cs_trn').textContent = tr.step > 0 ? `${tr.train_loss.toFixed(3)} • ${(tr.tok_s/1000).toFixed(1)}k/s` : (tr.running ? 'Starting…' : 'Idle');
+
+  drawSeries($('sp_gpu0'), [{ data: H.gpu0, color: '#3fb950', fill: 'rgba(63,185,80,0.2)' }], 100, '', false);
+  drawSeries($('sp_mem'), [{ data: H.vram, color: '#58a6ff' }, { data: H.ram, color: '#3fb950' }], 100, '', false);
+  drawSeries($('sp_cpu'), [{ data: H.cpu, color: '#58a6ff', fill: 'rgba(88,166,255,0.2)' }], 100, '', false);
+  drawSeries($('sp_gpu1'), [{ data: H.gpu1, color: '#ffa657', fill: 'rgba(255,166,87,0.2)' }], 100, '', false);
+  drawSeries($('sp_disk'), [{ data: H.disk_r, color: '#3fb950' }, { data: H.disk_w, color: '#ffa657' }], Math.max(50, ...H.disk_r, ...H.disk_w), '', false);
+  drawSeries($('sp_trn'), [{ data: H.tps, color: '#58a6ff', fill: 'rgba(88,166,255,0.2)' }], Math.max(10000, ...H.tps), '', false);
+
+  $('sysBox').innerHTML =
+    `<div class="sys-h">System Info</div>` +
+    `<div class="sys-r"><span class="sys-k">CPU</span><span class="sys-v">${cpu.p_cores}P+${cpu.e_cores}E (${cpu.threads}T)</span></div>` +
+    `<div class="sys-r"><span class="sys-k">VRAM</span><span class="sys-v">${(g0.vram_used_mb/1024).toFixed(1)}/${(g0.vram_total_mb/1024).toFixed(0)} GB</span></div>` +
+    `<div class="sys-r"><span class="sys-k">RAM</span><span class="sys-v">${ram.used_gb.toFixed(1)}/${ram.total_gb.toFixed(0)} GB</span></div>` +
+    `<div class="sys-r"><span class="sys-k">shale PID</span><span class="sys-v">${tr.pid||'—'}</span></div>` +
+    `<div class="sys-r"><span class="sys-k">SCLK</span><span class="sys-v">${g0.clk_gfx_mhz||0} MHz</span></div>` +
+    `<div class="sys-r"><span class="sys-k">Hotspot</span><span class="sys-v">${g0.temp_hotspot_c||0}°C</span></div>` +
+    `<div class="sys-r"><span class="sys-k">F:\\ Free</span><span class="sys-v">${(fD.free_gb||0).toFixed(0)} GB</span></div>`;
+
+  renderDetail(d);
+
+  const pct = tr.total_steps > 0 ? (100 * tr.step / tr.total_steps) : 0;
+  $('trBar').style.width = `${Math.min(100, pct).toFixed(2)}%`;
+  $('trBarTxt').textContent = `${tr.step} / ${tr.total_steps} (${pct.toFixed(1)}%)`;
+  $('trBanner').textContent = tr.opt ? `opt=${tr.opt} • flags=${tr.flags||'—'}` : 'Waiting for training log…';
+  $('ts_loss').textContent = tr.train_loss > 0 ? tr.train_loss.toFixed(4) : '--';
+  $('ts_val').textContent = tr.val_loss > 0 ? `${tr.val_loss.toFixed(4)} / ${tr.val_ppl.toFixed(1)}` : '--';
+  $('ts_tps').textContent = tr.tok_s > 0 ? `${(tr.tok_s/1000).toFixed(1)}k tok/s` : '--';
+  $('ts_lr').textContent = tr.lr > 0 ? tr.lr.toExponential(2) : '--';
+  $('ts_qat').textContent = `${(tr.qat_a||0).toFixed(2)}`;
+  $('ts_eta').textContent = `${fmtDur(tr.elapsed_s)} / ${fmtDur(tr.eta_s)}`;
+
+  if (lossTab === 'loss') drawLossChart($('lossCv'), tr);
+  else {
+    $('modelsTb').innerHTML = (d.models || []).map(m =>
+      `<tr><td>${esc(m.name)}</td><td class="r">${m.size_mb.toFixed(1)}</td><td class="r">${esc(m.modified)}</td></tr>`
+    ).join('') || '<tr><td colspan="3" class="sub">No .sil files yet</td></tr>';
+  }
+
+  const tail = tr.log_tail || [];
+  $('logInfo').textContent = `${tail.length} lines`;
+  const logsEl = $('logs');
+  const nearBot = logsEl.scrollHeight - logsEl.scrollTop - logsEl.clientHeight < 60;
+  logsEl.innerHTML = tail.map(ln => {
+    let cls = '';
+    if (ln.includes('[EVAL]')) cls = 'ln-ev';
+    else if (ln.includes('[CKPT]')) cls = 'ln-ck';
+    else if (ln.includes('[EXPORT]')) cls = 'ln-ex';
+    else if (ln.includes('[DATA]')) cls = 'ln-dt';
+    else if (ln.includes('[VK-TRAIN]')) cls = 'ln-tr';
+    return cls ? `<span class="${cls}">${esc(ln)}</span>` : esc(ln);
+  }).join('\n');
+  if ($('autoScr').checked && nearBot) logsEl.scrollTop = logsEl.scrollHeight;
+}
+
+async function poll() {
+  if (!paused) {
+    try {
+      const r = await fetch('/api/stats?t=' + Date.now(), { cache: 'no-store' });
+      if (r.ok) updateUI(await r.json());
+    } catch (e) {
+      $('st').textContent = 'Disconnected from monitor server — retrying…';
+    }
+  }
+  setTimeout(poll, 1000);
+}
+
+['gpu0','mem','cpu','gpu1','disk','trn'].forEach(k => {
+  $('c_' + k).onclick = () => {
+    sel = k;
+    ['gpu0','mem','cpu','gpu1','disk','trn'].forEach(j => $('c_' + j).classList.toggle('sel', j === k));
+    if (lastData) renderDetail(lastData);
+  };
+});
+$('m_split').onclick = () => { $('wrap').style.gridTemplateColumns = ''; $('tmPanel').classList.remove('hide'); $('rightCol').classList.remove('hide'); ['m_split','m_tm','m_logs'].forEach(id=>$(id).classList.toggle('act',id==='m_split')); };
+$('m_tm').onclick = () => { $('wrap').style.gridTemplateColumns = '1fr'; $('tmPanel').classList.remove('hide'); $('rightCol').classList.add('hide'); ['m_split','m_tm','m_logs'].forEach(id=>$(id).classList.toggle('act',id==='m_tm')); };
+$('m_logs').onclick = () => { $('wrap').style.gridTemplateColumns = '1fr'; $('tmPanel').classList.add('hide'); $('rightCol').classList.remove('hide'); ['m_split','m_tm','m_logs'].forEach(id=>$(id).classList.toggle('act',id==='m_logs')); };
+$('ct_loss').onclick = () => { lossTab = 'loss'; $('ct_loss').classList.add('act'); $('ct_mod').classList.remove('act'); $('lossWrap').classList.remove('hide'); $('modelsBox').classList.add('hide'); if (lastData) drawLossChart($('lossCv'), lastData.trainer); };
+$('ct_mod').onclick = () => { lossTab = 'mod'; $('ct_mod').classList.add('act'); $('ct_loss').classList.remove('act'); $('lossWrap').classList.add('hide'); $('modelsBox').classList.remove('hide'); if (lastData) updateUI(lastData); };
+$('btnPause').onclick = () => { paused = !paused; $('btnPause').textContent = paused ? 'Resume' : 'Pause'; };
+$('btnBot').onclick = () => { const el = $('logs'); el.scrollTop = el.scrollHeight; };
+window.onresize = () => { if (lastData) { renderDetail(lastData); if (lossTab === 'loss') drawLossChart($('lossCv'), lastData.trainer); } };
+poll();
+</script>
+</body>
+</html>
