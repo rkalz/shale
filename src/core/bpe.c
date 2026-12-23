@@ -385,13 +385,29 @@ SilBpe* bpe_train(const char* corpus_path, int32_t target_vocab_size, size_t max
     if (target_vocab_size < 258 || target_vocab_size > 65535) return NULL;
     FILE* f = fopen(corpus_path, "rb");
     if (!f) { fprintf(stderr, "[BPE] Cannot open %s\n", corpus_path); return NULL; }
-    fseek(f, 0, SEEK_END);
-    long fsz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    size_t read_sz = (size_t)fsz;
-    if (max_bytes > 0 && read_sz > max_bytes) read_sz = max_bytes;
-    uint8_t* text = (uint8_t*)malloc(read_sz);
-    read_sz = fread(text, 1, read_sz, f);
+    uint8_t* text = NULL;
+    size_t read_sz = 0;
+    if (max_bytes > 0) {
+        text = (uint8_t*)malloc(max_bytes);
+        if (!text) { fclose(f); return NULL; }
+        read_sz = fread(text, 1, max_bytes, f);
+    } else {
+        size_t cap = 4u * 1024u * 1024u;
+        text = (uint8_t*)malloc(cap);
+        if (!text) { fclose(f); return NULL; }
+        for (;;) {
+            if (read_sz == cap) {
+                size_t ncap = cap * 2u;
+                uint8_t* nb = (uint8_t*)realloc(text, ncap);
+                if (!nb) break;
+                text = nb;
+                cap = ncap;
+            }
+            size_t nr = fread(text + read_sz, 1, cap - read_sz, f);
+            read_sz += nr;
+            if (nr == 0) break;
+        }
+    }
     fclose(f);
 
     /* Deduplicate segments into WordEntry hash table */
@@ -1113,23 +1129,72 @@ int32_t bpe_encode(const SilBpe* bpe, const char* text, size_t text_len, int32_t
 }
 
 int32_t* bpe_encode_file(const SilBpe* bpe, const char* path, size_t max_bytes, size_t* out_count) {
+    if (out_count) *out_count = 0;
     FILE* f = fopen(path, "rb");
     if (!f) return NULL;
-    fseek(f, 0, SEEK_END);
-    long fsz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    size_t rsz = (size_t)fsz;
-    if (max_bytes > 0 && rsz > max_bytes) rsz = max_bytes;
-    char* text = (char*)malloc(rsz + 1);
-    rsz = fread(text, 1, rsz, f);
-    text[rsz] = '\0';
-    fclose(f);
 
-    int32_t max_ids = (int32_t)rsz + 16;
-    int32_t* ids = (int32_t*)malloc((size_t)max_ids * sizeof(int32_t));
-    int32_t cnt = bpe_encode(bpe, text, rsz, ids, max_ids);
-    free(text);
-    *out_count = (size_t)cnt;
+    const size_t CHUNK = 64u * 1024u * 1024u;
+    char* buf = (char*)malloc(CHUNK + 1u);
+    int32_t* tmp_ids = (int32_t*)malloc((CHUNK + 64u) * sizeof(int32_t));
+    if (!buf || !tmp_ids) {
+        free(buf); free(tmp_ids); fclose(f); return NULL;
+    }
+
+    size_t ids_cap = (max_bytes > 0 && max_bytes < CHUNK) ? (max_bytes + 64u) : (32u * 1024u * 1024u);
+    size_t ids_cnt = 0;
+    int32_t* ids = (int32_t*)malloc(ids_cap * sizeof(int32_t));
+    if (!ids) {
+        free(buf); free(tmp_ids); fclose(f); return NULL;
+    }
+
+    size_t bytes_left = max_bytes; /* 0 = unlimited */
+    size_t carry = 0;
+    for (;;) {
+        size_t want = CHUNK - carry;
+        if (max_bytes > 0 && want > bytes_left) want = bytes_left;
+        size_t nr = (want > 0) ? fread(buf + carry, 1, want, f) : 0;
+        if (max_bytes > 0) bytes_left -= nr;
+        size_t avail = carry + nr;
+        if (avail == 0) break;
+
+        int eof = (nr == 0) || (max_bytes > 0 && bytes_left == 0);
+        size_t proc = avail;
+        if (!eof) {
+            /* Split cleanly on newline so tokens/EOT markers are never torn across chunks */
+            size_t nl = avail;
+            while (nl > 0 && buf[nl - 1] != '\n') nl--;
+            if (nl > 0) proc = nl;
+        }
+        int32_t nt = bpe_encode(bpe, buf, proc, tmp_ids, (int32_t)(CHUNK + 64u));
+        if (nt > 0) {
+            size_t need = ids_cnt + (size_t)nt;
+            if (need > ids_cap) {
+                size_t ncap = ids_cap;
+                while (ncap < need) {
+                    size_t add = (ncap < (256u * 1024u * 1024u)) ? ncap : (128u * 1024u * 1024u);
+                    ncap += add;
+                }
+                int32_t* ni = (int32_t*)realloc(ids, ncap * sizeof(int32_t));
+                if (!ni) {
+                    fprintf(stderr, "[BPE] OOM growing token buffer to %zu tokens\n", ncap);
+                    free(ids); free(tmp_ids); free(buf); fclose(f);
+                    return NULL;
+                }
+                ids = ni;
+                ids_cap = ncap;
+            }
+            memcpy(ids + ids_cnt, tmp_ids, (size_t)nt * sizeof(int32_t));
+            ids_cnt += (size_t)nt;
+        }
+        carry = avail - proc;
+        if (carry > 0) memmove(buf, buf + proc, carry);
+        if (eof) break;
+    }
+
+    fclose(f);
+    free(tmp_ids);
+    free(buf);
+    if (out_count) *out_count = ids_cnt;
     return ids;
 }
 

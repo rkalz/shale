@@ -66,6 +66,8 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $glslang -V --target-env vulkan1.3 -DWMMA_MODE=2 -DWMMA_SPLITK kernels\rdna3_wmma.comp -o "$spvDir\rdna3_wmma_tn_sk.spv" | Out-Null
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& $glslang -V --target-env vulkan1.3 -DWMMA_TILE64 -DWMMA_MODE=2 -DWMMA_SPLITK kernels\rdna3_wmma.comp -o "$spvDir\rdna3_wmma64_tn_sk.spv" | Out-Null
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $vkOps = @(
     @("OP_CAST_F16","tr_cast_f16"), @("OP_STE_F16","tr_ste_f16"),
     @("OP_ZERO","tr_zero"), @("OP_ADD","tr_add"), @("OP_AXPBY","tr_axpby"),
@@ -91,7 +93,7 @@ foreach ($fm in $faModes) {
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
 }
-Write-Host "  Compiled $(7 + $vkOps.Count + 9) SPIR-V shader objects -> build\spv\"
+Write-Host "  Compiled $(8 + $vkOps.Count + 9) SPIR-V shader objects -> build\spv\"
 
 # 3. Compile C/C++ objects (-O3 -march=raptorlake -Werror)
 $cflags = @(

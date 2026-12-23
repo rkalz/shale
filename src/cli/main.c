@@ -1060,12 +1060,13 @@ int main(int argc, char** argv) {
         if (!fp32) return 1;
 
         char path[512];
+        int keep_fp32_head = (fp32->cfg.arch_flags & SIL_FLAG_FP32_HEAD) != 0;
         snprintf(path, sizeof(path), "%s_fp32.sil", prefix); sil_model_save(fp32, path);
-        SilModel* q4   = sil_model_quantize(fp32, SIL_QUANT_Q4_0);
+        SilModel* q4   = sil_model_quantize_opts(fp32, SIL_QUANT_Q4_0, keep_fp32_head);
         snprintf(path, sizeof(path), "%s_q4.sil", prefix);   sil_model_save(q4, path);
-        SilModel* t158 = sil_model_quantize(fp32, SIL_QUANT_T158);
+        SilModel* t158 = sil_model_quantize_opts(fp32, SIL_QUANT_T158, keep_fp32_head);
         snprintf(path, sizeof(path), "%s_t158.sil", prefix); sil_model_save(t158, path);
-        printf("[EXPORT] Saved %s_{fp32,q4,t158}.sil\n", prefix);
+        printf("[EXPORT] Saved %s_{fp32,q4,t158}.sil%s\n", prefix, keep_fp32_head ? " (fp32 lm_head)" : "");
 
         sil_model_free(t158);
         sil_model_free(q4);
@@ -1077,11 +1078,17 @@ int main(int argc, char** argv) {
         SilModel* m = sil_model_load(argv[2]);
         if (!m) return 1;
         int q = (strcmp(argv[4], "t158") == 0) ? SIL_QUANT_T158 : SIL_QUANT_Q4_0;
-        SilModel* qm = sil_model_quantize(m, q);
-        sil_model_save(qm, argv[3]);
+        int keep_fp32_head = (m->cfg.arch_flags & SIL_FLAG_FP32_HEAD) != 0;
+        for (int i = 5; i < argc; i++) {
+            if (strcmp(argv[i], "--fp32-head") == 0) keep_fp32_head = 1;
+            else if (strcmp(argv[i], "--quant-head") == 0) keep_fp32_head = 0;
+        }
+        SilModel* qm = sil_model_quantize_opts(m, q, keep_fp32_head);
+        if (!qm) { sil_model_free(m); return 1; }
+        int rc = sil_model_save(qm, argv[3]);
         sil_model_free(qm);
         sil_model_free(m);
-        return 0;
+        return rc != 0 ? 1 : 0;
     }
 
     if (strcmp(argv[1], "--import-gguf") == 0 && argc >= 5) {

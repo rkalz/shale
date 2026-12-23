@@ -360,12 +360,16 @@ SilCpuState* cpu_state_create_opts(const SilModel* m, int num_threads, int fast_
         st->p_layers        = (SilT158Int8Mat*)calloc((size_t)c->n_layers * 7u, sizeof(SilT158Int8Mat));
         if (!st->t158_lut_u8 || !st->t158_act_scales || !st->p_layers) { cpu_state_free(st); return NULL; }
         cpu_parallel_for(st, pack_layers_int8_worker, &ictx);
-        pack_t158_int8_init(&m->lm_head, &st->p_lm_head);
-        if (!st->p_lm_head.qs) { cpu_state_free(st); return NULL; }
+        if (m->lm_head.quant_type == SIL_QUANT_T158) {
+            pack_t158_int8_init(&m->lm_head, &st->p_lm_head);
+            if (!st->p_lm_head.qs) { cpu_state_free(st); return NULL; }
+        }
         for (int32_t l = 0; l < c->n_layers * 7; l++) {
             if (!st->p_layers[l].qs) { cpu_state_free(st); return NULL; }
         }
-        cpu_parallel_for(st, pack_lm_head_int8_worker, &ictx);
+        if (m->lm_head.quant_type == SIL_QUANT_T158) {
+            cpu_parallel_for(st, pack_lm_head_int8_worker, &ictx);
+        }
     }
 
     int32_t half_hd = c->head_dim / 2;

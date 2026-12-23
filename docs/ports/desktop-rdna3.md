@@ -119,6 +119,7 @@ bash scripts/desktop/build_desktop.sh
 - [01 — Bring-Up, Wave-1 RDNA 3 / WMMA Tuning & Baselines](desktop-rdna3/01-bringup-and-baselines.md)
 - [02 — Wave 2: `T2+T3` Split-Byte LDS, `Wqkv`/GLU Fusion, Hybrid P+E Pinning, `float4` SGEMM & `128x128` WMMA](desktop-rdna3/02-wave2-t23-lds-fusion-and-sgemm-rocket.md)
 - [09 — Phase C: `Shale-125M` Organic v5 Pretraining, AMP Loss-Scaling Fix, Desktop Monitor & Replay SFT](desktop-rdna3/09-phase-c-shale-125m-organic-v5.md)
+- [10 — Wave 9 & Overnight `Shale-125M` v6 (`16K`, `1.18B` Tok, `NorMuon + Block AttnRes`) & `SIL_FLAG_FP32_HEAD` Fix (`1.056` Org BPB, `24/24` BLiMP, `24/24` Cloze, `60/64` Gen64, `28/32` RealUse)](desktop-rdna3/10-wave9-and-shale-125m-v6-overnight.md)
 - [03 — Wave 3: Zero-Conversion `uvec4` WMMA (`67.7 TF/s`), Wave32 FlashAttn, Vulkan WMMA Trainer (`29.8K tok/s` `125M`), Polar Express `NorMuon` & `RelaxQAT`](desktop-rdna3/03-wave3-vulkan-wmma-trainer-and-wave32-flashattn.md)
 - [04 — Wave 4: Hardware WMMA FlashAttention-2 (`53.6K tok/s` `85M` / `39.4K tok/s` `125M`), Fused `Add+RMSNorm`, Coalesced Vector Ops & Exact Atomic CAS](desktop-rdna3/04-wave4-wmma-flashattn-and-fused-ops.md)
 - [05 — Wave 5: `64x64` WMMA, 12-Way Batched Polar Express, Zero-Atomic GNorm, `BR=64` FlashAttn-2 & Direct-FP16 Fused Ops (`67.8K` `85M` / `53.6K` `125M` / `38.7K` `NorMuon`)](desktop-rdna3/05-wave5-wmma64-batched-pe-and-fused-fp16.md)

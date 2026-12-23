@@ -198,13 +198,17 @@ static size_t sil_matrix_est_bytes(int32_t rows, int32_t cols, int32_t quant_typ
     return 0;
 }
 
+static inline int32_t sil_lm_head_quant(const SilConfig* cfg) {
+    return (cfg->arch_flags & SIL_FLAG_FP32_HEAD) ? SIL_QUANT_FP32 : cfg->quant_type;
+}
+
 static size_t sil_model_est_bytes(const SilConfig* cfg) {
     if (!cfg) return 0;
     int32_t qdim  = cfg->n_heads * cfg->head_dim;
     int32_t kvdim = cfg->n_kv_heads * cfg->head_dim;
     size_t total = (size_t)cfg->vocab_size * (size_t)cfg->d_model * sizeof(float)
                  + (size_t)cfg->d_model * sizeof(float)
-                 + sil_matrix_est_bytes(cfg->vocab_size, cfg->d_model, cfg->quant_type);
+                 + sil_matrix_est_bytes(cfg->vocab_size, cfg->d_model, sil_lm_head_quant(cfg));
     size_t per_layer = (size_t)cfg->d_model * sizeof(float) * 2
                      + sil_matrix_est_bytes(qdim, cfg->d_model, cfg->quant_type)
                      + sil_matrix_est_bytes(kvdim, cfg->d_model, cfg->quant_type) * 2
@@ -238,7 +242,7 @@ SilModel* sil_model_create(const SilConfig* cfg) {
         if (!m->attnres_final) { sil_model_free(m); return NULL; }
         memset(m->attnres_final, 0, (size_t)cfg->d_model * sizeof(float));
     }
-    sil_matrix_alloc(&m->lm_head, cfg->vocab_size, cfg->d_model, cfg->quant_type);
+    sil_matrix_alloc(&m->lm_head, cfg->vocab_size, cfg->d_model, sil_lm_head_quant(cfg));
     if (!sil_matrix_is_valid(&m->lm_head)) { sil_model_free(m); return NULL; }
     m->layers = (SilLayer*)calloc((size_t)cfg->n_layers, sizeof(SilLayer));
     if (!m->layers) { sil_model_free(m); return NULL; }
@@ -308,13 +312,15 @@ void sil_model_free(SilModel* m) {
     free(m);
 }
 
-SilModel* sil_model_quantize(const SilModel* src, int32_t target_quant) {
+SilModel* sil_model_quantize_opts(const SilModel* src, int32_t target_quant, int keep_fp32_head) {
     if (src->cfg.quant_type != SIL_QUANT_FP32) {
         fprintf(stderr, "[SIL] Source model must be FP32 to quantize!\n");
         return NULL;
     }
     SilConfig cfg = src->cfg;
     cfg.quant_type = target_quant;
+    if (keep_fp32_head) cfg.arch_flags |= SIL_FLAG_FP32_HEAD;
+    else                cfg.arch_flags &= ~SIL_FLAG_FP32_HEAD;
     SilModel* dst = (SilModel*)calloc(1, sizeof(SilModel));
     if (!dst) return NULL;
     dst->cfg = cfg;
@@ -329,7 +335,8 @@ SilModel* sil_model_quantize(const SilModel* src, int32_t target_quant) {
         if (!dst->attnres_final) { sil_model_free(dst); return NULL; }
         memcpy(dst->attnres_final, src->attnres_final, (size_t)cfg.d_model * sizeof(float));
     }
-    sil_quantize_matrix(src->lm_head.f32, src->lm_head.rows, src->lm_head.cols, target_quant, &dst->lm_head);
+    sil_quantize_matrix(src->lm_head.f32, src->lm_head.rows, src->lm_head.cols,
+                        sil_lm_head_quant(&cfg), &dst->lm_head);
     if (!sil_matrix_is_valid(&dst->lm_head)) { sil_model_free(dst); return NULL; }
     dst->layers = (SilLayer*)calloc((size_t)cfg.n_layers, sizeof(SilLayer));
     if (!dst->layers) { sil_model_free(dst); return NULL; }
@@ -371,6 +378,11 @@ SilModel* sil_model_quantize(const SilModel* src, int32_t target_quant) {
         }
     }
     return dst;
+}
+
+SilModel* sil_model_quantize(const SilModel* src, int32_t target_quant) {
+    if (!src) return NULL;
+    return sil_model_quantize_opts(src, target_quant, (src->cfg.arch_flags & SIL_FLAG_FP32_HEAD) != 0);
 }
 
 static float xorshift_f(uint32_t* s) {
@@ -589,7 +601,9 @@ int sil_model_save(const SilModel* m, const char* path) {
     if (m->cfg.arch_flags & SIL_FLAG_ATTNRES) {
         if (write_floats_le(f, m->attnres_final, (size_t)m->cfg.d_model) != 0) { fclose(f); return -1; }
     }
-    if (write_matrix(f, &m->lm_head) != 0) { fclose(f); return -1; }
+    if (!((m->cfg.arch_flags & SIL_FLAG_FP32_HEAD) && m->cfg.tied_embeddings)) {
+        if (write_matrix(f, &m->lm_head) != 0) { fclose(f); return -1; }
+    }
     for (int32_t l = 0; l < m->cfg.n_layers; l++) {
         const SilLayer* L = &m->layers[l];
         if (write_floats_le(f, L->rms_att, (size_t)m->cfg.d_model) != 0) { fclose(f); return -1; }
@@ -636,7 +650,11 @@ SilModel* sil_model_load(const char* path) {
     if (cfg.arch_flags & SIL_FLAG_ATTNRES) {
         if (read_floats_le(f, m->attnres_final, (size_t)cfg.d_model) != 0) goto err;
     }
-    if (read_matrix(f, &m->lm_head) != 0) goto err;
+    if ((cfg.arch_flags & SIL_FLAG_FP32_HEAD) && cfg.tied_embeddings) {
+        memcpy(m->lm_head.f32, m->token_emb, emb_n * sizeof(float));
+    } else {
+        if (read_matrix(f, &m->lm_head) != 0) goto err;
+    }
     for (int32_t l = 0; l < cfg.n_layers; l++) {
         SilLayer* L = &m->layers[l];
         if (read_floats_le(f, L->rms_att, (size_t)cfg.d_model) != 0) goto err;

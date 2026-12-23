@@ -40,7 +40,8 @@ typedef struct {
 #define SIL_FLAG_VRES    (1u << 1) /* Value-Residual skip: V_l = 0.5*(V_l + V_0) for l >= 1 */
 #define SIL_FLAG_SOFTCAP (1u << 2) /* Logit soft-capping: 30.0f * tanh(logits / 30.0f) */
 #define SIL_FLAG_SILU    (1u << 3) /* Standard SwiGLU: silu(gate)*up instead of ReLU^2(gate)*up */
-#define SIL_FLAG_ATTNRES (1u << 4) /* Block Attention Residuals (arXiv:2603.15031) */
+#define SIL_FLAG_ATTNRES   (1u << 4) /* Block Attention Residuals (arXiv:2603.15031) */
+#define SIL_FLAG_FP32_HEAD (1u << 5) /* Keep lm_head in FP32 (omitted on disk when tied_embeddings != 0) */
 #define SIL_ATTNRES_MAX_SRC 8
 #define SIL_SOFTCAP_VAL  30.0f
 
@@ -103,6 +104,7 @@ void sil_quantize_matrix(const float* src_f32, int32_t rows, int32_t cols, int32
 SilModel* sil_model_create(const SilConfig* cfg);
 void      sil_model_free(SilModel* m);
 SilModel* sil_model_quantize(const SilModel* fp32_model, int32_t target_quant);
+SilModel* sil_model_quantize_opts(const SilModel* fp32_model, int32_t target_quant, int keep_fp32_head);
 SilModel* sil_model_create_synthetic(const SilConfig* cfg, uint32_t seed);
 SilModel* sil_model_create_synthetic_direct(const SilConfig* cfg, uint32_t seed);
 

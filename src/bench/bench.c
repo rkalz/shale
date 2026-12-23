@@ -1991,6 +1991,63 @@ int cmd_self_test(void) {
             }
             sil_model_free(t158_ar_ld);
             sil_model_free(t158_ar);
+
+            /* 3a-3. SIL_FLAG_FP32_HEAD (tied FP32 lm_head omitted on disk) round-trip + parity */
+            {
+                SilModel* t158_fh = sil_model_quantize_opts(fp32_ar, SIL_QUANT_T158, 1);
+                const char* fh_tmp = "shale_selftest_fp32head.sil";
+                SilModel* t158_fh_ld = NULL;
+                if (t158_fh && sil_model_save(t158_fh, fh_tmp) == 0) {
+                    t158_fh_ld = sil_model_load(fh_tmp);
+                    remove(fh_tmp);
+                }
+                if (t158_fh_ld && t158_fh_ld->lm_head.quant_type == SIL_QUANT_FP32 &&
+                    (t158_fh_ld->cfg.arch_flags & SIL_FLAG_FP32_HEAD) != 0 &&
+                    t158_fh_ld->cfg.tied_embeddings &&
+                    memcmp(t158_fh_ld->lm_head.f32, t158_fh_ld->token_emb,
+                           (size_t)cfg_ar.vocab_size * (size_t)cfg_ar.d_model * sizeof(float)) == 0) {
+                    st_run_scalar(t158_fh_ld, SIL_KV_FP32, seq8, 6, ref_logits, ref_next);
+                    st_run_avx(t158_fh_ld, 0, SIL_KV_FP32, seq8, 6, test_logits, test_next);
+                    st_check_logits("CPU AVX1 T158 FP32-Head", ref_logits, test_logits, V, ref_next, test_next, 6, 1e-4f, 1, &failures);
+                    st_run_avx(t158_fh_ld, 1, SIL_KV_FP32, seq8, 6, test_logits, test_next);
+                    st_check_logits("CPU AVX1 INT8 T158 FP32-Head", ref_logits, test_logits, V, ref_next, test_next, 6, 0.50f, 0, &failures);
+#if SIL_HAVE_X86_AVX2
+                    {
+                        SilAvx2State* ax = avx2_state_create_opts(t158_fh_ld, 4, 0, SIL_KV_FP32);
+                        if (ax) {
+                            for (int p = 0; p < 6; p++) test_next[p] = avx2_forward_token(ax, seq8[p], p, (p == 5) ? test_logits : NULL);
+                            avx2_state_free(ax);
+                            st_check_logits("CPU AVX2 T158 FP32-Head", ref_logits, test_logits, V, ref_next, test_next, 6, 1e-4f, 1, &failures);
+                        }
+                        SilAvx2State* axv = avx2_state_create_opts(t158_fh_ld, 4, 1, SIL_KV_FP32);
+                        if (axv) {
+                            for (int p = 0; p < 6; p++) test_next[p] = avx2_forward_token(axv, seq8[p], p, (p == 5) ? test_logits : NULL);
+                            avx2_state_free(axv);
+                            st_check_logits("CPU AVX2 VNNI T158 FP32-Head", ref_logits, test_logits, V, ref_next, test_next, 6, 0.50f, 0, &failures);
+                        }
+                    }
+#endif
+#if SIL_HAVE_D3D12_PC
+                    {
+                        SilD3d12PcTarget tgts[2] = { SIL_D3D12_PC_RDNA3, SIL_D3D12_PC_XE };
+                        const char* tns[2] = { "RDNA3 T158 FP32-Head", "Intel Xe T158 FP32-Head" };
+                        for (int ti = 0; ti < 2; ti++) {
+                            SilD3d12PcState* dg = d3d12_pc_state_create_kv(t158_fh_ld, tgts[ti], SIL_KV_FP32, 0, "kernels");
+                            if (dg) {
+                                for (int p = 0; p < 6; p++) test_next[p] = d3d12_pc_forward_token(dg, seq8[p], p, (p == 5) ? test_logits : NULL);
+                                d3d12_pc_state_free(dg);
+                                st_check_logits(tns[ti], ref_logits, test_logits, V, ref_next, test_next, 6, 1e-4f, 1, &failures);
+                            }
+                        }
+                    }
+#endif
+                } else {
+                    printf("  [FAIL] SIL_FLAG_FP32_HEAD save/load round-trip\n");
+                    failures++;
+                }
+                sil_model_free(t158_fh_ld);
+                sil_model_free(t158_fh);
+            }
             sil_model_free(fp32_ar);
         } else {
             failures++;

@@ -1447,6 +1447,7 @@ void main() {
 #elif defined(OP_ATTNRES_BWD_DX)
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 shared float g_ar[16][16];
+shared float s_meta[32]; /* 0..7=inv, 8..15=alpha, 16..23=z, 24..31=dz */
 void main() {
     uint BS = pc.p0, d = pc.p1, n_comp = pc.p2, has_p = pc.p3;
     uint K = n_comp + has_p;
@@ -1458,11 +1459,9 @@ void main() {
     uint mb = r * 24u;
     uint rb = r * d;
 
-    float inv_arr[8], alpha[8], z_arr[8], ga[8], dz[8];
-    for (uint k = 0u; k < K; k++) {
-        inv_arr[k] = LD_F(b4, mb + k);
-        alpha[k]   = LD_F(b4, mb + 8u + k);
-        z_arr[k]   = LD_F(b4, mb + 16u + k);
+    if (tid < 24u) {
+        uint k_m = tid & 7u;
+        s_meta[tid] = (k_m < K) ? LD_F(b4, mb + tid) : 0.0;
     }
 
     if (d <= 1024u && (d & 1u) == 0u) {
@@ -1474,50 +1473,53 @@ void main() {
         vec2 dy1 = h1 ? vec2(LD_F(b3, rb + c1), LD_F(b3, rb + c1 + 1u)) : vec2(0.0);
         vec2 w0  = h0 ? vec2(LD_F(b2, c0), LD_F(b2, c0 + 1u)) : vec2(0.0);
         vec2 w1  = h1 ? vec2(LD_F(b2, c1), LD_F(b2, c1 + 1u)) : vec2(0.0);
-        vec2 s0[8], s1[8];
+        /* Zero-array unrolled scalar VGPR locals to prevent AMD LLVM scratch spills */
+        vec2 s0_0 = vec2(0.0), s0_1 = vec2(0.0), s0_2 = vec2(0.0), s0_3 = vec2(0.0);
+        vec2 s0_4 = vec2(0.0), s0_5 = vec2(0.0), s0_6 = vec2(0.0), s0_7 = vec2(0.0);
+        vec2 s1_0 = vec2(0.0), s1_1 = vec2(0.0), s1_2 = vec2(0.0), s1_3 = vec2(0.0);
+        vec2 s1_4 = vec2(0.0), s1_5 = vec2(0.0), s1_6 = vec2(0.0), s1_7 = vec2(0.0);
 
-        #define AR_BWD_LOAD(k) if ((k) < K) { \
+        #define AR_BWD_LOAD(k, a0v, a1v) if ((k) < K) { \
             uint sb_ = ((k) < n_comp) ? (((k) * BS + r) * d) : rb; \
-            vec2 a0_ = vec2(0.0), a1_ = vec2(0.0); \
-            if (h0) a0_ = ((k) < n_comp) ? vec2(LD_F(b0, sb_ + c0), LD_F(b0, sb_ + c0 + 1u)) \
+            if (h0) a0v = ((k) < n_comp) ? vec2(LD_F(b0, sb_ + c0), LD_F(b0, sb_ + c0 + 1u)) \
                                          : vec2(LD_F(b1, sb_ + c0), LD_F(b1, sb_ + c0 + 1u)); \
-            if (h1) a1_ = ((k) < n_comp) ? vec2(LD_F(b0, sb_ + c1), LD_F(b0, sb_ + c1 + 1u)) \
+            if (h1) a1v = ((k) < n_comp) ? vec2(LD_F(b0, sb_ + c1), LD_F(b0, sb_ + c1 + 1u)) \
                                          : vec2(LD_F(b1, sb_ + c1), LD_F(b1, sb_ + c1 + 1u)); \
-            s0[k] = a0_; s1[k] = a1_; \
-            float wdp_ = subgroupAdd(dot(dy0, a0_) + dot(dy1, a1_)); \
+            float wdp_ = subgroupAdd(dot(dy0, a0v) + dot(dy1, a1v)); \
             if (subgroupElect()) g_ar[k][sg] = wdp_; \
         }
-        AR_BWD_LOAD(0u); AR_BWD_LOAD(1u); AR_BWD_LOAD(2u); AR_BWD_LOAD(3u);
-        AR_BWD_LOAD(4u); AR_BWD_LOAD(5u); AR_BWD_LOAD(6u); AR_BWD_LOAD(7u);
+        AR_BWD_LOAD(0u, s0_0, s1_0); AR_BWD_LOAD(1u, s0_1, s1_1);
+        AR_BWD_LOAD(2u, s0_2, s1_2); AR_BWD_LOAD(3u, s0_3, s1_3);
+        AR_BWD_LOAD(4u, s0_4, s1_4); AR_BWD_LOAD(5u, s0_5, s1_5);
+        AR_BWD_LOAD(6u, s0_6, s1_6); AR_BWD_LOAD(7u, s0_7, s1_7);
         #undef AR_BWD_LOAD
 
         barrier();
-        if (tid < 8u) {
-            float t = 0.0;
-            for (uint j = 0u; j < nw; j++) t += g_ar[tid][j];
-            g_ar[tid][0] = t;
+        if (tid == 0u) {
+            float m_alpha = 0.0;
+            for (uint k = 0u; k < K; k++) {
+                float t = 0.0;
+                for (uint j = 0u; j < nw; j++) t += g_ar[k][j];
+                g_ar[k][0] = t;
+                m_alpha += s_meta[8u + k] * t;
+            }
+            for (uint k = 0u; k < K; k++) {
+                float dzv = s_meta[8u + k] * (g_ar[k][0] - m_alpha);
+                s_meta[24u + k] = dzv;
+                ST_F(b7, r * 8u + k, dzv);
+            }
         }
         barrier();
 
-        float m_alpha = 0.0;
-        for (uint k = 0u; k < K; k++) {
-            ga[k] = g_ar[k][0];
-            m_alpha += alpha[k] * ga[k];
-        }
-        for (uint k = 0u; k < K; k++) dz[k] = alpha[k] * (ga[k] - m_alpha);
-        if (tid == 0u) {
-            for (uint k = 0u; k < K; k++) ST_F(b7, r * 8u + k, dz[k]);
-        }
-
         float inv_d = 1.0 / float(d);
-        #define AR_BWD_ST(k) if ((k) < K) { \
-            float z_d_ = z_arr[k] * inv_d; \
-            float inv_k_ = inv_arr[k]; \
-            float dz_k_ = dz[k]; \
-            float al_k_ = alpha[k]; \
-            float c_sc_ = z_d_ * inv_k_; \
-            vec2 ds0_ = al_k_ * dy0 + (dz_k_ * inv_k_) * (w0 - c_sc_ * s0[k]); \
-            vec2 ds1_ = al_k_ * dy1 + (dz_k_ * inv_k_) * (w1 - c_sc_ * s1[k]); \
+        #define AR_BWD_ST(k, a0v, a1v) if ((k) < K) { \
+            float inv_k_ = s_meta[k]; \
+            float al_k_  = s_meta[8u + k]; \
+            float z_d_   = s_meta[16u + k] * inv_d; \
+            float dz_k_  = s_meta[24u + k]; \
+            float c_sc_  = z_d_ * inv_k_; \
+            vec2 ds0_ = al_k_ * dy0 + (dz_k_ * inv_k_) * (w0 - c_sc_ * a0v); \
+            vec2 ds1_ = al_k_ * dy1 + (dz_k_ * inv_k_) * (w1 - c_sc_ * a1v); \
             if ((k) < n_comp) { \
                 uint sb_ = ((k) * BS + r) * d; \
                 if (h0) { ST_F(b5, sb_ + c0, LD_F(b5, sb_ + c0) + ds0_.x); ST_F(b5, sb_ + c0 + 1u, LD_F(b5, sb_ + c0 + 1u) + ds0_.y); } \
@@ -1527,12 +1529,15 @@ void main() {
                 if (h1) { ST_F(b6, rb + c1, LD_F(b6, rb + c1) + ds1_.x); ST_F(b6, rb + c1 + 1u, LD_F(b6, rb + c1 + 1u) + ds1_.y); } \
             } \
         }
-        AR_BWD_ST(0u); AR_BWD_ST(1u); AR_BWD_ST(2u); AR_BWD_ST(3u);
-        AR_BWD_ST(4u); AR_BWD_ST(5u); AR_BWD_ST(6u); AR_BWD_ST(7u);
+        AR_BWD_ST(0u, s0_0, s1_0); AR_BWD_ST(1u, s0_1, s1_1);
+        AR_BWD_ST(2u, s0_2, s1_2); AR_BWD_ST(3u, s0_3, s1_3);
+        AR_BWD_ST(4u, s0_4, s1_4); AR_BWD_ST(5u, s0_5, s1_5);
+        AR_BWD_ST(6u, s0_6, s1_6); AR_BWD_ST(7u, s0_7, s1_7);
         #undef AR_BWD_ST
         return;
     }
 
+    barrier();
     float m_alpha = 0.0;
     for (uint k = 0u; k < K; k++) {
         float dp = 0.0;
@@ -1541,28 +1546,36 @@ void main() {
             float sv = (k < n_comp) ? LD_F(b0, sbase + i) : LD_F(b1, sbase + i);
             dp += LD_F(b3, rb + i) * sv;
         }
-        ga[k] = wg_sum(dp, tid, 256u);
-        m_alpha += alpha[k] * ga[k];
+        float ga_k = wg_sum(dp, tid, 256u);
+        if (tid == 0u) g_ar[k][0] = ga_k;
+        m_alpha += s_meta[8u + k] * ga_k;
     }
-    for (uint k = 0u; k < K; k++) dz[k] = alpha[k] * (ga[k] - m_alpha);
     if (tid == 0u) {
-        for (uint k = 0u; k < K; k++) ST_F(b7, r * 8u + k, dz[k]);
+        for (uint k = 0u; k < K; k++) {
+            float dzv = s_meta[8u + k] * (g_ar[k][0] - m_alpha);
+            s_meta[24u + k] = dzv;
+            ST_F(b7, r * 8u + k, dzv);
+        }
     }
+    barrier();
     float inv_d = 1.0 / float(d);
     for (uint i = tid; i < d; i += 256u) {
         float dy_i = LD_F(b3, rb + i);
         float w_i  = LD_F(b2, i);
         for (uint k = 0u; k < K; k++) {
-            float z_d = z_arr[k] * inv_d;
+            float inv_k = s_meta[k];
+            float al_k  = s_meta[8u + k];
+            float z_d   = s_meta[16u + k] * inv_d;
+            float dz_k  = s_meta[24u + k];
             if (k < n_comp) {
                 uint off = (k * BS + r) * d + i;
                 float s_i = LD_F(b0, off);
-                float ds_i = alpha[k] * dy_i + dz[k] * inv_arr[k] * (w_i - z_d * inv_arr[k] * s_i);
+                float ds_i = al_k * dy_i + dz_k * inv_k * (w_i - z_d * inv_k * s_i);
                 ST_F(b5, off, LD_F(b5, off) + ds_i);
             } else {
                 uint off = rb + i;
                 float s_i = LD_F(b1, off);
-                float ds_i = alpha[k] * dy_i + dz[k] * inv_arr[k] * (w_i - z_d * inv_arr[k] * s_i);
+                float ds_i = al_k * dy_i + dz_k * inv_k * (w_i - z_d * inv_k * s_i);
                 ST_F(b6, off, LD_F(b6, off) + ds_i);
             }
         }

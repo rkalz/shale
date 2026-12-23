@@ -65,28 +65,43 @@ void main() {
     uint N8 = pc.N >> 3;
     uint K8 = pc.K >> 3;
 
+#ifdef WMMA_SPLITK
+    uint k_tiles = (pc.K + 31u) >> 5;
+    uint tiles_per = (k_tiles + gl_NumWorkGroups.z - 1u) / gl_NumWorkGroups.z;
+    uint k_beg = (gl_WorkGroupID.z * tiles_per) << 5;
+    uint k_end = min(k_beg + (tiles_per << 5), pc.K);
+    uint c_base = gl_WorkGroupID.z * pc.M * pc.N;
+#else
+    uint k_beg = 0u;
+    uint k_end = pc.K;
+    uint c_base = 0u;
+#endif
+
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c00, c01, c10, c11;
 
     uint out_m0 = m0 + sg_m;
     uint out_n0 = n0 + sg_n;
 
+#ifndef WMMA_SPLITK
     if (pc.accum != 0u) {
         if (out_m0 + 16u <= pc.M) {
-            if (out_n0 + 16u <= pc.N) coopMatLoad(c00, C.data, out_m0 * pc.N + (out_n0 +  0u), pc.N, gl_CooperativeMatrixLayoutRowMajor);
-            if (out_n0 + 32u <= pc.N) coopMatLoad(c01, C.data, out_m0 * pc.N + (out_n0 + 16u), pc.N, gl_CooperativeMatrixLayoutRowMajor);
+            if (out_n0 + 16u <= pc.N) coopMatLoad(c00, C.data, c_base + out_m0 * pc.N + (out_n0 +  0u), pc.N, gl_CooperativeMatrixLayoutRowMajor);
+            if (out_n0 + 32u <= pc.N) coopMatLoad(c01, C.data, c_base + out_m0 * pc.N + (out_n0 + 16u), pc.N, gl_CooperativeMatrixLayoutRowMajor);
         }
         if (out_m0 + 32u <= pc.M) {
-            if (out_n0 + 16u <= pc.N) coopMatLoad(c10, C.data, (out_m0 + 16u) * pc.N + (out_n0 +  0u), pc.N, gl_CooperativeMatrixLayoutRowMajor);
-            if (out_n0 + 32u <= pc.N) coopMatLoad(c11, C.data, (out_m0 + 16u) * pc.N + (out_n0 + 16u), pc.N, gl_CooperativeMatrixLayoutRowMajor);
+            if (out_n0 + 16u <= pc.N) coopMatLoad(c10, C.data, c_base + (out_m0 + 16u) * pc.N + (out_n0 +  0u), pc.N, gl_CooperativeMatrixLayoutRowMajor);
+            if (out_n0 + 32u <= pc.N) coopMatLoad(c11, C.data, c_base + (out_m0 + 16u) * pc.N + (out_n0 + 16u), pc.N, gl_CooperativeMatrixLayoutRowMajor);
         }
-    } else {
+    } else
+#endif
+    {
         c00 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
         c01 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
         c10 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
         c11 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
     }
 
-    for (uint k0 = 0u; k0 < pc.K; k0 += 32u) {
+    for (uint k0 = k_beg; k0 < k_end; k0 += 32u) {
         uint k0_8 = k0 >> 3;
         for (uint l = 0u; l < 2u; l++) {
             uint idx = tid + l * 128u;
@@ -163,12 +178,12 @@ void main() {
     }
 
     if (out_m0 + 16u <= pc.M) {
-        if (out_n0 + 16u <= pc.N) coopMatStore(c00, C.data, out_m0 * pc.N + (out_n0 +  0u), pc.N, gl_CooperativeMatrixLayoutRowMajor);
-        if (out_n0 + 32u <= pc.N) coopMatStore(c01, C.data, out_m0 * pc.N + (out_n0 + 16u), pc.N, gl_CooperativeMatrixLayoutRowMajor);
+        if (out_n0 + 16u <= pc.N) coopMatStore(c00, C.data, c_base + out_m0 * pc.N + (out_n0 +  0u), pc.N, gl_CooperativeMatrixLayoutRowMajor);
+        if (out_n0 + 32u <= pc.N) coopMatStore(c01, C.data, c_base + out_m0 * pc.N + (out_n0 + 16u), pc.N, gl_CooperativeMatrixLayoutRowMajor);
     }
     if (out_m0 + 32u <= pc.M) {
-        if (out_n0 + 16u <= pc.N) coopMatStore(c10, C.data, (out_m0 + 16u) * pc.N + (out_n0 +  0u), pc.N, gl_CooperativeMatrixLayoutRowMajor);
-        if (out_n0 + 32u <= pc.N) coopMatStore(c11, C.data, (out_m0 + 16u) * pc.N + (out_n0 + 16u), pc.N, gl_CooperativeMatrixLayoutRowMajor);
+        if (out_n0 + 16u <= pc.N) coopMatStore(c10, C.data, c_base + (out_m0 + 16u) * pc.N + (out_n0 +  0u), pc.N, gl_CooperativeMatrixLayoutRowMajor);
+        if (out_n0 + 32u <= pc.N) coopMatStore(c11, C.data, c_base + (out_m0 + 16u) * pc.N + (out_n0 + 16u), pc.N, gl_CooperativeMatrixLayoutRowMajor);
     }
 }
 
