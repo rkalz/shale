@@ -4,6 +4,7 @@
 #include "layers/rope.h"
 #include "layers/kv_cache.h"
 #include "layers/activation.h"
+#include "layers/attnres.h"
 
 #if SIL_HAVE_X86_AVX2
 
@@ -83,6 +84,8 @@ struct SilAvx2State {
     float* k;
     float* v;
     float* v0_cur;
+    float* ar_pool;
+    float* ar_p;
     float* att;          /* [n_heads * max_seq_len] */
     float* logits;
 
@@ -1185,6 +1188,10 @@ SilAvx2State* avx2_state_create_opts(const SilModel* m, int num_threads, int fas
     st->k      = (float*)sil_os_alloc_aligned((size_t)kv_dim * sizeof(float), 64);
     st->v      = (float*)sil_os_alloc_aligned((size_t)kv_dim * sizeof(float), 64);
     st->v0_cur = (float*)sil_os_alloc_aligned((size_t)kv_dim * sizeof(float), 64);
+    if (c->arch_flags & SIL_FLAG_ATTNRES) {
+        st->ar_pool = (float*)sil_os_alloc_aligned((size_t)SIL_ATTNRES_MAX_SRC * (size_t)d * sizeof(float), 64);
+        st->ar_p    = (float*)sil_os_alloc_aligned((size_t)d * sizeof(float), 64);
+    }
     st->att    = (float*)sil_os_alloc_aligned((size_t)c->n_heads * (size_t)c->max_seq_len * sizeof(float), 64);
     st->logits = (float*)sil_os_alloc_aligned((size_t)c->vocab_size * sizeof(float), 64);
 
@@ -1322,6 +1329,8 @@ void avx2_state_free(SilAvx2State* st) {
     sil_os_free_aligned(st->k);
     sil_os_free_aligned(st->v);
     sil_os_free_aligned(st->v0_cur);
+    sil_os_free_aligned(st->ar_pool);
+    sil_os_free_aligned(st->ar_p);
     sil_os_free_aligned(st->att);
     sil_os_free_aligned(st->logits);
     sil_os_free_aligned(st->px);
@@ -1388,10 +1397,24 @@ static int32_t avx2_forward_token_internal(SilAvx2State* st, int32_t token, int3
     memcpy(st->x, m->token_emb + (size_t)token * (size_t)d, (size_t)d * sizeof(float));
     const float* rcos = st->rope_cos + (size_t)pos * (size_t)half_hd;
     const float* rsin = st->rope_sin + (size_t)pos * (size_t)half_hd;
+    int use_ar = (c->arch_flags & SIL_FLAG_ATTNRES) != 0;
+    int32_t ar_n_comp = 0, ar_has_p = 0, ar_s_blk = sil_attnres_block_size(c->n_layers);
+    if (use_ar) {
+        memcpy(st->ar_pool, st->x, (size_t)d * sizeof(float));
+        ar_n_comp = 1;
+        ar_has_p = 0;
+    }
 
     for (int32_t l = 0; l < c->n_layers; l++) {
         const SilLayer* L = &m->layers[l];
         const Avx2LayerPack* P = st->lpack ? &st->lpack[l] : NULL;
+        if (use_ar) {
+            float* srcs[SIL_ATTNRES_MAX_SRC];
+            int32_t ns = 0;
+            for (int32_t k = 0; k < ar_n_comp; k++) srcs[ns++] = st->ar_pool + (size_t)k * d;
+            if (ar_has_p) srcs[ns++] = st->ar_p;
+            sil_layer_attnres_forward(st->x, srcs, ns, L->attnres_att, d, c->rms_eps);
+        }
 
         avx2_rmsnorm(st->xb, st->x, L->rms_att, d, c->rms_eps);
 
@@ -1421,7 +1444,17 @@ static int32_t avx2_forward_token_internal(SilAvx2State* st, int32_t token, int3
 
         if (c->use_subln) avx2_rmsnorm(st->xb2, st->xb2, L->rms_sub_att, c->n_heads * c->head_dim, c->rms_eps);
         run_gemv(st, &L->wo, P ? &P->wo : NULL, st->xb2, st->xb);
-        avx2_residual_add(st->x, st->xb, d);
+        if (use_ar) {
+            if (!ar_has_p) { memcpy(st->ar_p, st->xb, (size_t)d * sizeof(float)); ar_has_p = 1; }
+            else { avx2_residual_add(st->ar_p, st->xb, d); }
+            float* srcs[SIL_ATTNRES_MAX_SRC];
+            int32_t ns = 0;
+            for (int32_t k = 0; k < ar_n_comp; k++) srcs[ns++] = st->ar_pool + (size_t)k * d;
+            srcs[ns++] = st->ar_p;
+            sil_layer_attnres_forward(st->x, srcs, ns, L->attnres_ffn, d, c->rms_eps);
+        } else {
+            avx2_residual_add(st->x, st->xb, d);
+        }
 
         /* FFN */
         avx2_rmsnorm(st->xb, st->x, L->rms_ffn, d, c->rms_eps);
@@ -1460,10 +1493,24 @@ static int32_t avx2_forward_token_internal(SilAvx2State* st, int32_t token, int3
                 run_gemv(st, &L->w2, P ? &P->w2 : NULL, st->hb, st->xb);
             }
         }
-        avx2_residual_add(st->x, st->xb, d);
+        if (use_ar) {
+            avx2_residual_add(st->ar_p, st->xb, d);
+            if (((l + 1) % ar_s_blk == 0) || (l == c->n_layers - 1)) {
+                memcpy(st->ar_pool + (size_t)ar_n_comp * d, st->ar_p, (size_t)d * sizeof(float));
+                ar_n_comp++;
+                ar_has_p = 0;
+            }
+        } else {
+            avx2_residual_add(st->x, st->xb, d);
+        }
     }
 
     if (skip_lm_head) return 0;
+    if (use_ar) {
+        float* srcs[SIL_ATTNRES_MAX_SRC];
+        for (int32_t k = 0; k < ar_n_comp; k++) srcs[k] = st->ar_pool + (size_t)k * d;
+        sil_layer_attnres_forward(st->x, srcs, ar_n_comp, m->attnres_final, d, c->rms_eps);
+    }
     avx2_rmsnorm(st->xb, st->x, m->rms_final, d, c->rms_eps);
     run_gemv(st, &m->lm_head, st->lm_head_pack.data ? &st->lm_head_pack : NULL, st->xb, st->logits);
     return sil_layer_softcap_and_argmax(st->logits, c->vocab_size, c->arch_flags, out_logits);
@@ -1484,7 +1531,8 @@ int avx2_prefill_tokens(SilAvx2State* st, const int32_t* tokens, int n_tokens, i
     int32_t half_hd = c->head_dim / 2;
 
     int i = 0;
-    while (i + AVX2_PREFILL_K <= n_tokens) {
+    int allow_batch = !(c->arch_flags & SIL_FLAG_ATTNRES);
+    while (allow_batch && i + AVX2_PREFILL_K <= n_tokens) {
         int K = AVX2_PREFILL_K;
         for (int kk = 0; kk < K; kk++) {
             int32_t tok = tokens[i + kk];

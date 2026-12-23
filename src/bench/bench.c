@@ -1930,6 +1930,73 @@ int cmd_self_test(void) {
     st_run_avx(t158_flags, 0, SIL_KV_FP32, seq8, 6, test_logits, test_next);
     st_check_logits("CPU AVX1 T158 SubLN+QKNorm+VRes+Cap", ref_logits, test_logits, V, ref_next, test_next, 6, 1e-4f, 1, &failures);
 
+    /* 3a-2. Block AttnRes (arXiv:2603.15031) save/load + cross-backend parity */
+    {
+        SilConfig cfg_ar = cfg;
+        cfg_ar.n_layers = 4;
+        cfg_ar.arch_flags = SIL_FLAG_QKNORM | SIL_FLAG_VRES | SIL_FLAG_SOFTCAP | SIL_FLAG_ATTNRES;
+        SilModel* fp32_ar = sil_model_create_synthetic(&cfg_ar, 42424u);
+        if (fp32_ar) {
+            uint32_t ar_rng = 0x1234ABCDu;
+            for (int32_t i = 0; i < cfg_ar.d_model; i++) {
+                ar_rng ^= ar_rng << 13; ar_rng ^= ar_rng >> 17; ar_rng ^= ar_rng << 5;
+                fp32_ar->attnres_final[i] = (((float)(ar_rng & 0xFFFFu) / 32767.5f) - 1.0f) * 0.1f;
+            }
+            for (int32_t l = 0; l < cfg_ar.n_layers; l++) {
+                for (int32_t i = 0; i < cfg_ar.d_model; i++) {
+                    ar_rng ^= ar_rng << 13; ar_rng ^= ar_rng >> 17; ar_rng ^= ar_rng << 5;
+                    fp32_ar->layers[l].attnres_att[i] = (((float)(ar_rng & 0xFFFFu) / 32767.5f) - 1.0f) * 0.1f;
+                    ar_rng ^= ar_rng << 13; ar_rng ^= ar_rng >> 17; ar_rng ^= ar_rng << 5;
+                    fp32_ar->layers[l].attnres_ffn[i] = (((float)(ar_rng & 0xFFFFu) / 32767.5f) - 1.0f) * 0.1f;
+                }
+            }
+            SilModel* t158_ar = sil_model_quantize(fp32_ar, SIL_QUANT_T158);
+            const char* ar_tmp = "shale_selftest_attnres.sil";
+            SilModel* t158_ar_ld = NULL;
+            if (t158_ar && sil_model_save(t158_ar, ar_tmp) == 0) {
+                t158_ar_ld = sil_model_load(ar_tmp);
+                remove(ar_tmp);
+            }
+            if (t158_ar_ld) {
+                st_run_scalar(t158_ar_ld, SIL_KV_FP32, seq8, 6, ref_logits, ref_next);
+                st_run_avx(t158_ar_ld, 0, SIL_KV_FP32, seq8, 6, test_logits, test_next);
+                st_check_logits("CPU AVX1 T158 Block AttnRes", ref_logits, test_logits, V, ref_next, test_next, 6, 1e-4f, 1, &failures);
+#if SIL_HAVE_X86_AVX2
+                {
+                    SilAvx2State* ax = avx2_state_create_opts(t158_ar_ld, 4, 0, SIL_KV_FP32);
+                    if (ax) {
+                        for (int p = 0; p < 6; p++) test_next[p] = avx2_forward_token(ax, seq8[p], p, (p == 5) ? test_logits : NULL);
+                        avx2_state_free(ax);
+                        st_check_logits("CPU AVX2 T158 Block AttnRes", ref_logits, test_logits, V, ref_next, test_next, 6, 1e-4f, 1, &failures);
+                    }
+                }
+#endif
+#if SIL_HAVE_D3D12_PC
+                {
+                    SilD3d12PcTarget tgts[2] = { SIL_D3D12_PC_RDNA3, SIL_D3D12_PC_XE };
+                    const char* tns[2] = { "RDNA3 T158 Block AttnRes", "Intel Xe T158 Block AttnRes" };
+                    for (int ti = 0; ti < 2; ti++) {
+                        SilD3d12PcState* dg = d3d12_pc_state_create_kv(t158_ar_ld, tgts[ti], SIL_KV_FP32, 0, "kernels");
+                        if (dg) {
+                            for (int p = 0; p < 6; p++) test_next[p] = d3d12_pc_forward_token(dg, seq8[p], p, (p == 5) ? test_logits : NULL);
+                            d3d12_pc_state_free(dg);
+                            st_check_logits(tns[ti], ref_logits, test_logits, V, ref_next, test_next, 6, 1e-4f, 1, &failures);
+                        }
+                    }
+                }
+#endif
+            } else {
+                printf("  [FAIL] Block AttnRes save/load round-trip\n");
+                failures++;
+            }
+            sil_model_free(t158_ar_ld);
+            sil_model_free(t158_ar);
+            sil_model_free(fp32_ar);
+        } else {
+            failures++;
+        }
+    }
+
     /* 3b. SiLU (SwiGLU) compat parity across Scalar & AVX1 (Q4_0 & T158) */
     {
         SilConfig cfg_silu = cfg;

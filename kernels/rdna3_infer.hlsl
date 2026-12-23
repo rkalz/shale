@@ -993,6 +993,65 @@ void gemm_t158_rdna3(uint3 gtid : SV_GroupThreadID, uint3 gpid : SV_GroupID) {
     }
 }
 
+/* ---------------- 2b. Block Attention Residuals (arXiv:2603.15031) ----------------
+ * p0 = d, p1 = n_comp, p2 = has_p, p3 = asuint(eps), p4 = dst_off_elems, p5 = mode
+ *   mode 0: DepthAttn from t0 (ar_pool[8,d]) + t1 (ar_p[d]) with query t2 (w_q[d]) -> u0[0..d-1]
+ *   mode 1: Copy t0[0..d-1] -> u0[dst_off..dst_off+d-1] (init ar_pool[0] from x)
+ *   mode 2: Copy t1[0..d-1] -> u0[dst_off..dst_off+d-1] (commit ar_p -> ar_pool[n_comp]) */
+SIL_WAVESIZE_ATTR
+[numthreads(256, 1, 1)]
+void attnres_rdna3(uint3 gtid : SV_GroupThreadID) {
+    uint d = p0, n_comp = p1, has_p = p2, dst_off = p4, mode = p5;
+    float eps = asfloat(p3);
+    uint tid = gtid.x;
+    if (mode == 1u) {
+        for (uint i = tid; i < d; i += 256u) u0.Store((dst_off + i) << 2, t0.Load(i << 2));
+        return;
+    }
+    if (mode == 2u) {
+        for (uint i = tid; i < d; i += 256u) u0.Store((dst_off + i) << 2, t1.Load(i << 2));
+        return;
+    }
+    uint K = n_comp + has_p;
+    if (K <= 1u) {
+        for (uint i = tid; i < d; i += 256u) u0.Store(i << 2, t0.Load(i << 2));
+        return;
+    }
+    float z[8];
+    float alpha[8];
+    float mx = -1e30f;
+    for (uint k = 0u; k < K; k++) {
+        float ss = 0.0f;
+        float dw = 0.0f;
+        uint sbase = (k < n_comp) ? (k * d) : 0u;
+        for (uint i = tid; i < d; i += 256u) {
+            float v = (k < n_comp) ? asfloat(t0.Load((sbase + i) << 2)) : asfloat(t1.Load(i << 2));
+            ss += v * v;
+            dw += asfloat(t2.Load(i << 2)) * v;
+        }
+        float inv_k = rsqrt(wg_sum(ss, tid, 256u) / (float)d + eps);
+        float zk = wg_sum(dw, tid, 256u) * inv_k;
+        z[k] = zk;
+        if (zk > mx) mx = zk;
+    }
+    float se = 0.0f;
+    for (uint k = 0u; k < K; k++) {
+        alpha[k] = exp(z[k] - mx);
+        se += alpha[k];
+    }
+    float inv_se = 1.0f / se;
+    for (uint k = 0u; k < K; k++) alpha[k] *= inv_se;
+
+    for (uint i = tid; i < d; i += 256u) {
+        float acc = 0.0f;
+        for (uint k = 0u; k < K; k++) {
+            float v = (k < n_comp) ? asfloat(t0.Load((k * d + i) << 2)) : asfloat(t1.Load(i << 2));
+            acc += alpha[k] * v;
+        }
+        u0.Store(i << 2, asuint(acc));
+    }
+}
+
 /* ---------------- 11. Softcap & GPU Argmax ---------------- */
 SIL_WAVESIZE_ATTR
 [numthreads(256, 1, 1)]

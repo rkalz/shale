@@ -33,14 +33,20 @@ typedef struct {
     int32_t  quant_type;
     int32_t  tied_embeddings;
     int32_t  use_subln;
-    uint32_t arch_flags;  /* bitmask: SIL_FLAG_QKNORM | SIL_FLAG_VRES | SIL_FLAG_SOFTCAP | SIL_FLAG_SILU */
+    uint32_t arch_flags;  /* bitmask: SIL_FLAG_QKNORM | SIL_FLAG_VRES | SIL_FLAG_SOFTCAP | SIL_FLAG_SILU | SIL_FLAG_ATTNRES */
 } SilConfig;
 
 #define SIL_FLAG_QKNORM  (1u << 0) /* Parameter-free per-head RMSNorm on Q, K after RoPE */
 #define SIL_FLAG_VRES    (1u << 1) /* Value-Residual skip: V_l = 0.5*(V_l + V_0) for l >= 1 */
 #define SIL_FLAG_SOFTCAP (1u << 2) /* Logit soft-capping: 30.0f * tanh(logits / 30.0f) */
 #define SIL_FLAG_SILU    (1u << 3) /* Standard SwiGLU: silu(gate)*up instead of ReLU^2(gate)*up */
+#define SIL_FLAG_ATTNRES (1u << 4) /* Block Attention Residuals (arXiv:2603.15031) */
+#define SIL_ATTNRES_MAX_SRC 8
 #define SIL_SOFTCAP_VAL  30.0f
+
+static inline int32_t sil_attnres_block_size(int32_t n_layers) {
+    return (n_layers <= 6) ? 1 : ((n_layers + 5) / 6);
+}
 
 /* 16-byte aligned Split-SoA quantized matrix */
 typedef struct {
@@ -58,8 +64,10 @@ typedef struct {
 typedef struct {
     float*    rms_att;     /* [d_model] */
     float*    rms_ffn;     /* [d_model] */
-    float*    rms_sub_att; /* [n_heads * head_dim] when use_subln != 0 */
-    float*    rms_sub_ffn; /* [d_ff] when use_subln != 0 */
+    float*    rms_sub_att;   /* [n_heads * head_dim] when use_subln != 0 */
+    float*    rms_sub_ffn;   /* [d_ff] when use_subln != 0 */
+    float*    attnres_att;   /* [d_model] when arch_flags & SIL_FLAG_ATTNRES */
+    float*    attnres_ffn;   /* [d_model] when arch_flags & SIL_FLAG_ATTNRES */
     SilMatrix wq;         /* [n_heads * head_dim, d_model] */
     SilMatrix wk;         /* [n_kv_heads * head_dim, d_model] */
     SilMatrix wv;         /* [n_kv_heads * head_dim, d_model] */
@@ -72,7 +80,8 @@ typedef struct {
 typedef struct {
     SilConfig cfg;
     float*    token_emb;  /* [vocab_size, d_model] FP32 for embedding lookup */
-    float*    rms_final;  /* [d_model] */
+    float*    rms_final;     /* [d_model] */
+    float*    attnres_final; /* [d_model] when arch_flags & SIL_FLAG_ATTNRES */
     SilMatrix lm_head;    /* [vocab_size, d_model] (in cfg.quant_type) */
     SilLayer* layers;     /* [n_layers] */
 } SilModel;

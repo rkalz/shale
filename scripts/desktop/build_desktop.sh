@@ -18,7 +18,7 @@ mkdir -p "$DXIL_DIR" "$OBJ_DIR" "$ROOT/build/wsl"
 
 # 1. Compile SM 6.6 DXIL shaders (dual variant: Wave32 for RX 7900 XTX, Wave-agnostic for Intel UHD 770)
 INFER_ENTRIES=(
-    embed_lookup_rdna3 rmsnorm_rdna3 gemv_fp32_rdna3 gemv_q4_0_rdna3 gemv_t158_rdna3
+    embed_lookup_rdna3 rmsnorm_rdna3 attnres_rdna3 gemv_fp32_rdna3 gemv_q4_0_rdna3 gemv_t158_rdna3
     gemv_glu_q4_0_rdna3 gemv_glu_t158_rdna3
     gemm_fp32_rdna3 gemm_q4_0_rdna3 gemm_t158_rdna3 ffn_act_rdna3 vec_add_rdna3
     rope_qk_kv_rdna3 kv_pack_rdna3 gqa_attn_rdna3 softcap_rdna3 argmax_rdna3

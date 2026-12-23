@@ -4,6 +4,7 @@
 #include "layers/kv_cache.h"
 #include "layers/attention.h"
 #include "layers/activation.h"
+#include "layers/attnres.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,6 +34,8 @@ struct SilScalarState {
     float*    k_scales;
     float*    v_scales;
     float*    v0_cur;
+    float*    ar_pool;
+    float*    ar_p;
     uint64_t ffn_zero_count;
     uint64_t ffn_total_count;
 };
@@ -132,6 +135,10 @@ SilScalarState* cpu_scalar_create_kv(const SilModel* m, int num_threads, int fas
     st->k      = (float*)sil_alloc_aligned((size_t)kv_dim * sizeof(float));
     st->v      = (float*)sil_alloc_aligned((size_t)kv_dim * sizeof(float));
     st->v0_cur = (float*)sil_alloc_aligned((size_t)kv_dim * sizeof(float));
+    if (c->arch_flags & SIL_FLAG_ATTNRES) {
+        st->ar_pool = (float*)sil_alloc_aligned((size_t)SIL_ATTNRES_MAX_SRC * (size_t)c->d_model * sizeof(float));
+        st->ar_p    = (float*)sil_alloc_aligned((size_t)c->d_model * sizeof(float));
+    }
     st->att    = (float*)sil_alloc_aligned((size_t)c->n_heads * c->max_seq_len * sizeof(float));
     st->logits = (float*)sil_alloc_aligned((size_t)c->vocab_size * sizeof(float));
 
@@ -180,6 +187,8 @@ void cpu_scalar_free(SilScalarState* st) {
     sil_free_aligned(st->k);
     sil_free_aligned(st->v);
     sil_free_aligned(st->v0_cur);
+    sil_free_aligned(st->ar_pool);
+    sil_free_aligned(st->ar_p);
     sil_free_aligned(st->att);
     sil_free_aligned(st->logits);
     sil_free_aligned(st->t158_lut);
@@ -215,7 +224,7 @@ double cpu_scalar_get_ffn_sparsity(const SilScalarState* st) {
 }
 
 /* Shale-bespoke FFN: sparse ReLU^2 gate-driven W3 zero-skipping + SubLN + W2 residual */
-static void scalar_ffn_shale_sparse_relu2(SilScalarState* st, const SilLayer* L) {
+static void scalar_ffn_shale_sparse_relu2(SilScalarState* st, const SilLayer* L, float* res_dst) {
     const SilModel* m = st->m;
     const SilConfig* c = &m->cfg;
     int32_t d = c->d_model;
@@ -238,11 +247,11 @@ static void scalar_ffn_shale_sparse_relu2(SilScalarState* st, const SilLayer* L)
     st->ffn_total_count += (uint64_t)c->d_ff;
     if (c->use_subln) sil_layer_rmsnorm_scalar(st->hb, st->hb, L->rms_sub_ffn, c->d_ff, c->rms_eps);
     cpu_scalar_gemv(st, &L->w2, st->hb, st->xb);
-    sil_layer_residual_add(st->x, st->xb, d);
+    sil_layer_residual_add(res_dst, st->xb, d);
 }
 
 /* External-model compatibility FFN: standard dense SiLU SwiGLU + W2 residual */
-static void scalar_ffn_compat_silu(SilScalarState* st, const SilLayer* L) {
+static void scalar_ffn_compat_silu(SilScalarState* st, const SilLayer* L, float* res_dst) {
     const SilModel* m = st->m;
     const SilConfig* c = &m->cfg;
     int32_t d = c->d_model;
@@ -252,7 +261,7 @@ static void scalar_ffn_compat_silu(SilScalarState* st, const SilLayer* L) {
     sil_layer_silu_mul_inplace(st->hb, st->hb2, c->d_ff);
     if (c->use_subln) sil_layer_rmsnorm_scalar(st->hb, st->hb, L->rms_sub_ffn, c->d_ff, c->rms_eps);
     cpu_scalar_gemv(st, &L->w2, st->hb, st->xb);
-    sil_layer_residual_add(st->x, st->xb, d);
+    sil_layer_residual_add(res_dst, st->xb, d);
 }
 
 static int32_t cpu_scalar_forward_token_internal(SilScalarState* st, int32_t token, int32_t pos, float* out_logits, int skip_lm_head) {
@@ -271,9 +280,23 @@ static int32_t cpu_scalar_forward_token_internal(SilScalarState* st, int32_t tok
     memcpy(st->x, m->token_emb + (size_t)token * d, (size_t)d * sizeof(float));
     const float* rcos = st->rope_cos + (size_t)pos * half_hd;
     const float* rsin = st->rope_sin + (size_t)pos * half_hd;
+    int use_ar = (c->arch_flags & SIL_FLAG_ATTNRES) != 0;
+    int32_t ar_n_comp = 0, ar_has_p = 0, ar_s_blk = sil_attnres_block_size(c->n_layers);
+    if (use_ar) {
+        memcpy(st->ar_pool, st->x, (size_t)d * sizeof(float));
+        ar_n_comp = 1;
+        ar_has_p = 0;
+    }
 
     for (int32_t l = 0; l < c->n_layers; l++) {
         const SilLayer* L = &m->layers[l];
+        if (use_ar) {
+            float* srcs[SIL_ATTNRES_MAX_SRC];
+            int32_t ns = 0;
+            for (int32_t k = 0; k < ar_n_comp; k++) srcs[ns++] = st->ar_pool + (size_t)k * d;
+            if (ar_has_p) srcs[ns++] = st->ar_p;
+            sil_layer_attnres_forward(st->x, srcs, ns, L->attnres_att, d, c->rms_eps);
+        }
         sil_layer_rmsnorm_scalar(st->xb, st->x, L->rms_att, d, c->rms_eps);
 
         if (L->wq.quant_type == SIL_QUANT_T158) {
@@ -364,16 +387,36 @@ static int32_t cpu_scalar_forward_token_internal(SilScalarState* st, int32_t tok
 
         if (c->use_subln) sil_layer_rmsnorm_scalar(st->xb2, st->xb2, L->rms_sub_att, c->n_heads * hd, c->rms_eps);
         cpu_scalar_gemv(st, &L->wo, st->xb2, st->xb);
-        sil_layer_residual_add(st->x, st->xb, d);
+        if (use_ar) {
+            if (!ar_has_p) { memcpy(st->ar_p, st->xb, (size_t)d * sizeof(float)); ar_has_p = 1; }
+            else { sil_layer_residual_add(st->ar_p, st->xb, d); }
+            float* srcs[SIL_ATTNRES_MAX_SRC];
+            int32_t ns = 0;
+            for (int32_t k = 0; k < ar_n_comp; k++) srcs[ns++] = st->ar_pool + (size_t)k * d;
+            srcs[ns++] = st->ar_p;
+            sil_layer_attnres_forward(st->x, srcs, ns, L->attnres_ffn, d, c->rms_eps);
+        } else {
+            sil_layer_residual_add(st->x, st->xb, d);
+        }
 
         if (c->arch_flags & SIL_FLAG_SILU) {
-            scalar_ffn_compat_silu(st, L);
+            scalar_ffn_compat_silu(st, L, use_ar ? st->ar_p : st->x);
         } else {
-            scalar_ffn_shale_sparse_relu2(st, L);
+            scalar_ffn_shale_sparse_relu2(st, L, use_ar ? st->ar_p : st->x);
+        }
+        if (use_ar && (((l + 1) % ar_s_blk == 0) || (l == c->n_layers - 1))) {
+            memcpy(st->ar_pool + (size_t)ar_n_comp * d, st->ar_p, (size_t)d * sizeof(float));
+            ar_n_comp++;
+            ar_has_p = 0;
         }
     }
     if (skip_lm_head) return 0;
 
+    if (use_ar) {
+        float* srcs[SIL_ATTNRES_MAX_SRC];
+        for (int32_t k = 0; k < ar_n_comp; k++) srcs[k] = st->ar_pool + (size_t)k * d;
+        sil_layer_attnres_forward(st->x, srcs, ar_n_comp, m->attnres_final, d, c->rms_eps);
+    }
     sil_layer_rmsnorm_scalar(st->xb, st->x, m->rms_final, d, c->rms_eps);
     cpu_scalar_gemv(st, &m->lm_head, st->xb, st->logits);
     return sil_layer_softcap_and_argmax(st->logits, c->vocab_size, c->arch_flags, out_logits);

@@ -214,6 +214,10 @@ static size_t sil_model_est_bytes(const SilConfig* cfg) {
     if (cfg->use_subln) {
         per_layer += ((size_t)qdim + (size_t)cfg->d_ff) * sizeof(float);
     }
+    if (cfg->arch_flags & SIL_FLAG_ATTNRES) {
+        per_layer += (size_t)cfg->d_model * sizeof(float) * 2u;
+        total += (size_t)cfg->d_model * sizeof(float);
+    }
     total += per_layer * (size_t)cfg->n_layers;
     return total;
 }
@@ -229,6 +233,11 @@ SilModel* sil_model_create(const SilConfig* cfg) {
     m->token_emb = (float*)sil_alloc_aligned((size_t)cfg->vocab_size * cfg->d_model * sizeof(float));
     m->rms_final = (float*)sil_alloc_aligned((size_t)cfg->d_model * sizeof(float));
     if (!m->token_emb || !m->rms_final) { sil_model_free(m); return NULL; }
+    if (cfg->arch_flags & SIL_FLAG_ATTNRES) {
+        m->attnres_final = (float*)sil_alloc_aligned((size_t)cfg->d_model * sizeof(float));
+        if (!m->attnres_final) { sil_model_free(m); return NULL; }
+        memset(m->attnres_final, 0, (size_t)cfg->d_model * sizeof(float));
+    }
     sil_matrix_alloc(&m->lm_head, cfg->vocab_size, cfg->d_model, cfg->quant_type);
     if (!sil_matrix_is_valid(&m->lm_head)) { sil_model_free(m); return NULL; }
     m->layers = (SilLayer*)calloc((size_t)cfg->n_layers, sizeof(SilLayer));
@@ -246,6 +255,13 @@ SilModel* sil_model_create(const SilConfig* cfg) {
             if (!L->rms_sub_att || !L->rms_sub_ffn) { sil_model_free(m); return NULL; }
             for (int32_t i = 0; i < qdim; i++) L->rms_sub_att[i] = 1.0f;
             for (int32_t i = 0; i < cfg->d_ff; i++) L->rms_sub_ffn[i] = 1.0f;
+        }
+        if (cfg->arch_flags & SIL_FLAG_ATTNRES) {
+            L->attnres_att = (float*)sil_alloc_aligned((size_t)cfg->d_model * sizeof(float));
+            L->attnres_ffn = (float*)sil_alloc_aligned((size_t)cfg->d_model * sizeof(float));
+            if (!L->attnres_att || !L->attnres_ffn) { sil_model_free(m); return NULL; }
+            memset(L->attnres_att, 0, (size_t)cfg->d_model * sizeof(float));
+            memset(L->attnres_ffn, 0, (size_t)cfg->d_model * sizeof(float));
         }
         sil_matrix_alloc(&L->wq, qdim, cfg->d_model, cfg->quant_type);
         sil_matrix_alloc(&L->wk, kvdim, cfg->d_model, cfg->quant_type);
@@ -268,6 +284,7 @@ void sil_model_free(SilModel* m) {
     if (!m) return;
     sil_free_aligned(m->token_emb);
     sil_free_aligned(m->rms_final);
+    sil_free_aligned(m->attnres_final);
     sil_matrix_free(&m->lm_head);
     if (m->layers) {
         for (int32_t l = 0; l < m->cfg.n_layers; l++) {
@@ -276,6 +293,8 @@ void sil_model_free(SilModel* m) {
             sil_free_aligned(L->rms_ffn);
             sil_free_aligned(L->rms_sub_att);
             sil_free_aligned(L->rms_sub_ffn);
+            sil_free_aligned(L->attnres_att);
+            sil_free_aligned(L->attnres_ffn);
             sil_matrix_free(&L->wq);
             sil_matrix_free(&L->wk);
             sil_matrix_free(&L->wv);
@@ -305,6 +324,11 @@ SilModel* sil_model_quantize(const SilModel* src, int32_t target_quant) {
     if (!dst->token_emb || !dst->rms_final) { sil_model_free(dst); return NULL; }
     memcpy(dst->token_emb, src->token_emb, emb_elems * sizeof(float));
     memcpy(dst->rms_final, src->rms_final, (size_t)cfg.d_model * sizeof(float));
+    if (cfg.arch_flags & SIL_FLAG_ATTNRES) {
+        dst->attnres_final = (float*)sil_alloc_aligned((size_t)cfg.d_model * sizeof(float));
+        if (!dst->attnres_final) { sil_model_free(dst); return NULL; }
+        memcpy(dst->attnres_final, src->attnres_final, (size_t)cfg.d_model * sizeof(float));
+    }
     sil_quantize_matrix(src->lm_head.f32, src->lm_head.rows, src->lm_head.cols, target_quant, &dst->lm_head);
     if (!sil_matrix_is_valid(&dst->lm_head)) { sil_model_free(dst); return NULL; }
     dst->layers = (SilLayer*)calloc((size_t)cfg.n_layers, sizeof(SilLayer));
@@ -324,6 +348,13 @@ SilModel* sil_model_quantize(const SilModel* src, int32_t target_quant) {
             if (!dL->rms_sub_att || !dL->rms_sub_ffn) { sil_model_free(dst); return NULL; }
             memcpy(dL->rms_sub_att, sL->rms_sub_att, (size_t)qdim * sizeof(float));
             memcpy(dL->rms_sub_ffn, sL->rms_sub_ffn, (size_t)cfg.d_ff * sizeof(float));
+        }
+        if (cfg.arch_flags & SIL_FLAG_ATTNRES) {
+            dL->attnres_att = (float*)sil_alloc_aligned((size_t)cfg.d_model * sizeof(float));
+            dL->attnres_ffn = (float*)sil_alloc_aligned((size_t)cfg.d_model * sizeof(float));
+            if (!dL->attnres_att || !dL->attnres_ffn) { sil_model_free(dst); return NULL; }
+            memcpy(dL->attnres_att, sL->attnres_att, (size_t)cfg.d_model * sizeof(float));
+            memcpy(dL->attnres_ffn, sL->attnres_ffn, (size_t)cfg.d_model * sizeof(float));
         }
         sil_quantize_matrix(sL->wq.f32, sL->wq.rows, sL->wq.cols, target_quant, &dL->wq);
         sil_quantize_matrix(sL->wk.f32, sL->wk.rows, sL->wk.cols, target_quant, &dL->wk);
@@ -555,6 +586,9 @@ int sil_model_save(const SilModel* m, const char* path) {
     size_t emb_n = (size_t)m->cfg.vocab_size * m->cfg.d_model;
     if (write_floats_le(f, m->token_emb, emb_n) != 0) { fclose(f); return -1; }
     if (write_floats_le(f, m->rms_final, (size_t)m->cfg.d_model) != 0) { fclose(f); return -1; }
+    if (m->cfg.arch_flags & SIL_FLAG_ATTNRES) {
+        if (write_floats_le(f, m->attnres_final, (size_t)m->cfg.d_model) != 0) { fclose(f); return -1; }
+    }
     if (write_matrix(f, &m->lm_head) != 0) { fclose(f); return -1; }
     for (int32_t l = 0; l < m->cfg.n_layers; l++) {
         const SilLayer* L = &m->layers[l];
@@ -564,6 +598,10 @@ int sil_model_save(const SilModel* m, const char* path) {
             size_t qdim = (size_t)m->cfg.n_heads * m->cfg.head_dim;
             if (write_floats_le(f, L->rms_sub_att, qdim) != 0) { fclose(f); return -1; }
             if (write_floats_le(f, L->rms_sub_ffn, (size_t)m->cfg.d_ff) != 0) { fclose(f); return -1; }
+        }
+        if (m->cfg.arch_flags & SIL_FLAG_ATTNRES) {
+            if (write_floats_le(f, L->attnres_att, (size_t)m->cfg.d_model) != 0) { fclose(f); return -1; }
+            if (write_floats_le(f, L->attnres_ffn, (size_t)m->cfg.d_model) != 0) { fclose(f); return -1; }
         }
         if (write_matrix(f, &L->wq) != 0) { fclose(f); return -1; }
         if (write_matrix(f, &L->wk) != 0) { fclose(f); return -1; }
@@ -595,6 +633,9 @@ SilModel* sil_model_load(const char* path) {
     size_t emb_n = (size_t)cfg.vocab_size * cfg.d_model;
     if (read_floats_le(f, m->token_emb, emb_n) != 0) goto err;
     if (read_floats_le(f, m->rms_final, (size_t)cfg.d_model) != 0) goto err;
+    if (cfg.arch_flags & SIL_FLAG_ATTNRES) {
+        if (read_floats_le(f, m->attnres_final, (size_t)cfg.d_model) != 0) goto err;
+    }
     if (read_matrix(f, &m->lm_head) != 0) goto err;
     for (int32_t l = 0; l < cfg.n_layers; l++) {
         SilLayer* L = &m->layers[l];
@@ -604,6 +645,10 @@ SilModel* sil_model_load(const char* path) {
             size_t qdim = (size_t)cfg.n_heads * cfg.head_dim;
             if (read_floats_le(f, L->rms_sub_att, qdim) != 0) goto err;
             if (read_floats_le(f, L->rms_sub_ffn, (size_t)cfg.d_ff) != 0) goto err;
+        }
+        if (cfg.arch_flags & SIL_FLAG_ATTNRES) {
+            if (read_floats_le(f, L->attnres_att, (size_t)cfg.d_model) != 0) goto err;
+            if (read_floats_le(f, L->attnres_ffn, (size_t)cfg.d_model) != 0) goto err;
         }
         if (read_matrix(f, &L->wq) != 0) goto err;
         if (read_matrix(f, &L->wk) != 0) goto err;
@@ -629,12 +674,16 @@ static size_t mat_bytes(const SilMatrix* m) {
 
 size_t sil_model_active_bytes(const SilModel* m) {
     size_t b = (size_t)m->cfg.d_model * sizeof(float) * 2; /* embed row + rms_final */
+    if (m->cfg.arch_flags & SIL_FLAG_ATTNRES) b += (size_t)m->cfg.d_model * sizeof(float);
     b += mat_bytes(&m->lm_head);
     for (int32_t l = 0; l < m->cfg.n_layers; l++) {
         const SilLayer* L = &m->layers[l];
         b += (size_t)m->cfg.d_model * sizeof(float) * 2;
         if (m->cfg.use_subln) {
             b += (size_t)(m->cfg.n_heads * m->cfg.head_dim + m->cfg.d_ff) * sizeof(float);
+        }
+        if (m->cfg.arch_flags & SIL_FLAG_ATTNRES) {
+            b += (size_t)m->cfg.d_model * sizeof(float) * 2u;
         }
         b += mat_bytes(&L->wq) + mat_bytes(&L->wk) + mat_bytes(&L->wv) + mat_bytes(&L->wo);
         b += mat_bytes(&L->w1) + mat_bytes(&L->w3) + mat_bytes(&L->w2);

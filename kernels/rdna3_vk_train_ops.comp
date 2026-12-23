@@ -1053,6 +1053,183 @@ void main() {
     }
 }
 
+/* ============================================================================
+ * 24. OP_SPLITK_ACCUM: Deterministic Split-K partial reduction (coalesced 4-float/thread)
+ *     p0 = MN, p1 = SK, p2 = accum. b0 = partials[SK * MN], b1 = dst[MN]
+ *     Dispatch: ((MN + 1023) / 1024, 1, 1)
+ * ============================================================================ */
+#elif defined(OP_SPLITK_ACCUM)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+void main() {
+    uint MN = pc.p0, SK = pc.p1, accum = pc.p2;
+    uint wbase = gl_WorkGroupID.x * 1024u + gl_LocalInvocationID.x;
+    for (uint k = 0u; k < 4u; k++) {
+        uint i = wbase + k * 256u;
+        if (i >= MN) break;
+        float s = (accum != 0u) ? LD_F(b1, i) : 0.0;
+        for (uint sk = 0u; sk < SK; sk++) {
+            s += LD_F(b0, sk * MN + i);
+        }
+        ST_F(b1, i, s);
+    }
+}
+
+/* ============================================================================
+ * 25. OP_ATTNRES_FWD: Block Attention Residuals Forward (arXiv:2603.15031)
+ *     p0 = BS, p1 = d, p2 = n_comp (1..7), p3 = has_p (0/1), p4 = asuint(eps)
+ *     b0 = src_pool[8, BS, d], b1 = partial[BS, d], b2 = w_q[d],
+ *     b3 = y_out[BS, d], b4 = meta[BS * 24] ([inv[8], alpha[8], z[8]]/row)
+ *     Dispatch: (BS, 1, 1)
+ * ============================================================================ */
+#elif defined(OP_ATTNRES_FWD)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+void main() {
+    uint BS = pc.p0, d = pc.p1, n_comp = pc.p2, has_p = pc.p3;
+    float eps = uintBitsToFloat(pc.p4);
+    uint K = n_comp + has_p;
+    uint r = gl_WorkGroupID.x;
+    if (r >= BS) return;
+    uint tid = gl_LocalInvocationID.x;
+
+    float inv_arr[8], z_arr[8], alpha[8];
+    float mx = -1e30;
+    for (uint k = 0u; k < K; k++) {
+        float ss = 0.0, dot_w = 0.0;
+        uint sbase = (k < n_comp) ? ((k * BS + r) * d) : (r * d);
+        for (uint i = tid; i < d; i += 256u) {
+            float sv = (k < n_comp) ? LD_F(b0, sbase + i) : LD_F(b1, sbase + i);
+            ss += sv * sv;
+            dot_w += LD_F(b2, i) * sv;
+        }
+        float inv_k = inversesqrt(wg_sum(ss, tid, 256u) / float(d) + eps);
+        float z_k = wg_sum(dot_w, tid, 256u) * inv_k;
+        inv_arr[k] = inv_k;
+        z_arr[k] = z_k;
+        if (z_k > mx) mx = z_k;
+    }
+    float se = 0.0;
+    for (uint k = 0u; k < K; k++) {
+        float e = exp(z_arr[k] - mx);
+        alpha[k] = e;
+        se += e;
+    }
+    float inv_se = 1.0 / se;
+    for (uint k = 0u; k < K; k++) alpha[k] *= inv_se;
+
+    if (tid == 0u) {
+        uint mb = r * 24u;
+        for (uint k = 0u; k < K; k++) {
+            ST_F(b4, mb + k,       inv_arr[k]);
+            ST_F(b4, mb + 8u + k,  alpha[k]);
+            ST_F(b4, mb + 16u + k, z_arr[k]);
+        }
+    }
+    uint ob = r * d;
+    for (uint i = tid; i < d; i += 256u) {
+        float acc = 0.0;
+        for (uint k = 0u; k < K; k++) {
+            float sv = (k < n_comp) ? LD_F(b0, (k * BS + r) * d + i) : LD_F(b1, ob + i);
+            acc += alpha[k] * sv;
+        }
+        ST_F(b3, ob + i, acc);
+    }
+}
+
+/* ============================================================================
+ * 26. OP_ATTNRES_BWD_DX: Block AttnRes Backward dS + dz (accum += into d_src_pool & d_partial)
+ *     p0 = BS, p1 = d, p2 = n_comp, p3 = has_p
+ *     b0 = src_pool, b1 = partial, b2 = w_q, b3 = dy, b4 = meta[BS * 24],
+ *     b5 = d_src_pool (accum+=), b6 = d_partial (accum+=), b7 = dz[BS * 8]
+ *     Dispatch: (BS, 1, 1)
+ * ============================================================================ */
+#elif defined(OP_ATTNRES_BWD_DX)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+void main() {
+    uint BS = pc.p0, d = pc.p1, n_comp = pc.p2, has_p = pc.p3;
+    uint K = n_comp + has_p;
+    uint r = gl_WorkGroupID.x;
+    if (r >= BS) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint mb = r * 24u;
+    uint rb = r * d;
+
+    float inv_arr[8], alpha[8], z_arr[8], ga[8], dz[8];
+    for (uint k = 0u; k < K; k++) {
+        inv_arr[k] = LD_F(b4, mb + k);
+        alpha[k]   = LD_F(b4, mb + 8u + k);
+        z_arr[k]   = LD_F(b4, mb + 16u + k);
+    }
+    float m_alpha = 0.0;
+    for (uint k = 0u; k < K; k++) {
+        float dp = 0.0;
+        uint sbase = (k < n_comp) ? ((k * BS + r) * d) : rb;
+        for (uint i = tid; i < d; i += 256u) {
+            float sv = (k < n_comp) ? LD_F(b0, sbase + i) : LD_F(b1, sbase + i);
+            dp += LD_F(b3, rb + i) * sv;
+        }
+        ga[k] = wg_sum(dp, tid, 256u);
+        m_alpha += alpha[k] * ga[k];
+    }
+    for (uint k = 0u; k < K; k++) dz[k] = alpha[k] * (ga[k] - m_alpha);
+    if (tid == 0u) {
+        for (uint k = 0u; k < K; k++) ST_F(b7, r * 8u + k, dz[k]);
+    }
+    float inv_d = 1.0 / float(d);
+    for (uint i = tid; i < d; i += 256u) {
+        float dy_i = LD_F(b3, rb + i);
+        float w_i  = LD_F(b2, i);
+        for (uint k = 0u; k < K; k++) {
+            float z_d = z_arr[k] * inv_d;
+            if (k < n_comp) {
+                uint off = (k * BS + r) * d + i;
+                float s_i = LD_F(b0, off);
+                float ds_i = alpha[k] * dy_i + dz[k] * inv_arr[k] * (w_i - z_d * inv_arr[k] * s_i);
+                ST_F(b5, off, LD_F(b5, off) + ds_i);
+            } else {
+                uint off = rb + i;
+                float s_i = LD_F(b1, off);
+                float ds_i = alpha[k] * dy_i + dz[k] * inv_arr[k] * (w_i - z_d * inv_arr[k] * s_i);
+                ST_F(b6, off, LD_F(b6, off) + ds_i);
+            }
+        }
+    }
+}
+
+/* ============================================================================
+ * 27. OP_ATTNRES_BWD_DW: Coalesced [32,8] zero-atomic Block AttnRes dW_q reduction
+ *     p0 = BS, p1 = d, p2 = n_comp, p3 = has_p
+ *     b0 = src_pool, b1 = partial, b2 = meta[BS * 24], b3 = dz[BS * 8], b4 = dw_q[d] (accum+=)
+ *     Dispatch: ((d + 31) / 32, 1, 1)
+ * ============================================================================ */
+#elif defined(OP_ATTNRES_BWD_DW)
+layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;
+shared float s_col[8][32];
+void main() {
+    uint BS = pc.p0, d = pc.p1, n_comp = pc.p2, has_p = pc.p3;
+    uint K = n_comp + has_p;
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint c = gl_WorkGroupID.x * 32u + lx;
+    float acc = 0.0;
+    if (c < d) {
+        for (uint r = ly; r < BS; r += 8u) {
+            uint mb = r * 24u;
+            uint zb = r * 8u;
+            for (uint k = 0u; k < K; k++) {
+                float sv = (k < n_comp) ? LD_F(b0, (k * BS + r) * d + c) : LD_F(b1, r * d + c);
+                acc += LD_F(b3, zb + k) * LD_F(b2, mb + k) * sv;
+            }
+        }
+    }
+    s_col[ly][lx] = acc;
+    barrier();
+    if (ly == 0u && c < d) {
+        float tot = s_col[0][lx] + s_col[1][lx] + s_col[2][lx] + s_col[3][lx]
+                  + s_col[4][lx] + s_col[5][lx] + s_col[6][lx] + s_col[7][lx];
+        ST_F(b4, c, LD_F(b4, c) + tot);
+    }
+}
+
 #else
 #error "Define one OP_* macro"
 #endif

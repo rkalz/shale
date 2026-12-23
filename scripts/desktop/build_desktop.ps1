@@ -23,7 +23,7 @@ New-Item -ItemType Directory -Force -Path $dxilDir, $spvDir, $objDir, $outDir | 
 
 # 1. Compile SM 6.6 DXIL shaders (Wave32 for RX 7900 XTX, wave-agnostic for Intel UHD 770)
 $inferEntries = @(
-    "embed_lookup_rdna3", "rmsnorm_rdna3", "gemv_fp32_rdna3", "gemv_q4_0_rdna3", "gemv_t158_rdna3",
+    "embed_lookup_rdna3", "rmsnorm_rdna3", "attnres_rdna3", "gemv_fp32_rdna3", "gemv_q4_0_rdna3", "gemv_t158_rdna3",
     "gemv_glu_q4_0_rdna3", "gemv_glu_t158_rdna3",
     "gemm_fp32_rdna3", "gemm_q4_0_rdna3", "gemm_t158_rdna3", "ffn_act_rdna3", "vec_add_rdna3",
     "rope_qk_kv_rdna3", "kv_pack_rdna3", "gqa_attn_rdna3", "softcap_rdna3", "argmax_rdna3"
@@ -64,6 +64,8 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $glslang -V --target-env vulkan1.3 -DWMMA_TILE64 -DWMMA_MODE=2 kernels\rdna3_wmma.comp -o "$spvDir\rdna3_wmma64_tn.spv" | Out-Null
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& $glslang -V --target-env vulkan1.3 -DWMMA_MODE=2 -DWMMA_SPLITK kernels\rdna3_wmma.comp -o "$spvDir\rdna3_wmma_tn_sk.spv" | Out-Null
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $vkOps = @(
     @("OP_CAST_F16","tr_cast_f16"), @("OP_STE_F16","tr_ste_f16"),
     @("OP_ZERO","tr_zero"), @("OP_ADD","tr_add"), @("OP_AXPBY","tr_axpby"),
@@ -73,6 +75,8 @@ $vkOps = @(
     @("OP_ATTN_FWD","tr_attn_fwd"), @("OP_ATTN_BWD_DQ","tr_attn_bwd_dq"), @("OP_ATTN_BWD_DKV","tr_attn_bwd_dkv"),
     @("OP_GLU_FWD","tr_glu_fwd"), @("OP_GLU_BWD","tr_glu_bwd"),
     @("OP_CE","tr_ce"), @("OP_ADAMW","tr_adamw"), @("OP_GNORM","tr_gnorm"), @("OP_REDUCE_SUM","tr_reduce_sum"), @("OP_ADD_RMS_FWD","tr_add_rms_fwd"),
+    @("OP_SPLITK_ACCUM","tr_splitk_accum"), @("OP_ATTNRES_FWD","tr_attnres_fwd"),
+    @("OP_ATTNRES_BWD_DX","tr_attnres_bwd_dx"), @("OP_ATTNRES_BWD_DW","tr_attnres_bwd_dw"),
     @("OP_MUON_PREP","tr_muon_prep"), @("OP_MUON_SCALE","tr_muon_scale"), @("OP_NORMUON_APPLY","tr_normuon_apply")
 )
 foreach ($p in $vkOps) {
@@ -87,7 +91,7 @@ foreach ($fm in $faModes) {
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
 }
-Write-Host "  Compiled $(6 + $vkOps.Count + 9) SPIR-V shader objects -> build\spv\"
+Write-Host "  Compiled $(7 + $vkOps.Count + 9) SPIR-V shader objects -> build\spv\"
 
 # 3. Compile C/C++ objects (-O3 -march=raptorlake -Werror)
 $cflags = @(
