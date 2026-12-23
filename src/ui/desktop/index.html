@@ -89,6 +89,19 @@
   td{padding:3px 6px;border-bottom:1px solid #161b22}
   pre#logs{margin:0;background:#0b0f14;border:1px solid #2d3542;border-radius:4px;padding:8px 10px;flex:1;min-height:140px;overflow-y:auto;font-size:11.2px;line-height:1.42;color:#c9d1d9;white-space:pre-wrap;word-break:break-word}
   .ln-tr{color:#79c0ff}.ln-ev{color:#3fb950;font-weight:700}.ln-ck{color:#ffa657;font-weight:700}.ln-ex{color:#56d364;font-weight:700}.ln-dt{color:#d2a8ff}
+  .chat-box{display:flex;flex-direction:column;gap:7px;flex:1;min-height:0}
+  .chat-ctl{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+  select,input[type=number],textarea{background:#0b0f14;color:#e6edf3;border:1px solid #30363d;border-radius:4px;padding:4px 7px;font-family:inherit;font-size:11.5px}
+  select{max-width:220px}
+  input[type=number]{width:62px}
+  .chat-msgs{flex:1;min-height:180px;overflow-y:auto;background:#0b0f14;border:1px solid #2d3542;border-radius:4px;padding:8px 10px;display:flex;flex-direction:column;gap:8px}
+  .msg{padding:7px 9px;border-radius:5px;max-width:92%;line-height:1.45;white-space:pre-wrap;word-break:break-word;font-size:12px}
+  .msg.u{align-self:flex-end;background:#132032;border:1px solid #264c7a;color:#e6edf3}
+  .msg.a{align-self:flex-start;background:#161b22;border:1px solid #30363d;color:#e6edf3}
+  .msg.e{align-self:flex-start;background:#2d1215;border:1px solid #f85149;color:#ffa198}
+  .msg-st{font-size:10px;color:#8b949e;margin-top:4px}
+  .chat-in{display:flex;gap:6px;align-items:stretch}
+  .chat-in textarea{flex:1;resize:none;min-height:46px;max-height:120px}
   .hide{display:none!important}
 </style>
 </head>
@@ -111,6 +124,7 @@
     <button id="m_split" class="act">Split (TM + Train)</button>
     <button id="m_tm">Task Manager</button>
     <button id="m_logs">Training &amp; Logs</button>
+    <button id="m_chat">Chat &amp; RAG</button>
   </div>
 </div>
 
@@ -148,6 +162,7 @@
         <div class="ctabs">
           <button class="ctab act" id="ct_loss">Loss Curve</button>
           <button class="ctab" id="ct_mod">Models (F:\)</button>
+          <button class="ctab" id="ct_chat">Chat &amp; RAG</button>
         </div>
       </div>
       <div class="prog"><i id="trBar" style="width:0%"></i><span id="trBarTxt">0 / 0 (0.0%)</span></div>
@@ -168,7 +183,7 @@
       </div>
     </div>
 
-    <div class="panel log-panel">
+    <div class="panel log-panel" id="logPanel">
       <div class="bar">
         <div class="row"><strong>Live Training Log</strong><span class="sub" id="logInfo">0 lines</span></div>
         <div class="row">
@@ -178,6 +193,35 @@
         </div>
       </div>
       <pre id="logs"></pre>
+    </div>
+
+    <div class="panel log-panel hide" id="chatPanel">
+      <div class="bar">
+        <div class="row"><strong style="color:#3fb950">Interactive Chat &amp; RAG</strong><span class="sub" id="chatStatus">Ready</span></div>
+        <button id="btnChatClr">Clear</button>
+      </div>
+      <div class="chat-box">
+        <div class="chat-ctl">
+          <select id="chModel" title="Model (.sil)"></select>
+          <select id="chBpe" title="Tokenizer (.silbpe)"></select>
+          <select id="chBe" title="Backend">
+            <option value="rdna3" selected>RX 7900 XTX (rdna3)</option>
+            <option value="avx2_vnni">i7-13700K (avx2_vnni)</option>
+            <option value="avx2">i7-13700K (avx2)</option>
+            <option value="xe">Intel UHD 770 (xe)</option>
+          </select>
+          <label class="sub" style="display:flex;align-items:center;gap:4px"><input type="checkbox" id="chRag"> RAG</label>
+          <label class="sub">T=<input type="number" id="chTemp" min="0" max="2" step="0.1" value="0.7"></label>
+          <label class="sub">Tok=<input type="number" id="chTok" min="16" max="512" step="16" value="160"></label>
+        </div>
+        <div class="chat-msgs" id="chatMsgs">
+          <div class="msg a">Pick a model above and send a prompt! Live GPU/CPU utilization stays visible on the left.</div>
+        </div>
+        <div class="chat-in">
+          <textarea id="chPrompt" placeholder="Ask Shale anything… (Enter to send, Shift+Enter for newline)"></textarea>
+          <button id="btnSend" style="background:#238636;border-color:#2ea043;color:#fff;font-weight:700;padding:0 16px">Send</button>
+        </div>
+      </div>
     </div>
   </div>
 </div>
@@ -506,11 +550,12 @@ function updateUI(d) {
   $('ts_eta').textContent = `${fmtDur(tr.elapsed_s)} / ${fmtDur(tr.eta_s)}`;
 
   if (lossTab === 'loss') drawLossChart($('lossCv'), tr);
-  else {
+  else if (lossTab === 'mod') {
     $('modelsTb').innerHTML = (d.models || []).map(m =>
       `<tr><td>${esc(m.name)}</td><td class="r">${m.size_mb.toFixed(1)}</td><td class="r">${esc(m.modified)}</td></tr>`
     ).join('') || '<tr><td colspan="3" class="sub">No .sil files yet</td></tr>';
   }
+  syncChatDropdowns(d);
 
   const tail = tr.log_tail || [];
   $('logInfo').textContent = `${tail.length} lines`;
@@ -540,6 +585,106 @@ async function poll() {
   setTimeout(poll, 1000);
 }
 
+let chatBusy = false, chatInitDone = false;
+function syncChatDropdowns(d) {
+  const ms = (d.models || []).map(m => m.name).filter(n => n.endsWith('.sil') && !n.includes('_fp32.sil') && !n.includes('_ckpt_'));
+  const bs = d.bpes || [];
+  const msKey = ms.join('|'), bsKey = bs.join('|');
+  const mSel = $('chModel'), bSel = $('chBpe');
+  if (mSel.dataset.k !== msKey) {
+    const prev = mSel.value;
+    mSel.dataset.k = msKey;
+    mSel.innerHTML = ms.map(n => `<option value="${esc(n)}">${esc(n)}</option>`).join('');
+    if (ms.includes(prev)) mSel.value = prev;
+    else {
+      const pref = ms.find(n => n.includes('v6_orpo_t158')) || ms.find(n => n.includes('v6_sft2_t158')) ||
+                   ms.find(n => n.includes('v6_sft_t158')) || ms.find(n => n.includes('t158')) || ms[0];
+      if (pref) mSel.value = pref;
+    }
+  }
+  if (bSel.dataset.k !== bsKey) {
+    const prev = bSel.value;
+    bSel.dataset.k = bsKey;
+    bSel.innerHTML = bs.map(n => `<option value="${esc(n)}">${esc(n)}</option>`).join('');
+    if (bs.includes(prev)) bSel.value = prev;
+    else if (!chatInitDone) autoPickBpe();
+  }
+  $('chRag').disabled = !d.rag_available;
+  chatInitDone = true;
+}
+function autoPickBpe() {
+  const mn = $('chModel').value || '';
+  const opts = Array.from($('chBpe').options).map(o => o.value);
+  const want = (mn.includes('v6') ? opts.find(o => o.includes('16k')) : opts.find(o => o.includes('8k'))) || opts[0];
+  if (want) $('chBpe').value = want;
+}
+$('chModel').onchange = autoPickBpe;
+function addChatMsg(cls, text, st) {
+  const el = document.createElement('div');
+  el.className = 'msg ' + cls;
+  el.textContent = text;
+  if (st) {
+    const s = document.createElement('div');
+    s.className = 'msg-st';
+    s.textContent = st;
+    el.appendChild(s);
+  }
+  const box = $('chatMsgs');
+  box.appendChild(el);
+  box.scrollTop = box.scrollHeight;
+}
+async function sendChat() {
+  if (chatBusy) return;
+  const prompt = $('chPrompt').value.trim();
+  if (!prompt) return;
+  const model = $('chModel').value, bpe = $('chBpe').value;
+  if (!model || !bpe) { addChatMsg('e', 'No model or tokenizer selected.'); return; }
+  chatBusy = true; $('btnSend').disabled = true; $('chatStatus').textContent = 'Generating…';
+  $('chPrompt').value = '';
+  addChatMsg('u', prompt);
+  try {
+    const r = await fetch('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model, bpe, backend: $('chBe').value, kv: 'fp32',
+        prompt, tokens: Number($('chTok').value) || 160,
+        temp: Number($('chTemp').value), top_p: 0.9, min_p: 0.08,
+        no_repeat_ngram: 4, use_rag: $('chRag').checked, rag_k: 1, chat_fmt: true
+      })
+    });
+    const j = await r.json();
+    if (j.ok) {
+      addChatMsg('a', j.reply || '(empty reply)', `${model} • ${j.stats || (j.elapsed_ms + ' ms')}`);
+      $('chatStatus').textContent = `Done in ${j.elapsed_ms} ms`;
+    } else {
+      addChatMsg('e', j.error || 'Generation failed');
+      $('chatStatus').textContent = 'Error';
+    }
+  } catch (e) {
+    addChatMsg('e', 'Request failed: ' + e);
+    $('chatStatus').textContent = 'Error';
+  } finally {
+    chatBusy = false; $('btnSend').disabled = false; $('chPrompt').focus();
+  }
+}
+$('btnSend').onclick = sendChat;
+$('btnChatClr').onclick = () => { $('chatMsgs').innerHTML = ''; };
+$('chPrompt').onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendChat(); } };
+
+function setRightTab(t) {
+  lossTab = t;
+  $('ct_loss').classList.toggle('act', t === 'loss');
+  $('ct_mod').classList.toggle('act', t === 'mod');
+  $('ct_chat').classList.toggle('act', t === 'chat');
+  $('lossWrap').classList.toggle('hide', t !== 'loss');
+  $('modelsBox').classList.toggle('hide', t !== 'mod');
+  $('logPanel').classList.toggle('hide', t === 'chat');
+  $('chatPanel').classList.toggle('hide', t !== 'chat');
+  if (t === 'loss' && lastData) drawLossChart($('lossCv'), lastData.trainer);
+  if (t === 'mod' && lastData) updateUI(lastData);
+}
+
 ['gpu0','mem','cpu','gpu1','disk','trn'].forEach(k => {
   $('c_' + k).onclick = () => {
     sel = k;
@@ -547,11 +692,13 @@ async function poll() {
     if (lastData) renderDetail(lastData);
   };
 });
-$('m_split').onclick = () => { $('wrap').style.gridTemplateColumns = ''; $('tmPanel').classList.remove('hide'); $('rightCol').classList.remove('hide'); ['m_split','m_tm','m_logs'].forEach(id=>$(id).classList.toggle('act',id==='m_split')); };
-$('m_tm').onclick = () => { $('wrap').style.gridTemplateColumns = '1fr'; $('tmPanel').classList.remove('hide'); $('rightCol').classList.add('hide'); ['m_split','m_tm','m_logs'].forEach(id=>$(id).classList.toggle('act',id==='m_tm')); };
-$('m_logs').onclick = () => { $('wrap').style.gridTemplateColumns = '1fr'; $('tmPanel').classList.add('hide'); $('rightCol').classList.remove('hide'); ['m_split','m_tm','m_logs'].forEach(id=>$(id).classList.toggle('act',id==='m_logs')); };
-$('ct_loss').onclick = () => { lossTab = 'loss'; $('ct_loss').classList.add('act'); $('ct_mod').classList.remove('act'); $('lossWrap').classList.remove('hide'); $('modelsBox').classList.add('hide'); if (lastData) drawLossChart($('lossCv'), lastData.trainer); };
-$('ct_mod').onclick = () => { lossTab = 'mod'; $('ct_mod').classList.add('act'); $('ct_loss').classList.remove('act'); $('lossWrap').classList.add('hide'); $('modelsBox').classList.remove('hide'); if (lastData) updateUI(lastData); };
+$('m_split').onclick = () => { $('wrap').style.gridTemplateColumns = ''; $('tmPanel').classList.remove('hide'); $('rightCol').classList.remove('hide'); setRightTab(lossTab === 'chat' ? 'loss' : lossTab); ['m_split','m_tm','m_logs','m_chat'].forEach(id=>$(id).classList.toggle('act',id==='m_split')); };
+$('m_tm').onclick = () => { $('wrap').style.gridTemplateColumns = '1fr'; $('tmPanel').classList.remove('hide'); $('rightCol').classList.add('hide'); ['m_split','m_tm','m_logs','m_chat'].forEach(id=>$(id).classList.toggle('act',id==='m_tm')); };
+$('m_logs').onclick = () => { $('wrap').style.gridTemplateColumns = '1fr'; $('tmPanel').classList.add('hide'); $('rightCol').classList.remove('hide'); setRightTab('loss'); ['m_split','m_tm','m_logs','m_chat'].forEach(id=>$(id).classList.toggle('act',id==='m_logs')); };
+$('m_chat').onclick = () => { $('wrap').style.gridTemplateColumns = ''; $('tmPanel').classList.remove('hide'); $('rightCol').classList.remove('hide'); setRightTab('chat'); ['m_split','m_tm','m_logs','m_chat'].forEach(id=>$(id).classList.toggle('act',id==='m_chat')); };
+$('ct_loss').onclick = () => setRightTab('loss');
+$('ct_mod').onclick = () => setRightTab('mod');
+$('ct_chat').onclick = () => setRightTab('chat');
 $('btnPause').onclick = () => { paused = !paused; $('btnPause').textContent = paused ? 'Resume' : 'Pause'; };
 $('btnBot').onclick = () => { const el = $('logs'); el.scrollTop = el.scrollHeight; };
 window.onresize = () => { if (lastData) { renderDetail(lastData); if (lossTab === 'loss') drawLossChart($('lossCv'), lastData.trainer); } };

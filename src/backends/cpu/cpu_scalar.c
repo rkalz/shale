@@ -76,6 +76,11 @@ static void scalar_gemv_row(const SilMatrix* w, const float* x, const float* lut
         float s = 0.0f;
         for (int32_t c = 0; c < w->cols; c++) s += row[c] * x[c];
         *out_val = s;
+    } else if (w->quant_type == SIL_QUANT_FP16) {
+        const uint16_t* row = w->f16 + (size_t)r * w->cols;
+        float s = 0.0f;
+        for (int32_t c = 0; c < w->cols; c++) s += sil_fp16_to_fp32(row[c]) * x[c];
+        *out_val = s;
     } else if (w->quant_type == SIL_QUANT_Q4_0) {
         int32_t nb = w->padded_cols / 32;
         int32_t row_qb = w->padded_cols / 2;

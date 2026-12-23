@@ -23,7 +23,7 @@ New-Item -ItemType Directory -Force -Path $dxilDir, $spvDir, $objDir, $outDir | 
 
 # 1. Compile SM 6.6 DXIL shaders (Wave32 for RX 7900 XTX, wave-agnostic for Intel UHD 770)
 $inferEntries = @(
-    "embed_lookup_rdna3", "rmsnorm_rdna3", "attnres_rdna3", "gemv_fp32_rdna3", "gemv_q4_0_rdna3", "gemv_t158_rdna3",
+    "embed_lookup_rdna3", "rmsnorm_rdna3", "attnres_rdna3", "gemv_fp32_rdna3", "gemv_fp16_rdna3", "gemv_q4_0_rdna3", "gemv_t158_rdna3",
     "gemv_glu_q4_0_rdna3", "gemv_glu_t158_rdna3",
     "gemm_fp32_rdna3", "gemm_q4_0_rdna3", "gemm_t158_rdna3", "ffn_act_rdna3", "vec_add_rdna3",
     "rope_qk_kv_rdna3", "kv_pack_rdna3", "gqa_attn_rdna3", "softcap_rdna3", "argmax_rdna3"
@@ -79,7 +79,8 @@ $vkOps = @(
     @("OP_CE","tr_ce"), @("OP_ADAMW","tr_adamw"), @("OP_GNORM","tr_gnorm"), @("OP_REDUCE_SUM","tr_reduce_sum"), @("OP_ADD_RMS_FWD","tr_add_rms_fwd"),
     @("OP_SPLITK_ACCUM","tr_splitk_accum"), @("OP_ATTNRES_FWD","tr_attnres_fwd"),
     @("OP_ATTNRES_BWD_DX","tr_attnres_bwd_dx"), @("OP_ATTNRES_BWD_DW","tr_attnres_bwd_dw"),
-    @("OP_MUON_PREP","tr_muon_prep"), @("OP_MUON_SCALE","tr_muon_scale"), @("OP_NORMUON_APPLY","tr_normuon_apply")
+    @("OP_MUON_PREP","tr_muon_prep"), @("OP_MUON_SCALE","tr_muon_scale"), @("OP_NORMUON_APPLY","tr_normuon_apply"),
+    @("OP_SCALE_ROWS_F16","tr_scale_rows_f16")
 )
 foreach ($p in $vkOps) {
     & $glslang -V --target-env vulkan1.3 "-D$($p[0])" kernels\rdna3_vk_train_ops.comp -o "$spvDir\$($p[1]).spv" | Out-Null

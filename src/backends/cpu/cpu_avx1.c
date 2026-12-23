@@ -781,6 +781,37 @@ static void gemv_t158_worker(void* vctx, int tid, int nthreads) {
     }
 }
 
+static void gemv_fp16_worker(void* vctx, int tid, int nthreads) {
+    CpuGemvCtx* ctx = (CpuGemvCtx*)vctx;
+    const SilMatrix* w = ctx->w;
+    const float* x = ctx->x;
+    float* y = ctx->y;
+    int32_t rows = w->rows;
+    int32_t cols = w->cols;
+    int32_t r0 = (rows * tid) / nthreads;
+    int32_t r1 = (rows * (tid + 1)) / nthreads;
+    for (int32_t r = r0; r < r1; r++) {
+        const uint16_t* row = w->f16 + (size_t)r * cols;
+        int32_t c = 0;
+        float sum = 0.0f;
+#ifdef __F16C__
+        __m256 acc0 = _mm256_setzero_ps();
+        __m256 acc1 = _mm256_setzero_ps();
+        for (; c + 15 < cols; c += 16) {
+            _mm_prefetch((const char*)(row + c + 64), _MM_HINT_T0);
+            __m256 w0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(row + c)));
+            __m256 w1 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(row + c + 8)));
+            acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(w0, _mm256_loadu_ps(x + c)));
+            acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(w1, _mm256_loadu_ps(x + c + 8)));
+        }
+        sum = hsum_avx(_mm256_add_ps(acc0, acc1));
+#endif
+        for (; c < cols; c++) sum += sil_fp16_to_fp32(row[c]) * x[c];
+        y[r] = sum;
+    }
+    _mm256_zeroupper();
+}
+
 void cpu_gemv(SilCpuState* st, const SilMatrix* w, const float* x, float* y) {
     CpuGemvCtx ctx;
     ctx.w = w;
@@ -790,6 +821,8 @@ void cpu_gemv(SilCpuState* st, const SilMatrix* w, const float* x, float* y) {
     ctx.y = y;
     if (w->quant_type == SIL_QUANT_FP32) {
         cpu_parallel_for(st, gemv_fp32_worker, &ctx);
+    } else if (w->quant_type == SIL_QUANT_FP16) {
+        cpu_parallel_for(st, gemv_fp16_worker, &ctx);
     } else if (w->quant_type == SIL_QUANT_Q4_0) {
         cpu_parallel_for(st, gemv_q4_0_worker, &ctx);
     } else if (w->quant_type == SIL_QUANT_T158) {

@@ -43,4 +43,12 @@ ssh rofael@localhost "cd /mnt/c/Users/aleez/.gemini/antigravity/scratch/shale &&
   - **`Shale-125M-v6-Base` (`70.81 MB`):** `Organic` **`29.29 PPL / 1.056 BPB`** (was `102.77 / 1.449`), `WT-103 Test` **`21.83 PPL / 1.156 BPB`**, **`24/24` BLiMP**, **`24/24` Cloze**, **`59/64` Gen64**, `ECE=0.0317`.
   - **`Shale-125M-v6-SFT` (`70.81 MB`):** `Organic` **`35.87 PPL / 1.119 BPB`**, **`24/24` BLiMP**, **`24/24` Cloze**, **`60/64 (93.8%)` Gen64**, **`28/32 (87.5%)` RealUse**, `Rep4=23.2%` (`13.3%` `--rag`), `Noise=0/12`, **`858.62 tok/s`** `RX Burst` (`63.76 GB/s`), **`100% EXACT`** `--verify` (`Q4_0` `KV-INT8` also fixed to `12/12`!).
   - See [10 — Wave 9 & Overnight v6 Report](10-wave9-and-shale-125m-v6-overnight.md).
+## 5. Wave 10 Complete — `FP16` Head, Batched `AttnRes` Prefill, Vulkan `ORPO`, `S=1024` & Web Chat UI
+- **`SIL_QUANT_FP16` + `SIL_FLAG_FP16_HEAD`:** Tied FP16 `lm_head` shrinks `v6` `t158` **`70.81 -> 46.81 MB` (`-33.9%`)** with zero quality loss (`v6_base` `29.29 PPL / 1.056 BPB`), boosting `AVX-VNNI INT8` **`+33.0%`** (`529.51 tok/s`), `SSSE3 INT8` **`+32.7%`** (`494.35 tok/s`), `AVX2` **`+23.2%`**, and `RX 7900 XTX Burst` **`892.95` (`906.65` on `v6_orpo`) tok/s**.
+- **Batched `B=16` `AttnRes`/`VRes` Prefill:** Enabled on both `d3d12_pc_engine.cpp` and `cpu_avx2.c` (`160`-tok RAG prefill `615.30 -> 792.63 tok/s`, **`+28.8%`**).
+- **Vulkan WMMA `--orpo` + `S=1024` Post-Training (`F:\shale-data\models\`):**
+  - `shale_125m_v6_sft2` (`S=1024`, `1,000` steps, `29,079` pairs from `sft_v6_rich.txt`, `16m 03s` @ `34.4k tok/s`).
+  - `shale_125m_v6_orpo` (`S=1024`, `400` steps, `20,000` UltraFeedback pairs, `lambda=0.15`, `7m 12s` @ `32.7k tok/s`): **`29/32 (90.6%)` RealUse (`16/16` RC, ties `SmolLM2-135M`!)**, **`24/24` BLiMP**, **`24/24` Cloze**, `D3=78.7%`, `Rep4=17.0%`, `Noise=0/12`, `100% EXACT` `--verify`.
+- **Interactive Web Chat & RAG UI (`http://localhost:8138`):** `POST /api/chat` via direct `CreateProcessA` pipe (zero shell, zero forbidden PE imports; `469–922 ms` end-to-end).
+- See [11 — Wave 10 Report](11-wave10-fp16-head-batched-attnres-orpo-and-web-chat.md).
 - **Note:** Windows AC standby sleep is disabled (`powercfg /change standby-timeout-ac 0`). Desktop monitor daemon runs at `http://localhost:8138`.

@@ -1032,10 +1032,12 @@ int main(int argc, char** argv) {
 
 #if SIL_HAVE_D3D12_PC
         SilModel* fp32 = NULL;
+        int used_vk_wmma = 0;
   #if SIL_HAVE_VULKAN_WMMA && defined(_WIN32)
         if (strcmp(train_backend, "d3d12") != 0 && vk_wmma_is_available()) {
             fp32 = vk_wmma_train_model(&cfg, toks, n_toks, &opts, "build/spv");
-            if (!fp32 && strcmp(train_backend, "auto") == 0) {
+            if (fp32) used_vk_wmma = 1;
+            else if (strcmp(train_backend, "auto") == 0) {
                 printf("[TRAIN] Falling back to D3D12-PC trainer.\n");
             }
         }
@@ -1047,6 +1049,7 @@ int main(int argc, char** argv) {
         }
 #else
         (void)train_backend;
+        int used_vk_wmma = 0;
         SilModel* fp32 = train_model_gt740m(&cfg, toks, n_toks, &opts, "kernels");
 #endif
         free(toks);
@@ -1060,13 +1063,17 @@ int main(int argc, char** argv) {
         if (!fp32) return 1;
 
         char path[512];
-        int keep_fp32_head = (fp32->cfg.arch_flags & SIL_FLAG_FP32_HEAD) != 0;
+        int head_mode = 0;
+        if (used_vk_wmma && qat) head_mode = 2; /* tied FP16 lm_head matches vk_wmma training */
+        else if (fp32->cfg.arch_flags & SIL_FLAG_FP16_HEAD) head_mode = 2;
+        else if (fp32->cfg.arch_flags & SIL_FLAG_FP32_HEAD) head_mode = 1;
         snprintf(path, sizeof(path), "%s_fp32.sil", prefix); sil_model_save(fp32, path);
-        SilModel* q4   = sil_model_quantize_opts(fp32, SIL_QUANT_Q4_0, keep_fp32_head);
+        SilModel* q4   = sil_model_quantize_opts(fp32, SIL_QUANT_Q4_0, head_mode);
         snprintf(path, sizeof(path), "%s_q4.sil", prefix);   sil_model_save(q4, path);
-        SilModel* t158 = sil_model_quantize_opts(fp32, SIL_QUANT_T158, keep_fp32_head);
+        SilModel* t158 = sil_model_quantize_opts(fp32, SIL_QUANT_T158, head_mode);
         snprintf(path, sizeof(path), "%s_t158.sil", prefix); sil_model_save(t158, path);
-        printf("[EXPORT] Saved %s_{fp32,q4,t158}.sil%s\n", prefix, keep_fp32_head ? " (fp32 lm_head)" : "");
+        printf("[EXPORT] Saved %s_{fp32,q4,t158}.sil%s\n", prefix,
+               (head_mode == 2) ? " (fp16 lm_head)" : ((head_mode == 1) ? " (fp32 lm_head)" : ""));
 
         sil_model_free(t158);
         sil_model_free(q4);
@@ -1078,12 +1085,15 @@ int main(int argc, char** argv) {
         SilModel* m = sil_model_load(argv[2]);
         if (!m) return 1;
         int q = (strcmp(argv[4], "t158") == 0) ? SIL_QUANT_T158 : SIL_QUANT_Q4_0;
-        int keep_fp32_head = (m->cfg.arch_flags & SIL_FLAG_FP32_HEAD) != 0;
+        int head_mode = 0;
+        if (m->cfg.arch_flags & SIL_FLAG_FP16_HEAD) head_mode = 2;
+        else if (m->cfg.arch_flags & SIL_FLAG_FP32_HEAD) head_mode = 1;
         for (int i = 5; i < argc; i++) {
-            if (strcmp(argv[i], "--fp32-head") == 0) keep_fp32_head = 1;
-            else if (strcmp(argv[i], "--quant-head") == 0) keep_fp32_head = 0;
+            if (strcmp(argv[i], "--fp16-head") == 0) head_mode = 2;
+            else if (strcmp(argv[i], "--fp32-head") == 0) head_mode = 1;
+            else if (strcmp(argv[i], "--quant-head") == 0) head_mode = 0;
         }
-        SilModel* qm = sil_model_quantize_opts(m, q, keep_fp32_head);
+        SilModel* qm = sil_model_quantize_opts(m, q, head_mode);
         if (!qm) { sil_model_free(m); return 1; }
         int rc = sil_model_save(qm, argv[3]);
         sil_model_free(qm);

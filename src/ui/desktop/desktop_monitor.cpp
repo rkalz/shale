@@ -114,6 +114,8 @@ struct Config {
     std::string web_dir = "src/ui/desktop";
     std::string log_path = "F:\\shale-data\\logs\\phase_c_train.log";
     std::string models_dir = "F:\\shale-data\\models";
+    std::string data_dir = "F:\\shale-data";
+    std::string shale_exe = "";
     uint64_t tok_per_step = 32768;
 };
 
@@ -121,6 +123,7 @@ static Config g_cfg;
 static std::string g_lan_ip = "127.0.0.1";
 static std::atomic<bool> g_stop{false};
 static CRITICAL_SECTION g_json_cs;
+static CRITICAL_SECTION g_chat_cs;
 static std::string g_json_snapshot = "{}";
 static ULONGLONG g_start_tick = 0;
 
@@ -691,6 +694,8 @@ static DWORD WINAPI telemetry_thread(LPVOID) {
 
     int tick_count = 0;
     std::vector<ModelFile> cached_models;
+    std::vector<std::string> cached_bpes;
+    bool cached_rag_ok = false;
     TrainerState cached_tr;
 
     while (!g_stop.load()) {
@@ -927,6 +932,19 @@ static DWORD WINAPI telemetry_thread(LPVOID) {
 
         if ((tick_count % 5) == 0) {
             cached_models = scan_models_dir(g_cfg.models_dir);
+            cached_bpes.clear();
+            std::string bpat = g_cfg.data_dir + "\\*.silbpe";
+            WIN32_FIND_DATAA fd = {};
+            HANDLE hf = FindFirstFileA(bpat.c_str(), &fd);
+            if (hf != INVALID_HANDLE_VALUE) {
+                do {
+                    if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) cached_bpes.push_back(fd.cFileName);
+                } while (FindNextFileA(hf, &fd));
+                FindClose(hf);
+                std::sort(cached_bpes.begin(), cached_bpes.end());
+            }
+            std::string rpath = g_cfg.data_dir + "\\rag_wiki.txt";
+            cached_rag_ok = (GetFileAttributesA(rpath.c_str()) != INVALID_FILE_ATTRIBUTES);
         }
         tick_count++;
 
@@ -1055,7 +1073,13 @@ static DWORD WINAPI telemetry_thread(LPVOID) {
                      i ? "," : "", json_esc(m.name).c_str(), m.size_mb, m.modified.c_str());
             j += b;
         }
-        j += "]}";
+        j += "],\"bpes\":[";
+        for (size_t i = 0; i < cached_bpes.size(); i++) {
+            snprintf(b, sizeof(b), "%s\"%s\"", i ? "," : "", json_esc(cached_bpes[i]).c_str());
+            j += b;
+        }
+        snprintf(b, sizeof(b), "],\"rag_available\":%s}", cached_rag_ok ? "true" : "false");
+        j += b;
 
         EnterCriticalSection(&g_json_cs);
         g_json_snapshot.swap(j);
@@ -1095,16 +1119,266 @@ static void send_http(SOCKET s, int code, const char* status, const char* ctype,
     if (!body.empty()) send_all(s, body.data(), body.size());
 }
 
+static bool is_safe_filename(const std::string& s, const char* suffix) {
+    size_t slen = strlen(suffix);
+    if (s.size() <= slen || s.size() > 160) return false;
+    if (s.compare(s.size() - slen, slen, suffix) != 0) return false;
+    if (s.find("..") != std::string::npos) return false;
+    for (unsigned char c : s) {
+        if (!(isalnum(c) || c == '.' || c == '_' || c == '-')) return false;
+    }
+    return true;
+}
+
+static std::string win_quote_arg(const std::string& a) {
+    std::string out;
+    out.push_back('"');
+    for (size_t i = 0; i < a.size(); i++) {
+        size_t bs = 0;
+        while (i < a.size() && a[i] == '\\') { bs++; i++; }
+        if (i == a.size()) {
+            out.append(bs * 2, '\\');
+            break;
+        } else if (a[i] == '"') {
+            out.append(bs * 2 + 1, '\\');
+            out.push_back('"');
+        } else {
+            out.append(bs, '\\');
+            out.push_back(a[i]);
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+
+static bool json_get_raw(const std::string& j, const char* key, size_t& out_pos) {
+    std::string pat = std::string("\"") + key + "\"";
+    size_t p = j.find(pat);
+    while (p != std::string::npos) {
+        size_t c = p + pat.size();
+        while (c < j.size() && (j[c] == ' ' || j[c] == '\t' || j[c] == '\r' || j[c] == '\n')) c++;
+        if (c < j.size() && j[c] == ':') {
+            c++;
+            while (c < j.size() && (j[c] == ' ' || j[c] == '\t' || j[c] == '\r' || j[c] == '\n')) c++;
+            out_pos = c;
+            return true;
+        }
+        p = j.find(pat, p + 1);
+    }
+    return false;
+}
+
+static std::string json_get_str(const std::string& j, const char* key, const std::string& def = "") {
+    size_t p = 0;
+    if (!json_get_raw(j, key, p) || p >= j.size() || j[p] != '"') return def;
+    p++;
+    std::string out;
+    while (p < j.size() && j[p] != '"') {
+        if (j[p] == '\\' && p + 1 < j.size()) {
+            char n = j[++p];
+            if (n == 'n') out.push_back('\n');
+            else if (n == 'r') out.push_back('\r');
+            else if (n == 't') out.push_back('\t');
+            else if (n == '"' || n == '\\' || n == '/') out.push_back(n);
+            else if (n == 'u' && p + 4 < j.size()) {
+                unsigned cp = 0;
+                if (sscanf(j.c_str() + p + 1, "%4x", &cp) == 1 && cp < 128) out.push_back((char)cp);
+                p += 4;
+            }
+        } else {
+            out.push_back(j[p]);
+        }
+        p++;
+    }
+    return out;
+}
+
+static double json_get_num(const std::string& j, const char* key, double def) {
+    size_t p = 0;
+    if (!json_get_raw(j, key, p) || p >= j.size()) return def;
+    char* endp = nullptr;
+    double v = strtod(j.c_str() + p, &endp);
+    return (endp != j.c_str() + p) ? v : def;
+}
+
+static bool json_get_bool(const std::string& j, const char* key, bool def) {
+    size_t p = 0;
+    if (!json_get_raw(j, key, p) || p >= j.size()) return def;
+    if (j.compare(p, 4, "true") == 0) return true;
+    if (j.compare(p, 5, "false") == 0) return false;
+    return def;
+}
+
+static std::string run_chat_generate(const std::string& req_body) {
+    std::string model = json_get_str(req_body, "model");
+    std::string bpe = json_get_str(req_body, "bpe");
+    std::string backend = json_get_str(req_body, "backend", "rdna3");
+    std::string kv = json_get_str(req_body, "kv", "fp32");
+    std::string prompt = json_get_str(req_body, "prompt");
+    int tokens = (int)std::max(8.0, std::min(512.0, json_get_num(req_body, "tokens", 160.0)));
+    double temp = std::max(0.0, std::min(2.0, json_get_num(req_body, "temp", 0.7)));
+    double top_p = std::max(0.1, std::min(1.0, json_get_num(req_body, "top_p", 0.9)));
+    double min_p = std::max(0.0, std::min(0.5, json_get_num(req_body, "min_p", 0.08)));
+    int no_rep = (int)std::max(0.0, std::min(8.0, json_get_num(req_body, "no_repeat_ngram", 4.0)));
+    int rag_k = (int)std::max(1.0, std::min(4.0, json_get_num(req_body, "rag_k", 1.0)));
+    bool use_rag = json_get_bool(req_body, "use_rag", false);
+    bool chat_fmt = json_get_bool(req_body, "chat_fmt", true);
+
+    if (!is_safe_filename(model, ".sil")) return "{\"ok\":false,\"error\":\"Invalid model filename\"}";
+    if (!is_safe_filename(bpe, ".silbpe")) return "{\"ok\":false,\"error\":\"Invalid BPE filename\"}";
+    if (prompt.empty()) return "{\"ok\":false,\"error\":\"Empty prompt\"}";
+    if (prompt.size() > 4096) prompt.resize(4096);
+
+    const char* allowed_be[] = { "rdna3", "rdna3_burst", "avx2_vnni", "avx2", "xe", "cpu" };
+    bool be_ok = false;
+    for (const char* ab : allowed_be) if (backend == ab) be_ok = true;
+    if (!be_ok) backend = "rdna3";
+    if (kv != "fp32" && kv != "fp16" && kv != "int8") kv = "fp32";
+
+    std::string exe = g_cfg.shale_exe;
+    if (exe.empty()) {
+        char self[MAX_PATH] = {};
+        GetModuleFileNameA(nullptr, self, MAX_PATH);
+        std::string sp = self;
+        size_t sl = sp.find_last_of("\\/");
+        exe = (sl != std::string::npos ? sp.substr(0, sl + 1) : "") + "shale.exe";
+    }
+    std::string mpath = g_cfg.models_dir + "\\" + model;
+    std::string bpath = g_cfg.data_dir + "\\" + bpe;
+    std::string rpath = g_cfg.data_dir + "\\rag_wiki.txt";
+    if (GetFileAttributesA(exe.c_str()) == INVALID_FILE_ATTRIBUTES)
+        return "{\"ok\":false,\"error\":\"shale.exe not found\"}";
+
+    std::string cmd = win_quote_arg(exe) + " --generate " + win_quote_arg(mpath) + " " + win_quote_arg(bpath) +
+                      " --backend " + backend + " --kv " + kv +
+                      (chat_fmt ? " --chat-fmt" : " --no-chat-fmt");
+    char num[128];
+    snprintf(num, sizeof(num), " --tokens %d --temp %.3f --top-p %.3f --min-p %.3f --no-repeat-ngram %d",
+             tokens, temp, top_p, min_p, no_rep);
+    cmd += num;
+    if (use_rag && GetFileAttributesA(rpath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        snprintf(num, sizeof(num), " --rag-k %d", rag_k);
+        cmd += " --rag " + win_quote_arg(rpath) + num;
+    }
+    cmd += " --prompt " + win_quote_arg(prompt);
+
+    /* Ensure Working Directory is repo root so kernels/ dxil path resolves cleanly */
+    std::string cwd;
+    {
+        size_t sl = exe.find_last_of("\\/");
+        if (sl != std::string::npos) {
+            std::string bin_dir = exe.substr(0, sl);
+            size_t s2 = bin_dir.find_last_of("\\/");
+            if (s2 != std::string::npos) {
+                std::string build_dir = bin_dir.substr(0, s2);
+                size_t s3 = build_dir.find_last_of("\\/");
+                if (s3 != std::string::npos) cwd = build_dir.substr(0, s3);
+            }
+        }
+    }
+
+    EnterCriticalSection(&g_chat_cs);
+    ULONGLONG t0 = GetTickCount64();
+
+    SECURITY_ATTRIBUTES sa = {};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    HANDLE h_rd = nullptr, h_wr = nullptr;
+    if (!CreatePipe(&h_rd, &h_wr, &sa, 0)) {
+        LeaveCriticalSection(&g_chat_cs);
+        return "{\"ok\":false,\"error\":\"CreatePipe failed\"}";
+    }
+    SetHandleInformation(h_rd, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOA si = {};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdOutput = h_wr;
+    si.hStdError = h_wr;
+    si.hStdInput = nullptr;
+    PROCESS_INFORMATION pi = {};
+    std::vector<char> cmd_mut(cmd.begin(), cmd.end());
+    cmd_mut.push_back('\0');
+    BOOL ok = CreateProcessA(nullptr, cmd_mut.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
+                             nullptr, cwd.empty() ? nullptr : cwd.c_str(), &si, &pi);
+    CloseHandle(h_wr);
+    if (!ok) {
+        CloseHandle(h_rd);
+        LeaveCriticalSection(&g_chat_cs);
+        return "{\"ok\":false,\"error\":\"CreateProcess failed\"}";
+    }
+
+    std::string raw;
+    char buf[4096];
+    DWORD nr = 0;
+    while (ReadFile(h_rd, buf, sizeof(buf), &nr, nullptr) && nr > 0) {
+        raw.append(buf, nr);
+        if (raw.size() > 131072) break;
+    }
+    WaitForSingleObject(pi.hProcess, 30000);
+    CloseHandle(h_rd);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    ULONGLONG elapsed_ms = GetTickCount64() - t0;
+    LeaveCriticalSection(&g_chat_cs);
+
+    std::string stats;
+    size_t st_pos = raw.rfind("[STATS]");
+    if (st_pos != std::string::npos) {
+        size_t st_end = raw.find('\n', st_pos);
+        stats = raw.substr(st_pos, st_end == std::string::npos ? std::string::npos : (st_end - st_pos));
+        while (!stats.empty() && (stats.back() == '\r' || stats.back() == '\n' || stats.back() == ' ')) stats.pop_back();
+    }
+    std::string reply;
+    size_t end_r = (st_pos != std::string::npos) ? st_pos : raw.size();
+    size_t as_pos = raw.rfind("Assistant:", end_r);
+    if (as_pos != std::string::npos) {
+        size_t s0 = as_pos + 10;
+        if (s0 < end_r && raw[s0] == ' ') s0++;
+        reply = raw.substr(s0, end_r - s0);
+    } else {
+        reply = raw.substr(0, end_r);
+    }
+    while (!reply.empty() && (reply.back() == '\r' || reply.back() == '\n' || reply.back() == ' ')) reply.pop_back();
+    while (!reply.empty() && (reply.front() == '\r' || reply.front() == '\n')) reply.erase(reply.begin());
+
+    char hdr[128];
+    snprintf(hdr, sizeof(hdr), "{\"ok\":true,\"elapsed_ms\":%llu,\"reply\":\"", (unsigned long long)elapsed_ms);
+    std::string out = hdr;
+    out += json_esc(reply);
+    out += "\",\"stats\":\"";
+    out += json_esc(stats);
+    out += "\"}";
+    return out;
+}
+
 static DWORD WINAPI client_thread(LPVOID param) {
     SOCKET cs = (SOCKET)(uintptr_t)param;
-    DWORD to = 3000;
+    DWORD to = 30000;
     setsockopt(cs, SOL_SOCKET, SO_RCVTIMEO, (const char*)&to, sizeof(to));
-    char req[4096];
-    int n = recv(cs, req, (int)sizeof(req) - 1, 0);
+    std::string req;
+    char buf[4096];
+    int n = recv(cs, buf, (int)sizeof(buf) - 1, 0);
     if (n > 0) {
-        req[n] = '\0';
+        req.assign(buf, (size_t)n);
+        size_t hdr_end = req.find("\r\n\r\n");
+        if (hdr_end != std::string::npos) {
+            size_t cl_pos = req.find("Content-Length:");
+            if (cl_pos == std::string::npos) cl_pos = req.find("content-length:");
+            size_t cl_val = 0;
+            if (cl_pos != std::string::npos && cl_pos < hdr_end) {
+                cl_val = (size_t)std::max(0L, std::min(65536L, strtol(req.c_str() + cl_pos + 15, nullptr, 10)));
+            }
+            size_t body_off = hdr_end + 4;
+            while (req.size() - body_off < cl_val && req.size() < 70000) {
+                int m = recv(cs, buf, (int)sizeof(buf), 0);
+                if (m <= 0) break;
+                req.append(buf, (size_t)m);
+            }
+        }
         char method[16] = {}, path[512] = {};
-        if (sscanf(req, "%15s %511s", method, path) == 2) {
+        if (sscanf(req.c_str(), "%15s %511s", method, path) == 2) {
             char* q = strchr(path, '?');
             if (q) *q = '\0';
             if (strcmp(path, "/api/stats") == 0) {
@@ -1113,6 +1387,12 @@ static DWORD WINAPI client_thread(LPVOID param) {
                 body = g_json_snapshot;
                 LeaveCriticalSection(&g_json_cs);
                 send_http(cs, 200, "OK", "application/json; charset=utf-8", body);
+            } else if (strcmp(path, "/api/chat") == 0 && strcmp(method, "POST") == 0) {
+                size_t hdr_end2 = req.find("\r\n\r\n");
+                std::string body = (hdr_end2 != std::string::npos) ? req.substr(hdr_end2 + 4) : "";
+                send_http(cs, 200, "OK", "application/json; charset=utf-8", run_chat_generate(body));
+            } else if (strcmp(path, "/api/chat") == 0 && strcmp(method, "OPTIONS") == 0) {
+                send_http(cs, 204, "No Content", "text/plain", "");
             } else if (strcmp(path, "/") == 0 || strcmp(path, "/index.html") == 0) {
                 std::string ipath = g_cfg.web_dir;
                 if (!ipath.empty() && ipath.back() != '/' && ipath.back() != '\\') ipath.push_back('/');
@@ -1142,6 +1422,8 @@ int main(int argc, char** argv) {
         else if (a == "--web-dir" && i + 1 < argc) g_cfg.web_dir = argv[++i];
         else if (a == "--log" && i + 1 < argc) g_cfg.log_path = argv[++i];
         else if (a == "--models-dir" && i + 1 < argc) g_cfg.models_dir = argv[++i];
+        else if (a == "--data-dir" && i + 1 < argc) g_cfg.data_dir = argv[++i];
+        else if (a == "--shale-exe" && i + 1 < argc) g_cfg.shale_exe = argv[++i];
         else if (a == "--tok-per-step" && i + 1 < argc) g_cfg.tok_per_step = strtoull(argv[++i], nullptr, 10);
     }
 
@@ -1154,6 +1436,7 @@ int main(int argc, char** argv) {
     g_start_tick = GetTickCount64();
     g_lan_ip = detect_lan_ip();
     InitializeCriticalSection(&g_json_cs);
+    InitializeCriticalSection(&g_chat_cs);
 
     SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (ls == INVALID_SOCKET) {
@@ -1195,6 +1478,7 @@ int main(int argc, char** argv) {
     g_stop.store(true);
     closesocket(ls);
     if (ht) { WaitForSingleObject(ht, 3000); CloseHandle(ht); }
+    DeleteCriticalSection(&g_chat_cs);
     DeleteCriticalSection(&g_json_cs);
     WSACleanup();
     return 0;

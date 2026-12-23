@@ -1617,6 +1617,24 @@ void main() {
     }
 }
 
+/* ============================================================================
+ * 28. OP_SCALE_ROWS_F16: Scale packed FP16 d_logits16 rows by per-sequence ORPO weight
+ *     p0 = BS, p1 = S, p2 = V_pad
+ *     b0 = uint d_logits16[BS * (V_pad/2)], b1 = float seq_scales[B]
+ *     Dispatch: ((BS * (V_pad >> 1) + 255) / 256, 1, 1)
+ * ============================================================================ */
+#elif defined(OP_SCALE_ROWS_F16)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+void main() {
+    uint BS = pc.p0, S = pc.p1, V_pad2 = pc.p2 >> 1;
+    uint idx = gl_GlobalInvocationID.x;
+    uint total = BS * V_pad2;
+    if (idx >= total) return;
+    uint tok = idx / V_pad2;
+    float sc = LD_F(b1, tok / S);
+    b0.u[idx] = packHalf2x16(unpackHalf2x16(b0.u[idx]) * sc);
+}
+
 #else
 #error "Define one OP_* macro"
 #endif

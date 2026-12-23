@@ -59,6 +59,7 @@ struct SilD3d12PcState {
     ID3D12PipelineState* pso_rmsnorm = nullptr;
     ID3D12PipelineState* pso_attnres = nullptr;
     ID3D12PipelineState* pso_gemv_fp32 = nullptr;
+    ID3D12PipelineState* pso_gemv_fp16 = nullptr;
     ID3D12PipelineState* pso_gemv_q4 = nullptr;
     ID3D12PipelineState* pso_gemv_t158 = nullptr;
     ID3D12PipelineState* pso_gemv_glu_q4 = nullptr;
@@ -87,7 +88,7 @@ struct SilD3d12PcState {
 
     /* Scratch & KV */
     GpuBufPc    x, xb, xb2, hb, hb2, qkv, q_rot, k_tmp, v_tmp, v0_cur, ar_pool, ar_p, logits, out_tok;
-    GpuBufPc    px, pxb, pxb2, phb, phb2, pqkv;
+    GpuBufPc    px, pxb, pxb2, phb, phb2, pqkv, pv0, par_pool, par_p;
     GpuBufPc*   k_caches = nullptr;
     GpuBufPc*   v_caches = nullptr;
 
@@ -148,6 +149,9 @@ struct SilD3d12PcState {
         dst->quant_type = m->quant_type;
         if (m->quant_type == SIL_QUANT_FP32) {
             return upload_bytes(&dst->w_or_q, m->f32, (uint64_t)m->rows * (uint64_t)m->cols * 4ULL);
+        }
+        if (m->quant_type == SIL_QUANT_FP16) {
+            return upload_bytes(&dst->w_or_q, m->f16, (uint64_t)m->rows * (uint64_t)m->cols * 2ULL);
         }
         if (!upload_bytes(&dst->w_or_q, m->qs, (uint64_t)m->q_bytes)) return false;
         return upload_bytes(&dst->scales, m->scales, (uint64_t)m->s_count * sizeof(uint16_t));
@@ -232,6 +236,10 @@ struct SilD3d12PcState {
             cl->SetPipelineState(pso_gemv_fp32);
             set_srv(0, w->w_or_q.va);
             set_srv(1, in_x->va);
+        } else if (w->quant_type == SIL_QUANT_FP16) {
+            cl->SetPipelineState(pso_gemv_fp16);
+            set_srv(0, w->w_or_q.va);
+            set_srv(1, in_x->va);
         } else if (w->quant_type == SIL_QUANT_Q4_0) {
             cl->SetPipelineState(pso_gemv_q4);
             set_srv(0, w->w_or_q.va);
@@ -313,15 +321,18 @@ struct SilD3d12PcState {
     }
 
     void dispatch_attnres(const GpuBufPc* w_q, uint32_t n_comp, uint32_t has_p,
-                          uint32_t dst_off, uint32_t mode, GpuBufPc* out_buf) {
+                          uint32_t dst_off, uint32_t mode, GpuBufPc* out_buf,
+                          uint32_t B = 1u, const GpuBufPc* src_pool = nullptr, const GpuBufPc* src_p = nullptr) {
         cl->SetPipelineState(pso_attnres);
-        uint32_t pc[16] = { (uint32_t)cfg.d_model, n_comp, has_p, as_u32(cfg.rms_eps), dst_off, mode };
+        uint32_t pc[16] = { (uint32_t)cfg.d_model, n_comp, has_p, as_u32(cfg.rms_eps), dst_off, mode, B };
         set_consts(pc);
-        set_srv(0, (mode == 1u) ? x.va : ar_pool.va);
-        set_srv(1, ar_p.va);
-        set_srv(2, w_q ? w_q->va : ar_p.va);
+        const GpuBufPc* s0 = src_pool ? src_pool : ((mode == 1u) ? &x : &ar_pool);
+        const GpuBufPc* s1 = src_p ? src_p : &ar_p;
+        set_srv(0, s0->va);
+        set_srv(1, s1->va);
+        set_srv(2, w_q ? w_q->va : s1->va);
         set_uav(0, out_buf->va);
-        cl->Dispatch(1, 1, 1);
+        cl->Dispatch(B, 1, 1);
         sil_d3d12_pc_uav_barrier(cl);
     }
 
@@ -478,9 +489,9 @@ struct SilD3d12PcState {
         qkv.release(); q_rot.release(); k_tmp.release(); v_tmp.release();
         v0_cur.release(); ar_pool.release(); ar_p.release(); logits.release(); out_tok.release();
         px.release(); pxb.release(); pxb2.release(); phb.release(); phb2.release();
-        pqkv.release();
+        pqkv.release(); pv0.release(); par_pool.release(); par_p.release();
         ID3D12PipelineState** psos[] = {
-            &pso_embed, &pso_rmsnorm, &pso_attnres, &pso_gemv_fp32, &pso_gemv_q4, &pso_gemv_t158,
+            &pso_embed, &pso_rmsnorm, &pso_attnres, &pso_gemv_fp32, &pso_gemv_fp16, &pso_gemv_q4, &pso_gemv_t158,
             &pso_gemv_glu_q4, &pso_gemv_glu_t158,
             &pso_gemm_fp32, &pso_gemm_q4, &pso_gemm_t158, &pso_ffn_act, &pso_vec_add,
             &pso_rope_kv, &pso_kv_pack, &pso_gqa_attn, &pso_softcap, &pso_argmax
@@ -544,6 +555,7 @@ extern "C" SilD3d12PcState* d3d12_pc_state_create_kv(const SilModel* m, SilD3d12
     g->pso_rmsnorm       = load("rmsnorm_rdna3");
     g->pso_attnres       = load("attnres_rdna3");
     g->pso_gemv_fp32     = load("gemv_fp32_rdna3");
+    g->pso_gemv_fp16     = load("gemv_fp16_rdna3");
     g->pso_gemv_q4       = load("gemv_q4_0_rdna3");
     g->pso_gemv_t158     = load("gemv_t158_rdna3");
     g->pso_gemv_glu_q4   = load("gemv_glu_q4_0_rdna3");
@@ -559,7 +571,7 @@ extern "C" SilD3d12PcState* d3d12_pc_state_create_kv(const SilModel* m, SilD3d12
     g->pso_softcap       = load("softcap_rdna3");
     g->pso_argmax        = load("argmax_rdna3");
 
-    if (!g->pso_embed || !g->pso_rmsnorm || !g->pso_attnres || !g->pso_gemv_fp32 || !g->pso_gemv_q4 ||
+    if (!g->pso_embed || !g->pso_rmsnorm || !g->pso_attnres || !g->pso_gemv_fp32 || !g->pso_gemv_fp16 || !g->pso_gemv_q4 ||
         !g->pso_gemv_t158 || !g->pso_gemv_glu_q4 || !g->pso_gemv_glu_t158 ||
         !g->pso_gemm_fp32 || !g->pso_gemm_q4 || !g->pso_gemm_t158 ||
         !g->pso_ffn_act || !g->pso_vec_add || !g->pso_rope_kv || !g->pso_kv_pack ||
@@ -648,6 +660,11 @@ extern "C" SilD3d12PcState* d3d12_pc_state_create_kv(const SilModel* m, SilD3d12
     g->init_buf(&g->phb, PB * (uint64_t)c->d_ff * 4ULL);
     g->init_buf(&g->phb2, PB * (uint64_t)c->d_ff * 4ULL);
     g->init_buf(&g->pqkv, PB * (uint64_t)qkv_dim * 4ULL);
+    g->init_buf(&g->pv0, PB * (uint64_t)kv_dim * 4ULL);
+    if (c->arch_flags & SIL_FLAG_ATTNRES) {
+        g->init_buf(&g->par_pool, (uint64_t)SIL_ATTNRES_MAX_SRC * PB * d * 4ULL);
+        g->init_buf(&g->par_p, PB * d * 4ULL);
+    }
 
     uint64_t kv_elems = (uint64_t)c->max_seq_len * kv_dim;
     uint64_t kv_bytes = kv_elems * 4ULL;
@@ -764,11 +781,12 @@ extern "C" int d3d12_pc_prefill_tokens(SilD3d12PcState* g, const int32_t* tokens
     g->cl->SetComputeRootSignature(g->rs);
 
     int i = 0;
-    bool allow_batch = !(g->cfg.arch_flags & (SIL_FLAG_VRES | SIL_FLAG_ATTNRES));
-    while (allow_batch && i + 16 <= n_tokens) {
+    bool use_ar = (g->cfg.arch_flags & SIL_FLAG_ATTNRES) != 0;
+    int32_t ar_s_blk = sil_attnres_block_size(g->cfg.n_layers);
+    while (i + 16 <= n_tokens) {
         const uint32_t B = 16u;
+        uint32_t ar_n_comp = 1u, ar_has_p = 0u;
         for (uint32_t k = 0; k < B; k++) {
-            /* Single-token embed into px via record, wait: reuse embed_lookup + CopyBufferRegion */
             g->cl->SetPipelineState(g->pso_embed);
             uint32_t pe[16] = { d, (uint32_t)tokens[i + (int)k], (uint32_t)g->cfg.vocab_size, 0u };
             g->set_consts(pe);
@@ -780,10 +798,16 @@ extern "C" int d3d12_pc_prefill_tokens(SilD3d12PcState* g, const int32_t* tokens
             g->cl->CopyBufferRegion(g->px.res, (uint64_t)k * d * 4ULL, g->x.res, 0, d * 4ULL);
             sil_d3d12_pc_uav_barrier(g->cl);
         }
+        if (use_ar) {
+            g->dispatch_attnres(nullptr, 0u, 0u, 0u, 1u, &g->par_pool, B, &g->px, &g->par_p);
+        }
 
         for (int32_t l = 0; l < g->cfg.n_layers; l++) {
             const GpuLayerPc* L = &g->layers[l];
             uint32_t qkv_dim = q_dim + 2u * kv_dim;
+            if (use_ar) {
+                g->dispatch_attnres(&L->ar_att, ar_n_comp, ar_has_p, 0u, 0u, &g->px, B, &g->par_pool, &g->par_p);
+            }
             g->dispatch_rmsnorm(&g->px, &L->rms_att, &g->pxb, d, B);
             g->dispatch_gemm(&L->wqkv, &g->pxb, &g->pqkv, B, qkv_dim, d);
 
@@ -797,7 +821,7 @@ extern "C" int d3d12_pc_prefill_tokens(SilD3d12PcState* g, const int32_t* tokens
                     (uint32_t)g->cfg.n_heads, (uint32_t)g->cfg.n_kv_heads, (uint32_t)g->cfg.head_dim,
                     (uint32_t)p, (uint32_t)g->cfg.max_seq_len, g->cfg.arch_flags,
                     (uint32_t)l, kv_t, as_u32(g->cfg.rms_eps), g->kv_scale_off_bytes,
-                    q_dim, q_dim + kv_dim
+                    q_dim, q_dim + kv_dim, k * kv_dim
                 };
                 g->set_consts(pr);
                 g->set_srv(0, g->qkv.va);
@@ -808,7 +832,7 @@ extern "C" int d3d12_pc_prefill_tokens(SilD3d12PcState* g, const int32_t* tokens
                 g->set_uav(0, g->q_rot.va);
                 g->set_uav(1, (kv_t == 0u) ? g->k_caches[l].va : g->k_tmp.va);
                 g->set_uav(2, (kv_t == 0u) ? g->v_caches[l].va : g->v_tmp.va);
-                g->set_uav(3, g->v0_cur.va);
+                g->set_uav(3, g->pv0.va);
                 g->cl->Dispatch((uint32_t)(g->cfg.n_heads + g->cfg.n_kv_heads), 1, 1);
                 sil_d3d12_pc_uav_barrier(g->cl);
 
@@ -840,13 +864,28 @@ extern "C" int d3d12_pc_prefill_tokens(SilD3d12PcState* g, const int32_t* tokens
             }
 
             g->dispatch_gemm(&L->wo, &g->pxb2, &g->pxb, B, d, q_dim);
-            g->cl->SetPipelineState(g->pso_vec_add);
             uint32_t pva[16] = { B * d };
-            g->set_consts(pva);
-            g->set_srv(0, g->pxb.va);
-            g->set_uav(0, g->px.va);
-            g->cl->Dispatch((B * d + 255u) / 256u, 1, 1);
-            sil_d3d12_pc_uav_barrier(g->cl);
+            if (use_ar) {
+                if (!ar_has_p) {
+                    g->cl->CopyBufferRegion(g->par_p.res, 0, g->pxb.res, 0, (uint64_t)B * d * 4ULL);
+                } else {
+                    g->cl->SetPipelineState(g->pso_vec_add);
+                    g->set_consts(pva);
+                    g->set_srv(0, g->pxb.va);
+                    g->set_uav(0, g->par_p.va);
+                    g->cl->Dispatch((B * d + 255u) / 256u, 1, 1);
+                }
+                sil_d3d12_pc_uav_barrier(g->cl);
+                ar_has_p = 1u;
+                g->dispatch_attnres(&L->ar_ffn, ar_n_comp, ar_has_p, 0u, 0u, &g->px, B, &g->par_pool, &g->par_p);
+            } else {
+                g->cl->SetPipelineState(g->pso_vec_add);
+                g->set_consts(pva);
+                g->set_srv(0, g->pxb.va);
+                g->set_uav(0, g->px.va);
+                g->cl->Dispatch((B * d + 255u) / 256u, 1, 1);
+                sil_d3d12_pc_uav_barrier(g->cl);
+            }
 
             g->dispatch_rmsnorm(&g->px, &L->rms_ffn, &g->pxb, d, B);
             g->dispatch_gemm(&L->w1, &g->pxb, &g->phb, B, d_ff, d);
@@ -866,9 +905,14 @@ extern "C" int d3d12_pc_prefill_tokens(SilD3d12PcState* g, const int32_t* tokens
             g->cl->SetPipelineState(g->pso_vec_add);
             g->set_consts(pva);
             g->set_srv(0, g->pxb.va);
-            g->set_uav(0, g->px.va);
+            g->set_uav(0, use_ar ? g->par_p.va : g->px.va);
             g->cl->Dispatch((B * d + 255u) / 256u, 1, 1);
             sil_d3d12_pc_uav_barrier(g->cl);
+            if (use_ar && (((l + 1) % ar_s_blk == 0) || (l == g->cfg.n_layers - 1))) {
+                g->dispatch_attnres(nullptr, 0u, 0u, ar_n_comp * B * d, 2u, &g->par_pool, B, &g->par_pool, &g->par_p);
+                ar_n_comp++;
+                ar_has_p = 0u;
+            }
         }
         i += 16;
     }

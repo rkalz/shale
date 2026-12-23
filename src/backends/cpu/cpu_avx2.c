@@ -99,6 +99,8 @@ struct SilAvx2State {
     float* pk;           /* [K * kv_dim] */
     float* pv;           /* [K * kv_dim] */
     float* pv0;          /* [K * kv_dim] */
+    float* par_pool;     /* [SIL_ATTNRES_MAX_SRC * K * d_model] */
+    float* par_p;        /* [K * d_model] */
 
     /* LUT / activation scratch */
     float*   t158_lut;       /* [max_ng * 256] */
@@ -438,6 +440,50 @@ static void gemv_fp32_rows(const SilMatrix* w, const float* x, float* y, int32_t
     }
 }
 
+static void gemv_fp16_rows(const SilMatrix* w, const float* x, float* y, int32_t r0, int32_t r1) {
+    int32_t cols = w->cols;
+    int32_t r = r0;
+    for (; r + 3 < r1; r += 4) {
+        const uint16_t* p0 = w->f16 + (size_t)(r + 0) * cols;
+        const uint16_t* p1 = w->f16 + (size_t)(r + 1) * cols;
+        const uint16_t* p2 = w->f16 + (size_t)(r + 2) * cols;
+        const uint16_t* p3 = w->f16 + (size_t)(r + 3) * cols;
+        __m256 a0 = _mm256_setzero_ps();
+        __m256 a1 = _mm256_setzero_ps();
+        __m256 a2 = _mm256_setzero_ps();
+        __m256 a3 = _mm256_setzero_ps();
+        int32_t c = 0;
+        for (; c + 8 <= cols; c += 8) {
+            __m256 xv = _mm256_loadu_ps(x + c);
+            a0 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(p0 + c))), xv, a0);
+            a1 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(p1 + c))), xv, a1);
+            a2 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(p2 + c))), xv, a2);
+            a3 = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(p3 + c))), xv, a3);
+        }
+        float s0 = hsum256_ps(a0), s1 = hsum256_ps(a1), s2 = hsum256_ps(a2), s3 = hsum256_ps(a3);
+        for (; c < cols; c++) {
+            float xv = x[c];
+            s0 += f16_to_f32_fast(p0[c]) * xv;
+            s1 += f16_to_f32_fast(p1[c]) * xv;
+            s2 += f16_to_f32_fast(p2[c]) * xv;
+            s3 += f16_to_f32_fast(p3[c]) * xv;
+        }
+        y[r + 0] = s0; y[r + 1] = s1; y[r + 2] = s2; y[r + 3] = s3;
+    }
+    for (; r < r1; r++) {
+        const uint16_t* p = w->f16 + (size_t)r * cols;
+        __m256 acc = _mm256_setzero_ps();
+        int32_t c = 0;
+        for (; c + 8 <= cols; c += 8) {
+            acc = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(p + c))),
+                                 _mm256_loadu_ps(x + c), acc);
+        }
+        float s = hsum256_ps(acc);
+        for (; c < cols; c++) s += f16_to_f32_fast(p[c]) * x[c];
+        y[r] = s;
+    }
+}
+
 /* Exact Q4_0 interleaved [even, odd] nibble dot product using AVX2 + FMA3 + F16C */
 static inline float gemv_q4_0_row_f32(const SilMatrix* w, const float* x, int32_t r) {
     int32_t nb = w->padded_cols / 32;
@@ -727,6 +773,8 @@ static void dispatch_gemv_range(const SilAvx2State* st, const SilMatrix* w, cons
     if (r0 >= r1) return;
     if (w->quant_type == SIL_QUANT_FP32) {
         gemv_fp32_rows(w, x, y, r0, r1);
+    } else if (w->quant_type == SIL_QUANT_FP16) {
+        gemv_fp16_rows(w, x, y, r0, r1);
     } else if (w->quant_type == SIL_QUANT_Q4_0) {
         if (st->fast_vnni) {
             gemv_q4_0_rows_vnni(w, st->xq_i8, st->xq_scales, st->xq_sums, y, r0, r1);
@@ -1204,6 +1252,10 @@ SilAvx2State* avx2_state_create_opts(const SilModel* m, int num_threads, int fas
     st->pk   = (float*)sil_os_alloc_aligned((size_t)AVX2_PREFILL_K * (size_t)kv_dim * sizeof(float), 64);
     st->pv   = (float*)sil_os_alloc_aligned((size_t)AVX2_PREFILL_K * (size_t)kv_dim * sizeof(float), 64);
     st->pv0  = (float*)sil_os_alloc_aligned((size_t)AVX2_PREFILL_K * (size_t)kv_dim * sizeof(float), 64);
+    if (c->arch_flags & SIL_FLAG_ATTNRES) {
+        st->par_pool = (float*)sil_os_alloc_aligned((size_t)SIL_ATTNRES_MAX_SRC * (size_t)AVX2_PREFILL_K * (size_t)d * sizeof(float), 64);
+        st->par_p    = (float*)sil_os_alloc_aligned((size_t)AVX2_PREFILL_K * (size_t)d * sizeof(float), 64);
+    }
 
     int32_t max_in = d;
     if (q_dim > max_in) max_in = q_dim;
@@ -1342,6 +1394,8 @@ void avx2_state_free(SilAvx2State* st) {
     sil_os_free_aligned(st->pk);
     sil_os_free_aligned(st->pv);
     sil_os_free_aligned(st->pv0);
+    sil_os_free_aligned(st->par_pool);
+    sil_os_free_aligned(st->par_p);
     sil_os_free_aligned(st->t158_lut);
     sil_os_free_aligned(st->t158_lut_k);
     sil_os_free_aligned(st->i8_lut_u8);
@@ -1531,17 +1585,31 @@ int avx2_prefill_tokens(SilAvx2State* st, const int32_t* tokens, int n_tokens, i
     int32_t half_hd = c->head_dim / 2;
 
     int i = 0;
-    int allow_batch = !(c->arch_flags & SIL_FLAG_ATTNRES);
-    while (allow_batch && i + AVX2_PREFILL_K <= n_tokens) {
+    int use_ar = (c->arch_flags & SIL_FLAG_ATTNRES) != 0;
+    int32_t ar_s_blk = sil_attnres_block_size(c->n_layers);
+    while (i + AVX2_PREFILL_K <= n_tokens) {
         int K = AVX2_PREFILL_K;
+        int32_t ar_n_comp = 0, ar_has_p = 0;
         for (int kk = 0; kk < K; kk++) {
             int32_t tok = tokens[i + kk];
             if (tok < 0 || tok >= c->vocab_size) tok = 0;
             memcpy(st->px + (size_t)kk * d, m->token_emb + (size_t)tok * d, (size_t)d * sizeof(float));
         }
+        if (use_ar) {
+            memcpy(st->par_pool, st->px, (size_t)K * (size_t)d * sizeof(float));
+            ar_n_comp = 1;
+            ar_has_p = 0;
+        }
         for (int32_t l = 0; l < c->n_layers; l++) {
             const SilLayer* L = &m->layers[l];
             for (int kk = 0; kk < K; kk++) {
+                if (use_ar) {
+                    float* srcs[SIL_ATTNRES_MAX_SRC];
+                    int32_t ns = 0;
+                    for (int32_t s = 0; s < ar_n_comp; s++) srcs[ns++] = st->par_pool + ((size_t)s * (size_t)K + (size_t)kk) * d;
+                    if (ar_has_p) srcs[ns++] = st->par_p + (size_t)kk * d;
+                    sil_layer_attnres_forward(st->px + (size_t)kk * d, srcs, ns, L->attnres_att, d, c->rms_eps);
+                }
                 avx2_rmsnorm(st->pxb + (size_t)kk * d, st->px + (size_t)kk * d, L->rms_att, d, c->rms_eps);
             }
             if (L->wq.quant_type == SIL_QUANT_T158) {
@@ -1595,7 +1663,22 @@ int avx2_prefill_tokens(SilAvx2State* st, const int32_t* tokens, int n_tokens, i
             st->task_y = st->pxb; st->task_stride_y = d;
             dispatch_parallel(st, TASK_GEMM_K);
             for (int kk = 0; kk < K; kk++) {
-                avx2_residual_add(st->px + (size_t)kk * d, st->pxb + (size_t)kk * d, d);
+                if (use_ar) {
+                    if (!ar_has_p) memcpy(st->par_p + (size_t)kk * d, st->pxb + (size_t)kk * d, (size_t)d * sizeof(float));
+                    else avx2_residual_add(st->par_p + (size_t)kk * d, st->pxb + (size_t)kk * d, d);
+                } else {
+                    avx2_residual_add(st->px + (size_t)kk * d, st->pxb + (size_t)kk * d, d);
+                }
+            }
+            if (use_ar) ar_has_p = 1;
+            for (int kk = 0; kk < K; kk++) {
+                if (use_ar) {
+                    float* srcs[SIL_ATTNRES_MAX_SRC];
+                    int32_t ns = 0;
+                    for (int32_t s = 0; s < ar_n_comp; s++) srcs[ns++] = st->par_pool + ((size_t)s * (size_t)K + (size_t)kk) * d;
+                    srcs[ns++] = st->par_p + (size_t)kk * d;
+                    sil_layer_attnres_forward(st->px + (size_t)kk * d, srcs, ns, L->attnres_ffn, d, c->rms_eps);
+                }
                 avx2_rmsnorm(st->pxb + (size_t)kk * d, st->px + (size_t)kk * d, L->rms_ffn, d, c->rms_eps);
             }
             if (L->w1.quant_type == SIL_QUANT_T158) {
@@ -1632,7 +1715,16 @@ int avx2_prefill_tokens(SilAvx2State* st, const int32_t* tokens, int n_tokens, i
             st->task_w = &L->w2; st->task_y = st->pxb; st->task_stride_y = d;
             dispatch_parallel(st, TASK_GEMM_K);
             for (int kk = 0; kk < K; kk++) {
-                avx2_residual_add(st->px + (size_t)kk * d, st->pxb + (size_t)kk * d, d);
+                if (use_ar) {
+                    avx2_residual_add(st->par_p + (size_t)kk * d, st->pxb + (size_t)kk * d, d);
+                } else {
+                    avx2_residual_add(st->px + (size_t)kk * d, st->pxb + (size_t)kk * d, d);
+                }
+            }
+            if (use_ar && (((l + 1) % ar_s_blk == 0) || (l == c->n_layers - 1))) {
+                memcpy(st->par_pool + (size_t)ar_n_comp * (size_t)K * (size_t)d, st->par_p, (size_t)K * (size_t)d * sizeof(float));
+                ar_n_comp++;
+                ar_has_p = 0;
             }
         }
         i += K;

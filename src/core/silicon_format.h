@@ -14,7 +14,8 @@ extern "C" {
 typedef enum {
     SIL_QUANT_FP32 = 0,
     SIL_QUANT_Q4_0 = 1,
-    SIL_QUANT_T158 = 2
+    SIL_QUANT_T158 = 2,
+    SIL_QUANT_FP16 = 3
 } SilQuantType;
 
 typedef struct {
@@ -42,6 +43,7 @@ typedef struct {
 #define SIL_FLAG_SILU    (1u << 3) /* Standard SwiGLU: silu(gate)*up instead of ReLU^2(gate)*up */
 #define SIL_FLAG_ATTNRES   (1u << 4) /* Block Attention Residuals (arXiv:2603.15031) */
 #define SIL_FLAG_FP32_HEAD (1u << 5) /* Keep lm_head in FP32 (omitted on disk when tied_embeddings != 0) */
+#define SIL_FLAG_FP16_HEAD (1u << 6) /* Keep lm_head in FP16 (tied token_emb stored as FP16 on disk) */
 #define SIL_ATTNRES_MAX_SRC 8
 #define SIL_SOFTCAP_VAL  30.0f
 
@@ -58,6 +60,7 @@ typedef struct {
     size_t   q_bytes;     /* padded to multiple of 128 bytes */
     size_t   s_count;     /* number of uint16_t scales, padded to multiple of 64 (128 bytes) */
     float*    f32;        /* valid when quant_type == SIL_QUANT_FP32 */
+    uint16_t* f16;        /* valid when quant_type == SIL_QUANT_FP16 */
     uint8_t*  qs;         /* valid when quant_type != SIL_QUANT_FP32 */
     uint16_t* scales;     /* FP16 scales */
 } SilMatrix;
@@ -104,7 +107,8 @@ void sil_quantize_matrix(const float* src_f32, int32_t rows, int32_t cols, int32
 SilModel* sil_model_create(const SilConfig* cfg);
 void      sil_model_free(SilModel* m);
 SilModel* sil_model_quantize(const SilModel* fp32_model, int32_t target_quant);
-SilModel* sil_model_quantize_opts(const SilModel* fp32_model, int32_t target_quant, int keep_fp32_head);
+/* head_mode: 0=target_quant, 1=SIL_FLAG_FP32_HEAD, 2=SIL_FLAG_FP16_HEAD */
+SilModel* sil_model_quantize_opts(const SilModel* fp32_model, int32_t target_quant, int head_mode);
 SilModel* sil_model_create_synthetic(const SilConfig* cfg, uint32_t seed);
 SilModel* sil_model_create_synthetic_direct(const SilConfig* cfg, uint32_t seed);
 

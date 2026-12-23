@@ -200,6 +200,74 @@ void gemv_fp32_rdna3(uint3 gtid : SV_GroupThreadID, uint3 gpid : SV_GroupID) {
 }
 #endif
 
+/* ---------------- 3b. GEMV FP16 ----------------
+ * SIL_WAVE32 (RX 7900 XTX): 4 rows/WG (4 x Wave32), ZERO groupshared, ZERO barriers!
+ * Wave-agnostic (Intel UHD 770 Wave16): 1 row/WG (64 threads) with wg_sum. */
+#ifdef SIL_WAVE32
+[WaveSize(32)]
+[numthreads(128, 1, 1)]
+void gemv_fp16_rdna3(uint3 gtid : SV_GroupThreadID, uint3 gpid : SV_GroupID) {
+    uint rows = p0, cols = p1, out_off = p3, accum = p4;
+    uint r = (gpid.x << 2) + (gtid.x >> 5);
+    if (r >= rows) return;
+    uint lane = gtid.x & 31u;
+    uint rbase = r * cols;
+    float sum = 0.0f;
+    uint c8 = cols >> 3;
+    for (uint i = lane; i < c8; i += 32u) {
+        uint col = i << 3;
+        uint4 hw = t0.Load4((rbase + col) << 1);
+        float4 x0 = asfloat(t1.Load4(col << 2));
+        float4 x1 = asfloat(t1.Load4((col + 4u) << 2));
+        float4 w0 = float4(f16tof32(hw.x & 0xFFFFu), f16tof32(hw.x >> 16),
+                           f16tof32(hw.y & 0xFFFFu), f16tof32(hw.y >> 16));
+        float4 w1 = float4(f16tof32(hw.z & 0xFFFFu), f16tof32(hw.z >> 16),
+                           f16tof32(hw.w & 0xFFFFu), f16tof32(hw.w >> 16));
+        sum += dot(w0, x0) + dot(w1, x1);
+    }
+    for (uint c = (c8 << 3) + lane; c < cols; c += 32u) {
+        sum += read_f16_buf(t0, rbase + c) * asfloat(t1.Load(c << 2));
+    }
+    float total = WaveActiveSum(sum);
+    if (lane == 0u) {
+        uint oi = out_off + r;
+        float prev = (accum != 0u) ? asfloat(u0.Load(oi << 2)) : 0.0f;
+        u0.Store(oi << 2, asuint(prev + total));
+    }
+}
+#else
+[numthreads(64, 1, 1)]
+void gemv_fp16_rdna3(uint3 gtid : SV_GroupThreadID, uint3 gpid : SV_GroupID) {
+    uint rows = p0, cols = p1, out_off = p3, accum = p4;
+    uint r = gpid.x;
+    if (r >= rows) return;
+    uint tid = gtid.x;
+    uint rbase = r * cols;
+    float sum = 0.0f;
+    uint c8 = cols >> 3;
+    for (uint i = tid; i < c8; i += 64u) {
+        uint col = i << 3;
+        uint4 hw = t0.Load4((rbase + col) << 1);
+        float4 x0 = asfloat(t1.Load4(col << 2));
+        float4 x1 = asfloat(t1.Load4((col + 4u) << 2));
+        float4 w0 = float4(f16tof32(hw.x & 0xFFFFu), f16tof32(hw.x >> 16),
+                           f16tof32(hw.y & 0xFFFFu), f16tof32(hw.y >> 16));
+        float4 w1 = float4(f16tof32(hw.z & 0xFFFFu), f16tof32(hw.z >> 16),
+                           f16tof32(hw.w & 0xFFFFu), f16tof32(hw.w >> 16));
+        sum += dot(w0, x0) + dot(w1, x1);
+    }
+    for (uint c = (c8 << 3) + tid; c < cols; c += 64u) {
+        sum += read_f16_buf(t0, rbase + c) * asfloat(t1.Load(c << 2));
+    }
+    float total = wg_sum(sum, tid, 64u);
+    if (tid == 0u) {
+        uint oi = out_off + r;
+        float prev = (accum != 0u) ? asfloat(u0.Load(oi << 2)) : 0.0f;
+        u0.Store(oi << 2, asuint(prev + total));
+    }
+}
+#endif
+
 /* ---------------- 4. GEMV Q4_0 ----------------
  * SIL_WAVE32 (RX 7900 XTX): 4 rows/WG (4 x Wave32), ZERO LDS, ZERO barriers!
  *   x stays hot in RDNA 3 L0/L1/L2/Infinity Cache; avoids LDS barriers & keeps 4x more WGs in flight.
@@ -666,6 +734,7 @@ void vec_add_rdna3(uint3 gid : SV_DispatchThreadID) {
  * p0 = n_heads, p1 = n_kv_heads, p2 = head_dim, p3 = pos, p4 = max_seq_len
  * p5 = arch_flags, p6 = layer_idx, p7 = kv_type (0=FP32 direct to KV, >0 write FP32 into u1/u2 temp), p8 = asuint(rms_eps)
  * p10 = k_in_off (0 when separate, q_dim when fused qkv), p11 = v_in_off (0 when separate, q_dim+kv_dim when fused qkv)
+ * p12 = v0_off (0 for single-token decode, k * kv_dim for batched prefill)
  * t0 = q_in, t1 = k_in, t2 = v_in, t3 = rope_cos, t4 = rope_sin
  * u0 = q_out, u1 = k_dst (k_cache for FP32, k_tmp for FP16/INT8), u2 = v_dst, u3 = v0_cur (for VRes) */
 SIL_WAVESIZE_ATTR
@@ -676,6 +745,7 @@ void rope_qk_kv_rdna3(uint3 gtid : SV_GroupThreadID, uint3 gpid : SV_GroupID) {
     float eps = asfloat(p8);
     uint k_in_off = p10;
     uint v_in_off = p11;
+    uint v0_off = p12;
     uint tid = gtid.x;
     uint h = gpid.x;
     uint half_hd = hd >> 1;
@@ -732,9 +802,9 @@ void rope_qk_kv_rdna3(uint3 gtid : SV_GroupThreadID, uint3 gpid : SV_GroupID) {
             float vv = asfloat(t2.Load((v_in_off + kbase + i) << 2));
             if ((flags & 2u) != 0u) {
                 if (layer_idx == 0u) {
-                    u3.Store((kbase + i) << 2, asuint(vv));
+                    u3.Store((v0_off + kbase + i) << 2, asuint(vv));
                 } else {
-                    float v0 = asfloat(u3.Load((kbase + i) << 2));
+                    float v0 = asfloat(u3.Load((v0_off + kbase + i) << 2));
                     vv = 0.5f * (vv + v0);
                 }
             }
@@ -994,27 +1064,30 @@ void gemm_t158_rdna3(uint3 gtid : SV_GroupThreadID, uint3 gpid : SV_GroupID) {
 }
 
 /* ---------------- 2b. Block Attention Residuals (arXiv:2603.15031) ----------------
- * p0 = d, p1 = n_comp, p2 = has_p, p3 = asuint(eps), p4 = dst_off_elems, p5 = mode
- *   mode 0: DepthAttn from t0 (ar_pool[8,d]) + t1 (ar_p[d]) with query t2 (w_q[d]) -> u0[0..d-1]
- *   mode 1: Copy t0[0..d-1] -> u0[dst_off..dst_off+d-1] (init ar_pool[0] from x)
- *   mode 2: Copy t1[0..d-1] -> u0[dst_off..dst_off+d-1] (commit ar_p -> ar_pool[n_comp]) */
+ * p0 = d, p1 = n_comp, p2 = has_p, p3 = asuint(eps), p4 = dst_off_elems, p5 = mode, p6 = B_stride (0/1 for decode)
+ *   mode 0: DepthAttn from t0 (ar_pool[8,B,d]) + t1 (ar_p[B,d]) with query t2 (w_q[d]) -> u0[b*d..]
+ *   mode 1: Copy t0[b*d..] -> u0[dst_off + b*d..] (init ar_pool[0] from x)
+ *   mode 2: Copy t1[b*d..] -> u0[dst_off + b*d..] (commit ar_p -> ar_pool[n_comp]) */
 SIL_WAVESIZE_ATTR
 [numthreads(256, 1, 1)]
-void attnres_rdna3(uint3 gtid : SV_GroupThreadID) {
+void attnres_rdna3(uint3 gtid : SV_GroupThreadID, uint3 gpid : SV_GroupID) {
     uint d = p0, n_comp = p1, has_p = p2, dst_off = p4, mode = p5;
+    uint B_stride = (p6 > 0u) ? p6 : 1u;
+    uint b = gpid.x;
+    uint b_off = b * d;
     float eps = asfloat(p3);
     uint tid = gtid.x;
     if (mode == 1u) {
-        for (uint i = tid; i < d; i += 256u) u0.Store((dst_off + i) << 2, t0.Load(i << 2));
+        for (uint i = tid; i < d; i += 256u) u0.Store((dst_off + b_off + i) << 2, t0.Load((b_off + i) << 2));
         return;
     }
     if (mode == 2u) {
-        for (uint i = tid; i < d; i += 256u) u0.Store((dst_off + i) << 2, t1.Load(i << 2));
+        for (uint i = tid; i < d; i += 256u) u0.Store((dst_off + b_off + i) << 2, t1.Load((b_off + i) << 2));
         return;
     }
     uint K = n_comp + has_p;
     if (K <= 1u) {
-        for (uint i = tid; i < d; i += 256u) u0.Store(i << 2, t0.Load(i << 2));
+        for (uint i = tid; i < d; i += 256u) u0.Store((b_off + i) << 2, t0.Load((b_off + i) << 2));
         return;
     }
     float z[8];
@@ -1023,9 +1096,9 @@ void attnres_rdna3(uint3 gtid : SV_GroupThreadID) {
     for (uint k = 0u; k < K; k++) {
         float ss = 0.0f;
         float dw = 0.0f;
-        uint sbase = (k < n_comp) ? (k * d) : 0u;
+        uint sbase = (k < n_comp) ? ((k * B_stride + b) * d) : b_off;
         for (uint i = tid; i < d; i += 256u) {
-            float v = (k < n_comp) ? asfloat(t0.Load((sbase + i) << 2)) : asfloat(t1.Load(i << 2));
+            float v = (k < n_comp) ? asfloat(t0.Load((sbase + i) << 2)) : asfloat(t1.Load((sbase + i) << 2));
             ss += v * v;
             dw += asfloat(t2.Load(i << 2)) * v;
         }
@@ -1045,10 +1118,11 @@ void attnres_rdna3(uint3 gtid : SV_GroupThreadID) {
     for (uint i = tid; i < d; i += 256u) {
         float acc = 0.0f;
         for (uint k = 0u; k < K; k++) {
-            float v = (k < n_comp) ? asfloat(t0.Load((k * d + i) << 2)) : asfloat(t1.Load(i << 2));
+            uint sbase = (k < n_comp) ? ((k * B_stride + b) * d) : b_off;
+            float v = (k < n_comp) ? asfloat(t0.Load((sbase + i) << 2)) : asfloat(t1.Load((sbase + i) << 2));
             acc += alpha[k] * v;
         }
-        u0.Store(i << 2, asuint(acc));
+        u0.Store((b_off + i) << 2, asuint(acc));
     }
 }
 

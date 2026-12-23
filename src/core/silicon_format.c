@@ -72,6 +72,10 @@ void sil_matrix_alloc(SilMatrix* m, int32_t rows, int32_t cols, int32_t quant_ty
         m->padded_cols = cols;
         m->q_bytes = align_up((size_t)rows * (size_t)cols * sizeof(float), 128);
         m->f32 = (float*)sil_alloc_aligned(m->q_bytes);
+    } else if (quant_type == SIL_QUANT_FP16) {
+        m->padded_cols = cols;
+        m->q_bytes = align_up((size_t)rows * (size_t)cols * sizeof(uint16_t), 128);
+        m->f16 = (uint16_t*)sil_alloc_aligned(m->q_bytes);
     } else if (quant_type == SIL_QUANT_Q4_0) {
         m->padded_cols = (int32_t)align_up((size_t)cols, 32);
         size_t raw_q = (size_t)rows * (size_t)(m->padded_cols / 2);
@@ -94,6 +98,7 @@ void sil_matrix_alloc(SilMatrix* m, int32_t rows, int32_t cols, int32_t quant_ty
 void sil_matrix_free(SilMatrix* m) {
     if (!m) return;
     sil_free_aligned(m->f32);
+    sil_free_aligned(m->f16);
     sil_free_aligned(m->qs);
     sil_free_aligned(m->scales);
     memset(m, 0, sizeof(*m));
@@ -102,6 +107,7 @@ void sil_matrix_free(SilMatrix* m) {
 static int sil_matrix_is_valid(const SilMatrix* m) {
     if (!m) return 0;
     if (m->quant_type == SIL_QUANT_FP32) return m->f32 != NULL;
+    if (m->quant_type == SIL_QUANT_FP16) return m->f16 != NULL;
     return m->qs != NULL && m->scales != NULL;
 }
 
@@ -109,6 +115,11 @@ void sil_quantize_matrix(const float* src_f32, int32_t rows, int32_t cols, int32
     sil_matrix_alloc(dst, rows, cols, quant_type);
     if (quant_type == SIL_QUANT_FP32) {
         memcpy(dst->f32, src_f32, (size_t)rows * (size_t)cols * sizeof(float));
+        return;
+    }
+    if (quant_type == SIL_QUANT_FP16) {
+        size_t n = (size_t)rows * (size_t)cols;
+        for (size_t i = 0; i < n; i++) dst->f16[i] = sil_fp32_to_fp16(src_f32[i]);
         return;
     }
     if (quant_type == SIL_QUANT_Q4_0) {
@@ -186,6 +197,8 @@ static size_t sil_matrix_est_bytes(int32_t rows, int32_t cols, int32_t quant_typ
     if (rows <= 0 || cols <= 0) return 0;
     if (quant_type == SIL_QUANT_FP32) {
         return align_up((size_t)rows * (size_t)cols * sizeof(float), 128);
+    } else if (quant_type == SIL_QUANT_FP16) {
+        return align_up((size_t)rows * (size_t)cols * sizeof(uint16_t), 128);
     } else if (quant_type == SIL_QUANT_Q4_0) {
         int32_t pcols = (int32_t)align_up((size_t)cols, 32);
         return align_up((size_t)rows * (size_t)(pcols / 2), 128) +
@@ -199,7 +212,9 @@ static size_t sil_matrix_est_bytes(int32_t rows, int32_t cols, int32_t quant_typ
 }
 
 static inline int32_t sil_lm_head_quant(const SilConfig* cfg) {
-    return (cfg->arch_flags & SIL_FLAG_FP32_HEAD) ? SIL_QUANT_FP32 : cfg->quant_type;
+    if (cfg->arch_flags & SIL_FLAG_FP16_HEAD) return SIL_QUANT_FP16;
+    if (cfg->arch_flags & SIL_FLAG_FP32_HEAD) return SIL_QUANT_FP32;
+    return cfg->quant_type;
 }
 
 static size_t sil_model_est_bytes(const SilConfig* cfg) {
@@ -312,15 +327,16 @@ void sil_model_free(SilModel* m) {
     free(m);
 }
 
-SilModel* sil_model_quantize_opts(const SilModel* src, int32_t target_quant, int keep_fp32_head) {
+SilModel* sil_model_quantize_opts(const SilModel* src, int32_t target_quant, int head_mode) {
     if (src->cfg.quant_type != SIL_QUANT_FP32) {
         fprintf(stderr, "[SIL] Source model must be FP32 to quantize!\n");
         return NULL;
     }
     SilConfig cfg = src->cfg;
     cfg.quant_type = target_quant;
-    if (keep_fp32_head) cfg.arch_flags |= SIL_FLAG_FP32_HEAD;
-    else                cfg.arch_flags &= ~SIL_FLAG_FP32_HEAD;
+    cfg.arch_flags &= ~(SIL_FLAG_FP32_HEAD | SIL_FLAG_FP16_HEAD);
+    if (head_mode == 1) cfg.arch_flags |= SIL_FLAG_FP32_HEAD;
+    else if (head_mode == 2) cfg.arch_flags |= SIL_FLAG_FP16_HEAD;
     SilModel* dst = (SilModel*)calloc(1, sizeof(SilModel));
     if (!dst) return NULL;
     dst->cfg = cfg;
@@ -382,7 +398,10 @@ SilModel* sil_model_quantize_opts(const SilModel* src, int32_t target_quant, int
 
 SilModel* sil_model_quantize(const SilModel* src, int32_t target_quant) {
     if (!src) return NULL;
-    return sil_model_quantize_opts(src, target_quant, (src->cfg.arch_flags & SIL_FLAG_FP32_HEAD) != 0);
+    int head_mode = 0;
+    if (src->cfg.arch_flags & SIL_FLAG_FP16_HEAD) head_mode = 2;
+    else if (src->cfg.arch_flags & SIL_FLAG_FP32_HEAD) head_mode = 1;
+    return sil_model_quantize_opts(src, target_quant, head_mode);
 }
 
 static float xorshift_f(uint32_t* s) {
@@ -572,6 +591,8 @@ static int read_u16_le(FILE* f, uint16_t* p, size_t n) {
 static int write_matrix(FILE* f, const SilMatrix* m) {
     if (m->quant_type == SIL_QUANT_FP32) {
         return write_floats_le(f, m->f32, (size_t)m->rows * m->cols);
+    } else if (m->quant_type == SIL_QUANT_FP16) {
+        return write_u16_le(f, m->f16, (size_t)m->rows * m->cols);
     } else {
         if (fwrite(m->qs, 1, m->q_bytes, f) != m->q_bytes) return -1;
         if (write_u16_le(f, m->scales, m->s_count) != 0) return -1;
@@ -582,6 +603,8 @@ static int write_matrix(FILE* f, const SilMatrix* m) {
 static int read_matrix(FILE* f, SilMatrix* m) {
     if (m->quant_type == SIL_QUANT_FP32) {
         return read_floats_le(f, m->f32, (size_t)m->rows * m->cols);
+    } else if (m->quant_type == SIL_QUANT_FP16) {
+        return read_u16_le(f, m->f16, (size_t)m->rows * m->cols);
     } else {
         if (fread(m->qs, 1, m->q_bytes, f) != m->q_bytes) return -1;
         if (read_u16_le(f, m->scales, m->s_count) != 0) return -1;
@@ -596,12 +619,18 @@ int sil_model_save(const SilModel* m, const char* path) {
     if (sil_is_big_endian()) bswap_cfg(&disk_cfg);
     if (fwrite(&disk_cfg, sizeof(SilConfig), 1, f) != 1) { fclose(f); return -1; }
     size_t emb_n = (size_t)m->cfg.vocab_size * m->cfg.d_model;
-    if (write_floats_le(f, m->token_emb, emb_n) != 0) { fclose(f); return -1; }
+    int tied_fp16_head = ((m->cfg.arch_flags & SIL_FLAG_FP16_HEAD) != 0) && m->cfg.tied_embeddings;
+    int tied_fp32_head = ((m->cfg.arch_flags & SIL_FLAG_FP32_HEAD) != 0) && m->cfg.tied_embeddings && !tied_fp16_head;
+    if (tied_fp16_head) {
+        if (write_u16_le(f, m->lm_head.f16, emb_n) != 0) { fclose(f); return -1; }
+    } else {
+        if (write_floats_le(f, m->token_emb, emb_n) != 0) { fclose(f); return -1; }
+    }
     if (write_floats_le(f, m->rms_final, (size_t)m->cfg.d_model) != 0) { fclose(f); return -1; }
     if (m->cfg.arch_flags & SIL_FLAG_ATTNRES) {
         if (write_floats_le(f, m->attnres_final, (size_t)m->cfg.d_model) != 0) { fclose(f); return -1; }
     }
-    if (!((m->cfg.arch_flags & SIL_FLAG_FP32_HEAD) && m->cfg.tied_embeddings)) {
+    if (!tied_fp16_head && !tied_fp32_head) {
         if (write_matrix(f, &m->lm_head) != 0) { fclose(f); return -1; }
     }
     for (int32_t l = 0; l < m->cfg.n_layers; l++) {
@@ -645,12 +674,21 @@ SilModel* sil_model_load(const char* path) {
     SilModel* m = sil_model_create(&cfg);
     if (!m) { fclose(f); return NULL; }
     size_t emb_n = (size_t)cfg.vocab_size * cfg.d_model;
-    if (read_floats_le(f, m->token_emb, emb_n) != 0) goto err;
+    int tied_fp16_head = ((cfg.arch_flags & SIL_FLAG_FP16_HEAD) != 0) && cfg.tied_embeddings;
+    int tied_fp32_head = ((cfg.arch_flags & SIL_FLAG_FP32_HEAD) != 0) && cfg.tied_embeddings && !tied_fp16_head;
+    if (tied_fp16_head) {
+        if (read_u16_le(f, m->lm_head.f16, emb_n) != 0) goto err;
+        for (size_t i = 0; i < emb_n; i++) m->token_emb[i] = sil_fp16_to_fp32(m->lm_head.f16[i]);
+    } else {
+        if (read_floats_le(f, m->token_emb, emb_n) != 0) goto err;
+    }
     if (read_floats_le(f, m->rms_final, (size_t)cfg.d_model) != 0) goto err;
     if (cfg.arch_flags & SIL_FLAG_ATTNRES) {
         if (read_floats_le(f, m->attnres_final, (size_t)cfg.d_model) != 0) goto err;
     }
-    if ((cfg.arch_flags & SIL_FLAG_FP32_HEAD) && cfg.tied_embeddings) {
+    if (tied_fp16_head) {
+        /* Already loaded into m->lm_head.f16 and upcast into m->token_emb */
+    } else if (tied_fp32_head) {
         memcpy(m->lm_head.f32, m->token_emb, emb_n * sizeof(float));
     } else {
         if (read_matrix(f, &m->lm_head) != 0) goto err;
@@ -686,6 +724,7 @@ err:
 
 static size_t mat_bytes(const SilMatrix* m) {
     if (m->quant_type == SIL_QUANT_FP32) return (size_t)m->rows * m->cols * sizeof(float);
+    if (m->quant_type == SIL_QUANT_FP16) return (size_t)m->rows * m->cols * sizeof(uint16_t);
     return (size_t)m->rows * (m->quant_type == SIL_QUANT_Q4_0 ? (size_t)(m->padded_cols / 2) : (size_t)(m->padded_cols / 5))
          + m->s_count * sizeof(uint16_t);
 }
@@ -724,6 +763,7 @@ size_t sil_kv_cache_bytes(const SilConfig* c, SilKvType kv_type) {
 const char* sil_quant_name(int32_t q) {
     switch (q) {
         case SIL_QUANT_FP32: return "FP32";
+        case SIL_QUANT_FP16: return "FP16";
         case SIL_QUANT_Q4_0: return "Q4_0";
         case SIL_QUANT_T158: return "T158-TMAC";
         default: return "UNKNOWN";

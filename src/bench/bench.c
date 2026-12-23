@@ -1843,7 +1843,7 @@ int cmd_self_test(void) {
     const int V = cfg.vocab_size;
     float* ref_logits  = (float*)malloc((size_t)V * sizeof(float));
     float* test_logits = (float*)malloc((size_t)V * sizeof(float));
-    int32_t ref_next[8], test_next[8];
+    int32_t ref_next[24], test_next[24];
 
     /* 1. .sil save/load round-trip check */
     const char* tmp_sil = "shale_selftest_tmp.sil";
@@ -2047,6 +2047,103 @@ int cmd_self_test(void) {
                 }
                 sil_model_free(t158_fh_ld);
                 sil_model_free(t158_fh);
+            }
+
+            /* 3a-4. SIL_FLAG_FP16_HEAD (tied FP16 lm_head on disk) + Batched AttnRes/VRes Prefill (16+1) */
+            {
+                SilModel* t158_h16 = sil_model_quantize_opts(fp32_ar, SIL_QUANT_T158, 2);
+                const char* h16_tmp = "shale_selftest_fp16head.sil";
+                SilModel* t158_h16_ld = NULL;
+                if (t158_h16 && sil_model_save(t158_h16, h16_tmp) == 0) {
+                    t158_h16_ld = sil_model_load(h16_tmp);
+                    remove(h16_tmp);
+                }
+                int up_ok = 1;
+                if (t158_h16_ld && t158_h16_ld->lm_head.quant_type == SIL_QUANT_FP16 &&
+                    (t158_h16_ld->cfg.arch_flags & SIL_FLAG_FP16_HEAD) != 0 &&
+                    t158_h16_ld->cfg.tied_embeddings) {
+                    size_t en = (size_t)cfg_ar.vocab_size * (size_t)cfg_ar.d_model;
+                    for (size_t k = 0; k < en; k++) {
+                        if (t158_h16_ld->token_emb[k] != sil_fp16_to_fp32(t158_h16_ld->lm_head.f16[k])) {
+                            up_ok = 0;
+                            break;
+                        }
+                    }
+                } else {
+                    up_ok = 0;
+                }
+                if (up_ok) {
+                    st_run_scalar(t158_h16_ld, SIL_KV_FP32, seq8, 6, ref_logits, ref_next);
+                    st_run_avx(t158_h16_ld, 0, SIL_KV_FP32, seq8, 6, test_logits, test_next);
+                    st_check_logits("CPU AVX1 T158 FP16-Head", ref_logits, test_logits, V, ref_next, test_next, 6, 1e-4f, 1, &failures);
+                    st_run_avx(t158_h16_ld, 1, SIL_KV_FP32, seq8, 6, test_logits, test_next);
+                    st_check_logits("CPU AVX1 INT8 T158 FP16-Head", ref_logits, test_logits, V, ref_next, test_next, 6, 0.50f, 0, &failures);
+#if SIL_HAVE_X86_AVX2
+                    {
+                        SilAvx2State* ax = avx2_state_create_opts(t158_h16_ld, 4, 0, SIL_KV_FP32);
+                        if (ax) {
+                            for (int p = 0; p < 6; p++) test_next[p] = avx2_forward_token(ax, seq8[p], p, (p == 5) ? test_logits : NULL);
+                            avx2_state_free(ax);
+                            st_check_logits("CPU AVX2 T158 FP16-Head", ref_logits, test_logits, V, ref_next, test_next, 6, 1e-4f, 1, &failures);
+                        }
+                        SilAvx2State* axv = avx2_state_create_opts(t158_h16_ld, 4, 1, SIL_KV_FP32);
+                        if (axv) {
+                            for (int p = 0; p < 6; p++) test_next[p] = avx2_forward_token(axv, seq8[p], p, (p == 5) ? test_logits : NULL);
+                            avx2_state_free(axv);
+                            st_check_logits("CPU AVX2 VNNI T158 FP16-Head", ref_logits, test_logits, V, ref_next, test_next, 6, 0.50f, 0, &failures);
+                        }
+                    }
+#endif
+#if SIL_HAVE_D3D12_PC
+                    {
+                        SilD3d12PcTarget tgts[2] = { SIL_D3D12_PC_RDNA3, SIL_D3D12_PC_XE };
+                        const char* tns[2] = { "RDNA3 T158 FP16-Head", "Intel Xe T158 FP16-Head" };
+                        for (int ti = 0; ti < 2; ti++) {
+                            SilD3d12PcState* dg = d3d12_pc_state_create_kv(t158_h16_ld, tgts[ti], SIL_KV_FP32, 0, "kernels");
+                            if (dg) {
+                                for (int p = 0; p < 6; p++) test_next[p] = d3d12_pc_forward_token(dg, seq8[p], p, (p == 5) ? test_logits : NULL);
+                                d3d12_pc_state_free(dg);
+                                st_check_logits(tns[ti], ref_logits, test_logits, V, ref_next, test_next, 6, 1e-4f, 1, &failures);
+                            }
+                        }
+                    }
+#endif
+                    /* Batched prefill (16+1) with AttnRes + VRes + QKNorm + FP16-Head */
+                    int32_t pseq[17];
+                    for (int k = 0; k < 17; k++) pseq[k] = (k * 7 + 3) % V;
+                    st_run_scalar(t158_h16_ld, SIL_KV_FP32, pseq, 17, ref_logits, ref_next);
+#if SIL_HAVE_X86_AVX2
+                    {
+                        SilAvx2State* ax = avx2_state_create_opts(t158_h16_ld, 4, 0, SIL_KV_FP32);
+                        if (ax) {
+                            avx2_prefill_tokens(ax, pseq, 16, 0);
+                            int32_t last_t = avx2_forward_token(ax, pseq[16], 16, test_logits);
+                            avx2_state_free(ax);
+                            st_check_logits("AVX2 Prefill(16+1) AttnRes+VRes", ref_logits, test_logits, V, &ref_next[16], &last_t, 1, 1e-4f, 1, &failures);
+                        }
+                    }
+#endif
+#if SIL_HAVE_D3D12_PC
+                    {
+                        SilD3d12PcTarget tgts[2] = { SIL_D3D12_PC_RDNA3, SIL_D3D12_PC_XE };
+                        const char* tns[2] = { "RDNA3 Prefill(16+1) AttnRes", "Intel Xe Prefill(16+1) AttnRes" };
+                        for (int ti = 0; ti < 2; ti++) {
+                            SilD3d12PcState* dg = d3d12_pc_state_create_kv(t158_h16_ld, tgts[ti], SIL_KV_FP32, 0, "kernels");
+                            if (dg) {
+                                d3d12_pc_prefill_tokens(dg, pseq, 16, 0);
+                                int32_t last_t = d3d12_pc_forward_token(dg, pseq[16], 16, test_logits);
+                                d3d12_pc_state_free(dg);
+                                st_check_logits(tns[ti], ref_logits, test_logits, V, &ref_next[16], &last_t, 1, 1e-4f, 1, &failures);
+                            }
+                        }
+                    }
+#endif
+                } else {
+                    printf("  [FAIL] SIL_FLAG_FP16_HEAD save/load round-trip\n");
+                    failures++;
+                }
+                sil_model_free(t158_h16_ld);
+                sil_model_free(t158_h16);
             }
             sil_model_free(fp32_ar);
         } else {
