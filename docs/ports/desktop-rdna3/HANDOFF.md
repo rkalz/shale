@@ -78,7 +78,7 @@ ssh rofael@localhost "cd /mnt/c/Users/aleez/.gemini/antigravity/scratch/shale &&
 - **Next Up (After `v7` Stage 1 Finishes `12,000` Steps):**
   1. Rebuild `build\win\shale.exe` via `build_desktop.ps1` and run `--wmma-check` (including the new GRPO GPU test).
   2. Audit Stage 1 on the 5 generalist benchmarks (`ARC-Easy`, `PIQA`, `HellaSwag`, `GSM8K`, `MBPP`) + prose suite vs. the `Shale-300M` v1 baseline.
-  3. Build an **MoE expert-specialization inspector** (`--inspect-moe` probe across the 9 `v7` domains + top activating tokens per expert + `23 × 16` routing heatmap in the web monitor).
+  3. Build an **MoE expert-specialization inspector** (`--inspect-moe`): per-domain loss/BPB across the 9 `v7` domains, top activating tokens per expert, `23 × 16` routing heatmap in the web monitor, **single-expert knockout (`ΔLoss`) ablation** and **co-activation redundancy detection** — use results to tune Stage 2 domain weights and `--moe-bias-lr` (and consider clone-and-split if an overloaded expert sits next to a redundant one).
   4. Investigate Wave 12c speedups (`--moe-cap-factor 1.15` + BF16/FP16 `AttnRes` & MoE scatter buffers) and build a balanced 9-domain `--eval-corpus` (`val_v7_balanced.txt`).
   5. Launch `v7` Stage 2 (`--data-offset 1000000000`), followed by Stage 3 cooldown, SFT, ORPO, and RLVR/GRPO.
 - **Note:** Windows AC standby sleep is disabled (`powercfg /change standby-timeout-ac 0`). Desktop monitor daemon runs at `http://localhost:8138`.
