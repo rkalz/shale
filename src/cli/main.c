@@ -123,20 +123,58 @@ static int32_t sample_logits(float* logits, int32_t V, float temp, float top_p, 
 
 #define SIL_TOK_MAGIC   0x4B544C53u /* "SLTK" */
 #define SIL_TOK_VERSION 1u
+#define SIL_LOSS_MAGIC  0x534C4C53u /* "SLLS" */
+#define SIL_LOSS_VERSION 1u
 
-static int32_t* load_tok_cache(const char* path, int32_t expect_vocab, size_t* out_count) {
+typedef struct {
+    SilMmapFile     mf;
+    const uint16_t* u16;
+    const int32_t*  i32;
+    int32_t*        owned;
+    uint64_t        n_tok;
+    int             is_mmap;
+} SilTokMap;
+
+static void sil_tok_map_close(SilTokMap* tm) {
+    if (!tm) return;
+    if (tm->is_mmap) sil_mmap_close(&tm->mf);
+    if (tm->owned) free(tm->owned);
+    memset(tm, 0, sizeof(*tm));
+}
+
+static int load_tok_cache_mmap(const char* path, int32_t expect_vocab, SilTokMap* out) {
+    memset(out, 0, sizeof(*out));
+    if (sil_mmap_open(path, &out->mf) == 0 && out->mf.size >= 24ULL) {
+        uint32_t hdr[4] = {0};
+        uint64_t n_tok = 0;
+        memcpy(hdr, out->mf.data, 16);
+        memcpy(&n_tok, out->mf.data + 16, 8);
+        if (hdr[0] == SIL_TOK_MAGIC && hdr[1] == SIL_TOK_VERSION && (int32_t)hdr[2] == expect_vocab &&
+            (hdr[3] == 2u || hdr[3] == 4u) && n_tok > 0ULL &&
+            out->mf.size == 24ULL + n_tok * (uint64_t)hdr[3]) {
+            out->n_tok = n_tok;
+            out->is_mmap = 1;
+            if (hdr[3] == 2u) out->u16 = (const uint16_t*)(out->mf.data + 24);
+            else              out->i32 = (const int32_t*)(out->mf.data + 24);
+            return 0;
+        }
+        sil_mmap_close(&out->mf);
+        return -1;
+    }
+    /* Portable fallback (non-mmap platforms) */
     FILE* f = fopen(path, "rb");
-    if (!f) return NULL;
+    if (!f) return -1;
     uint32_t hdr[4] = {0};
     uint64_t n_tok = 0;
     if (fread(hdr, sizeof(uint32_t), 4, f) != 4 || fread(&n_tok, sizeof(uint64_t), 1, f) != 1 ||
-        hdr[0] != SIL_TOK_MAGIC || hdr[1] != SIL_TOK_VERSION || (int32_t)hdr[2] != expect_vocab ||
-        (hdr[3] != 2u && hdr[3] != 4u) || n_tok == 0u || n_tok > 2000000000ULL) {
+        hdr[0] != SIL_TOK_MAGIC || hdr[1] != SIL_TOK_VERSION || (int32_t)hdr[2] == 0 ||
+        (int32_t)hdr[2] != expect_vocab || (hdr[3] != 2u && hdr[3] != 4u) ||
+        n_tok == 0u || n_tok > 2000000000ULL) {
         fclose(f);
-        return NULL;
+        return -1;
     }
     int32_t* ids = (int32_t*)malloc((size_t)n_tok * sizeof(int32_t));
-    if (!ids) { fclose(f); return NULL; }
+    if (!ids) { fclose(f); return -1; }
     if (hdr[3] == 2u) {
         size_t chunk = 65536u;
         uint16_t* tmp = (uint16_t*)malloc(chunk * sizeof(uint16_t));
@@ -144,7 +182,7 @@ static int32_t* load_tok_cache(const char* path, int32_t expect_vocab, size_t* o
         while (pos < (size_t)n_tok) {
             size_t want = ((size_t)n_tok - pos < chunk) ? ((size_t)n_tok - pos) : chunk;
             if (!tmp || fread(tmp, sizeof(uint16_t), want, f) != want) {
-                free(tmp); free(ids); fclose(f); return NULL;
+                free(tmp); free(ids); fclose(f); return -1;
             }
             for (size_t i = 0; i < want; i++) ids[pos + i] = (int32_t)tmp[i];
             pos += want;
@@ -152,12 +190,35 @@ static int32_t* load_tok_cache(const char* path, int32_t expect_vocab, size_t* o
         free(tmp);
     } else {
         if (fread(ids, sizeof(int32_t), (size_t)n_tok, f) != (size_t)n_tok) {
-            free(ids); fclose(f); return NULL;
+            free(ids); fclose(f); return -1;
         }
     }
     fclose(f);
-    *out_count = (size_t)n_tok;
-    return ids;
+    out->owned = ids;
+    out->i32 = ids;
+    out->n_tok = n_tok;
+    return 0;
+}
+
+static int load_loss_cache_mmap(const char* path, int32_t expect_vocab, SilMmapFile* out_mf,
+                                const uint8_t** out_u8, uint64_t* out_n, float* out_scale) {
+    *out_u8 = NULL; *out_n = 0; *out_scale = 0.05f;
+    if (sil_mmap_open(path, out_mf) != 0 || out_mf->size < 24ULL) return -1;
+    uint32_t hdr[4] = {0};
+    uint64_t n_tok = 0;
+    memcpy(hdr, out_mf->data, 16);
+    memcpy(&n_tok, out_mf->data + 16, 8);
+    if (hdr[0] != SIL_LOSS_MAGIC || hdr[1] != SIL_LOSS_VERSION || (int32_t)hdr[2] != expect_vocab ||
+        n_tok == 0ULL || out_mf->size != 24ULL + n_tok) {
+        sil_mmap_close(out_mf);
+        return -1;
+    }
+    float sc = 0.05f;
+    memcpy(&sc, &hdr[3], 4);
+    *out_u8 = out_mf->data + 24;
+    *out_n = n_tok;
+    *out_scale = (sc > 0.0f) ? sc : 0.05f;
+    return 0;
 }
 
 static int save_tok_cache(const char* path, int32_t vocab_size, const int32_t* ids, size_t n_tok) {
@@ -751,7 +812,8 @@ int main(int argc, char** argv) {
                "  --train-check-dual\n"
                "  --train <corpus> <bpe> <out_prefix> [--size 2m|13m|25m|50m|85m|125m|300m] [--steps N] [--batch N] [--seq-len N] [--max-seq N]\n"
                "          [--grad-accum K] [--dual-gpu] [--hd4000-ga M] [--dual-fp16] [--grad-ckpt] [--qat] [--qat-after N] [--sft] [--orpo] [--orpo-lambda F]\n"
-               "          [--subln] [--opt adamw|muon|normuon] [--qknorm] [--vres] [--softcap] [--attnres] [--seed U] [--lr-sched wsd|cosine] [--lr F] [--min-lr F]\n"
+               "          [--subln] [--opt adamw|muon|normuon] [--qknorm] [--vres] [--softcap] [--attnres] [--seed U] [--lr-sched wsd|cosine|decay|constant] [--lr F] [--min-lr F]\n"
+               "          [--data-offset U64] [--data-len U64] [--rho-keep F] [--rho-after N] [--rho-ref-loss file.silloss] [--mtp] [--mtp-weight F] [--mtp-warmup N]\n"
                "          [--ckpt-every N] [--eval-every N] [--eval-corpus path] [--resume file.silckpt]\n"
                "          [--init-from file_fp32.sil] [--tok-cache file.siltok] [--max-train-mb N] [--profile]\n"
                "  --quantize <in_fp32.sil> <out.sil> <q4|t158> [--fp16-head|--fp32-head|--quant-head]\n"
@@ -852,6 +914,14 @@ int main(int argc, char** argv) {
         const char* init_path = NULL;
         const char* eval_corpus = corpus;
         const char* tok_cache = NULL;
+        const char* rho_ref_path = NULL;
+        uint64_t data_offset = 0ULL;
+        uint64_t data_len = 0ULL;
+        float rho_keep = 0.0f;
+        int rho_after = 0;
+        int mtp_enable = 0;
+        float mtp_weight = 0.3f;
+        int mtp_warmup = 0;
         float custom_lr = -1.0f;
         float custom_min_lr = -1.0f;
         for (int i = 5; i < argc; i++) {
@@ -873,7 +943,7 @@ int main(int argc, char** argv) {
             else if (strcmp(argv[i], "--seq-len") == 0 && i + 1 < argc) {
                 seq_len = atoi(argv[++i]);
                 if (seq_len < 16) seq_len = 16;
-                if (seq_len > 1024) seq_len = 1024;
+                if (seq_len > 4096) seq_len = 4096;
             }
             else if (strcmp(argv[i], "--grad-accum") == 0 && i + 1 < argc) {
                 grad_accum = atoi(argv[++i]);
@@ -914,25 +984,43 @@ int main(int argc, char** argv) {
             else if (strcmp(argv[i], "--max-seq") == 0 && i + 1 < argc) {
                 max_seq = atoi(argv[++i]);
                 if (max_seq < 128) max_seq = 128;
-                if (max_seq > 2048) max_seq = 2048;
+                if (max_seq > 4096) max_seq = 4096;
             }
             else if (strcmp(argv[i], "--resume") == 0 && i + 1 < argc) { resume_path = argv[++i]; }
             else if (strcmp(argv[i], "--init-from") == 0 && i + 1 < argc) { init_path = argv[++i]; }
             else if (strcmp(argv[i], "--tok-cache") == 0 && i + 1 < argc) { tok_cache = argv[++i]; }
+            else if (strcmp(argv[i], "--data-offset") == 0 && i + 1 < argc) { data_offset = (uint64_t)strtoull(argv[++i], NULL, 10); }
+            else if (strcmp(argv[i], "--data-len") == 0 && i + 1 < argc) { data_len = (uint64_t)strtoull(argv[++i], NULL, 10); }
+            else if (strcmp(argv[i], "--rho-keep") == 0 && i + 1 < argc) { rho_keep = (float)atof(argv[++i]); }
+            else if (strcmp(argv[i], "--rho-after") == 0 && i + 1 < argc) { rho_after = atoi(argv[++i]); }
+            else if (strcmp(argv[i], "--rho-ref-loss") == 0 && i + 1 < argc) { rho_ref_path = argv[++i]; }
+            else if (strcmp(argv[i], "--mtp") == 0) { mtp_enable = 1; }
+            else if (strcmp(argv[i], "--mtp-weight") == 0 && i + 1 < argc) { mtp_enable = 1; mtp_weight = (float)atof(argv[++i]); }
+            else if (strcmp(argv[i], "--mtp-warmup") == 0 && i + 1 < argc) { mtp_enable = 1; mtp_warmup = atoi(argv[++i]); }
             else if (strcmp(argv[i], "--profile") == 0) { profile_gpu = 1; }
             else if (strcmp(argv[i], "--lr-sched") == 0 && i + 1 < argc) {
                 const char* ls = argv[++i];
-                lr_sched = (strcmp(ls, "cosine") == 0) ? 0 : 1;
+                if (strcmp(ls, "cosine") == 0) lr_sched = 0;
+                else if (strcmp(ls, "decay") == 0) lr_sched = 2;
+                else if (strcmp(ls, "constant") == 0) lr_sched = 3;
+                else lr_sched = 1;
             }
         }
         if (max_seq < seq_len) max_seq = seq_len;
-        if (max_train_mb > 15 && strcmp(eval_corpus, corpus) == 0) {
+        if (!tok_cache && max_train_mb > 15 && strcmp(eval_corpus, corpus) == 0) {
             printf("[WARN] --max-train-mb=%d overlaps held-out eval offset at 15 MB!\n", max_train_mb);
         }
         SilBpe* bpe = bpe_load(bpe_path);
         if (!bpe) { fprintf(stderr, "Cannot load BPE %s\n", bpe_path); return 1; }
         size_t n_toks = 0, sft_n = 0, orpo_n = 0;
         int32_t* toks = NULL;
+        SilTokMap tok_map;
+        memset(&tok_map, 0, sizeof(tok_map));
+        SilMmapFile rho_mf;
+        memset(&rho_mf, 0, sizeof(rho_mf));
+        const uint8_t* rho_ref_u8 = NULL;
+        uint64_t rho_ref_n = 0ULL;
+        float rho_ref_scale = 0.05f;
         int32_t* sft_in = NULL;
         int32_t* sft_tgt = NULL;
         int32_t* orpo_w_in = NULL;
@@ -956,12 +1044,20 @@ int main(int argc, char** argv) {
         } else {
             double td0 = wall_sec();
             if (tok_cache) {
-                toks = load_tok_cache(tok_cache, bpe->vocab_size, &n_toks);
-                if (toks) {
-                    printf("[DATA] Loaded %zu cached tokens from %s in %.3fs\n", n_toks, tok_cache, wall_sec() - td0);
+                if (load_tok_cache_mmap(tok_cache, bpe->vocab_size, &tok_map) == 0) {
+                    if (tok_map.u16) {
+                        printf("[DATA] Mapped %llu tokens (u16 zero-copy) from %s in %.4fs\n",
+                               (unsigned long long)tok_map.n_tok, tok_cache, wall_sec() - td0);
+                    } else {
+                        toks = tok_map.owned ? tok_map.owned : (int32_t*)tok_map.i32;
+                        n_toks = (size_t)tok_map.n_tok;
+                        printf("[DATA] Loaded %llu cached tokens (%s) from %s in %.4fs\n",
+                               (unsigned long long)tok_map.n_tok, tok_map.is_mmap ? "i32 mmap" : "i32 ram",
+                               tok_cache, wall_sec() - td0);
+                    }
                 }
             }
-            if (!toks) {
+            if (!toks && !tok_map.u16) {
                 size_t cap_b = (max_train_mb > 0) ? ((size_t)max_train_mb * 1024u * 1024u) : 0u;
                 toks = bpe_encode_file(bpe, corpus, cap_b, &n_toks);
                 printf("[DATA] Encoded %zu tokens from %s (%d MB cap) in %.2fs\n", n_toks, corpus, max_train_mb, wall_sec() - td0);
@@ -969,6 +1065,15 @@ int main(int argc, char** argv) {
                     if (save_tok_cache(tok_cache, bpe->vocab_size, toks, n_toks) == 0) {
                         printf("[DATA] Wrote binary token cache -> %s\n", tok_cache);
                     }
+                }
+            }
+            if (rho_ref_path) {
+                if (load_loss_cache_mmap(rho_ref_path, bpe->vocab_size, &rho_mf, &rho_ref_u8, &rho_ref_n, &rho_ref_scale) == 0) {
+                    printf("[RHO] Mapped %llu reference loss bytes from %s (scale=%.4f)\n",
+                           (unsigned long long)rho_ref_n, rho_ref_path, rho_ref_scale);
+                } else {
+                    fprintf(stderr, "[RHO] Warning: failed to mmap reference loss file %s (falling back to online excess-loss)\n",
+                            rho_ref_path);
                 }
             }
         }
@@ -1028,8 +1133,20 @@ int main(int argc, char** argv) {
         opts.orpo_w_in    = orpo_w_in;
         opts.orpo_w_tgt   = orpo_w_tgt;
         opts.orpo_l_in    = orpo_l_in;
-        opts.orpo_l_tgt   = orpo_l_tgt;
-        opts.orpo_n_pairs = orpo_n;
+        opts.orpo_l_tgt    = orpo_l_tgt;
+        opts.orpo_n_pairs  = orpo_n;
+        opts.tokens_u16    = tok_map.u16;
+        opts.n_tokens_u16  = tok_map.u16 ? tok_map.n_tok : 0ULL;
+        opts.data_offset   = data_offset;
+        opts.data_len      = data_len;
+        opts.rho_keep      = rho_keep;
+        opts.rho_after     = rho_after;
+        opts.rho_ref_u8    = rho_ref_u8;
+        opts.rho_ref_n     = rho_ref_n;
+        opts.rho_ref_scale = rho_ref_scale;
+        opts.mtp_enable    = mtp_enable;
+        opts.mtp_weight    = mtp_weight;
+        opts.mtp_warmup    = mtp_warmup;
 
 #if SIL_HAVE_D3D12_PC
         SilModel* fp32 = NULL;
@@ -1046,14 +1163,25 @@ int main(int argc, char** argv) {
         (void)train_backend;
   #endif
         if (!fp32 && strcmp(train_backend, "vk_wmma") != 0) {
-            fp32 = d3d12_pc_train_model(&cfg, toks, n_toks, &opts, "kernels");
+            if (tok_map.u16 && !toks) {
+                fprintf(stderr, "[TRAIN] Zero-copy u16 mmap >2B tokens requires --train-backend vk_wmma.\n");
+            } else {
+                fp32 = d3d12_pc_train_model(&cfg, toks, n_toks, &opts, "kernels");
+            }
         }
 #else
         (void)train_backend;
         int used_vk_wmma = 0;
-        SilModel* fp32 = train_model_gt740m(&cfg, toks, n_toks, &opts, "kernels");
+        SilModel* fp32 = NULL;
+        if (tok_map.u16 && !toks) {
+            fprintf(stderr, "[TRAIN] Zero-copy u16 mmap tokens require the Vulkan WMMA trainer.\n");
+        } else {
+            fp32 = train_model_gt740m(&cfg, toks, n_toks, &opts, "kernels");
+        }
 #endif
-        free(toks);
+        if (tok_map.is_mmap || tok_map.owned) sil_tok_map_close(&tok_map);
+        else free(toks);
+        if (rho_ref_u8) sil_mmap_close(&rho_mf);
         free(sft_in);
         free(sft_tgt);
         free(orpo_w_in);

@@ -46,22 +46,6 @@ enum {
     GGML_T_BF16 = 30
 };
 
-static int sil_fseek64(FILE* f, int64_t off, int origin) {
-#if defined(_WIN32)
-    return _fseeki64(f, (__int64)off, origin);
-#else
-    return fseeko(f, (off_t)off, origin);
-#endif
-}
-
-static int64_t sil_ftell64(FILE* f) {
-#if defined(_WIN32)
-    return (int64_t)_ftelli64(f);
-#else
-    return (int64_t)ftello(f);
-#endif
-}
-
 static int read_exact(FILE* f, void* dst, size_t n) {
     return (n == 0 || fread(dst, 1, n, f) == n) ? 0 : -1;
 }

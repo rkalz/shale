@@ -81,6 +81,20 @@ float wg_max(float v, uint tid, uint nthreads) {
     return g_wave[0];
 }
 
+float wg_min(float v, uint tid, uint nthreads) {
+    float wm = subgroupMin(v);
+    if (subgroupElect()) g_wave[gl_SubgroupID] = wm;
+    barrier();
+    uint nw = (nthreads + gl_SubgroupSize - 1u) / gl_SubgroupSize;
+    if (tid == 0u) {
+        float mn = 1e30;
+        for (uint i = 0u; i < nw; i++) mn = min(mn, g_wave[i]);
+        g_wave[0] = mn;
+    }
+    barrier();
+    return g_wave[0];
+}
+
 /* ============================================================================
  * 1. OP_CAST_F16: Coalesced 2-uint (4 FP16) per thread (stride 256/WG)
  *    p0 = R, p1 = C, p2 = R_pad, p3 = C_pad. b0 = src_f32, b1 = dst_f16_u32
@@ -1619,20 +1633,143 @@ void main() {
 
 /* ============================================================================
  * 28. OP_SCALE_ROWS_F16: Scale packed FP16 d_logits16 rows by per-sequence ORPO weight
- *     p0 = BS, p1 = S, p2 = V_pad
- *     b0 = uint d_logits16[BS * (V_pad/2)], b1 = float seq_scales[B]
+ *     or per-token Rho-1 mask.
+ *     p0 = BS, p1 = S, p2 = V_pad, p3 = per_tok (0 = b1[tok / S], 1 = b1[tok])
+ *     b0 = uint d_logits16[BS * (V_pad/2)], b1 = float scales[]
  *     Dispatch: ((BS * (V_pad >> 1) + 255) / 256, 1, 1)
  * ============================================================================ */
 #elif defined(OP_SCALE_ROWS_F16)
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 void main() {
-    uint BS = pc.p0, S = pc.p1, V_pad2 = pc.p2 >> 1;
+    uint BS = pc.p0, S = pc.p1, V_pad2 = pc.p2 >> 1, per_tok = pc.p3;
     uint idx = gl_GlobalInvocationID.x;
     uint total = BS * V_pad2;
     if (idx >= total) return;
     uint tok = idx / V_pad2;
-    float sc = LD_F(b1, tok / S);
+    float sc = (per_tok != 0u) ? LD_F(b1, tok) : LD_F(b1, tok / S);
     b0.u[idx] = packHalf2x16(unpackHalf2x16(b0.u[idx]) * sc);
+}
+
+/* ============================================================================
+ * 29. OP_RHO_MASK: Single-WG GPU histogram Rho-1 excess-loss selective token mask
+ *     Zero CPU-GPU sync!
+ *     p0 = BS, p1 = asuint(rho_keep), p2 = asuint(drop_top_frac), p3 = has_ref (0/1)
+ *     b0 = losses[BS], b1 = ref_losses[BS], b2 = targets[BS] (i32, <0 masked),
+ *     b3 = out_mask[BS] (f32 0.0/1.0), b4 = out_stats[4] {kept_cnt, kept_loss_sum, raw_loss_sum, n_valid}
+ *     Dispatch: (1, 1, 1)
+ * ============================================================================ */
+#elif defined(OP_RHO_MASK)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+shared uint s_hist[256];
+shared uint s_lo_bin;
+shared uint s_hi_bin;
+void main() {
+    uint BS = pc.p0;
+    float rho_keep = uintBitsToFloat(pc.p1);
+    float drop_top_frac = uintBitsToFloat(pc.p2);
+    uint has_ref = pc.p3;
+    uint tid = gl_LocalInvocationID.x;
+
+    float mn = 1e30, mx = -1e30, raw_sum = 0.0;
+    uint n_val = 0u;
+    for (uint i = tid; i < BS; i += 256u) {
+        if (int(b2.u[i]) >= 0) {
+            float l = LD_F(b0, i);
+            float sc = l - ((has_ref != 0u) ? LD_F(b1, i) : 0.0);
+            mn = min(mn, sc);
+            mx = max(mx, sc);
+            raw_sum += l;
+            n_val++;
+        }
+    }
+    float min_s = wg_min(mn, tid, 256u);
+    float max_s = wg_max(mx, tid, 256u);
+    float total_raw = wg_sum(raw_sum, tid, 256u);
+    uint total_val = uint(round(wg_sum(float(n_val), tid, 256u)));
+
+    if (total_val == 0u) {
+        for (uint i = tid; i < BS; i += 256u) b3.u[i] = 0u;
+        if (tid == 0u) {
+            ST_F(b4, 0u, 0.0); ST_F(b4, 1u, 0.0); ST_F(b4, 2u, 0.0); ST_F(b4, 3u, 0.0);
+        }
+        return;
+    }
+
+    float span = max_s - min_s;
+    if (span < 1e-6) {
+        for (uint i = tid; i < BS; i += 256u) {
+            ST_F(b3, i, (int(b2.u[i]) >= 0) ? 1.0 : 0.0);
+        }
+        if (tid == 0u) {
+            ST_F(b4, 0u, float(total_val));
+            ST_F(b4, 1u, total_raw);
+            ST_F(b4, 2u, total_raw);
+            ST_F(b4, 3u, float(total_val));
+        }
+        return;
+    }
+
+    float inv_span = 255.0 / span;
+    s_hist[tid] = 0u;
+    barrier();
+
+    for (uint i = tid; i < BS; i += 256u) {
+        if (int(b2.u[i]) >= 0) {
+            float sc = LD_F(b0, i) - ((has_ref != 0u) ? LD_F(b1, i) : 0.0);
+            uint bin = uint(clamp((sc - min_s) * inv_span, 0.0, 255.0));
+            atomicAdd(s_hist[bin], 1u);
+        }
+    }
+    barrier();
+
+    if (tid == 0u) {
+        uint target_drop = (drop_top_frac > 0.0) ? uint(float(total_val) * drop_top_frac) : 0u;
+        uint target_keep = max(1u, uint(round(rho_keep * float(total_val))));
+        uint dropped = 0u;
+        int hi = 255;
+        if (target_drop > 0u) {
+            while (hi > 0 && dropped + s_hist[hi] <= target_drop) {
+                dropped += s_hist[hi];
+                hi--;
+            }
+        }
+        uint acc = 0u;
+        int lo = hi;
+        for (int b = hi; b >= 0; b--) {
+            acc += s_hist[b];
+            lo = b;
+            if (acc >= target_keep) break;
+        }
+        s_lo_bin = uint(lo);
+        s_hi_bin = uint(hi);
+    }
+    barrier();
+
+    uint lo_b = s_lo_bin, hi_b = s_hi_bin;
+    uint k_cnt = 0u;
+    float k_loss = 0.0;
+    for (uint i = tid; i < BS; i += 256u) {
+        bool keep = false;
+        if (int(b2.u[i]) >= 0) {
+            float l = LD_F(b0, i);
+            float sc = l - ((has_ref != 0u) ? LD_F(b1, i) : 0.0);
+            uint bin = uint(clamp((sc - min_s) * inv_span, 0.0, 255.0));
+            if (bin >= lo_b && bin <= hi_b) {
+                keep = true;
+                k_cnt++;
+                k_loss += l;
+            }
+        }
+        ST_F(b3, i, keep ? 1.0 : 0.0);
+    }
+    float total_kept = wg_sum(float(k_cnt), tid, 256u);
+    float total_kloss = wg_sum(k_loss, tid, 256u);
+    if (tid == 0u) {
+        ST_F(b4, 0u, total_kept);
+        ST_F(b4, 1u, total_kloss);
+        ST_F(b4, 2u, total_raw);
+        ST_F(b4, 3u, float(total_val));
+    }
 }
 
 #else

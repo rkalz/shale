@@ -24,8 +24,8 @@ typedef struct {
     int     hd4000_ga;      /* microbatches assigned to HD 4000 when dual_gpu=1 (0 = auto) */
     int     dual_fp16;      /* 1 = compress dual-GPU weight/grad host sync via FP16 */
     int     grad_ckpt;      /* 1 = layer activation checkpointing (recompute in backward) */
-    int     use_muon;       /* 0 = AdamW, 1 = Hybrid Muon (NS5) + AdamW */
-    int     lr_sched;       /* 0 = cosine, 1 = WSD (warmup-stable-decay) */
+    int     use_muon;       /* 0 = AdamW, 1 = Hybrid Muon (NS5) + AdamW, 2 = NorMuon */
+    int     lr_sched;       /* 0 = cosine, 1 = wsd, 2 = decay (linear cooldown), 3 = constant (plateau) */
     int     ckpt_every;     /* save .silckpt every N steps (0 = final only if out_prefix != NULL) */
     int     eval_every;     /* run intermediate CPU eval every N steps (0 = off) */
     int     profile_gpu;    /* 1 = OpenCL event profile on 1 warm step */
@@ -47,6 +47,21 @@ typedef struct {
     const int32_t* orpo_l_in;
     const int32_t* orpo_l_tgt;
     size_t        orpo_n_pairs;
+    /* Wave 11: zero-copy >2B-token mmap stream & token windows */
+    const uint16_t* tokens_u16;
+    uint64_t        n_tokens_u16;
+    uint64_t        data_offset;
+    uint64_t        data_len;
+    /* Wave 11: Rho-1 selective excess-loss token masking */
+    float           rho_keep;
+    int             rho_after;
+    const uint8_t*  rho_ref_u8;
+    uint64_t        rho_ref_n;
+    float           rho_ref_scale;
+    /* Wave 11: Curriculum Multi-Token Prediction (t+2 MTP head) */
+    int             mtp_enable;
+    float           mtp_weight;
+    int             mtp_warmup;
 } SilTrainOpts;
 
 /* Benchmarks Kepler 64x64 SGEMM and runs a 1-batch overfit gradient check. Returns 0 on pass. */

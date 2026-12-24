@@ -74,6 +74,12 @@
 #elif !defined(SIL_SINGLE_THREAD)
   #include <pthread.h>
   #include <dlfcn.h>
+  #if defined(__linux__) || defined(__APPLE__) || defined(__unix__)
+    #include <fcntl.h>
+    #include <unistd.h>
+    #include <sys/mman.h>
+    #include <sys/stat.h>
+  #endif
   #if defined(__linux__) && defined(_GNU_SOURCE)
     #include <sched.h>
   #endif
@@ -650,6 +656,98 @@ static inline void sil_query_power_info(SilPowerInfo* out) {
         if (f) { unsigned long uw = 0; if (fscanf(f, "%lu", &uw) == 1) out->discharge_mw = (uint32_t)(uw / 1000ul); fclose(f); }
     }
 #endif
+}
+
+/* -------------------------------------------------------------------------
+ * 64-bit File Seek/Tell & Zero-Copy Read-Only mmap (Wave 11: >2B .siltok)
+ * ------------------------------------------------------------------------- */
+static inline int sil_fseek64(FILE* f, int64_t off, int origin) {
+#if defined(_WIN32)
+    return _fseeki64(f, off, origin);
+#elif !defined(SIL_SINGLE_THREAD) && (defined(__linux__) || defined(__APPLE__) || defined(__unix__))
+    return fseeko(f, (off_t)off, origin);
+#else
+    return fseek(f, (long)off, origin);
+#endif
+}
+
+static inline int64_t sil_ftell64(FILE* f) {
+#if defined(_WIN32)
+    return (int64_t)_ftelli64(f);
+#elif !defined(SIL_SINGLE_THREAD) && (defined(__linux__) || defined(__APPLE__) || defined(__unix__))
+    return (int64_t)ftello(f);
+#else
+    return (int64_t)ftell(f);
+#endif
+}
+
+typedef struct {
+    const uint8_t* data;
+    uint64_t       size;
+#if defined(_WIN32)
+    HANDLE         h_file;
+    HANDLE         h_map;
+#endif
+} SilMmapFile;
+
+static inline int sil_mmap_open(const char* path, SilMmapFile* out) {
+    if (!path || !out) return -1;
+    memset(out, 0, sizeof(*out));
+#if defined(_WIN32)
+    HANDLE hf = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) return -1;
+    LARGE_INTEGER fsz;
+    if (!GetFileSizeEx(hf, &fsz) || fsz.QuadPart <= 0) {
+        CloseHandle(hf);
+        return -1;
+    }
+    HANDLE hm = CreateFileMappingA(hf, NULL, PAGE_READONLY, 0, 0, NULL);
+    if (!hm) {
+        CloseHandle(hf);
+        return -1;
+    }
+    void* ptr = MapViewOfFile(hm, FILE_MAP_READ, 0, 0, 0);
+    if (!ptr) {
+        CloseHandle(hm);
+        CloseHandle(hf);
+        return -1;
+    }
+    out->data = (const uint8_t*)ptr;
+    out->size = (uint64_t)fsz.QuadPart;
+    out->h_file = hf;
+    out->h_map = hm;
+    return 0;
+#elif !defined(SIL_SINGLE_THREAD) && (defined(__linux__) || defined(__APPLE__) || defined(__unix__))
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+        close(fd);
+        return -1;
+    }
+    void* ptr = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (ptr == MAP_FAILED) return -1;
+    out->data = (const uint8_t*)ptr;
+    out->size = (uint64_t)st.st_size;
+    return 0;
+#else
+    (void)path;
+    (void)out;
+    return -1;
+#endif
+}
+
+static inline void sil_mmap_close(SilMmapFile* mf) {
+    if (!mf) return;
+#if defined(_WIN32)
+    if (mf->data) UnmapViewOfFile((LPCVOID)mf->data);
+    if (mf->h_map) CloseHandle(mf->h_map);
+    if (mf->h_file && mf->h_file != INVALID_HANDLE_VALUE) CloseHandle(mf->h_file);
+#elif !defined(SIL_SINGLE_THREAD) && (defined(__linux__) || defined(__APPLE__) || defined(__unix__))
+    if (mf->data && mf->size > 0) munmap((void*)mf->data, (size_t)mf->size);
+#endif
+    memset(mf, 0, sizeof(*mf));
 }
 
 #endif

@@ -80,7 +80,7 @@ $vkOps = @(
     @("OP_SPLITK_ACCUM","tr_splitk_accum"), @("OP_ATTNRES_FWD","tr_attnres_fwd"),
     @("OP_ATTNRES_BWD_DX","tr_attnres_bwd_dx"), @("OP_ATTNRES_BWD_DW","tr_attnres_bwd_dw"),
     @("OP_MUON_PREP","tr_muon_prep"), @("OP_MUON_SCALE","tr_muon_scale"), @("OP_NORMUON_APPLY","tr_normuon_apply"),
-    @("OP_SCALE_ROWS_F16","tr_scale_rows_f16")
+    @("OP_SCALE_ROWS_F16","tr_scale_rows_f16"), @("OP_RHO_MASK","tr_rho_mask")
 )
 foreach ($p in $vkOps) {
     & $glslang -V --target-env vulkan1.3 "-D$($p[0])" kernels\rdna3_vk_train_ops.comp -o "$spvDir\$($p[1]).spv" | Out-Null
