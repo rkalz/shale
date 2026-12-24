@@ -80,19 +80,19 @@ ssh rofael@localhost "cd /mnt/c/Users/aleez/.gemini/antigravity/scratch/shale &&
      - Rebuild `build\win\shale.exe` via `build_desktop.ps1` and run `--wmma-check` (including the new GRPO GPU test).
      - Evaluate Stage 1 on the 5 generalist benchmarks (`ARC-Easy`, `PIQA`, `HellaSwag`, `GSM8K`, `MBPP`) + prose suite vs. `Shale-300M` v1.
      - Build & run **`--inspect-moe`**: per-domain loss/BPB across all 9 `v7` domains, top activating tokens per expert, `23 × 16` routing heatmap in the web monitor, **single-expert knockout (`ΔLoss`) ablation**, and **co-activation redundancy detection** (plus clone-and-split if an overloaded expert sits next to a redundant one).
-  2. **Training Speed & VRAM (Breaking Past the `347 W` Power Wall — Target `+25–35%` `tok/s`):**
-     - **`SonicMoE` tile-aware `128`-tile rounding** (`arXiv:2512.14080`) / tighter `--moe-cap-factor` to eliminate ~20% zero-padded expert WMMA tiles.
-     - **Chunked / Cut Cross-Entropy** (`1024`-token micro-chunks so `[1024, 32768]` fits inside the `96 MB` Infinity Cache and frees `~600 MB` VRAM).
+  2. **Training Speed & VRAM (Breaking Past the `347 W` Power Wall — Target `+25–35%` `tok/s`; citations in [`../../REFERENCES.md`](../../REFERENCES.md)):**
+     - **`SonicMoE` tile-aware `128`-tile rounding** ([`arXiv:2512.14080`](https://arxiv.org/abs/2512.14080)) / tighter `--moe-cap-factor` to eliminate ~20% zero-padded expert WMMA tiles.
+     - **Chunked / Cut Cross-Entropy** ([`arXiv:2411.09009`](https://arxiv.org/abs/2411.09009); `1024`-token micro-chunks so `[1024, 32768]` fits inside the `96 MB` Infinity Cache and frees `~600 MB` VRAM).
      - **Selective Activation Checkpointing (SAC)** + **BF16/FP16 `AttnRes` & MoE scatter buffers** (spend freed VRAM to cache FlashAttention / non-FFN activations instead of recomputing all 24 layers).
-     - **Pre-conditioned `Turbo-Muon` / `Gram Newton-Schulz` polish** (match 5-step accuracy at 3-step speed).
+     - **Pre-conditioned `Turbo-Muon` / `Gram Newton-Schulz` polish** ([`arXiv:2512.04632`](https://arxiv.org/abs/2512.04632); match 5-step accuracy at 3-step speed).
   3. **Pretraining & Cooldown Quality Upgrades:**
      - Balanced 9-domain `--eval-corpus` (`F:\shale-data\v7\val_v7_balanced.txt`).
      - Intra-sequence `<|endoftext|>` document-boundary `doc_id` masking in `rdna3_vk_flashattn_wmma.comp` (with whole-tile skip).
-     - Mean-centered / RMS-normalized router inputs in `OP_MOE_GATE_FWD` (`arXiv:2610.37914` Muon Layer-1 imbalance fix) + Stage 2 data-mix / `--moe-bias-lr` tuning from `--inspect-moe`.
-     - **`1 - sqrt(t/T)` WSD cooldown schedule** (`--lr-sched sqrt_decay`) + **`S=2048` long-context & `rope_theta=50000` curriculum** + `--moe-pe-steps 5` (and tapered `--mtp-weight` / relaxed `--rho-keep`) for Stage 3 Cooldown.
+     - Mean-centered / RMS-normalized router inputs in `OP_MOE_GATE_FWD` ([`arXiv:2610.37914`](https://arxiv.org/abs/2610.37914) Muon Layer-1 imbalance fix) + Stage 2 data-mix / `--moe-bias-lr` tuning from `--inspect-moe`.
+     - **`1 - sqrt(t/T)` WSD cooldown schedule** (`--lr-sched sqrt_decay`, [`arXiv:2405.18392`](https://arxiv.org/abs/2405.18392)) + **`S=2048` long-context & `rope_theta=50000` curriculum** + `--moe-pe-steps 5` (and tapered `--mtp-weight` / relaxed `--rho-keep`) for Stage 3 Cooldown.
   4. **Post-Training (SFT + ORPO + RLVR/GRPO) Upgrades:**
      - Upgrade `sft_code.txt` with direct executable code-synthesis pairs (not just StackOverflow forum prose) and strip `<<...>>` calculator tags + broaden `sft_math.txt`.
      - Build generalist + verifiable `orpo_v7.txt`.
-     - **`Dr. GRPO`** length-unbiased denominator (constant norm instead of per-rollout `valid_toks[b]`) + **`DAPO`** dynamic zero-variance prompt top-up.
+     - **`Dr. GRPO`** length-unbiased denominator ([`arXiv:2503.20783`](https://arxiv.org/abs/2503.20783); constant norm instead of per-rollout `valid_toks[b]`) + **`DAPO`** dynamic zero-variance prompt top-up ([`arXiv:2503.14476`](https://arxiv.org/abs/2503.14476)).
   5. **Execute Next Runs:** Launch `v7` Stage 2 (`--data-offset 1000000000`), keeping `--ckpt-every 500`, followed by Stage 3 cooldown, SFT, ORPO, and RLVR/GRPO.
 - **Note:** Windows AC standby sleep is disabled (`powercfg /change standby-timeout-ac 0`). Desktop monitor daemon runs at `http://localhost:8138`.
