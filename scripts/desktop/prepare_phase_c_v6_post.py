@@ -83,7 +83,10 @@ def main():
             continue
         if len(p) < 12 or len(p) > 1000 or len(cw) < 40 or len(cw) > 2200:
             continue
-        if "As an AI" in cw or "I'm sorry, I cannot" in cw or "```" in cw and len(cw) > 1400:
+        if any(bad in cw for bad in (
+            "As an AI", "As a language model", "I'm sorry, I cannot", "I cannot assist",
+            "may not be meaningful", "I'm here to help"
+        )) or ("```" in cw and len(cw) > 1400):
             continue
         if "\nChosen:" in p or "\nRejected:" in p or "\nAssistant:" in p:
             continue

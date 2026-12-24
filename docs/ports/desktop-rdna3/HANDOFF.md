@@ -51,4 +51,13 @@ ssh rofael@localhost "cd /mnt/c/Users/aleez/.gemini/antigravity/scratch/shale &&
   - `shale_125m_v6_orpo` (`S=1024`, `400` steps, `20,000` UltraFeedback pairs, `lambda=0.15`, `7m 12s` @ `32.7k tok/s`): **`29/32 (90.6%)` RealUse (`16/16` RC, ties `SmolLM2-135M`!)**, **`24/24` BLiMP**, **`24/24` Cloze**, `D3=78.7%`, `Rep4=17.0%`, `Noise=0/12`, `100% EXACT` `--verify`.
 - **Interactive Web Chat & RAG UI (`http://localhost:8138`):** `POST /api/chat` via direct `CreateProcessA` pipe (zero shell, zero forbidden PE imports; `469–922 ms` end-to-end).
 - See [11 — Wave 10 Report](11-wave10-fp16-head-batched-attnres-orpo-and-web-chat.md).
+## 6. Phase D Complete — `Shale-300M` v1 & Staged `v7` `7.00B`-Tok Human Corpus
+- **`--size 300m` Preset (`306.2M` params, `88.89 MB` `T158 + FP16 head`):** `d=1024, L=24, nh=16, n_kv=4, hd=64, d_ff=3072`.
+- **`vk_wmma_train.cpp` ORPO Leak Fix:** Removed 2 stray `d_seq_scales` allocations inside the 24-layer loops -> `1-batch ORPO overfit` jumped **`15.1k -> 50.9k tok/s` (`3.38x`)**.
+- **`Shale-300M-v1-Base` (`14,000` steps, `688.1M` tok, `10h12m32s` @ `18.74k tok/s`):** In-train `val_ppl=17.96` (`qat_a=1.00`), `Organic` **`28.12 / 1.043 BPB`**, `WT-103 Valid` **`18.61 / 1.289`**, `WT-103 Test` **`20.65 / 1.135`**, **`24/24` BLiMP / Cloze**, **`60/64 (93.8%)` Gen64**, `RealUse 26/32`.
+- **`Shale-300M-v1-SFT` (`S=1024`, `1,000` steps, `31m10s` @ `17.74k tok/s`):** `Organic` `33.03 / 1.094`, **`RealUse 28/32 (87.5%)`** (`15/16` RC, `13/16` Help), `24/24` BLiMP / Cloze, `59/64` Gen64.
+- **`Shale-300M-v1-ORPO` (`S=1024`, `400` steps, `12m56s` @ `17.42k tok/s`):** `Organic` `33.71 / 1.100`, `WT-103 Test` `25.40 / 1.212`, `59/64` Gen64, **`D3=87.9%`**, **`Rep4=7.4%`**, **`Noise=0/12`**, **`576.42 tok/s`** `RX Burst` / **`235.70 tok/s`** `AVX-VNNI INT8`.
+- **Staged `v7` Human-Curated Corpus (`F:\shale-data\v7\`):** **`25.102 GB`** / **`6,998,753,444` unique tokens** across **9 modular domains** (`44.63%` prose/everyday/wiki/books vs `55.37%` code/SE/math/OER/papers, Dec-2026 Wikipedia, zero unaudited bulk AI dumps) + **`shale_32k_v7.silbpe`** (`+71.3%` C++, `+51.9%` Rust, `+48.0%` Python).
+- **Published:** GitHub Pre-release `v1.1.0-300m-v1` on `rkalz/shale`. See [12 — Phase D Report](12-phase-d-shale-300m.md).
+- **Next Up:** Tier-1 trainer upgrades (`mmap` `>2B` `.siltok` + `--lr-sched decay`, `--grad-ckpt`, Rho-1 Selective Token Loss, `t+2` Curriculum MTP) + **Big Leap Fine-Grained Sparse MoE (`~1.5B–2B` total / `~300M` active)** + **RLVR/GRPO** & Code/`GSM8K`/`ARC-Easy`/`PIQA`/`HellaSwag` evals.
 - **Note:** Windows AC standby sleep is disabled (`powercfg /change standby-timeout-ac 0`). Desktop monitor daemon runs at `http://localhost:8138`.

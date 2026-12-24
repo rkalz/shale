@@ -118,6 +118,9 @@ bash scripts/desktop/build_desktop.sh
 ## 4. Per-Wave Porting Logs
 - [01 — Bring-Up, Wave-1 RDNA 3 / WMMA Tuning & Baselines](desktop-rdna3/01-bringup-and-baselines.md)
 - [02 — Wave 2: `T2+T3` Split-Byte LDS, `Wqkv`/GLU Fusion, Hybrid P+E Pinning, `float4` SGEMM & `128x128` WMMA](desktop-rdna3/02-wave2-t23-lds-fusion-and-sgemm-rocket.md)
+- [10 — Wave 9 & Overnight `Shale-125M` v6 (`16K`, `1.18B` Tok) & `SIL_FLAG_FP32_HEAD` Fix](desktop-rdna3/10-wave9-and-shale-125m-v6-overnight.md)
+- [11 — Wave 10: `FP16` Tied `lm_head`, Batched `AttnRes` Prefill, Vulkan `ORPO`, `S=1024` & Web Chat UI](desktop-rdna3/11-wave10-fp16-head-batched-attnres-orpo-and-web-chat.md)
+- [12 — Phase D: `Shale-300M` v1 (`88.89 MB`, `28.12 PPL / 1.043 BPB`, `Rep4=7.4%`), ORPO Leak Fix & Staged `v7` `7.00B`-Tok Corpus](desktop-rdna3/12-phase-d-shale-300m.md)
 - [09 — Phase C: `Shale-125M` Organic v5 Pretraining, AMP Loss-Scaling Fix, Desktop Monitor & Replay SFT](desktop-rdna3/09-phase-c-shale-125m-organic-v5.md)
 - [10 — Wave 9 & Overnight `Shale-125M` v6 (`16K`, `1.18B` Tok, `NorMuon + Block AttnRes`) & `SIL_FLAG_FP32_HEAD` Fix (`1.056` Org BPB, `24/24` BLiMP, `24/24` Cloze, `60/64` Gen64, `28/32` RealUse)](desktop-rdna3/10-wave9-and-shale-125m-v6-overnight.md)
 - [11 — Wave 10: `FP16` Tied `lm_head` (`46.81 MB`, `+33%` CPU), Batched `AttnRes` Prefill (`+28.8%`), Vulkan `ORPO` (`29/32` RealUse / `16/16` RC) & Web Chat UI](desktop-rdna3/11-wave10-fp16-head-batched-attnres-orpo-and-web-chat.md)

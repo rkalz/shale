@@ -1607,10 +1607,7 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
                 ctx.rms_fwd(&ly.q_pre, &ctx.dummy, &ly.q, &ly.inv_q, BS * nh, hd, cfg->rms_eps, 0u, nullptr, false);
                 ctx.rms_fwd(&ly.k_pre, &ctx.dummy, &ly.k, &ly.inv_k, BS * n_kv, hd, cfg->rms_eps, 0u, nullptr, true);
             }
-            if (orpo_ok) {
-        ctx.alloc_buf(&d_seq_scales, (VkDeviceSize)B * 4ULL);
-    }
-    if (use_vres) {
+            if (use_vres) {
                 if (l == 0) {
                     ctx.bar_c2t(); ctx.copy_buf(&ly.v, &v0_saved, (VkDeviceSize)BS * kvdim * 4ULL); ctx.bar_t2c();
                 } else {
@@ -2064,10 +2061,7 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
                 ctx.attn_bwd_dkv(&ly.q, &ly.k, &ly.v, &d_ao, &ly.lse, &ly.dvec, &d_k, &d_v, B, S, nh, n_kv, hd, false);
                 ctx.bar();
 
-                if (orpo_ok) {
-        ctx.alloc_buf(&d_seq_scales, (VkDeviceSize)B * 4ULL);
-    }
-    if (use_vres) {
+                if (use_vres) {
                     if (l > 0) {
                         ctx.add_scaled(&dv0_acc, &d_v, BS * kvdim, 0.5f);
                         ctx.axpby(&d_v, &d_v, &d_v, BS * kvdim, 0.5f, 0.0f);
