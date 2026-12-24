@@ -156,7 +156,7 @@
     <div class="panel">
       <div class="bar">
         <div class="row">
-          <strong style="color:#58a6ff">Phase C Training Progress</strong>
+          <strong style="color:#58a6ff" id="trTitle">Training Progress</strong>
           <span class="sub" id="trBanner">Waiting for training log…</span>
         </div>
         <div class="ctabs">
@@ -167,11 +167,11 @@
       </div>
       <div class="prog"><i id="trBar" style="width:0%"></i><span id="trBarTxt">0 / 0 (0.0%)</span></div>
       <div class="stats" id="trStats">
-        <div class="stat"><div class="stat-k">Train Loss</div><div class="stat-v" id="ts_loss">--</div></div>
+        <div class="stat"><div class="stat-k" id="tk_loss">Train Loss</div><div class="stat-v" id="ts_loss">--</div></div>
         <div class="stat"><div class="stat-k">Val Loss / PPL</div><div class="stat-v" id="ts_val">--</div></div>
         <div class="stat"><div class="stat-k">Throughput</div><div class="stat-v" id="ts_tps">--</div></div>
         <div class="stat"><div class="stat-k">Learning Rate</div><div class="stat-v" id="ts_lr">--</div></div>
-        <div class="stat"><div class="stat-k">QAT Alpha</div><div class="stat-v" id="ts_qat">--</div></div>
+        <div class="stat"><div class="stat-k" id="tk_qat">QAT Alpha</div><div class="stat-v" id="ts_qat">--</div></div>
         <div class="stat"><div class="stat-k">Elapsed / ETA</div><div class="stat-v" id="ts_eta">--</div></div>
       </div>
       <div class="loss-wrap" id="lossWrap"><canvas class="main-cv" id="lossCv"></canvas></div>
@@ -300,7 +300,12 @@ function drawLossChart(cv, tr) {
     return;
   }
   let minY = Infinity, maxY = -Infinity, minX = Infinity, maxX = -Infinity;
-  for (const p of lh) { minX = Math.min(minX, p[0]); maxX = Math.max(maxX, p[0]); minY = Math.min(minY, p[1]); maxY = Math.max(maxY, p[1]); }
+  let hasMtp = false;
+  for (const p of lh) {
+    minX = Math.min(minX, p[0]); maxX = Math.max(maxX, p[0]);
+    minY = Math.min(minY, p[1]); maxY = Math.max(maxY, p[1]);
+    if (p.length >= 6 && p[5] > 0) { hasMtp = true; minY = Math.min(minY, p[5]); maxY = Math.max(maxY, p[5]); }
+  }
   for (const p of eh) { minX = Math.min(minX, p[0]); maxX = Math.max(maxX, p[0]); minY = Math.min(minY, p[1]); maxY = Math.max(maxY, p[1]); }
   if (minX === maxX) maxX = minX + 1;
   const padY = Math.max(0.15, (maxY - minY) * 0.1);
@@ -321,6 +326,20 @@ function drawLossChart(cv, tr) {
   ctx.fillText(`step ${minX}`, L, h - 6 * dpr);
   ctx.fillText(`step ${maxX}`, w - R - 54 * dpr, h - 6 * dpr);
 
+  if (hasMtp && lh.length >= 2) {
+    ctx.save();
+    ctx.setLineDash([4 * dpr, 3 * dpr]);
+    ctx.beginPath();
+    let started = false;
+    lh.forEach(p => {
+      if (p.length >= 6 && p[5] > 0) {
+        if (!started) { ctx.moveTo(sx(p[0]), sy(p[5])); started = true; }
+        else ctx.lineTo(sx(p[0]), sy(p[5]));
+      }
+    });
+    ctx.strokeStyle = '#ffa657'; ctx.lineWidth = 1.4 * dpr; ctx.stroke();
+    ctx.restore();
+  }
   if (lh.length >= 2) {
     ctx.beginPath();
     lh.forEach((p, i) => { if (i === 0) ctx.moveTo(sx(p[0]), sy(p[1])); else ctx.lineTo(sx(p[0]), sy(p[1])); });
@@ -337,6 +356,7 @@ function drawLossChart(cv, tr) {
   }
   ctx.fillStyle = '#58a6ff'; ctx.fillText('— Train Loss', L + 4 * dpr, 12 * dpr);
   ctx.fillStyle = '#3fb950'; ctx.fillText('● Val Loss', L + 98 * dpr, 12 * dpr);
+  if (hasMtp) { ctx.fillStyle = '#ffa657'; ctx.fillText('--- t+2 MTP', L + 182 * dpr, 12 * dpr); }
 }
 
 const barRow = (k, v, pct, col) =>
@@ -465,14 +485,16 @@ function renderDetail(d) {
       statBox('Write', `${(cD.write_mbs+fD.write_mbs).toFixed(1)} MB/s`);
   } else if (sel === 'trn') {
     const mx = Math.max(10000, ...H.tps);
+    const tokStr = tr.cached_tokens >= 1e9 ? `${(tr.cached_tokens/1e9).toFixed(2)}B` : `${(tr.cached_tokens/1e6).toFixed(1)}M`;
     $('dt_t').textContent = `Shale Trainer (${tr.opt})`;
-    $('dt_s').textContent = `Throughput history • ${tr.flags || ''} • Cached tokens: ${(tr.cached_tokens/1e6).toFixed(1)}M`;
+    $('dt_s').textContent = `Throughput history • ${tr.flags || ''} • Corpus: ${tokStr} tokens`;
     drawSeries($('mainCv'), [{ data: H.tps, color: '#58a6ff', fill: 'rgba(88,166,255,0.16)' }], Math.ceil(mx / 10000) * 10000, ' tok/s');
     const pct = tr.total_steps > 0 ? 100 * tr.step / tr.total_steps : 0;
     $('detExtra').innerHTML =
       `<div class="sec-lbl"><span>Training Run Details</span></div>` +
       barRow('Progress', `${tr.step} / ${tr.total_steps} (${pct.toFixed(1)}%)`, pct, '#3fb950') +
       barRow('QAT Alpha', `${(tr.qat_a||0).toFixed(2)}`, (tr.qat_a||0)*100, '#d2a8ff') +
+      (tr.moe_info ? `<div class="sub" style="margin-top:4px;color:#79c0ff">${esc(tr.moe_info)}</div>` : '') +
       `<div class="sub" style="margin-top:4px">${esc(tr.data_info || '')}</div>` +
       `<div class="sub">${esc(tr.eval_info || '')}</div>` +
       `<div class="sub" style="color:#ffa657">${esc(tr.last_ckpt || '')}</div>` +
@@ -539,14 +561,27 @@ function updateUI(d) {
   renderDetail(d);
 
   const pct = tr.total_steps > 0 ? (100 * tr.step / tr.total_steps) : 0;
+  $('trTitle').textContent = tr.run_name ? `Training Progress — ${tr.run_name}` : 'Training Progress';
   $('trBar').style.width = `${Math.min(100, pct).toFixed(2)}%`;
   $('trBarTxt').textContent = `${tr.step} / ${tr.total_steps} (${pct.toFixed(1)}%)`;
   $('trBanner').textContent = tr.opt ? `opt=${tr.opt} • flags=${tr.flags||'—'}` : 'Waiting for training log…';
-  $('ts_loss').textContent = tr.train_loss > 0 ? tr.train_loss.toFixed(4) : '--';
+  if (tr.mtp_loss > 0) {
+    $('tk_loss').textContent = 'Train / MTP Loss';
+    $('ts_loss').textContent = `${tr.train_loss.toFixed(3)} / ${tr.mtp_loss.toFixed(3)}`;
+  } else {
+    $('tk_loss').textContent = 'Train Loss';
+    $('ts_loss').textContent = tr.train_loss > 0 ? tr.train_loss.toFixed(4) : '--';
+  }
   $('ts_val').textContent = tr.val_loss > 0 ? `${tr.val_loss.toFixed(4)} / ${tr.val_ppl.toFixed(1)}` : '--';
   $('ts_tps').textContent = tr.tok_s > 0 ? `${(tr.tok_s/1000).toFixed(1)}k tok/s` : '--';
   $('ts_lr').textContent = tr.lr > 0 ? tr.lr.toExponential(2) : '--';
-  $('ts_qat').textContent = `${(tr.qat_a||0).toFixed(2)}`;
+  if (tr.moe_load) {
+    $('tk_qat').textContent = 'QAT / MoE Load';
+    $('ts_qat').textContent = `${(tr.qat_a||0).toFixed(2)} • ${tr.moe_load}`;
+  } else {
+    $('tk_qat').textContent = 'QAT Alpha';
+    $('ts_qat').textContent = `${(tr.qat_a||0).toFixed(2)}`;
+  }
   $('ts_eta').textContent = `${fmtDur(tr.elapsed_s)} / ${fmtDur(tr.eta_s)}`;
 
   if (lossTab === 'loss') drawLossChart($('lossCv'), tr);
@@ -597,8 +632,9 @@ function syncChatDropdowns(d) {
     mSel.innerHTML = ms.map(n => `<option value="${esc(n)}">${esc(n)}</option>`).join('');
     if (ms.includes(prev)) mSel.value = prev;
     else {
-      const pref = ms.find(n => n.includes('v6_orpo_t158')) || ms.find(n => n.includes('v6_sft2_t158')) ||
-                   ms.find(n => n.includes('v6_sft_t158')) || ms.find(n => n.includes('t158')) || ms[0];
+      const pref = ms.find(n => n.includes('300m_v1_orpo_t158')) || ms.find(n => n.includes('v6_orpo_t158')) ||
+                   ms.find(n => n.includes('v6_sft2_t158')) || ms.find(n => n.includes('v6_sft_t158')) ||
+                   ms.find(n => n.includes('t158')) || ms[0];
       if (pref) mSel.value = pref;
     }
   }
@@ -615,7 +651,8 @@ function syncChatDropdowns(d) {
 function autoPickBpe() {
   const mn = $('chModel').value || '';
   const opts = Array.from($('chBpe').options).map(o => o.value);
-  const want = (mn.includes('v6') ? opts.find(o => o.includes('16k')) : opts.find(o => o.includes('8k'))) || opts[0];
+  const want = ((mn.includes('v7') || mn.includes('moe')) ? opts.find(o => o.includes('32k')) :
+               ((mn.includes('300m') || mn.includes('v6')) ? opts.find(o => o.includes('16k')) : opts.find(o => o.includes('8k')))) || opts[0];
   if (want) $('chBpe').value = want;
 }
 $('chModel').onchange = autoPickBpe;

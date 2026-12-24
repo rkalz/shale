@@ -289,6 +289,7 @@ struct LossPt {
     double lr = 0.0;
     double tps = 0.0;
     double qat_a = 0.0;
+    double mtp_loss = 0.0;
 };
 
 struct EvalPt {
@@ -311,9 +312,12 @@ struct TrainerState {
     uint32_t pid = 0;
     double proc_ram_mb = 0.0;
     double proc_cpu_pct = 0.0;
+    std::string run_name;
     std::string banner;
     std::string opt_name = "unknown";
     std::string arch_flags;
+    std::string moe_info;
+    std::string moe_load;
     std::string data_info;
     std::string eval_info;
     std::string last_ckpt;
@@ -322,6 +326,7 @@ struct TrainerState {
     int total_steps = 0;
     double train_loss = 0.0;
     double best_train_loss = 0.0;
+    double mtp_loss = 0.0;
     double val_loss = 0.0;
     double best_val_loss = 0.0;
     double val_ppl = 0.0;
@@ -401,6 +406,13 @@ static std::string read_text_shared(const std::string& path) {
 
 static TrainerState parse_training_log(const std::string& path) {
     TrainerState st;
+    {
+        size_t sl = path.find_last_of("\\/");
+        std::string base = (sl == std::string::npos) ? path : path.substr(sl + 1);
+        size_t dot = base.rfind(".log");
+        if (dot != std::string::npos && dot + 4 == base.size()) base.resize(dot);
+        st.run_name = base;
+    }
     std::string text = read_text_shared(path);
     if (text.empty()) return st;
     st.log_exists = true;
@@ -431,13 +443,26 @@ static TrainerState parse_training_log(const std::string& path) {
             st.best_val_loss = 0.0;
             st.val_loss = 0.0;
             st.val_ppl = 0.0;
+            st.mtp_loss = 0.0;
+            st.moe_info.clear();
+            st.moe_load.clear();
             continue;
         }
-        if (ln.find("[DATA] Loaded ") != std::string::npos) {
+        if (ln.find("[VK-TRAIN] MoE:") != std::string::npos) {
+            st.moe_info = ln.substr(ln.find("[VK-TRAIN] ") + 11);
+            continue;
+        }
+        if (ln.find("[DATA] Loaded ") != std::string::npos || ln.find("[DATA] Mapped ") != std::string::npos) {
             st.data_info = ln;
             unsigned long long ntok = 0;
-            if (sscanf(ln.c_str() + ln.find("[DATA] Loaded "), "[DATA] Loaded %llu", &ntok) == 1) {
+            size_t lp = ln.find("[DATA] Loaded ");
+            if (lp != std::string::npos && sscanf(ln.c_str() + lp, "[DATA] Loaded %llu", &ntok) == 1) {
                 st.cached_tokens = ntok;
+            } else {
+                size_t mp = ln.find("[DATA] Mapped ");
+                if (mp != std::string::npos && sscanf(ln.c_str() + mp, "[DATA] Mapped %llu", &ntok) == 1) {
+                    st.cached_tokens = ntok;
+                }
             }
             continue;
         }
@@ -447,20 +472,53 @@ static TrainerState parse_training_log(const std::string& path) {
         }
         size_t pos = ln.find("[VK-TRAIN] step");
         if (pos != std::string::npos) {
+            auto trim_seg = [](std::string s) {
+                size_t a = s.find_first_not_of(" \t");
+                if (a == std::string::npos) return std::string();
+                size_t b = s.find_last_not_of(" \t");
+                return s.substr(a, b - a + 1);
+            };
+            std::string body = ln.substr(pos);
             int s = 0, tot = 0;
-            double loss = 0.0, lr = 0.0, tps = 0.0, qa = 0.0;
-            int got = sscanf(ln.c_str() + pos,
-                             "[VK-TRAIN] step %d/%d | loss=%lf | lr=%lf | %lf tok/s | qat_a=%lf",
-                             &s, &tot, &loss, &lr, &tps, &qa);
-            if (got >= 5) {
+            double loss = 0.0, mtp = 0.0, lr = 0.0, tps = 0.0, qa = 0.0;
+            std::string mload;
+            bool got_loss = false, got_tps = false, got_lr = false, got_qa = false, got_mtp = false;
+
+            size_t seg_start = 0;
+            size_t seg_idx = 0;
+            while (seg_start <= body.size()) {
+                size_t bar = body.find('|', seg_start);
+                std::string seg = trim_seg(body.substr(seg_start, (bar == std::string::npos) ? std::string::npos : (bar - seg_start)));
+                if (seg_idx == 0) {
+                    sscanf(seg.c_str(), "[VK-TRAIN] step %d/%d", &s, &tot);
+                } else if (seg.compare(0, 5, "loss=") == 0) {
+                    if (sscanf(seg.c_str() + 5, "%lf", &loss) == 1) got_loss = true;
+                } else if (seg.compare(0, 4, "mtp=") == 0) {
+                    if (sscanf(seg.c_str() + 4, "%lf", &mtp) == 1) got_mtp = true;
+                } else if (seg.compare(0, 9, "moe_load=") == 0) {
+                    mload = seg.substr(9);
+                } else if (seg.compare(0, 3, "lr=") == 0) {
+                    if (sscanf(seg.c_str() + 3, "%lf", &lr) == 1) got_lr = true;
+                } else if (seg.find("tok/s") != std::string::npos) {
+                    if (sscanf(seg.c_str(), "%lf tok/s", &tps) == 1) got_tps = true;
+                } else if (seg.compare(0, 6, "qat_a=") == 0) {
+                    if (sscanf(seg.c_str() + 6, "%lf", &qa) == 1) got_qa = true;
+                }
+                if (bar == std::string::npos) break;
+                seg_start = bar + 1;
+                seg_idx++;
+            }
+            if (s > 0 && tot > 0 && got_loss && got_tps) {
                 st.step = s;
                 st.total_steps = tot;
                 st.train_loss = loss;
                 if (st.best_train_loss == 0.0 || loss < st.best_train_loss) st.best_train_loss = loss;
-                st.lr = lr;
+                if (got_mtp) st.mtp_loss = mtp;
+                if (!mload.empty()) st.moe_load = mload;
+                if (got_lr) st.lr = lr;
                 st.tok_s = tps;
-                st.qat_a = (got >= 6) ? qa : 0.0;
-                all_pts.push_back({ s, loss, lr, tps, st.qat_a });
+                if (got_qa) st.qat_a = qa;
+                all_pts.push_back({ s, loss, st.lr, tps, st.qat_a, got_mtp ? mtp : 0.0 });
             }
             continue;
         }
@@ -1019,9 +1077,10 @@ static DWORD WINAPI telemetry_thread(LPVOID) {
         snprintf(b, sizeof(b),
                  "\"trainer\":{\"log_exists\":%s,\"running\":%s,\"finished\":%s,\"pid\":%u,"
                  "\"proc_ram_mb\":%.1f,\"proc_cpu_pct\":%.1f,"
-                 "\"banner\":\"%s\",\"opt\":\"%s\",\"flags\":\"%s\","
+                 "\"run_name\":\"%s\",\"banner\":\"%s\",\"opt\":\"%s\",\"flags\":\"%s\","
+                 "\"moe_info\":\"%s\",\"moe_load\":\"%s\","
                  "\"data_info\":\"%s\",\"eval_info\":\"%s\",\"last_ckpt\":\"%s\",\"last_export\":\"%s\","
-                 "\"step\":%d,\"total_steps\":%d,\"train_loss\":%.4f,\"best_train_loss\":%.4f,"
+                 "\"step\":%d,\"total_steps\":%d,\"train_loss\":%.4f,\"best_train_loss\":%.4f,\"mtp_loss\":%.4f,"
                  "\"val_loss\":%.4f,\"best_val_loss\":%.4f,\"val_ppl\":%.2f,"
                  "\"lr\":%.6f,\"tok_s\":%.1f,\"qat_a\":%.3f,"
                  "\"elapsed_s\":%.0f,\"eta_s\":%.0f,\"cached_tokens\":%llu,\"tok_per_step\":%llu,",
@@ -1030,15 +1089,18 @@ static DWORD WINAPI telemetry_thread(LPVOID) {
                  cached_tr.finished ? "true" : "false",
                  cached_tr.pid,
                  cached_tr.proc_ram_mb, cached_tr.proc_cpu_pct,
+                 json_esc(cached_tr.run_name).c_str(),
                  json_esc(cached_tr.banner).c_str(),
                  json_esc(cached_tr.opt_name).c_str(),
                  json_esc(cached_tr.arch_flags).c_str(),
+                 json_esc(cached_tr.moe_info).c_str(),
+                 json_esc(cached_tr.moe_load).c_str(),
                  json_esc(cached_tr.data_info).c_str(),
                  json_esc(cached_tr.eval_info).c_str(),
                  json_esc(cached_tr.last_ckpt).c_str(),
                  json_esc(cached_tr.last_export).c_str(),
                  cached_tr.step, cached_tr.total_steps,
-                 cached_tr.train_loss, cached_tr.best_train_loss,
+                 cached_tr.train_loss, cached_tr.best_train_loss, cached_tr.mtp_loss,
                  cached_tr.val_loss, cached_tr.best_val_loss, cached_tr.val_ppl,
                  cached_tr.lr, cached_tr.tok_s, cached_tr.qat_a,
                  cached_tr.elapsed_sec, cached_tr.eta_sec,
@@ -1049,8 +1111,8 @@ static DWORD WINAPI telemetry_thread(LPVOID) {
         j += "\"loss_hist\":[";
         for (size_t i = 0; i < cached_tr.loss_hist.size(); i++) {
             const auto& pt = cached_tr.loss_hist[i];
-            snprintf(b, sizeof(b), "%s[%d,%.4f,%.6f,%.1f,%.2f]",
-                     i ? "," : "", pt.step, pt.loss, pt.lr, pt.tps, pt.qat_a);
+            snprintf(b, sizeof(b), "%s[%d,%.4f,%.6f,%.1f,%.2f,%.4f]",
+                     i ? "," : "", pt.step, pt.loss, pt.lr, pt.tps, pt.qat_a, pt.mtp_loss);
             j += b;
         }
         j += "],\"eval_hist\":[";
