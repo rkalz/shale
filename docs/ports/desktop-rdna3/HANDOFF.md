@@ -75,10 +75,24 @@ ssh rofael@localhost "cd /mnt/c/Users/aleez/.gemini/antigravity/scratch/shale &&
   - Model-load-once `--score-mc` / `--gen-batch` + native `--grpo` (`d_seq_scales_ring[2]`, race-free via `stage_up_ring[slot]`) + `scripts/rlvr/{verifiers,test_verifiers,run_rlvr_grpo}.py` + `scripts/eval/run_generalist_eval.py` + 7 staged datasets on `F:\shale-data\{evals,rlvr}\`.
   - CPU-only `Shale-300M` v1 `--suite fast` (`avx2_vnni`, 8T): **Base** `ARC-Easy 43.60%` (`51.60%` raw), `PIQA 57.60%` (`58.40%` raw), `HellaSwag 31.20%` (`37.20%` raw), `GSM8K 0/100`, `MBPP 0/100` vs **ORPO** **`45.60%`** (`+2.00%`), **`58.00%`** (`+0.40%`), **`33.60%`** (`+2.40%`), `GSM8K 0/100`, `MBPP 0/100`.
   - See [16 — Generalist Evals & RLVR/GRPO Report](16-generalist-evals-and-rlvr-grpo.md).
-- **Next Up (After `v7` Stage 1 Finishes `12,000` Steps):**
-  1. Rebuild `build\win\shale.exe` via `build_desktop.ps1` and run `--wmma-check` (including the new GRPO GPU test).
-  2. Audit Stage 1 on the 5 generalist benchmarks (`ARC-Easy`, `PIQA`, `HellaSwag`, `GSM8K`, `MBPP`) + prose suite vs. the `Shale-300M` v1 baseline.
-  3. Build an **MoE expert-specialization inspector** (`--inspect-moe`): per-domain loss/BPB across the 9 `v7` domains, top activating tokens per expert, `23 × 16` routing heatmap in the web monitor, **single-expert knockout (`ΔLoss`) ablation** and **co-activation redundancy detection** — use results to tune Stage 2 domain weights and `--moe-bias-lr` (and consider clone-and-split if an overloaded expert sits next to a redundant one).
-  4. Investigate Wave 12c speedups (`--moe-cap-factor 1.15` + BF16/FP16 `AttnRes` & MoE scatter buffers) and build a balanced 9-domain `--eval-corpus` (`val_v7_balanced.txt`).
-  5. Launch `v7` Stage 2 (`--data-offset 1000000000`), followed by Stage 3 cooldown, SFT, ORPO, and RLVR/GRPO.
+- **Next Up — Wave 13 Between-Runs Master Upgrade Checklist (After `v7` Stage 1 Finishes `12,000` Steps):**
+  1. **Stage 1 Audit & MoE Diagnostics:**
+     - Rebuild `build\win\shale.exe` via `build_desktop.ps1` and run `--wmma-check` (including the new GRPO GPU test).
+     - Evaluate Stage 1 on the 5 generalist benchmarks (`ARC-Easy`, `PIQA`, `HellaSwag`, `GSM8K`, `MBPP`) + prose suite vs. `Shale-300M` v1.
+     - Build & run **`--inspect-moe`**: per-domain loss/BPB across all 9 `v7` domains, top activating tokens per expert, `23 × 16` routing heatmap in the web monitor, **single-expert knockout (`ΔLoss`) ablation**, and **co-activation redundancy detection** (plus clone-and-split if an overloaded expert sits next to a redundant one).
+  2. **Training Speed & VRAM (Breaking Past the `347 W` Power Wall — Target `+25–35%` `tok/s`):**
+     - **`SonicMoE` tile-aware `128`-tile rounding** (`arXiv:2512.14080`) / tighter `--moe-cap-factor` to eliminate ~20% zero-padded expert WMMA tiles.
+     - **Chunked / Cut Cross-Entropy** (`1024`-token micro-chunks so `[1024, 32768]` fits inside the `96 MB` Infinity Cache and frees `~600 MB` VRAM).
+     - **Selective Activation Checkpointing (SAC)** + **BF16/FP16 `AttnRes` & MoE scatter buffers** (spend freed VRAM to cache FlashAttention / non-FFN activations instead of recomputing all 24 layers).
+     - **Pre-conditioned `Turbo-Muon` / `Gram Newton-Schulz` polish** (match 5-step accuracy at 3-step speed).
+  3. **Pretraining & Cooldown Quality Upgrades:**
+     - Balanced 9-domain `--eval-corpus` (`F:\shale-data\v7\val_v7_balanced.txt`).
+     - Intra-sequence `<|endoftext|>` document-boundary `doc_id` masking in `rdna3_vk_flashattn_wmma.comp` (with whole-tile skip).
+     - Mean-centered / RMS-normalized router inputs in `OP_MOE_GATE_FWD` (`arXiv:2610.37914` Muon Layer-1 imbalance fix) + Stage 2 data-mix / `--moe-bias-lr` tuning from `--inspect-moe`.
+     - **`1 - sqrt(t/T)` WSD cooldown schedule** (`--lr-sched sqrt_decay`) + **`S=2048` long-context & `rope_theta=50000` curriculum** + `--moe-pe-steps 5` (and tapered `--mtp-weight` / relaxed `--rho-keep`) for Stage 3 Cooldown.
+  4. **Post-Training (SFT + ORPO + RLVR/GRPO) Upgrades:**
+     - Upgrade `sft_code.txt` with direct executable code-synthesis pairs (not just StackOverflow forum prose) and strip `<<...>>` calculator tags + broaden `sft_math.txt`.
+     - Build generalist + verifiable `orpo_v7.txt`.
+     - **`Dr. GRPO`** length-unbiased denominator (constant norm instead of per-rollout `valid_toks[b]`) + **`DAPO`** dynamic zero-variance prompt top-up.
+  5. **Execute Next Runs:** Launch `v7` Stage 2 (`--data-offset 1000000000`), keeping `--ckpt-every 500`, followed by Stage 3 cooldown, SFT, ORPO, and RLVR/GRPO.
 - **Note:** Windows AC standby sleep is disabled (`powercfg /change standby-timeout-ac 0`). Desktop monitor daemon runs at `http://localhost:8138`.
