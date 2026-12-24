@@ -64,6 +64,13 @@ Probe short fixed passages from all **9 modular `v7` domain shards** (`01_web_ed
 - If strong specialists look blurred by forced `6.25%` balancing, lower `--moe-bias-lr` from `0.005 → 0.001` in Stage 2 (already auto-frozen on `--lr-sched decay` in Stage 3).
 - If an overloaded expert sits beside a redundant `ΔLoss ≈ 0` slot, optionally clone-and-split its weights (`+` tiny noise) and split its router row.
 
+**July–November 2026 Research Upgrades to `--inspect-moe` & Expert Editing:**
+1. **`RAMP` Output-Magnitude Profiling ([`arXiv:2611.13975`](https://arxiv.org/abs/2611.13975), Nov 2026):** Alongside raw routing frequency, measure **`w_e · ‖Expert_e(x)‖₂`** (and per-expert `ReLU²` active neuron density) in a single forward pass so bias-pushed low-norm filler activations aren't mistaken for genuine specialization.
+2. **Fine-Grained Sub-Domain Probes (~20–24 Categories, [`arXiv:2611.08089`](https://arxiv.org/abs/2611.08089), Nov 2026):** Sub-divide broad shards — e.g. `02_code` → Python, C/C++, Rust, JS/TS, SQL/JSON; `04_math_stem` → arithmetic, algebra/LaTeX proofs, physics/chemistry — so fine-grained operator specialization isn't washed out by coarse 9-shard averages.
+3. **2nd-Order Cooperative Pair & Cross-Layer Checks (`HOPE` [`arXiv:2609.18916`](https://arxiv.org/abs/2609.18916), `PEEP` [`arXiv:2610.41236`](https://arxiv.org/abs/2610.41236), `MAESTRO` [`arXiv:2607.08601`](https://arxiv.org/abs/2607.08601)):** Because `top_k=2` pairs cooperate (masking redundancy under 1st-order single-expert knockout), also compute the `16 × 16` top-2 co-activation matrix, output cosine/projection similarity (`PEEP`), and `Layer l → Layer l+1` Markov transitions (`MAESTRO`).
+4. **Prune or Clone-and-Split — NEVER Weight-Merge Experts ([`arXiv:2611.12240`](https://arxiv.org/abs/2611.12240), Nov 2026):** Do **not** weight-average `(W_a + W_b) / 2` between experts — empirical production benchmarks show merging breaks structured code/JSON formatting (and would blur `1.58-bit` ternary trits); use clone-and-split for continued training or clean pruning for compact exports.
+5. **Shared-Expert Global Anchor ([`arXiv:2609.02293`](https://arxiv.org/abs/2609.02293), Sep 2026):** Keep the shared expert anchored on general/abstention SFT during future specialist branching so global behavior stays intact even under routed-expert edits.
+
 ---
 
 ## 2. Phase 2 — Wave 13 Training Speed & VRAM Upgrades (Target `10.0k → 12.5k–13.5k tok/s`)
