@@ -1540,14 +1540,16 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
     const bool sft_ok = (opts->sft_mode && opts->sft_in && opts->sft_tgt && opts->sft_n_seqs > 0);
     const bool orpo_ok = (opts->orpo_mode && opts->orpo_n_pairs > 0 && opts->orpo_w_in && opts->orpo_w_tgt &&
                           opts->orpo_l_in && opts->orpo_l_tgt && B >= 2u && (B & 1u) == 0u);
+    const bool grpo_ok = (!orpo_ok && opts->grpo_mode != 0 && opts->grpo_in && opts->grpo_tgt &&
+                          opts->grpo_adv && opts->grpo_n_seqs > 0);
     const bool use_u16 = (tokens == nullptr && opts->tokens_u16 != nullptr && opts->n_tokens_u16 > 0ULL);
     const uint64_t total_toks = use_u16 ? opts->n_tokens_u16 : (uint64_t)n_tokens;
-    if (!sft_ok && !orpo_ok && ((!tokens && !use_u16) || total_toks < (uint64_t)S + 1ULL)) return nullptr;
-    const uint64_t win_off = (!sft_ok && !orpo_ok && opts->data_offset < total_toks) ? opts->data_offset : 0ULL;
+    if (!sft_ok && !orpo_ok && !grpo_ok && ((!tokens && !use_u16) || total_toks < (uint64_t)S + 1ULL)) return nullptr;
+    const uint64_t win_off = (!sft_ok && !orpo_ok && !grpo_ok && opts->data_offset < total_toks) ? opts->data_offset : 0ULL;
     const uint64_t win_avail = (total_toks > win_off) ? (total_toks - win_off) : 0ULL;
-    const uint64_t win_len = (!sft_ok && !orpo_ok && opts->data_len > 0ULL && opts->data_len < win_avail)
+    const uint64_t win_len = (!sft_ok && !orpo_ok && !grpo_ok && opts->data_len > 0ULL && opts->data_len < win_avail)
                              ? opts->data_len : win_avail;
-    if (!sft_ok && !orpo_ok && win_len < (uint64_t)S + 1ULL) {
+    if (!sft_ok && !orpo_ok && !grpo_ok && win_len < (uint64_t)S + 1ULL) {
         fprintf(stderr, "[VK-TRAIN] Token window too small (off=%llu len=%llu total=%llu S=%u)\n",
                 (unsigned long long)win_off, (unsigned long long)win_len, (unsigned long long)total_toks, S);
         return nullptr;
@@ -1557,6 +1559,8 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
     };
     const float orpo_lam = (orpo_ok && opts->orpo_lambda > 0.0f) ? opts->orpo_lambda : 0.1f;
     const double orpo_amp = 128.0;
+    const float grpo_clip = (opts->grpo_adv_clip > 0.0f) ? opts->grpo_adv_clip : 2.0f;
+    const double grpo_amp = 128.0;
     const uint32_t BS = B * S;
     const uint32_t d = (uint32_t)cfg->d_model;
     const uint32_t V = (uint32_t)cfg->vocab_size;
@@ -1610,10 +1614,10 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
     }
     const uint32_t EC = E * C_cap;
     const bool use_grad_ckpt     = (opts->grad_ckpt != 0);
-    const bool use_rho           = (!orpo_ok && opts->rho_keep > 0.0f && opts->rho_keep < 0.999f);
+    const bool use_rho           = (!orpo_ok && !grpo_ok && opts->rho_keep > 0.0f && opts->rho_keep < 0.999f);
     const bool use_rho_ref       = (use_rho && opts->rho_ref_u8 != nullptr && opts->rho_ref_n > 0ULL && !sft_ok);
     const float rho_ref_scale    = (opts->rho_ref_scale > 0.0f) ? opts->rho_ref_scale : 0.05f;
-    const bool use_mtp           = (opts->mtp_enable != 0 && !orpo_ok);
+    const bool use_mtp           = (opts->mtp_enable != 0 && !orpo_ok && !grpo_ok);
     const float mtp_weight       = (opts->mtp_weight > 0.0f) ? opts->mtp_weight : 0.3f;
     const uint32_t ar_s_blk      = (uint32_t)sil_attnres_block_size((int32_t)L);
     const int muon_mode = opts->use_muon; /* 0=AdamW, 1=PolarExpress Muon, 2=PolarExpress NorMuon */
@@ -1657,7 +1661,10 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
                n_moe_layers, L, E, K_moe, C_cap, moe_cap_fac, d_ff_e, d_ff_s, moe_bias_lr, moe_pe_steps,
                persist_exp_w16 ? " | persist_w16+m_bf16" : "");
     }
-    if (!sft_ok && !orpo_ok && (win_off > 0ULL || opts->data_len > 0ULL)) {
+    if (grpo_ok) {
+        printf("[VK-TRAIN] GRPO RLVR mode: seqs=%zu | adv_clip=%.2f\n", opts->grpo_n_seqs, grpo_clip);
+    }
+    if (!sft_ok && !orpo_ok && !grpo_ok && (win_off > 0ULL || opts->data_len > 0ULL)) {
         printf("[VK-TRAIN] Data window: offset=%llu len=%llu / total=%llu tokens (%s)\n",
                (unsigned long long)win_off, (unsigned long long)win_len,
                (unsigned long long)total_toks, use_u16 ? "u16-mmap" : "i32");
@@ -1854,7 +1861,7 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
 
     VkTBuf x_f, inv_f, logits, losses, d_in, d_tmp, d_q, d_k, d_v, d_ao, d_ffn, attn_out;
     VkTBuf ids_in, ids_tgt, emb_toks, emb_off, emb_pos, gnorm_part_buf, gnorm_sq, rope_cos, rope_sin, v0_saved, dv0_acc;
-    VkTBuf sk_buf[3], ar_pool, d_ar_pool, ar_meta_final, ar_dz, d_p, d_seq_scales;
+    VkTBuf sk_buf[3], ar_pool, d_ar_pool, ar_meta_final, ar_dz, d_p, d_seq_scales, d_seq_scales_ring[2];
     VkTBuf d_ref_losses, d_tok_mask, d_rho_stats;
     VkTBuf ids_mtp_in, ids_tgt2, mtp_e, mtp_u, mtp_de, mtp_h_f16, mtp_e_f16, mtp_inv_h, mtp_inv_e, mtp_inv_o, mtp_losses, mtp_loss_sum;
     const uint32_t pe_slots = (muon_mode != 0) ? (use_moe ? 8u : (L < 24u ? (L ? L : 1u) : 24u)) : 0u;
@@ -1896,6 +1903,10 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
     ctx.alloc_buf(&gnorm_sq, 256);
     if (orpo_ok) {
         ctx.alloc_buf(&d_seq_scales, (VkDeviceSize)B * 4ULL);
+    }
+    if (grpo_ok) {
+        ctx.alloc_buf(&d_seq_scales_ring[0], (VkDeviceSize)B * 4ULL);
+        ctx.alloc_buf(&d_seq_scales_ring[1], (VkDeviceSize)B * 4ULL);
     }
     if (use_rho) {
         ctx.alloc_buf(&d_ref_losses, (VkDeviceSize)BS * 4ULL);
@@ -1957,7 +1968,7 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
 
     const VkDeviceSize moe_cnt_rb_off = (((VkDeviceSize)((uint64_t)ga * BS + 8ULL + (uint64_t)ga * 3ULL) * 4ULL) + 15ULL) & ~15ULL;
     const VkDeviceSize rb_total_bytes = moe_cnt_rb_off + (VkDeviceSize)n_moe_layers * E * 4ULL;
-    VkDeviceSize up_need = (VkDeviceSize)(8u * BS + 524u) * 4ULL;
+    VkDeviceSize up_need = (VkDeviceSize)(8u * BS + 524u + B) * 4ULL;
     if ((VkDeviceSize)n_moe_layers * E * 4ULL > up_need) up_need = (VkDeviceSize)n_moe_layers * E * 4ULL;
     ctx.ensure_up(up_need);
     ctx.ensure_rb(rb_total_bytes);
@@ -1990,7 +2001,7 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
 
     int32_t* eval_toks = nullptr;
     size_t eval_n = 0;
-    if (opts->eval_every > 0 && opts->corpus_path && opts->bpe && !sft_ok && !orpo_ok) {
+    if (opts->eval_every > 0 && opts->corpus_path && opts->bpe && !sft_ok && !orpo_ok && !grpo_ok) {
         eval_toks = vk_load_eval_tail(opts->bpe, opts->corpus_path, (size_t)S + 1u, &eval_n);
         if (eval_toks) printf("[EVAL] Loaded %zu held-out validation tokens from %s\n", eval_n, opts->corpus_path);
     }
@@ -2359,6 +2370,23 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
                         else h_tgt[rl * S + s] = -1;
                     }
                 }
+            } else if (grpo_ok) {
+                for (uint32_t b = 0; b < B; b++) {
+                    size_t si = (size_t)(vk_xorshift32(&rng) % (uint32_t)opts->grpo_n_seqs);
+                    const int32_t* gi_row = opts->grpo_in + si * (size_t)S;
+                    const int32_t* gt_row = opts->grpo_tgt + si * (size_t)S;
+                    uint32_t rv = 0u;
+                    for (uint32_t s = 0; s < S; s++) {
+                        int32_t ti = gi_row[s], tt = gt_row[s];
+                        h_in[b * S + s] = (ti >= 0 && (uint32_t)ti < V) ? ti : 0;
+                        if (tt >= 0 && (uint32_t)tt < V) { h_tgt[b * S + s] = tt; valid_cnt++; rv++; }
+                        else h_tgt[b * S + s] = -1;
+                    }
+                    float adv = opts->grpo_adv[si];
+                    if (adv > grpo_clip) adv = grpo_clip;
+                    else if (adv < -grpo_clip) adv = -grpo_clip;
+                    h_seq_scales[b] = (rv > 0u) ? (float)((double)adv * (grpo_amp / (double)rv)) : 0.0f;
+                }
             } else if (sft_ok) {
                 for (uint32_t b = 0; b < B; b++) {
                     size_t si = (size_t)(vk_xorshift32(&rng) % (uint32_t)opts->sft_n_seqs);
@@ -2443,9 +2471,10 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
             ctx.select_slot(slot);
             ctx.wait_slot(slot);
 
-            const VkDeviceSize off_ref  = (VkDeviceSize)(5u * BS + 520u) * 4ULL;
-            const VkDeviceSize off_mtpi = (VkDeviceSize)(6u * BS + 520u) * 4ULL;
-            const VkDeviceSize off_tgt2 = (VkDeviceSize)(7u * BS + 520u) * 4ULL;
+            const VkDeviceSize off_ref    = (VkDeviceSize)(5u * BS + 520u) * 4ULL;
+            const VkDeviceSize off_mtpi   = (VkDeviceSize)(6u * BS + 520u) * 4ULL;
+            const VkDeviceSize off_tgt2   = (VkDeviceSize)(7u * BS + 520u) * 4ULL;
+            const VkDeviceSize off_scales = (VkDeviceSize)(8u * BS + 520u) * 4ULL;
             uint8_t* up_b = (uint8_t*)ctx.stage_up_ring_ptr[slot];
             memcpy(up_b, h_in, (size_t)BS * 4u);
             memcpy(up_b + (size_t)BS * 4u, h_tgt, (size_t)BS * 4u);
@@ -2453,6 +2482,7 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
             memcpy(up_b + (size_t)(3u * BS + 256u) * 4u, h_csr_off, (size_t)(n_chunks + 1u) * 4u);
             memcpy(up_b + (size_t)(4u * BS + 516u) * 4u, h_csr_pos, (size_t)BS * 4u);
             if (use_rho_ref) memcpy(up_b + off_ref, h_ref_loss, (size_t)BS * 4u);
+            if (grpo_ok) memcpy(up_b + off_scales, h_seq_scales.data(), (size_t)B * 4u);
             if (use_mtp) {
                 memcpy(up_b + off_mtpi, h_mtp_in, (size_t)BS * 4u);
                 memcpy(up_b + off_tgt2, h_tgt2, (size_t)BS * 4u);
@@ -2524,6 +2554,7 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
             ctx.copy_buf(&ctx.stage_up_ring[slot], &emb_off, (VkDeviceSize)(n_chunks + 1u) * 4ULL, (VkDeviceSize)(3u * BS + 256u) * 4ULL, 0);
             ctx.copy_buf(&ctx.stage_up_ring[slot], &emb_pos, (VkDeviceSize)BS * 4ULL, (VkDeviceSize)(4u * BS + 516u) * 4ULL, 0);
             if (use_rho_ref) ctx.copy_buf(&ctx.stage_up_ring[slot], &d_ref_losses, (VkDeviceSize)BS * 4ULL, off_ref, 0);
+            if (grpo_ok) ctx.copy_buf(&ctx.stage_up_ring[slot], &d_seq_scales_ring[slot], (VkDeviceSize)B * 4ULL, off_scales, 0);
             if (use_mtp) {
                 ctx.copy_buf(&ctx.stage_up_ring[slot], &ids_mtp_in, (VkDeviceSize)BS * 4ULL, off_mtpi, 0);
                 ctx.copy_buf(&ctx.stage_up_ring[slot], &ids_tgt2, (VkDeviceSize)BS * 4ULL, off_tgt2, 0);
@@ -2592,6 +2623,11 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
                     uint32_t tot_u = BS * (V_pad >> 1);
                     ctx.dispatch_op(ctx.p_scale_rows_f16, p_sc, b_sc, (tot_u + 255u) / 256u, 1u, 1u, true);
                 }
+            } else if (grpo_ok) {
+                uint32_t p_sc[16] = { BS, S, V_pad, 0u };
+                const VkTBuf* b_sc[8] = { &ctx.f16_A, &d_seq_scales_ring[slot] };
+                uint32_t tot_u = BS * (V_pad >> 1);
+                ctx.dispatch_op(ctx.p_scale_rows_f16, p_sc, b_sc, (tot_u + 255u) / 256u, 1u, 1u, true);
             }
 
             /* Backward LM head & final RMSNorm (f16_A=dlogits, f16_B=d_tmp already in FP16!) */
@@ -3025,7 +3061,9 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
 
         float inv_tok = orpo_ok
             ? (1.0f / (float)(orpo_amp * (double)(B / 2u) * (double)ga))
-            : ((total_valid_toks > 0u) ? (1.0f / (float)total_valid_toks) : 1.0f);
+            : (grpo_ok
+               ? (1.0f / (float)(grpo_amp * (double)B * (double)ga))
+               : ((total_valid_toks > 0u) ? (1.0f / (float)total_valid_toks) : 1.0f));
         float norm = sqrtf(sq_sum) * inv_tok;
         float clip = (opts->grad_clip > 0.0f) ? opts->grad_clip : 1.0f;
         float gscale = ((norm > clip) ? (clip / (norm + 1e-6f)) : 1.0f) * inv_tok;
@@ -3356,6 +3394,10 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
     ctx.free_buf(&ar_pool); ctx.free_buf(&d_ar_pool); ctx.free_buf(&ar_meta_final);
     ctx.free_buf(&ar_dz); ctx.free_buf(&d_p);
     if (orpo_ok) ctx.free_buf(&d_seq_scales);
+    if (grpo_ok) {
+        ctx.free_buf(&d_seq_scales_ring[0]);
+        ctx.free_buf(&d_seq_scales_ring[1]);
+    }
     ctx.free_buf(&d_ref_losses); ctx.free_buf(&d_tok_mask); ctx.free_buf(&d_rho_stats);
     ctx.free_buf(&ids_mtp_in); ctx.free_buf(&ids_tgt2);
     ctx.free_buf(&mtp_e); ctx.free_buf(&mtp_u); ctx.free_buf(&mtp_de);
@@ -3958,6 +4000,35 @@ extern "C" int vk_wmma_train_sanity_check(const char* spv_dir) {
         int ok = (tm != nullptr);
         if (!ok) fails++;
         printf("  [%s] VK WMMA 1-Batch ORPO Overfit (AttnRes+QAT)\n", ok ? "PASS" : "FAIL");
+        if (tm) sil_model_free(tm);
+    }
+
+    /* 4b. 10-step 1-batch GRPO advantage-weighted RLVR check (B=2, S=16, +1.0 vs -1.0 advantage) */
+    {
+        SilConfig cfg = {};
+        cfg.vocab_size = 64; cfg.d_model = 64; cfg.n_layers = 2; cfg.n_heads = 2;
+        cfg.n_kv_heads = 1; cfg.head_dim = 32; cfg.d_ff = 128; cfg.max_seq_len = 32;
+        cfg.rope_theta = 10000.0f; cfg.rms_eps = 1e-5f; cfg.quant_type = SIL_QUANT_FP32;
+        cfg.tied_embeddings = 1;
+        cfg.arch_flags = SIL_FLAG_QKNORM | SIL_FLAG_VRES | SIL_FLAG_SOFTCAP | SIL_FLAG_ATTNRES;
+        int32_t gin[32], gtgt[32];
+        float gadv[2] = { 1.0f, -1.0f };
+        for (int i = 0; i < 16; i++) {
+            gin[i]      = (i < 4) ? (i + 1) : (10 + i);
+            gin[16 + i] = (i < 4) ? (i + 1) : (30 + i);
+            gtgt[i]      = (i >= 3 && i < 15) ? gin[i + 1] : -1;
+            gtgt[16 + i] = (i >= 3 && i < 15) ? gin[16 + i + 1] : -1;
+        }
+        SilTrainOpts opts = {};
+        opts.batch_size = 2; opts.seq_len = 16; opts.steps = 10;
+        opts.lr = 1e-2f; opts.min_lr = 1e-2f; opts.grad_clip = 1.0f;
+        opts.qat_t158 = 1; opts.seed = 42u;
+        opts.grpo_mode = 1; opts.grpo_adv_clip = 2.0f; opts.grpo_n_seqs = 2;
+        opts.grpo_in = gin; opts.grpo_tgt = gtgt; opts.grpo_adv = gadv;
+        SilModel* tm = vk_wmma_train_model(&cfg, nullptr, 0, &opts, spv_dir);
+        int ok = (tm != nullptr);
+        if (!ok) fails++;
+        printf("  [%s] VK WMMA 1-Batch GRPO RLVR Check (AttnRes+QAT)\n", ok ? "PASS" : "FAIL");
         if (tm) sil_model_free(tm);
     }
 

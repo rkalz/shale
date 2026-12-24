@@ -71,6 +71,13 @@ typedef struct {
     float           moe_bias_lr;
     float           moe_cap_factor;
     int32_t         moe_pe_steps;
+    /* RLVR / GRPO advantage-weighted policy optimization */
+    int             grpo_mode;
+    float           grpo_adv_clip;
+    const int32_t*  grpo_in;
+    const int32_t*  grpo_tgt;
+    const float*    grpo_adv;
+    size_t          grpo_n_seqs;
 } SilTrainOpts;
 
 /* Benchmarks Kepler 64x64 SGEMM and runs a 1-batch overfit gradient check. Returns 0 on pass. */

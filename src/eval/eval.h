@@ -42,6 +42,18 @@ int eval_run_useful_ex(const char* model_path, const char* bpe_path,
                        const char* in_valid_path, const char* ood_valid_path, int chat_fmt,
                        const char* rag_path);
 
+/* Model-load-once TSV batch scorers for generalist evals & RLVR/GRPO rollouts (portable ISO C99). */
+int eval_score_mc_tsv(const char* model_path, const char* bpe_path,
+                      const char* in_tsv_path, const char* out_tsv_path,
+                      const char* backend_name, int num_threads,
+                      int max_items, int ctx_override);
+int eval_gen_batch_tsv(const char* model_path, const char* bpe_path,
+                       const char* in_tsv_path, const char* out_tsv_path,
+                       const char* backend_name, int num_threads,
+                       int max_new, int n_samples, float temp, float top_p,
+                       float min_p, float rep_pen, uint32_t seed,
+                       int chat_fmt, int ctx_override);
+
 #ifdef __cplusplus
 }
 #endif

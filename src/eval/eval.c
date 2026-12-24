@@ -1,6 +1,7 @@
 #include "eval/eval.h"
 #include "core/platform.h"
 #include "runtime/rag.h"
+#include "backends/backend.h"
 #include "backends/opencl/gpu_engine.h"
 #include "backends/cpu/cpu_avx1.h"
 #if SIL_HAVE_D3D12
@@ -1076,4 +1077,506 @@ int eval_run_useful_ex(const char* model_path, const char* bpe_path,
 int eval_run_useful(const char* model_path, const char* bpe_path,
                     const char* in_valid_path, const char* ood_valid_path, int chat_fmt) {
     return eval_run_useful_ex(model_path, bpe_path, in_valid_path, ood_valid_path, chat_fmt, NULL);
+}
+
+/* ---- Portable ISO C99 TSV helpers for --score-mc and --gen-batch ---- */
+
+static int eval_read_line_dyn(FILE* f, char** buf, size_t* cap, size_t* out_len) {
+    if (!*buf || *cap == 0) {
+        *cap = 4096u;
+        *buf = (char*)malloc(*cap);
+        if (!*buf) return -1;
+    }
+    size_t len = 0;
+    int ch = 0;
+    while ((ch = fgetc(f)) != EOF) {
+        if (ch == '\n') break;
+        if (ch == '\r') continue;
+        if (len + 2u >= *cap) {
+            size_t ncap = (*cap) * 2u;
+            char* nb = (char*)realloc(*buf, ncap);
+            if (!nb) return -1;
+            *buf = nb;
+            *cap = ncap;
+        }
+        (*buf)[len++] = (char)ch;
+    }
+    if (ch == EOF && len == 0) return 0;
+    (*buf)[len] = '\0';
+    if (out_len) *out_len = len;
+    return 1;
+}
+
+static size_t eval_unescape_tsv(const char* src, size_t slen, char* dst, size_t dst_cap) {
+    size_t j = 0;
+    for (size_t i = 0; i < slen && j + 1u < dst_cap; i++) {
+        if (src[i] == '\\' && i + 1u < slen) {
+            char nxt = src[i + 1u];
+            if (nxt == 'n')      { dst[j++] = '\n'; i++; }
+            else if (nxt == 't') { dst[j++] = '\t'; i++; }
+            else if (nxt == 'r') { dst[j++] = '\r'; i++; }
+            else if (nxt == '\\'){ dst[j++] = '\\'; i++; }
+            else                 { dst[j++] = src[i]; }
+        } else {
+            dst[j++] = src[i];
+        }
+    }
+    if (dst_cap > 0) dst[j] = '\0';
+    return j;
+}
+
+static void eval_write_escaped_tsv(FILE* f, const char* s, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c == '\\')      fputs("\\\\", f);
+        else if (c == '\t') fputs("\\t", f);
+        else if (c == '\n') fputs("\\n", f);
+        else if (c == '\r') fputs("\\r", f);
+        else                fputc((int)c, f);
+    }
+}
+
+typedef struct {
+    int32_t id;
+    float   p;
+} EvalSampleCand;
+
+static int eval_cmp_cand_desc(const void* a, const void* b) {
+    float pa = ((const EvalSampleCand*)a)->p;
+    float pb = ((const EvalSampleCand*)b)->p;
+    return (pb > pa) - (pb < pa);
+}
+
+static int32_t eval_sample_logits(float* logits, int32_t V, float temp, float top_p, float min_p,
+                                  float rep_pen, const int32_t* history, int hist_len, uint32_t* rng) {
+    if (rep_pen > 1.0001f && history && hist_len > 0) {
+        int start = (hist_len > 64) ? (hist_len - 64) : 0;
+        for (int i = start; i < hist_len; i++) {
+            int32_t t = history[i];
+            if (t < 0 || t >= V) continue;
+            int dup = 0;
+            for (int j = start; j < i; j++) {
+                if (history[j] == t) { dup = 1; break; }
+            }
+            if (!dup) {
+                logits[t] = (logits[t] > 0.0f) ? (logits[t] / rep_pen) : (logits[t] * rep_pen);
+            }
+        }
+    }
+    if (temp <= 1e-5f) {
+        int32_t bi = 0;
+        float bv = logits[0];
+        for (int32_t i = 1; i < V; i++) {
+            if (logits[i] > bv) { bv = logits[i]; bi = i; }
+        }
+        return bi;
+    }
+    float mx = logits[0];
+    for (int32_t i = 1; i < V; i++) if (logits[i] > mx) mx = logits[i];
+    float* probs = (float*)malloc((size_t)V * sizeof(float));
+    EvalSampleCand* cands = (EvalSampleCand*)malloc((size_t)V * sizeof(EvalSampleCand));
+    if (!probs || !cands) {
+        free(probs);
+        free(cands);
+        int32_t bi = 0;
+        float bv = logits[0];
+        for (int32_t i = 1; i < V; i++) if (logits[i] > bv) { bv = logits[i]; bi = i; }
+        return bi;
+    }
+    double sum = 0.0;
+    float max_p = 0.0f;
+    for (int32_t i = 0; i < V; i++) {
+        float p = expf((logits[i] - mx) / temp);
+        probs[i] = p;
+        sum += (double)p;
+        if (p > max_p) max_p = p;
+    }
+    float inv_sum = (sum > 0.0) ? (float)(1.0 / sum) : 1.0f;
+    float eff_min_p = (min_p > 0.0f) ? ((min_p > 0.99f) ? 0.99f : min_p) : 1e-4f;
+    float p_thresh = (max_p * inv_sum) * eff_min_p;
+    int nc = 0;
+    for (int32_t i = 0; i < V; i++) {
+        float pn = probs[i] * inv_sum;
+        if (pn >= p_thresh || i == 0) {
+            cands[nc].id = i;
+            cands[nc].p = pn;
+            nc++;
+        }
+    }
+    qsort(cands, (size_t)nc, sizeof(EvalSampleCand), eval_cmp_cand_desc);
+    float limit = (top_p > 0.0f && top_p < 1.0f) ? top_p : 1.0f;
+    double kept_sum = 0.0;
+    int kept = 0;
+    for (int i = 0; i < nc; i++) {
+        kept_sum += (double)cands[i].p;
+        kept++;
+        if (kept >= 1 && (float)kept_sum >= limit) break;
+    }
+    *rng ^= *rng << 13;
+    *rng ^= *rng >> 17;
+    *rng ^= *rng << 5;
+    double r = ((double)(*rng & 0xFFFFFFu) / (double)0x1000000u) * kept_sum;
+    double cdf = 0.0;
+    int32_t sel = cands[kept - 1].id;
+    for (int i = 0; i < kept; i++) {
+        cdf += (double)cands[i].p;
+        if (cdf >= r) { sel = cands[i].id; break; }
+    }
+    free(cands);
+    free(probs);
+    return sel;
+}
+
+static char* eval_format_chat_prompt(const SilBpe* bpe, const char* prompt) {
+    size_t fl = strlen(prompt) + 160u;
+    char* buf = (char*)malloc(fl);
+    if (!buf) return NULL;
+    int32_t cs = bpe ? bpe->chat_style : BPE_CHAT_SHALE;
+    if (cs == BPE_CHAT_CHATML) {
+        snprintf(buf, fl,
+                 "<|im_start|>system\nYou are a helpful AI assistant.<|im_end|>\n"
+                 "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n", prompt);
+    } else if (cs == BPE_CHAT_ZEPHYR) {
+        snprintf(buf, fl,
+                 "<|system|>\nYou are a helpful assistant.</s>\n"
+                 "<|user|>\n%s</s>\n<|assistant|>\n", prompt);
+    } else {
+        snprintf(buf, fl, "User: %s\nAssistant: ", prompt);
+    }
+    return buf;
+}
+
+int eval_score_mc_tsv(const char* model_path, const char* bpe_path,
+                      const char* in_tsv_path, const char* out_tsv_path,
+                      const char* backend_name, int num_threads,
+                      int max_items, int ctx_override) {
+    double t0 = sil_now_sec();
+    SilModel* m = sil_model_load(model_path);
+    SilBpe* bpe = bpe_load(bpe_path);
+    if (!m || !bpe) {
+        fprintf(stderr, "[SCORE-MC] Failed to load model or BPE!\n");
+        if (bpe) bpe_free(bpe);
+        if (m) sil_model_free(m);
+        return 1;
+    }
+    if (ctx_override >= 64 && ctx_override <= 4096) {
+        m->cfg.max_seq_len = ctx_override;
+    }
+    const char* be = (backend_name && backend_name[0]) ? backend_name : "avx2_vnni";
+    int nt = (num_threads > 0) ? num_threads : 8;
+    SilEngine* eng = sil_engine_create_ex(m, be, nt, 0, SIL_KV_FP32, "kernels");
+    if (!eng) {
+        fprintf(stderr, "[SCORE-MC] Failed to create backend '%s'\n", be);
+        bpe_free(bpe);
+        sil_model_free(m);
+        return 1;
+    }
+    FILE* fin = fopen(in_tsv_path, "rb");
+    FILE* fout = fopen(out_tsv_path, "wb");
+    if (!fin || !fout) {
+        fprintf(stderr, "[SCORE-MC] Cannot open input/output TSV: %s -> %s\n", in_tsv_path, out_tsv_path);
+        if (fin) fclose(fin);
+        if (fout) fclose(fout);
+        sil_engine_free(eng);
+        bpe_free(bpe);
+        sil_model_free(m);
+        return 1;
+    }
+
+    int32_t V = m->cfg.vocab_size;
+    int32_t max_seq = m->cfg.max_seq_len;
+    int32_t tok_cap = max_seq + 512;
+    int32_t bos = eval_bos_id(bpe);
+    float* logits = (float*)malloc((size_t)V * sizeof(float));
+    int32_t* ptoks = (int32_t*)malloc((size_t)tok_cap * sizeof(int32_t));
+    int32_t* ftoks = (int32_t*)malloc((size_t)tok_cap * sizeof(int32_t));
+    char* line = NULL;
+    size_t line_cap = 0, line_len = 0;
+    size_t txt_cap = 16384u;
+    char* prompt_buf = (char*)malloc(txt_cap);
+    char* choice_buf = (char*)malloc(txt_cap);
+    char* full_buf = (char*)malloc(txt_cap * 2u);
+
+    int total = 0, ok_raw = 0, ok_norm = 0;
+    for (;;) {
+        if (max_items > 0 && total >= max_items) break;
+        int rc = eval_read_line_dyn(fin, &line, &line_cap, &line_len);
+        if (rc <= 0) break;
+        if (line_len == 0) continue;
+
+        /* Split up to 11 tab fields: id, gold_idx, prompt, choice0..choice7 */
+        char* fields[11];
+        size_t flens[11];
+        int nflds = 0;
+        char* p = line;
+        while (nflds < 11) {
+            char* tab = strchr(p, '\t');
+            fields[nflds] = p;
+            if (!tab) {
+                flens[nflds] = strlen(p);
+                nflds++;
+                break;
+            }
+            flens[nflds] = (size_t)(tab - p);
+            *tab = '\0';
+            nflds++;
+            p = tab + 1;
+        }
+        if (nflds < 5) continue;
+        int gold_idx = atoi(fields[1]);
+        int n_choices = nflds - 3;
+        if (n_choices > 8) n_choices = 8;
+
+        size_t plen_raw = eval_unescape_tsv(fields[2], flens[2], prompt_buf, txt_cap);
+        ptoks[0] = bos;
+        int32_t np = 1 + bpe_encode(bpe, prompt_buf, plen_raw, ptoks + 1, tok_cap - 1);
+
+        double raw_sc[8];
+        double norm_sc[8];
+        int pred_raw = 0, pred_norm = 0;
+        for (int c = 0; c < n_choices; c++) {
+            size_t clen_raw = eval_unescape_tsv(fields[3 + c], flens[3 + c], choice_buf, txt_cap);
+            size_t full_len = plen_raw + clen_raw;
+            if (full_len + 1u >= txt_cap * 2u) {
+                full_len = txt_cap * 2u - 2u;
+            }
+            size_t copy_p = (plen_raw < full_len) ? plen_raw : full_len;
+            size_t copy_c = full_len - copy_p;
+            memcpy(full_buf, prompt_buf, copy_p);
+            memcpy(full_buf + copy_p, choice_buf, copy_c);
+            full_buf[full_len] = '\0';
+
+            ftoks[0] = bos;
+            int32_t nf = 1 + bpe_encode(bpe, full_buf, full_len, ftoks + 1, tok_cap - 1);
+            int32_t lcp = 0;
+            int32_t min_n = (np < nf) ? np : nf;
+            while (lcp < min_n && ptoks[lcp] == ftoks[lcp]) lcp++;
+            if (lcp < 1) lcp = 1;
+            if (lcp >= nf) lcp = (nf > 1) ? (nf - 1) : 1;
+
+            if (nf > max_seq) {
+                int32_t drop = nf - max_seq;
+                memmove(ftoks, ftoks + drop, (size_t)max_seq * sizeof(int32_t));
+                nf = max_seq;
+                lcp = (lcp > drop) ? (lcp - drop) : 1;
+                if (lcp >= nf) lcp = (nf > 1) ? (nf - 1) : 1;
+            }
+
+            double sum_lp = 0.0;
+            if (nf >= 2) {
+                sil_engine_reset_kv(eng);
+                if (lcp > 1) {
+                    sil_engine_prefill(eng, ftoks, lcp - 1, 0);
+                }
+                for (int32_t pos = lcp - 1; pos < nf - 1; pos++) {
+                    sil_engine_forward_token(eng, ftoks[pos], pos, logits);
+                    sum_lp += (double)compute_logprob_and_ranks(logits, V, ftoks[pos + 1], NULL, NULL);
+                }
+            }
+            raw_sc[c] = sum_lp;
+            norm_sc[c] = sum_lp / (double)((clen_raw > 0u) ? clen_raw : 1u);
+            if (raw_sc[c] > raw_sc[pred_raw]) pred_raw = c;
+            if (norm_sc[c] > norm_sc[pred_norm]) pred_norm = c;
+        }
+
+        if (pred_raw == gold_idx) ok_raw++;
+        if (pred_norm == gold_idx) ok_norm++;
+        total++;
+
+        fprintf(fout, "%s\t%d\t%d\t%d\t", fields[0], gold_idx, pred_raw, pred_norm);
+        for (int c = 0; c < n_choices; c++) {
+            fprintf(fout, "%s%.6f", c ? "," : "", raw_sc[c]);
+        }
+        fputc('\t', fout);
+        for (int c = 0; c < n_choices; c++) {
+            fprintf(fout, "%s%.6f", c ? "," : "", norm_sc[c]);
+        }
+        fputc('\n', fout);
+        fflush(fout);
+    }
+
+    double dt = sil_now_sec() - t0;
+    printf("[SCORE-MC] N=%d | acc_raw=%.2f%% (%d/%d) | acc_norm=%.2f%% (%d/%d) | backend=%s | threads=%d | elapsed=%.2fs\n",
+           total,
+           total > 0 ? (100.0 * (double)ok_raw / (double)total) : 0.0, ok_raw, total,
+           total > 0 ? (100.0 * (double)ok_norm / (double)total) : 0.0, ok_norm, total,
+           sil_engine_name(eng), nt, dt);
+    fflush(stdout);
+
+    free(full_buf); free(choice_buf); free(prompt_buf); free(line);
+    free(ftoks); free(ptoks); free(logits);
+    fclose(fout); fclose(fin);
+    sil_engine_free(eng);
+    bpe_free(bpe);
+    sil_model_free(m);
+    return 0;
+}
+
+int eval_gen_batch_tsv(const char* model_path, const char* bpe_path,
+                       const char* in_tsv_path, const char* out_tsv_path,
+                       const char* backend_name, int num_threads,
+                       int max_new, int n_samples, float temp, float top_p,
+                       float min_p, float rep_pen, uint32_t seed,
+                       int chat_fmt, int ctx_override) {
+    double t0 = sil_now_sec();
+    SilModel* m = sil_model_load(model_path);
+    SilBpe* bpe = bpe_load(bpe_path);
+    if (!m || !bpe) {
+        fprintf(stderr, "[GEN-BATCH] Failed to load model or BPE!\n");
+        if (bpe) bpe_free(bpe);
+        if (m) sil_model_free(m);
+        return 1;
+    }
+    if (ctx_override >= 64 && ctx_override <= 4096) {
+        m->cfg.max_seq_len = ctx_override;
+    }
+    if (max_new < 1) max_new = 128;
+    if (n_samples < 1) n_samples = 1;
+    const char* be = (backend_name && backend_name[0]) ? backend_name : "avx2_vnni";
+    int nt = (num_threads > 0) ? num_threads : 8;
+    SilEngine* eng = sil_engine_create_ex(m, be, nt, 0, SIL_KV_FP32, "kernels");
+    if (!eng) {
+        fprintf(stderr, "[GEN-BATCH] Failed to create backend '%s'\n", be);
+        bpe_free(bpe);
+        sil_model_free(m);
+        return 1;
+    }
+    FILE* fin = fopen(in_tsv_path, "rb");
+    FILE* fout = fopen(out_tsv_path, "wb");
+    if (!fin || !fout) {
+        fprintf(stderr, "[GEN-BATCH] Cannot open input/output TSV: %s -> %s\n", in_tsv_path, out_tsv_path);
+        if (fin) fclose(fin);
+        if (fout) fclose(fout);
+        sil_engine_free(eng);
+        bpe_free(bpe);
+        sil_model_free(m);
+        return 1;
+    }
+
+    int32_t V = m->cfg.vocab_size;
+    int32_t max_seq = m->cfg.max_seq_len;
+    int32_t tok_cap = max_seq + 512;
+    int32_t bos = eval_bos_id(bpe);
+    int need_logits = (temp > 1e-5f || rep_pen > 1.0001f);
+    float* logits = need_logits ? (float*)malloc((size_t)V * sizeof(float)) : NULL;
+    int32_t* ptoks = (int32_t*)malloc((size_t)tok_cap * sizeof(int32_t));
+    int32_t* history = (int32_t*)malloc((size_t)tok_cap * sizeof(int32_t));
+    char* line = NULL;
+    size_t line_cap = 0, line_len = 0;
+    size_t txt_cap = 16384u;
+    size_t out_cap = 32768u;
+    char* prompt_buf = (char*)malloc(txt_cap);
+    char* out_buf = (char*)malloc(out_cap);
+
+    int n_prompts = 0;
+    unsigned long long total_gen_toks = 0ULL;
+    const char* chat_stops[4] = {
+        (bpe->chat_style == BPE_CHAT_ZEPHYR) ? "\n<|user|>" : "\nUser:",
+        "<|endoftext|>",
+        "<|im_end|>",
+        "\n<|im_start|>"
+    };
+
+    for (;;) {
+        int rc = eval_read_line_dyn(fin, &line, &line_cap, &line_len);
+        if (rc <= 0) break;
+        if (line_len == 0) continue;
+        char* tab = strchr(line, '\t');
+        if (!tab) continue;
+        *tab = '\0';
+        const char* item_id = line;
+        const char* p_esc = tab + 1;
+        size_t plen_raw = eval_unescape_tsv(p_esc, strlen(p_esc), prompt_buf, txt_cap);
+
+        char* fmt = chat_fmt ? eval_format_chat_prompt(bpe, prompt_buf) : NULL;
+        const char* use_p = fmt ? fmt : prompt_buf;
+        size_t use_len = fmt ? strlen(fmt) : plen_raw;
+
+        int use_bos = (bpe->mode == BPE_MODE_SHALE || (bpe->add_bos && bpe->bos_id >= 0));
+        int32_t off = use_bos ? 1 : 0;
+        if (use_bos) ptoks[0] = bos;
+        int32_t n_enc = bpe_encode(bpe, use_p, use_len, ptoks + off, tok_cap - off);
+        int32_t plen = off + n_enc;
+        if (plen < 1) { ptoks[0] = bos; plen = 1; }
+        if (plen >= max_seq - 16) {
+            int32_t keep = (max_seq > 32) ? (max_seq - 16) : 16;
+            if (keep > plen) keep = plen;
+            memmove(ptoks, ptoks + (plen - keep), (size_t)keep * sizeof(int32_t));
+            plen = keep;
+        }
+        if (fmt) free(fmt);
+
+        for (int k = 0; k < n_samples; k++) {
+            uint32_t rng = seed ? (seed ^ ((uint32_t)(n_prompts * 2654435761u) + (uint32_t)(k * 40503u)))
+                                : (1337u ^ ((uint32_t)(n_prompts * 2654435761u) + (uint32_t)(k * 40503u)));
+            if (rng == 0u) rng = 1u;
+
+            sil_engine_reset_kv(eng);
+            int hist_len = 0;
+            for (int32_t i = 0; i < plen && hist_len < tok_cap; i++) history[hist_len++] = ptoks[i];
+            int32_t n_pre = plen - 1;
+            if (n_pre > 0) sil_engine_prefill(eng, ptoks, n_pre, 0);
+            int32_t pos = n_pre;
+            int32_t tok = ptoks[n_pre];
+
+            size_t out_len = 0;
+            out_buf[0] = '\0';
+            int gen = 0;
+            for (int step = 0; step < max_new && pos < max_seq - 1; step++) {
+                int32_t next = sil_engine_forward_token(eng, tok, pos, logits);
+                if (logits) {
+                    next = eval_sample_logits(logits, V, temp, top_p, min_p, rep_pen, history, hist_len, &rng);
+                }
+                if (hist_len < tok_cap) history[hist_len++] = next;
+                pos++;
+                gen++;
+                if (bpe_is_stop(bpe, next)) break;
+                int32_t piece_len = 0;
+                const char* piece = bpe_decode_token(bpe, next, &piece_len);
+                if (piece && piece_len > 0) {
+                    size_t avail = out_cap - 1u - out_len;
+                    size_t cp = ((size_t)piece_len < avail) ? (size_t)piece_len : avail;
+                    if (cp > 0) {
+                        memcpy(out_buf + out_len, piece, cp);
+                        out_len += cp;
+                        out_buf[out_len] = '\0';
+                    }
+                    if (chat_fmt) {
+                        const char* hit = NULL;
+                        for (int s = 0; s < 4; s++) {
+                            const char* h = strstr(out_buf, chat_stops[s]);
+                            if (h && (!hit || h < hit)) hit = h;
+                        }
+                        if (hit) {
+                            out_len = (size_t)(hit - out_buf);
+                            out_buf[out_len] = '\0';
+                            break;
+                        }
+                    }
+                }
+                tok = next;
+            }
+            total_gen_toks += (unsigned long long)gen;
+            fprintf(fout, "%s\t%d\t%d\t", item_id, k, gen);
+            eval_write_escaped_tsv(fout, out_buf, out_len);
+            fputc('\n', fout);
+            fflush(fout);
+        }
+        n_prompts++;
+    }
+
+    double dt = sil_now_sec() - t0;
+    printf("[GEN-BATCH] prompts=%d | samples=%d | gen_toks=%llu | %.2f tok/s | backend=%s | threads=%d | elapsed=%.2fs\n",
+           n_prompts, n_samples, total_gen_toks,
+           (double)total_gen_toks / (dt > 1e-6 ? dt : 1e-6),
+           sil_engine_name(eng), nt, dt);
+    fflush(stdout);
+
+    free(out_buf); free(prompt_buf); free(line);
+    free(history); free(ptoks); free(logits);
+    fclose(fout); fclose(fin);
+    sil_engine_free(eng);
+    bpe_free(bpe);
+    sil_model_free(m);
+    return 0;
 }

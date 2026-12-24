@@ -433,6 +433,117 @@ static int load_orpo_dataset(const SilBpe* bpe, const char* path, int32_t S,
     return (count > 0) ? 0 : -1;
 }
 
+static size_t unescape_tsv_field(const char* src, size_t slen, char* dst, size_t dst_cap) {
+    size_t j = 0;
+    for (size_t i = 0; i < slen && j + 1u < dst_cap; i++) {
+        if (src[i] == '\\' && i + 1u < slen) {
+            char nxt = src[i + 1u];
+            if (nxt == 'n')      { dst[j++] = '\n'; i++; }
+            else if (nxt == 't') { dst[j++] = '\t'; i++; }
+            else if (nxt == 'r') { dst[j++] = '\r'; i++; }
+            else if (nxt == '\\'){ dst[j++] = '\\'; i++; }
+            else                 { dst[j++] = src[i]; }
+        } else {
+            dst[j++] = src[i];
+        }
+    }
+    if (dst_cap > 0) dst[j] = '\0';
+    return j;
+}
+
+/* Format per line: <advantage_float>\t<prompt_esc>\t<response_esc> */
+static int load_grpo_dataset(const SilBpe* bpe, const char* path, int32_t S,
+                             int32_t** out_in, int32_t** out_tgt,
+                             float** out_adv, size_t* out_n) {
+    FILE* f = fopen(path, "rb");
+    if (!f) { fprintf(stderr, "[GRPO] Cannot open %s\n", path); return -1; }
+    size_t cap = 64u, count = 0u;
+    int32_t* in_arr  = (int32_t*)malloc(cap * (size_t)S * sizeof(int32_t));
+    int32_t* tgt_arr = (int32_t*)malloc(cap * (size_t)S * sizeof(int32_t));
+    float*   adv_arr = (float*)malloc(cap * sizeof(float));
+    int32_t* ptoks   = (int32_t*)malloc((size_t)(S + 64) * sizeof(int32_t));
+    int32_t* rtoks   = (int32_t*)malloc((size_t)(S + 64) * sizeof(int32_t));
+    size_t lcap = 16384u, tcap = 16384u;
+    char* line = (char*)malloc(lcap);
+    char* pbuf = (char*)malloc(tcap);
+    char* rbuf = (char*)malloc(tcap);
+    if (!in_arr || !tgt_arr || !adv_arr || !ptoks || !rtoks || !line || !pbuf || !rbuf) {
+        free(in_arr); free(tgt_arr); free(adv_arr); free(ptoks); free(rtoks);
+        free(line); free(pbuf); free(rbuf);
+        fclose(f);
+        return -1;
+    }
+
+    for (;;) {
+        size_t len = 0;
+        int ch = 0;
+        while ((ch = fgetc(f)) != EOF) {
+            if (ch == '\n') break;
+            if (ch == '\r') continue;
+            if (len + 2u >= lcap) {
+                size_t nlcap = lcap * 2u;
+                char* nl = (char*)realloc(line, nlcap);
+                if (!nl) break;
+                line = nl;
+                lcap = nlcap;
+            }
+            line[len++] = (char)ch;
+        }
+        if (ch == EOF && len == 0) break;
+        line[len] = '\0';
+        if (len == 0) continue;
+
+        char* t1 = strchr(line, '\t');
+        char* t2 = t1 ? strchr(t1 + 1, '\t') : NULL;
+        if (!t1 || !t2) continue;
+        *t1 = '\0';
+        *t2 = '\0';
+        char* endp = NULL;
+        float adv = (float)strtod(line, &endp);
+        if (endp == line || !isfinite(adv)) continue;
+
+        const char* pes = t1 + 1;
+        const char* res = t2 + 1;
+        size_t pe_len = strlen(pes);
+        size_t re_len = strlen(res);
+        if (pe_len + 2u > tcap || re_len + 2u > tcap) {
+            size_t nt = (pe_len > re_len ? pe_len : re_len) + 64u;
+            char* npb = (char*)realloc(pbuf, nt);
+            char* nrb = (char*)realloc(rbuf, nt);
+            if (!npb || !nrb) break;
+            pbuf = npb; rbuf = nrb; tcap = nt;
+        }
+        size_t plen = unescape_tsv_field(pes, pe_len, pbuf, tcap);
+        size_t rlen = unescape_tsv_field(res, re_len, rbuf, tcap);
+        if (plen == 0 || rlen == 0) continue;
+
+        int32_t np = bpe_encode(bpe, pbuf, plen, ptoks, S - 4);
+        int32_t nr = bpe_encode(bpe, rbuf, rlen, rtoks, S);
+        if (np >= 1 && nr >= 1 && (S - np) >= 2) {
+            if (count >= cap) {
+                cap *= 2u;
+                in_arr  = (int32_t*)realloc(in_arr,  cap * (size_t)S * sizeof(int32_t));
+                tgt_arr = (int32_t*)realloc(tgt_arr, cap * (size_t)S * sizeof(int32_t));
+                adv_arr = (float*)realloc(adv_arr,   cap * sizeof(float));
+            }
+            pack_masked_pair(ptoks, np, rtoks, nr, S,
+                             in_arr + count * (size_t)S,
+                             tgt_arr + count * (size_t)S);
+            adv_arr[count] = adv;
+            count++;
+        }
+    }
+
+    fclose(f);
+    free(rbuf); free(pbuf); free(line);
+    free(rtoks); free(ptoks);
+    *out_in  = in_arr;
+    *out_tgt = tgt_arr;
+    *out_adv = adv_arr;
+    *out_n   = count;
+    return (count > 0) ? 0 : -1;
+}
+
 static char* format_chat_prompt_alloc(const SilBpe* bpe, const char* prompt, int is_first) {
     size_t fl = strlen(prompt) + 160u;
     char* buf = (char*)malloc(fl);
@@ -811,7 +922,7 @@ int main(int argc, char** argv) {
                "  --train-check\n"
                "  --train-check-dual\n"
                "  --train <corpus> <bpe> <out_prefix> [--size 2m|13m|25m|50m|85m|125m|300m|moe1.3b|moe1.5b] [--steps N] [--batch N] [--seq-len N] [--max-seq N]\n"
-               "          [--grad-accum K] [--dual-gpu] [--hd4000-ga M] [--dual-fp16] [--grad-ckpt] [--qat] [--qat-after N] [--sft] [--orpo] [--orpo-lambda F]\n"
+               "          [--grad-accum K] [--dual-gpu] [--hd4000-ga M] [--dual-fp16] [--grad-ckpt] [--qat] [--qat-after N] [--sft] [--orpo] [--orpo-lambda F] [--grpo] [--grpo-clip F]\n"
                "          [--subln] [--opt adamw|muon|normuon] [--qknorm] [--vres] [--softcap] [--attnres] [--seed U] [--lr-sched wsd|cosine|decay|constant] [--lr F] [--min-lr F]\n"
                "          [--data-offset U64] [--data-len U64] [--rho-keep F] [--rho-after N] [--rho-ref-loss file.silloss] [--mtp] [--mtp-weight F] [--mtp-warmup N]\n"
                "          [--moe-experts N] [--moe-top-k N] [--moe-dff N] [--moe-shared-dff N] [--moe-first-layer N] [--moe-bias-lr F]\n"
@@ -822,6 +933,8 @@ int main(int argc, char** argv) {
                "  --verify <model.sil> [draft.sil]\n"
                "  --eval <model.sil> <bpe> <corpus> [--fast-int8]\n"
                "  --eval-useful <model.sil> <bpe> <in_valid> <ood_valid> [--chat-fmt] [--rag file.txt]\n"
+               "  --score-mc <model.sil> <bpe> <in.tsv> <out.tsv> [--backend B] [--threads N] [--max-items N] [--ctx N]\n"
+               "  --gen-batch <model.sil> <bpe> <in.tsv> <out.tsv> [--backend B] [--threads N] [--tokens N] [--n-samples G] [--temp T] [--top-p P] [--min-p F] [--rep-pen R] [--seed U] [--chat-fmt] [--ctx N]\n"
                "  --bench <target.sil> [draft.sil]\n"
                "  --bench-power <model.sil> [seconds=2]\n"
                "  --bench-shapes\n"
@@ -901,6 +1014,8 @@ int main(int argc, char** argv) {
         int sft_mode = 0;
         int orpo_mode = 0;
         float orpo_lambda = 0.1f;
+        int grpo_mode = 0;
+        float grpo_clip = 2.0f;
         int use_muon = 0;
         int use_subln = 0;
         uint32_t arch_flags = 0;
@@ -974,6 +1089,8 @@ int main(int argc, char** argv) {
             else if (strcmp(argv[i], "--sft") == 0) { sft_mode = 1; }
             else if (strcmp(argv[i], "--orpo") == 0) { orpo_mode = 1; }
             else if (strcmp(argv[i], "--orpo-lambda") == 0 && i + 1 < argc) { orpo_mode = 1; orpo_lambda = (float)atof(argv[++i]); }
+            else if (strcmp(argv[i], "--grpo") == 0) { grpo_mode = 1; }
+            else if (strcmp(argv[i], "--grpo-clip") == 0 && i + 1 < argc) { grpo_mode = 1; grpo_clip = (float)atof(argv[++i]); }
             else if (strcmp(argv[i], "--subln") == 0) { use_subln = 1; }
             else if (strcmp(argv[i], "--qknorm") == 0) { arch_flags |= SIL_FLAG_QKNORM; }
             else if (strcmp(argv[i], "--vres") == 0) { arch_flags |= SIL_FLAG_VRES; }
@@ -1031,7 +1148,7 @@ int main(int argc, char** argv) {
         }
         SilBpe* bpe = bpe_load(bpe_path);
         if (!bpe) { fprintf(stderr, "Cannot load BPE %s\n", bpe_path); return 1; }
-        size_t n_toks = 0, sft_n = 0, orpo_n = 0;
+        size_t n_toks = 0, sft_n = 0, orpo_n = 0, grpo_n = 0;
         int32_t* toks = NULL;
         SilTokMap tok_map;
         memset(&tok_map, 0, sizeof(tok_map));
@@ -1046,7 +1163,17 @@ int main(int argc, char** argv) {
         int32_t* orpo_w_tgt = NULL;
         int32_t* orpo_l_in = NULL;
         int32_t* orpo_l_tgt = NULL;
-        if (orpo_mode) {
+        int32_t* grpo_in = NULL;
+        int32_t* grpo_tgt = NULL;
+        float*   grpo_adv = NULL;
+        if (grpo_mode) {
+            if (load_grpo_dataset(bpe, corpus, seq_len, &grpo_in, &grpo_tgt, &grpo_adv, &grpo_n) != 0) {
+                fprintf(stderr, "[GRPO] No valid adv\\tprompt\\tresponse rows in %s\n", corpus);
+                bpe_free(bpe);
+                return 1;
+            }
+            printf("[GRPO] Loaded %zu advantage-weighted rollouts from %s (S=%d, clip=%.2f)\n", grpo_n, corpus, seq_len, grpo_clip);
+        } else if (orpo_mode) {
             if (load_orpo_dataset(bpe, corpus, seq_len, &orpo_w_in, &orpo_w_tgt, &orpo_l_in, &orpo_l_tgt, &orpo_n) != 0) {
                 fprintf(stderr, "[ORPO] No valid User/Chosen/Rejected pairs in %s\n", corpus);
                 bpe_free(bpe);
@@ -1143,7 +1270,7 @@ int main(int argc, char** argv) {
         opts.ckpt_every   = ckpt_every;
         opts.eval_every   = eval_every;
         opts.profile_gpu  = profile_gpu;
-        opts.eot_id       = (sft_mode || orpo_mode) ? -1 : ((bpe->mode == BPE_MODE_SHALE) ? BPE_EOS_ID : ((bpe->eot_id >= 0) ? bpe->eot_id : bpe->eos_id));
+        opts.eot_id       = (sft_mode || orpo_mode || grpo_mode) ? -1 : ((bpe->mode == BPE_MODE_SHALE) ? BPE_EOS_ID : ((bpe->eot_id >= 0) ? bpe->eot_id : bpe->eos_id));
         opts.seed         = custom_seed ? custom_seed : def_seed;
         opts.out_prefix   = prefix;
         opts.resume_path  = resume_path;
@@ -1161,6 +1288,12 @@ int main(int argc, char** argv) {
         opts.orpo_l_in    = orpo_l_in;
         opts.orpo_l_tgt    = orpo_l_tgt;
         opts.orpo_n_pairs  = orpo_n;
+        opts.grpo_mode     = grpo_mode;
+        opts.grpo_adv_clip = grpo_clip;
+        opts.grpo_in       = grpo_in;
+        opts.grpo_tgt      = grpo_tgt;
+        opts.grpo_adv      = grpo_adv;
+        opts.grpo_n_seqs   = grpo_n;
         opts.tokens_u16    = tok_map.u16;
         opts.n_tokens_u16  = tok_map.u16 ? tok_map.n_tok : 0ULL;
         opts.data_offset   = data_offset;
@@ -1222,6 +1355,9 @@ int main(int argc, char** argv) {
         free(orpo_w_tgt);
         free(orpo_l_in);
         free(orpo_l_tgt);
+        free(grpo_in);
+        free(grpo_tgt);
+        free(grpo_adv);
         bpe_free(bpe);
         if (!fp32) return 1;
 
@@ -1301,6 +1437,50 @@ int main(int argc, char** argv) {
             else if (strcmp(argv[i], "--rag") == 0 && i + 1 < argc) rag_path = argv[++i];
         }
         return eval_run_useful_ex(argv[2], argv[3], argv[4], argv[5], chat_fmt, rag_path);
+    }
+
+    if (strcmp(argv[1], "--score-mc") == 0 && argc >= 6) {
+        const char* backend = "avx2_vnni";
+        int threads = 8;
+        int max_items = 0;
+        int ctx_override = 0;
+        for (int i = 6; i < argc; i++) {
+            if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) backend = argv[++i];
+            else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) threads = atoi(argv[++i]);
+            else if (strcmp(argv[i], "--max-items") == 0 && i + 1 < argc) max_items = atoi(argv[++i]);
+            else if (strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) ctx_override = atoi(argv[++i]);
+        }
+        return eval_score_mc_tsv(argv[2], argv[3], argv[4], argv[5], backend, threads, max_items, ctx_override);
+    }
+
+    if (strcmp(argv[1], "--gen-batch") == 0 && argc >= 6) {
+        const char* backend = "avx2_vnni";
+        int threads = 8;
+        int tokens = 192;
+        int n_samples = 1;
+        float temp = 0.0f;
+        float top_p = 0.9f;
+        float min_p = 0.05f;
+        float rep_pen = 1.0f;
+        uint32_t custom_seed = 0;
+        int chat_fmt = 0;
+        int ctx_override = 0;
+        for (int i = 6; i < argc; i++) {
+            if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) backend = argv[++i];
+            else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) threads = atoi(argv[++i]);
+            else if (strcmp(argv[i], "--tokens") == 0 && i + 1 < argc) tokens = atoi(argv[++i]);
+            else if (strcmp(argv[i], "--n-samples") == 0 && i + 1 < argc) n_samples = atoi(argv[++i]);
+            else if (strcmp(argv[i], "--temp") == 0 && i + 1 < argc) temp = (float)atof(argv[++i]);
+            else if (strcmp(argv[i], "--top-p") == 0 && i + 1 < argc) top_p = (float)atof(argv[++i]);
+            else if (strcmp(argv[i], "--min-p") == 0 && i + 1 < argc) min_p = (float)atof(argv[++i]);
+            else if (strcmp(argv[i], "--rep-pen") == 0 && i + 1 < argc) rep_pen = (float)atof(argv[++i]);
+            else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) custom_seed = (uint32_t)strtoul(argv[++i], NULL, 10);
+            else if (strcmp(argv[i], "--chat-fmt") == 0) chat_fmt = 1;
+            else if (strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) ctx_override = atoi(argv[++i]);
+        }
+        return eval_gen_batch_tsv(argv[2], argv[3], argv[4], argv[5], backend, threads,
+                                  tokens, n_samples, temp, top_p, min_p, rep_pen,
+                                  custom_seed, chat_fmt, ctx_override);
     }
 
     if (strcmp(argv[1], "--bench") == 0 && argc >= 3) {
