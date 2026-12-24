@@ -123,6 +123,7 @@ bash scripts/desktop/build_desktop.sh
 - [12 — Phase D: `Shale-300M` v1 (`88.89 MB`, `28.12 PPL / 1.043 BPB`, `Rep4=7.4%`), ORPO Leak Fix & Staged `v7` `7.00B`-Tok Corpus](desktop-rdna3/12-phase-d-shale-300m.md)
 - [13 — Wave 11: Zero-Copy `>2B` `mmap`, `--grad-ckpt` (`max_diff=0.0000000`), Rho-1 & Curriculum `t+2` MTP (`S=1024`/`S=2048` on `7.00B` `v7`)](desktop-rdna3/13-wave11-tier1-mmap-gradckpt-rho1-mtp.md)
 - [14 — Wave 12: Fine-Grained Sparse MoE (`SIL_FLAG_MOE`, `moe1.3b`/`moe1.5b`, `350.9 MB` `T158`, `320.22 tok/s` RX Burst)](desktop-rdna3/14-wave12-fine-grained-sparse-moe.md)
+- [15 — Wave 12b: 3D Batched Expert WMMA, Persistent `exp_w16` & BF16 Momentum (`10,494.9 tok/s` `moe1.5b`, `-21.7%` `.silckpt`)](desktop-rdna3/15-wave12b-batched-3d-moe-speedup.md)
 - [09 — Phase C: `Shale-125M` Organic v5 Pretraining, AMP Loss-Scaling Fix, Desktop Monitor & Replay SFT](desktop-rdna3/09-phase-c-shale-125m-organic-v5.md)
 - [10 — Wave 9 & Overnight `Shale-125M` v6 (`16K`, `1.18B` Tok, `NorMuon + Block AttnRes`) & `SIL_FLAG_FP32_HEAD` Fix (`1.056` Org BPB, `24/24` BLiMP, `24/24` Cloze, `60/64` Gen64, `28/32` RealUse)](desktop-rdna3/10-wave9-and-shale-125m-v6-overnight.md)
 - [11 — Wave 10: `FP16` Tied `lm_head` (`46.81 MB`, `+33%` CPU), Batched `AttnRes` Prefill (`+28.8%`), Vulkan `ORPO` (`29/32` RealUse / `16/16` RC) & Web Chat UI](desktop-rdna3/11-wave10-fp16-head-batched-attnres-orpo-and-web-chat.md)

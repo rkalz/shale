@@ -929,6 +929,8 @@ int main(int argc, char** argv) {
         int32_t moe_shared_dff = -1;
         int32_t moe_first_layer = 1;
         float moe_bias_lr = 1e-3f;
+        float moe_cap_factor = 0.0f;
+        int32_t moe_pe_steps = 0;
         float custom_lr = -1.0f;
         float custom_min_lr = -1.0f;
         for (int i = 5; i < argc; i++) {
@@ -1012,6 +1014,8 @@ int main(int argc, char** argv) {
             else if (strcmp(argv[i], "--moe-shared-dff") == 0 && i + 1 < argc) { moe_shared_dff = atoi(argv[++i]); }
             else if (strcmp(argv[i], "--moe-first-layer") == 0 && i + 1 < argc) { moe_first_layer = atoi(argv[++i]); }
             else if (strcmp(argv[i], "--moe-bias-lr") == 0 && i + 1 < argc) { moe_bias_lr = (float)atof(argv[++i]); }
+            else if (strcmp(argv[i], "--moe-cap-factor") == 0 && i + 1 < argc) { moe_cap_factor = (float)atof(argv[++i]); }
+            else if (strcmp(argv[i], "--moe-pe-steps") == 0 && i + 1 < argc) { moe_pe_steps = atoi(argv[++i]); }
             else if (strcmp(argv[i], "--profile") == 0) { profile_gpu = 1; }
             else if (strcmp(argv[i], "--lr-sched") == 0 && i + 1 < argc) {
                 const char* ls = argv[++i];
@@ -1175,6 +1179,8 @@ int main(int argc, char** argv) {
         opts.moe_d_ff_shared = (moe_shared_dff >= 0) ? moe_shared_dff : 0;
         opts.moe_first_layer = moe_first_layer;
         opts.moe_bias_lr     = moe_bias_lr;
+        opts.moe_cap_factor  = moe_cap_factor;
+        opts.moe_pe_steps    = moe_pe_steps;
 
 #if SIL_HAVE_D3D12_PC
         SilModel* fp32 = NULL;

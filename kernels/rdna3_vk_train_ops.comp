@@ -1053,14 +1053,16 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 void main() {
     uint n = pc.p0, dst_off = pc.p1, gx = pc.p2;
     uint tid = gl_LocalInvocationID.x;
+    uint batch = gl_WorkGroupID.y;
+    uint base = batch * n;
     uint stride = gx * 256u;
     float s = 0.0;
     for (uint i = gl_WorkGroupID.x * 256u + tid; i < n; i += stride) {
-        float v = LD_F(b0, i);
+        float v = LD_F(b0, base + i);
         s += v * v;
     }
     float tot = wg_sum(s, tid, 256u);
-    if (tid == 0u) ST_F(b1, dst_off + gl_WorkGroupID.x, tot);
+    if (tid == 0u) ST_F(b1, dst_off + batch * 256u + gl_WorkGroupID.x, tot);
 }
 
 /* ============================================================================
@@ -1165,6 +1167,29 @@ void main() {
     uint n = pc.p0;
     float beta = uintBitsToFloat(pc.p1);
     float gs = uintBitsToFloat(pc.p2);
+    uint m_bf16 = pc.p3;
+    if (m_bf16 != 0u && (n & 1u) == 0u) {
+        uint n2 = n >> 1;
+        uint wbase2 = gl_WorkGroupID.x * 512u + gl_LocalInvocationID.x;
+        for (uint k = 0u; k < 2u; k++) {
+            uint i2 = wbase2 + k * 256u;
+            if (i2 >= n2) break;
+            uint i0 = i2 << 1;
+            uint pk = b1.u[i2];
+            float m0 = uintBitsToFloat((pk & 0xFFFFu) << 16);
+            float m1 = uintBitsToFloat(pk & 0xFFFF0000u);
+            float g0 = LD_F(b0, i0)      * gs;
+            float g1 = LD_F(b0, i0 + 1u) * gs;
+            m0 = beta * m0 + g0;
+            m1 = beta * m1 + g1;
+            uint u0 = floatBitsToUint(m0); u0 += 0x7FFFu + ((u0 >> 16) & 1u);
+            uint u1 = floatBitsToUint(m1); u1 += 0x7FFFu + ((u1 >> 16) & 1u);
+            b1.u[i2] = (u0 >> 16) | (u1 & 0xFFFF0000u);
+            ST_F(b2, i0,      g0 + beta * m0);
+            ST_F(b2, i0 + 1u, g1 + beta * m1);
+        }
+        return;
+    }
     uint wbase = gl_WorkGroupID.x * 1024u + gl_LocalInvocationID.x;
     for (uint k = 0u; k < 4u; k++) {
         uint i = wbase + k * 256u;
@@ -1187,20 +1212,23 @@ void main() {
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 void main() {
     uint n = pc.p0, write_f16 = pc.p3;
+    uint batch = gl_WorkGroupID.y;
     float safety = uintBitsToFloat(pc.p1);
-    float inv = 1.0 / (safety * sqrt(max(LD_F(b0, pc.p2), 0.0)) + 1e-7);
+    float inv = 1.0 / (safety * sqrt(max(LD_F(b0, pc.p2 + batch), 0.0)) + 1e-7);
+    uint f_off = batch * n;
     if (write_f16 != 0u && (n & 1u) == 0u) {
         uint n2 = n >> 1;
+        uint h_off = batch * n2;
         uint wbase = gl_WorkGroupID.x * 512u + gl_LocalInvocationID.x;
         for (uint k = 0u; k < 2u; k++) {
             uint i2 = wbase + k * 256u;
             if (i2 >= n2) break;
-            uint i0 = i2 << 1;
+            uint i0 = f_off + (i2 << 1);
             float v0 = LD_F(b1, i0)      * inv;
             float v1 = LD_F(b1, i0 + 1u) * inv;
             ST_F(b1, i0,      v0);
             ST_F(b1, i0 + 1u, v1);
-            b2.u[i2] = packHalf2x16(vec2(v0, v1));
+            b2.u[h_off + i2] = packHalf2x16(vec2(v0, v1));
         }
         return;
     }
@@ -1208,7 +1236,7 @@ void main() {
     for (uint k = 0u; k < 4u; k++) {
         uint i = wbase + k * 256u;
         if (i >= n) break;
-        ST_F(b1, i, LD_F(b1, i) * inv);
+        ST_F(b1, f_off + i, LD_F(b1, f_off + i) * inv);
     }
 }
 
@@ -1217,8 +1245,8 @@ void main() {
  *     + Muon aspect-ratio scaling + decoupled weight decay
  *     p0 = M, p1 = N, p2 = asuint(lr), p3 = asuint(wd), p4 = asuint(beta2),
  *     p5 = use_normuon (0=raw Muon, 1=NorMuon), p6 = asuint(muon_scale)
- *     b0 = O[M,N] (orthogonalized), b1 = W[M,N], b2 = v_row[M]
- *     Dispatch: (M, 1, 1)
+ *     b0 = O[batch,M,N] (orthogonalized), b1 = W[batch,M,N], b2 = v_row[batch,M]
+ *     Dispatch: (M, batch, 1)
  * ============================================================================ */
 #elif defined(OP_NORMUON_APPLY)
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
@@ -1232,8 +1260,9 @@ void main() {
     if (bc2 <= 1e-6) bc2 = 1.0;
     uint r = gl_WorkGroupID.x;
     if (r >= M) return;
+    uint rg = gl_WorkGroupID.y * M + r;
     uint tid = gl_LocalInvocationID.x;
-    uint base = r * N;
+    uint base = rg * N;
 
     float scale_r = ms;
     if (use_nm != 0u) {
@@ -1243,8 +1272,8 @@ void main() {
             ss += ov * ov;
         }
         float row_ms = wg_sum(ss, tid, 256u) / float(N);
-        float vr = beta2 * LD_F(b2, r) + (1.0 - beta2) * row_ms;
-        if (tid == 0u) ST_F(b2, r, vr);
+        float vr = beta2 * LD_F(b2, rg) + (1.0 - beta2) * row_ms;
+        if (tid == 0u) ST_F(b2, rg, vr);
         float vr_hat = vr / bc2;
         /* Match expected semi-orthogonal row RMS: sqrt(1 / max(M, N)), clamped to prevent dead-row spikes */
         float rms_ref = inversesqrt(float(max(M, N)));
@@ -1784,6 +1813,7 @@ void main() {
  * ============================================================================ */
 #elif defined(OP_MOE_GATE_FWD)
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+shared float s_moe_w[32][16];
 shared float s_moe_s[32];
 shared float s_moe_b[32];
 void main() {
@@ -1793,20 +1823,49 @@ void main() {
     uint tid = gl_LocalInvocationID.x;
     uint n2 = d >> 1;
     uint xbase = t * n2;
-    for (uint e = 0u; e < E; e++) {
-        uint wbase = e * d;
-        float acc = 0.0;
-        for (uint i2 = tid; i2 < n2; i2 += 256u) {
-            vec2 xv = unpackHalf2x16(b0.u[xbase + i2]);
-            uint c = i2 << 1;
-            acc += xv.x * LD_F(b1, wbase + c) + xv.y * LD_F(b1, wbase + c + 1u);
+    if (d <= 1024u && (d & 1u) == 0u) {
+        uint nw = (256u + gl_SubgroupSize - 1u) / gl_SubgroupSize;
+        uint sg = gl_SubgroupID;
+        bool h0 = (tid < n2);
+        bool h1 = (tid + 256u < n2);
+        vec2 x0 = h0 ? unpackHalf2x16(b0.u[xbase + tid]) : vec2(0.0);
+        vec2 x1 = h1 ? unpackHalf2x16(b0.u[xbase + tid + 256u]) : vec2(0.0);
+        uint c0 = tid << 1;
+        uint c1 = (tid + 256u) << 1;
+        for (uint e = 0u; e < E; e++) {
+            uint wbase = e * d;
+            float acc = 0.0;
+            if (h0) acc += x0.x * LD_F(b1, wbase + c0) + x0.y * LD_F(b1, wbase + c0 + 1u);
+            if (h1) acc += x1.x * LD_F(b1, wbase + c1) + x1.y * LD_F(b1, wbase + c1 + 1u);
+            float ws = subgroupAdd(acc);
+            if (subgroupElect()) s_moe_w[e][sg] = ws;
         }
-        float dot_v = wg_sum(acc, tid, 256u);
-        if (tid == 0u) {
+        barrier();
+        if (tid < E) {
+            float dot_v = 0.0;
+            for (uint s = 0u; s < nw; s++) dot_v += s_moe_w[tid][s];
             float se = 1.0 / (1.0 + exp(-dot_v));
-            s_moe_s[e] = se;
-            s_moe_b[e] = se + LD_F(b2, e);
+            s_moe_s[tid] = se;
+            s_moe_b[tid] = se + LD_F(b2, tid);
         }
+        barrier();
+    } else {
+        for (uint e = 0u; e < E; e++) {
+            uint wbase = e * d;
+            float acc = 0.0;
+            for (uint i2 = tid; i2 < n2; i2 += 256u) {
+                vec2 xv = unpackHalf2x16(b0.u[xbase + i2]);
+                uint c = i2 << 1;
+                acc += xv.x * LD_F(b1, wbase + c) + xv.y * LD_F(b1, wbase + c + 1u);
+            }
+            float dot_v = wg_sum(acc, tid, 256u);
+            if (tid == 0u) {
+                float se = 1.0 / (1.0 + exp(-dot_v));
+                s_moe_s[e] = se;
+                s_moe_b[e] = se + LD_F(b2, e);
+            }
+        }
+        barrier();
     }
     if (tid == 0u) {
         uint idx[4] = uint[4](0u, 0u, 0u, 0u);
@@ -1841,34 +1900,65 @@ void main() {
 }
 
 /* ============================================================================
- * 30b. OP_MOE_ASSIGN_SLOTS: Single-Wave32 deterministic slot & load assignment
- *      Zero atomics, zero races, 100% reproducible t-ascending order!
+ * 30b. OP_MOE_ASSIGN_SLOTS: E-WG x 256T deterministic slot & load assignment
+ *      Zero atomics, zero races, bit-identical t-ascending order!
  *      p0 = BS, p1 = E (<=32), p2 = K (<=4), p3 = C_cap
  *      b0 = topk_meta [BS * K * 4] (updates [3]), b1 = slot_tok [E * C_cap] (pre-filled 0xFFFFFFFF),
  *      b2 = true_counts [E] (accum +=)
- *      Dispatch: (1, 1, 1)
+ *      Dispatch: (E, 1, 1)
  * ============================================================================ */
 #elif defined(OP_MOE_ASSIGN_SLOTS)
-layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+shared uint s_as_tot[16];
+shared uint s_as_off[16];
+shared uint s_as_chunk;
 void main() {
     uint BS = pc.p0, E = min(pc.p1, 32u), K = min(pc.p2, min(4u, E)), C_cap = pc.p3;
-    uint e = gl_LocalInvocationID.x;
+    uint e = gl_WorkGroupID.x;
     if (e >= E) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint sg = gl_SubgroupID;
+    uint nw = (256u + gl_SubgroupSize - 1u) / gl_SubgroupSize;
     uint cnt = 0u;
     uint base_slot = e * C_cap;
-    for (uint t = 0u; t < BS; t++) {
-        for (uint j = 0u; j < K; j++) {
-            uint mb = (t * K + j) * 4u;
-            if (b0.u[mb] == e) {
-                if (cnt < C_cap) {
-                    b1.u[base_slot + cnt] = t;
-                    b0.u[mb + 3u] = cnt;
+    for (uint t0 = 0u; t0 < BS; t0 += 256u) {
+        uint t = t0 + tid;
+        uint hit = 0u;
+        uint hit_mb = 0u;
+        if (t < BS) {
+            for (uint j = 0u; j < K; j++) {
+                uint mb = (t * K + j) * 4u;
+                if (b0.u[mb] == e) {
+                    hit = 1u;
+                    hit_mb = mb;
+                    break;
                 }
-                cnt++;
             }
         }
+        uint sg_ex = subgroupExclusiveAdd(hit);
+        uint sg_tot = subgroupAdd(hit);
+        if (subgroupElect()) s_as_tot[sg] = sg_tot;
+        barrier();
+        if (tid == 0u) {
+            uint run = 0u;
+            for (uint s = 0u; s < nw; s++) {
+                s_as_off[s] = run;
+                run += s_as_tot[s];
+            }
+            s_as_chunk = run;
+        }
+        barrier();
+        if (hit != 0u) {
+            uint slot = cnt + s_as_off[sg] + sg_ex;
+            if (slot < C_cap) {
+                b1.u[base_slot + slot] = t;
+                b0.u[hit_mb + 3u] = slot;
+            }
+        }
+        cnt += s_as_chunk;
+        barrier();
     }
-    b2.u[e] += cnt;
+    if (tid == 0u) b2.u[e] += cnt;
 }
 
 /* ============================================================================
@@ -2031,29 +2121,73 @@ void main() {
  * ============================================================================ */
 #elif defined(OP_MOE_GATE_BWD_DW)
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+shared uint s_dw_tok[64];
+shared float s_dw_dz[64];
+shared uint s_dw_tot[4];
+shared uint s_dw_off[4];
+shared uint s_dw_nhit;
 void main() {
     uint BS = pc.p0, d = pc.p1, E = pc.p2, K = min(pc.p3, 4u);
-    uint c = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint c = gl_WorkGroupID.x * 64u + tid;
     uint e = gl_WorkGroupID.y;
-    if (c >= d || e >= E) return;
+    if (e >= E) return;
+    uint sg = gl_SubgroupID;
+    uint nw = (64u + gl_SubgroupSize - 1u) / gl_SubgroupSize;
     uint n2 = d >> 1;
     uint c2 = c >> 1;
     bool hi = ((c & 1u) != 0u);
+    bool valid_c = (c < d);
     float acc = 0.0;
-    for (uint t = 0u; t < BS; t++) {
-        for (uint j = 0u; j < K; j++) {
-            uint mb = (t * K + j) * 4u;
-            if (b1.u[mb] == e) {
-                float dz = LD_F(b2, t * K + j);
-                if (dz != 0.0) {
-                    vec2 xv = unpackHalf2x16(b0.u[t * n2 + c2]);
-                    acc += dz * (hi ? xv.y : xv.x);
+    for (uint t0 = 0u; t0 < BS; t0 += 64u) {
+        uint t = t0 + tid;
+        uint hit = 0u;
+        float hdz = 0.0;
+        if (t < BS) {
+            for (uint j = 0u; j < K; j++) {
+                uint mb = (t * K + j) * 4u;
+                if (b1.u[mb] == e) {
+                    float dz = LD_F(b2, t * K + j);
+                    if (dz != 0.0) {
+                        hit = 1u;
+                        hdz = dz;
+                    }
+                    break;
                 }
             }
         }
+        uint sg_ex = subgroupExclusiveAdd(hit);
+        uint sg_tot = subgroupAdd(hit);
+        if (subgroupElect()) s_dw_tot[sg] = sg_tot;
+        barrier();
+        if (tid == 0u) {
+            uint run = 0u;
+            for (uint s = 0u; s < nw; s++) {
+                s_dw_off[s] = run;
+                run += s_dw_tot[s];
+            }
+            s_dw_nhit = run;
+        }
+        barrier();
+        if (hit != 0u) {
+            uint idx = s_dw_off[sg] + sg_ex;
+            s_dw_tok[idx] = t;
+            s_dw_dz[idx] = hdz;
+        }
+        barrier();
+        if (valid_c) {
+            uint nh = s_dw_nhit;
+            for (uint i = 0u; i < nh; i++) {
+                vec2 xv = unpackHalf2x16(b0.u[s_dw_tok[i] * n2 + c2]);
+                acc += s_dw_dz[i] * (hi ? xv.y : xv.x);
+            }
+        }
+        barrier();
     }
-    uint out_i = e * d + c;
-    ST_F(b3, out_i, LD_F(b3, out_i) + acc);
+    if (valid_c) {
+        uint out_i = e * d + c;
+        ST_F(b3, out_i, LD_F(b3, out_i) + acc);
+    }
 }
 
 #else

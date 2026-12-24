@@ -70,11 +70,24 @@ void main() {
     uint tiles_per = (k_tiles + gl_NumWorkGroups.z - 1u) / gl_NumWorkGroups.z;
     uint k_beg = (gl_WorkGroupID.z * tiles_per) << 5;
     uint k_end = min(k_beg + (tiles_per << 5), pc.K);
+    uint a_base = 0u;
+    uint b_base = 0u;
     uint c_base = gl_WorkGroupID.z * pc.M * pc.N;
 #else
     uint k_beg = 0u;
     uint k_end = pc.K;
-    uint c_base = 0u;
+    uint batch = gl_WorkGroupID.z;
+#if WMMA_MODE == 2
+    uint a_base = batch * pc.K * M8;
+#else
+    uint a_base = batch * pc.M * K8;
+#endif
+#if WMMA_MODE == 1
+    uint b_base = batch * pc.N * K8;
+#else
+    uint b_base = batch * pc.K * N8;
+#endif
+    uint c_base = batch * pc.M * pc.N;
 #endif
 
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c00, c01, c10, c11;
@@ -111,7 +124,7 @@ void main() {
                 uint kr = idx >> 3;   /* 0..31 */
                 uint m8 = idx & 7u;   /* 0..7 */
                 uvec4 av = ((k0 + kr) < pc.K && ((m0 >> 3) + m8) < M8)
-                    ? A.data[(k0 + kr) * M8 + ((m0 >> 3) + m8)]
+                    ? A.data[a_base + (k0 + kr) * M8 + ((m0 >> 3) + m8)]
                     : uvec4(0u);
                 sA[kr * 9u + m8] = av;
             }
@@ -120,7 +133,7 @@ void main() {
                 uint r  = idx >> 2;   /* 0..63 */
                 uint c8 = idx & 3u;   /* 0..3 */
                 uvec4 av = ((m0 + r) < pc.M && (k0_8 + c8) < K8)
-                    ? A.data[(m0 + r) * K8 + (k0_8 + c8)]
+                    ? A.data[a_base + (m0 + r) * K8 + (k0_8 + c8)]
                     : uvec4(0u);
                 sA[r * 5u + c8] = av;
             }
@@ -131,7 +144,7 @@ void main() {
                 uint r  = idx >> 2;   /* 0..63 */
                 uint c8 = idx & 3u;   /* 0..3 */
                 uvec4 bv = ((n0 + r) < pc.N && (k0_8 + c8) < K8)
-                    ? B.data[(n0 + r) * K8 + (k0_8 + c8)]
+                    ? B.data[b_base + (n0 + r) * K8 + (k0_8 + c8)]
                     : uvec4(0u);
                 sB[r * 5u + c8] = bv;
             }
@@ -140,7 +153,7 @@ void main() {
                 uint kr = idx >> 3;   /* 0..31 */
                 uint n8 = idx & 7u;   /* 0..7 */
                 uvec4 bv = ((k0 + kr) < pc.K && ((n0 >> 3) + n8) < N8)
-                    ? B.data[(k0 + kr) * N8 + ((n0 >> 3) + n8)]
+                    ? B.data[b_base + (k0 + kr) * N8 + ((n0 >> 3) + n8)]
                     : uvec4(0u);
                 sB[kr * 9u + n8] = bv;
             }
@@ -232,12 +245,12 @@ shared uvec4 sB[32 * 17];
         uint kr_ = idx >> 4; \
         uint m8_ = idx & 15u; \
         dst_var = (((k_pos) + kr_) < pc.K && ((m0 >> 3) + m8_) < M8) \
-            ? A.data[((k_pos) + kr_) * M8 + ((m0 >> 3) + m8_)] : uvec4(0u); \
+            ? A.data[a_base + ((k_pos) + kr_) * M8 + ((m0 >> 3) + m8_)] : uvec4(0u); \
     } else { \
         uint r_  = idx >> 2; \
         uint c8_ = idx & 3u; \
         dst_var = ((m0 + r_) < pc.M && (k0_8_ + c8_) < K8) \
-            ? A.data[(m0 + r_) * K8 + (k0_8_ + c8_)] : uvec4(0u); \
+            ? A.data[a_base + (m0 + r_) * K8 + (k0_8_ + c8_)] : uvec4(0u); \
     } \
 } while (false)
 
@@ -247,12 +260,12 @@ shared uvec4 sB[32 * 17];
         uint r_  = idx >> 2; \
         uint c8_ = idx & 3u; \
         dst_var = ((n0 + r_) < pc.N && (k0_8_ + c8_) < K8) \
-            ? B.data[(n0 + r_) * K8 + (k0_8_ + c8_)] : uvec4(0u); \
+            ? B.data[b_base + (n0 + r_) * K8 + (k0_8_ + c8_)] : uvec4(0u); \
     } else { \
         uint kr_ = idx >> 4; \
         uint n8_ = idx & 15u; \
         dst_var = (((k_pos) + kr_) < pc.K && ((n0 >> 3) + n8_) < N8) \
-            ? B.data[((k_pos) + kr_) * N8 + ((n0 >> 3) + n8_)] : uvec4(0u); \
+            ? B.data[b_base + ((k_pos) + kr_) * N8 + ((n0 >> 3) + n8_)] : uvec4(0u); \
     } \
 } while (false)
 
@@ -283,11 +296,24 @@ void main() {
     uint tiles_per = (k_tiles + gl_NumWorkGroups.z - 1u) / gl_NumWorkGroups.z;
     uint k_beg = (gl_WorkGroupID.z * tiles_per) << 5;
     uint k_end = min(k_beg + (tiles_per << 5), pc.K);
+    uint a_base = 0u;
+    uint b_base = 0u;
     uint c_base = gl_WorkGroupID.z * pc.M * pc.N;
 #else
     uint k_beg = 0u;
     uint k_end = pc.K;
-    uint c_base = 0u;
+    uint batch = gl_WorkGroupID.z;
+#if WMMA_MODE == 2
+    uint a_base = batch * pc.K * M8;
+#else
+    uint a_base = batch * pc.M * K8;
+#endif
+#if WMMA_MODE == 1
+    uint b_base = batch * pc.N * K8;
+#else
+    uint b_base = batch * pc.K * N8;
+#endif
+    uint c_base = batch * pc.M * pc.N;
 #endif
 
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c00, c01, c02, c03;

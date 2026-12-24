@@ -69,6 +69,8 @@ typedef struct {
     int32_t         moe_d_ff_shared;
     int32_t         moe_first_layer;
     float           moe_bias_lr;
+    float           moe_cap_factor;
+    int32_t         moe_pe_steps;
 } SilTrainOpts;
 
 /* Benchmarks Kepler 64x64 SGEMM and runs a 1-batch overfit gradient check. Returns 0 on pass. */
