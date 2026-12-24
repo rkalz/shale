@@ -75,7 +75,7 @@ ssh rofael@localhost "cd /mnt/c/Users/aleez/.gemini/antigravity/scratch/shale &&
   - Model-load-once `--score-mc` / `--gen-batch` + native `--grpo` (`d_seq_scales_ring[2]`, race-free via `stage_up_ring[slot]`) + `scripts/rlvr/{verifiers,test_verifiers,run_rlvr_grpo}.py` + `scripts/eval/run_generalist_eval.py` + 7 staged datasets on `F:\shale-data\{evals,rlvr}\`.
   - CPU-only `Shale-300M` v1 `--suite fast` (`avx2_vnni`, 8T): **Base** `ARC-Easy 43.60%` (`51.60%` raw), `PIQA 57.60%` (`58.40%` raw), `HellaSwag 31.20%` (`37.20%` raw), `GSM8K 0/100`, `MBPP 0/100` vs **ORPO** **`45.60%`** (`+2.00%`), **`58.00%`** (`+0.40%`), **`33.60%`** (`+2.40%`), `GSM8K 0/100`, `MBPP 0/100`.
   - See [16 — Generalist Evals & RLVR/GRPO Report](16-generalist-evals-and-rlvr-grpo.md).
-- **Next Up — Wave 13 Between-Runs Master Upgrade Checklist (After `v7` Stage 1 Finishes `12,000` Steps):**
+- **Next Up — Wave 13 Between-Runs Master Upgrade Checklist (After `v7` Stage 1 Finishes `12,000` Steps — full spec in [`17-wave13-between-runs-plan.md`](17-wave13-between-runs-plan.md)):**
   1. **Stage 1 Audit & MoE Diagnostics:**
      - Rebuild `build\win\shale.exe` via `build_desktop.ps1` and run `--wmma-check` (including the new GRPO GPU test).
      - Evaluate Stage 1 on the 5 generalist benchmarks (`ARC-Easy`, `PIQA`, `HellaSwag`, `GSM8K`, `MBPP`) + prose suite vs. `Shale-300M` v1.

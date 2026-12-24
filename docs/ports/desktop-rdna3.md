@@ -125,6 +125,7 @@ bash scripts/desktop/build_desktop.sh
 - [14 — Wave 12: Fine-Grained Sparse MoE (`SIL_FLAG_MOE`, `moe1.3b`/`moe1.5b`, `350.9 MB` `T158`, `320.22 tok/s` RX Burst)](desktop-rdna3/14-wave12-fine-grained-sparse-moe.md)
 - [15 — Wave 12b: 3D Batched Expert WMMA, Persistent `exp_w16` & BF16 Momentum (`10,494.9 tok/s` `moe1.5b`, `-21.7%` `.silckpt`)](desktop-rdna3/15-wave12b-batched-3d-moe-speedup.md)
 - [16 — Generalist Eval Suite (`ARC-Easy`, `PIQA`, `HellaSwag`, `GSM8K`, `MBPP`) & RLVR/GRPO Pipeline](desktop-rdna3/16-generalist-evals-and-rlvr-grpo.md)
+- [17 — Wave 13 Between-Runs Engineering Specification (Post-Stage-1 Playbook)](desktop-rdna3/17-wave13-between-runs-plan.md)
 - [09 — Phase C: `Shale-125M` Organic v5 Pretraining, AMP Loss-Scaling Fix, Desktop Monitor & Replay SFT](desktop-rdna3/09-phase-c-shale-125m-organic-v5.md)
 - [10 — Wave 9 & Overnight `Shale-125M` v6 (`16K`, `1.18B` Tok, `NorMuon + Block AttnRes`) & `SIL_FLAG_FP32_HEAD` Fix (`1.056` Org BPB, `24/24` BLiMP, `24/24` Cloze, `60/64` Gen64, `28/32` RealUse)](desktop-rdna3/10-wave9-and-shale-125m-v6-overnight.md)
 - [11 — Wave 10: `FP16` Tied `lm_head` (`46.81 MB`, `+33%` CPU), Batched `AttnRes` Prefill (`+28.8%`), Vulkan `ORPO` (`29/32` RealUse / `16/16` RC) & Web Chat UI](desktop-rdna3/11-wave10-fp16-head-batched-attnres-orpo-and-web-chat.md)
