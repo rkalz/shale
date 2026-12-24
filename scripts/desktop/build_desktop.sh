@@ -21,7 +21,7 @@ INFER_ENTRIES=(
     embed_lookup_rdna3 rmsnorm_rdna3 attnres_rdna3 gemv_fp32_rdna3 gemv_fp16_rdna3 gemv_q4_0_rdna3 gemv_t158_rdna3
     gemv_glu_q4_0_rdna3 gemv_glu_t158_rdna3
     gemm_fp32_rdna3 gemm_q4_0_rdna3 gemm_t158_rdna3 ffn_act_rdna3 vec_add_rdna3
-    rope_qk_kv_rdna3 kv_pack_rdna3 gqa_attn_rdna3 softcap_rdna3 argmax_rdna3
+    rope_qk_kv_rdna3 kv_pack_rdna3 gqa_attn_rdna3 moe_route_rdna3 softcap_rdna3 argmax_rdna3
 )
 TRAIN_ENTRIES=(
     sgemm_128_rdna3 zero_buf_rdna3 vec_add_tr_rdna3 ste_t158_quant_rdna3

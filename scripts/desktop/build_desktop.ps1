@@ -26,7 +26,7 @@ $inferEntries = @(
     "embed_lookup_rdna3", "rmsnorm_rdna3", "attnres_rdna3", "gemv_fp32_rdna3", "gemv_fp16_rdna3", "gemv_q4_0_rdna3", "gemv_t158_rdna3",
     "gemv_glu_q4_0_rdna3", "gemv_glu_t158_rdna3",
     "gemm_fp32_rdna3", "gemm_q4_0_rdna3", "gemm_t158_rdna3", "ffn_act_rdna3", "vec_add_rdna3",
-    "rope_qk_kv_rdna3", "kv_pack_rdna3", "gqa_attn_rdna3", "softcap_rdna3", "argmax_rdna3"
+    "rope_qk_kv_rdna3", "kv_pack_rdna3", "gqa_attn_rdna3", "moe_route_rdna3", "softcap_rdna3", "argmax_rdna3"
 )
 $trainEntries = @(
     "sgemm_128_rdna3", "zero_buf_rdna3", "vec_add_tr_rdna3", "ste_t158_quant_rdna3",
@@ -80,7 +80,10 @@ $vkOps = @(
     @("OP_SPLITK_ACCUM","tr_splitk_accum"), @("OP_ATTNRES_FWD","tr_attnres_fwd"),
     @("OP_ATTNRES_BWD_DX","tr_attnres_bwd_dx"), @("OP_ATTNRES_BWD_DW","tr_attnres_bwd_dw"),
     @("OP_MUON_PREP","tr_muon_prep"), @("OP_MUON_SCALE","tr_muon_scale"), @("OP_NORMUON_APPLY","tr_normuon_apply"),
-    @("OP_SCALE_ROWS_F16","tr_scale_rows_f16"), @("OP_RHO_MASK","tr_rho_mask")
+    @("OP_SCALE_ROWS_F16","tr_scale_rows_f16"), @("OP_RHO_MASK","tr_rho_mask"),
+    @("OP_MOE_GATE_FWD","tr_moe_gate_fwd"), @("OP_MOE_ASSIGN_SLOTS","tr_moe_assign_slots"), @("OP_MOE_GATHER_F16","tr_moe_gather_f16"),
+    @("OP_MOE_SCATTER_ADD","tr_moe_scatter_add"), @("OP_MOE_BWD_PREP","tr_moe_bwd_prep"),
+    @("OP_MOE_BWD_SCATTER","tr_moe_bwd_scatter"), @("OP_MOE_GATE_BWD_DW","tr_moe_gate_bwd_dw")
 )
 foreach ($p in $vkOps) {
     & $glslang -V --target-env vulkan1.3 "-D$($p[0])" kernels\rdna3_vk_train_ops.comp -o "$spvDir\$($p[1]).spv" | Out-Null

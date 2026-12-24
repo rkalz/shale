@@ -145,6 +145,8 @@ void rmsnorm_rdna3(uint3 gtid : SV_GroupThreadID, uint3 gpid : SV_GroupID) {
 }
 
 /* ---------------- 3. GEMV FP32 ----------------
+ * p5 = route_slot (0=dense, 1..4=MoE routed slot), p6 = expert_stride_bytes, p8 = apply_route_w
+ * t5 = moe_route_buf (uint[0..3]=idx, float[4..7]=weight)
  * SIL_WAVE32 (RX 7900 XTX): 4 rows/WG (4 x Wave32), ZERO groupshared, ZERO barriers!
  * Wave-agnostic (Intel UHD 770 Wave16): 1 row/WG (64 threads) with wg_sum. */
 #ifdef SIL_WAVE32
@@ -155,22 +157,30 @@ void gemv_fp32_rdna3(uint3 gtid : SV_GroupThreadID, uint3 gpid : SV_GroupID) {
     uint r = (gpid.x << 2) + (gtid.x >> 5);
     if (r >= rows) return;
     uint lane = gtid.x & 31u;
+    uint w_byte_off = 0u;
+    float rw = 1.0f;
+    if (p5 != 0u) {
+        uint slot = p5 - 1u;
+        uint e = t5.Load(slot << 2);
+        w_byte_off = e * p6;
+        if (p8 != 0u) rw = asfloat(t5.Load((4u + slot) << 2));
+    }
     uint rbase = r * cols;
     float sum = 0.0f;
     uint c4 = cols >> 2;
     for (uint i = lane; i < c4; i += 32u) {
-        float4 wv = asfloat(t0.Load4((rbase + (i << 2)) << 2));
+        float4 wv = asfloat(t0.Load4(w_byte_off + ((rbase + (i << 2)) << 2)));
         float4 xv = asfloat(t1.Load4((i << 2) << 2));
         sum += dot(wv, xv);
     }
     for (uint c = (c4 << 2) + lane; c < cols; c += 32u) {
-        sum += asfloat(t0.Load((rbase + c) << 2)) * asfloat(t1.Load(c << 2));
+        sum += asfloat(t0.Load(w_byte_off + ((rbase + c) << 2))) * asfloat(t1.Load(c << 2));
     }
     float total = WaveActiveSum(sum);
     if (lane == 0u) {
         uint oi = out_off + r;
         float prev = (accum != 0u) ? asfloat(u0.Load(oi << 2)) : 0.0f;
-        u0.Store(oi << 2, asuint(prev + total));
+        u0.Store(oi << 2, asuint(prev + total * rw));
     }
 }
 #else
@@ -180,22 +190,30 @@ void gemv_fp32_rdna3(uint3 gtid : SV_GroupThreadID, uint3 gpid : SV_GroupID) {
     uint r = gpid.x;
     if (r >= rows) return;
     uint tid = gtid.x;
+    uint w_byte_off = 0u;
+    float rw = 1.0f;
+    if (p5 != 0u) {
+        uint slot = p5 - 1u;
+        uint e = t5.Load(slot << 2);
+        w_byte_off = e * p6;
+        if (p8 != 0u) rw = asfloat(t5.Load((4u + slot) << 2));
+    }
     uint rbase = r * cols;
     float sum = 0.0f;
     uint c4 = cols >> 2;
     for (uint i = tid; i < c4; i += 64u) {
-        float4 wv = asfloat(t0.Load4((rbase + (i << 2)) << 2));
+        float4 wv = asfloat(t0.Load4(w_byte_off + ((rbase + (i << 2)) << 2)));
         float4 xv = asfloat(t1.Load4((i << 2) << 2));
         sum += dot(wv, xv);
     }
     for (uint c = (c4 << 2) + tid; c < cols; c += 64u) {
-        sum += asfloat(t0.Load((rbase + c) << 2)) * asfloat(t1.Load(c << 2));
+        sum += asfloat(t0.Load(w_byte_off + ((rbase + c) << 2))) * asfloat(t1.Load(c << 2));
     }
     float total = wg_sum(sum, tid, 64u);
     if (tid == 0u) {
         uint oi = out_off + r;
         float prev = (accum != 0u) ? asfloat(u0.Load(oi << 2)) : 0.0f;
-        u0.Store(oi << 2, asuint(prev + total));
+        u0.Store(oi << 2, asuint(prev + total * rw));
     }
 }
 #endif
@@ -269,6 +287,8 @@ void gemv_fp16_rdna3(uint3 gtid : SV_GroupThreadID, uint3 gpid : SV_GroupID) {
 #endif
 
 /* ---------------- 4. GEMV Q4_0 ----------------
+ * p5 = route_slot (0=dense, 1..4=MoE slot), p6 = q_stride_bytes, p7 = s_stride_elems, p8 = apply_route_w
+ * t5 = moe_route_buf (uint[0..3]=idx, float[4..7]=weight)
  * SIL_WAVE32 (RX 7900 XTX): 4 rows/WG (4 x Wave32), ZERO LDS, ZERO barriers!
  *   x stays hot in RDNA 3 L0/L1/L2/Infinity Cache; avoids LDS barriers & keeps 4x more WGs in flight.
  * Wave-agnostic (Intel UHD 770 Wave16): 16 rows/WG with LDS sX[512] cache (~3x faster on Xe-LP). */
@@ -280,10 +300,19 @@ void gemv_q4_0_rdna3(uint3 gtid : SV_GroupThreadID, uint3 gpid : SV_GroupID) {
     uint r = (gpid.x << 2) + (gtid.x >> 5);
     if (r >= rows) return;
     uint lane = gtid.x & 31u;
+    uint q_off = 0u, s_off = 0u;
+    float rw = 1.0f;
+    if (p5 != 0u) {
+        uint slot = p5 - 1u;
+        uint e = t5.Load(slot << 2);
+        q_off = e * p6;
+        s_off = e * p7;
+        if (p8 != 0u) rw = asfloat(t5.Load((4u + slot) << 2));
+    }
     uint nb = padded_cols >> 5;
     uint row_qb = padded_cols >> 1;
-    uint qbase = r * row_qb;
-    uint sbase = r * nb;
+    uint qbase = q_off + r * row_qb;
+    uint sbase = s_off + r * nb;
 
     float sum = 0.0f;
     for (uint b = lane; b < nb; b += 32u) {
@@ -312,7 +341,7 @@ void gemv_q4_0_rdna3(uint3 gtid : SV_GroupThreadID, uint3 gpid : SV_GroupID) {
     if (lane == 0u) {
         uint oi = out_off + r;
         float prev = (accum != 0u) ? asfloat(u0.Load(oi << 2)) : 0.0f;
-        u0.Store(oi << 2, asuint(prev + total));
+        u0.Store(oi << 2, asuint(prev + total * rw));
     }
 }
 #else
@@ -326,10 +355,19 @@ void gemv_q4_0_rdna3(uint3 gtid : SV_GroupThreadID, uint3 gpid : SV_GroupID) {
     uint r_local = tid >> 4;
     uint lane = tid & 15u;
     uint r = (gpid.x << 4) + r_local;
+    uint q_off = 0u, s_off = 0u;
+    float rw = 1.0f;
+    if (p5 != 0u) {
+        uint slot = p5 - 1u;
+        uint e = t5.Load(slot << 2);
+        q_off = e * p6;
+        s_off = e * p7;
+        if (p8 != 0u) rw = asfloat(t5.Load((4u + slot) << 2));
+    }
     uint nb = padded_cols >> 5;
     uint row_qb = padded_cols >> 1;
-    uint qbase = r * row_qb;
-    uint sbase = r * nb;
+    uint qbase = q_off + r * row_qb;
+    uint sbase = s_off + r * nb;
 
     float sum = 0.0f;
     for (uint b0 = 0u; b0 < nb; b0 += 16u) {
@@ -381,12 +419,14 @@ void gemv_q4_0_rdna3(uint3 gtid : SV_GroupThreadID, uint3 gpid : SV_GroupID) {
     if (lane == 0u && r < rows) {
         uint oi = out_off + r;
         float prev = (accum != 0u) ? asfloat(u0.Load(oi << 2)) : 0.0f;
-        u0.Store(oi << 2, asuint(prev + sum));
+        u0.Store(oi << 2, asuint(prev + sum * rw));
     }
 }
 #endif
 
 /* ---------------- 5. GEMV T158 (T2+T3 Split-Byte groupshared LUT, 16 rows/WG) ----------------
+ * p5 = route_slot (0=dense, 1..4=MoE slot), p6 = q_stride_bytes, p7 = s_stride_elems, p8 = apply_route_w
+ * t5 = moe_route_buf (uint[0..3]=idx, float[4..7]=weight)
  * Splits each base-3 byte b in [0..242] via exact hi3 = (b * 228u) >> 11, lo2 = b - hi3 * 9u
  * into s_lut2[64][9] (2.25 KB) + s_lut3[64][27] (6.75 KB) = 9 KB LDS per tile of 64 groups (320 cols). */
 groupshared float s_lut2[64][9];
@@ -400,8 +440,17 @@ void gemv_t158_rdna3(uint3 gtid : SV_GroupThreadID, uint3 gpid : SV_GroupID) {
     uint r_local = tid >> 4;
     uint lane = tid & 15u;
     uint r = (gpid.x << 4) + r_local;
+    uint q_off = 0u, s_off = 0u;
+    float rw = 1.0f;
+    if (p5 != 0u) {
+        uint slot = p5 - 1u;
+        uint e = t5.Load(slot << 2);
+        q_off = e * p6;
+        s_off = e * p7;
+        if (p8 != 0u) rw = asfloat(t5.Load((4u + slot) << 2));
+    }
     uint ng = padded_cols / 5u;
-    uint qbase = r * ng;
+    uint qbase = q_off + r * ng;
 
     float sum = 0.0f;
     for (uint tile_g = 0u; tile_g < ng; tile_g += 64u) {
@@ -463,16 +512,17 @@ void gemv_t158_rdna3(uint3 gtid : SV_GroupThreadID, uint3 gpid : SV_GroupID) {
     }
 #endif
     if (lane == 0u && r < rows) {
-        float sc = read_f16_buf(t1, r);
+        float sc = read_f16_buf(t1, s_off + r);
         uint oi = out_off + r;
         float prev = (accum != 0u) ? asfloat(u0.Load(oi << 2)) : 0.0f;
-        u0.Store(oi << 2, asuint(prev + sum * sc));
+        u0.Store(oi << 2, asuint(prev + sum * sc * rw));
     }
 }
 
 /* ---------------- 5b. Fused FFN GLU Kernels (W1 + W3 + Activation in 1 dispatch) ----------------
  * p0 = d_ff, p1 = cols, p2 = padded_cols, p3 = is_silu
- * t0 = w1.q, t1 = w1.scales, t2 = x, t3 = w3.q, t4 = w3.scales, u0 = hb */
+ * p4 = route_slot (0=dense, 1..4=MoE slot), p5 = q_stride_bytes, p6 = s_stride_elems
+ * t0 = w1.q, t1 = w1.scales, t2 = x, t3 = w3.q, t4 = w3.scales, t5 = moe_route_buf, u0 = hb */
 #ifdef SIL_WAVE32
 [WaveSize(32)]
 [numthreads(128, 1, 1)]
@@ -481,10 +531,16 @@ void gemv_glu_q4_0_rdna3(uint3 gtid : SV_GroupThreadID, uint3 gpid : SV_GroupID)
     uint r = (gpid.x << 2) + (gtid.x >> 5);
     if (r >= rows) return;
     uint lane = gtid.x & 31u;
+    uint q_off = 0u, s_off = 0u;
+    if (p4 != 0u) {
+        uint e = t5.Load((p4 - 1u) << 2);
+        q_off = e * p5;
+        s_off = e * p6;
+    }
     uint nb = padded_cols >> 5;
     uint row_qb = padded_cols >> 1;
-    uint qbase = r * row_qb;
-    uint sbase = r * nb;
+    uint qbase = q_off + r * row_qb;
+    uint sbase = s_off + r * nb;
 
     float sum_g = 0.0f;
     float sum_u = 0.0f;
@@ -531,10 +587,16 @@ void gemv_glu_q4_0_rdna3(uint3 gtid : SV_GroupThreadID, uint3 gpid : SV_GroupID)
     uint r_local = tid >> 4;
     uint lane = tid & 15u;
     uint r = (gpid.x << 4) + r_local;
+    uint q_off = 0u, s_off = 0u;
+    if (p4 != 0u) {
+        uint e = t5.Load((p4 - 1u) << 2);
+        q_off = e * p5;
+        s_off = e * p6;
+    }
     uint nb = padded_cols >> 5;
     uint row_qb = padded_cols >> 1;
-    uint qbase = r * row_qb;
-    uint sbase = r * nb;
+    uint qbase = q_off + r * row_qb;
+    uint sbase = s_off + r * nb;
 
     float sum_g = 0.0f;
     float sum_u = 0.0f;
@@ -614,8 +676,14 @@ void gemv_glu_t158_rdna3(uint3 gtid : SV_GroupThreadID, uint3 gpid : SV_GroupID)
     uint r_local = tid >> 4;
     uint lane = tid & 15u;
     uint r = (gpid.x << 4) + r_local;
+    uint q_off = 0u, s_off = 0u;
+    if (p4 != 0u) {
+        uint e = t5.Load((p4 - 1u) << 2);
+        q_off = e * p5;
+        s_off = e * p6;
+    }
     uint ng = padded_cols / 5u;
-    uint qbase = r * ng;
+    uint qbase = q_off + r * ng;
 
     float sum_g = 0.0f;
     float sum_u = 0.0f;
@@ -690,8 +758,8 @@ void gemv_glu_t158_rdna3(uint3 gtid : SV_GroupThreadID, uint3 gpid : SV_GroupID)
     }
 #endif
     if (lane == 0u && r < rows) {
-        float g = sum_g * read_f16_buf(t1, r);
-        float u = sum_u * read_f16_buf(t4, r);
+        float g = sum_g * read_f16_buf(t1, s_off + r);
+        float u = sum_u * read_f16_buf(t4, s_off + r);
         float out_v = (is_silu != 0u)
             ? ((g / (1.0f + exp(-g))) * u)
             : ((g > 0.0f) ? (g * g * u) : 0.0f);
@@ -1123,6 +1191,61 @@ void attnres_rdna3(uint3 gtid : SV_GroupThreadID, uint3 gpid : SV_GroupID) {
             acc += alpha[k] * v;
         }
         u0.Store((b_off + i) << 2, asuint(acc));
+    }
+}
+
+/* ---------------- 10b. MoE Router (DeepSeek-V3 style, zero CPU sync) ----------------
+ * p0 = d_model, p1 = n_experts (<=32), p2 = top_k (<=4)
+ * t0 = x [d], t1 = router_w [E, d], t2 = router_bias [E]
+ * u0 = moe_route_buf: uint[0..3] = expert idx, float[4..7] = normalized weight */
+groupshared float g_moe_s[32];
+groupshared float g_moe_b[32];
+
+SIL_WAVESIZE_ATTR
+[numthreads(256, 1, 1)]
+void moe_route_rdna3(uint3 gtid : SV_GroupThreadID) {
+    uint d = p0;
+    uint E = min(p1, 32u);
+    uint K = min(p2, min(4u, E));
+    uint tid = gtid.x;
+    for (uint e = 0u; e < E; e++) {
+        uint rbase = e * d;
+        float dot_v = 0.0f;
+        for (uint c = tid; c < d; c += 256u) {
+            dot_v += asfloat(t1.Load((rbase + c) << 2)) * asfloat(t0.Load(c << 2));
+        }
+        float tot = wg_sum(dot_v, tid, 256u);
+        if (tid == 0u) {
+            float se = 1.0f / (1.0f + exp(-tot));
+            g_moe_s[e] = se;
+            g_moe_b[e] = se + asfloat(t2.Load(e << 2));
+        }
+    }
+    if (tid == 0u) {
+        uint idx[4] = { 0u, 0u, 0u, 0u };
+        float sum_s = 0.0f;
+        for (uint j = 0u; j < K; j++) {
+            uint best_e = 0u;
+            float best_v = -1e30f;
+            for (uint e = 0u; e < E; e++) {
+                bool used = false;
+                for (uint p = 0u; p < j; p++) {
+                    if (idx[p] == e) used = true;
+                }
+                if (used) continue;
+                if (g_moe_b[e] > best_v) {
+                    best_v = g_moe_b[e];
+                    best_e = e;
+                }
+            }
+            idx[j] = best_e;
+            sum_s += g_moe_s[best_e];
+        }
+        float inv = 1.0f / (sum_s + 1e-6f);
+        for (uint j = 0u; j < K; j++) {
+            u0.Store(j << 2, idx[j]);
+            u0.Store((4u + j) << 2, asuint(g_moe_s[idx[j]] * inv));
+        }
     }
 }
 

@@ -62,6 +62,13 @@ typedef struct {
     int             mtp_enable;
     float           mtp_weight;
     int             mtp_warmup;
+    /* Wave 12: Fine-Grained Sparse MoE */
+    int32_t         moe_n_experts;
+    int32_t         moe_top_k;
+    int32_t         moe_d_ff_expert;
+    int32_t         moe_d_ff_shared;
+    int32_t         moe_first_layer;
+    float           moe_bias_lr;
 } SilTrainOpts;
 
 /* Benchmarks Kepler 64x64 SGEMM and runs a 1-batch overfit gradient check. Returns 0 on pass. */

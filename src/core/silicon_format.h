@@ -44,8 +44,20 @@ typedef struct {
 #define SIL_FLAG_ATTNRES   (1u << 4) /* Block Attention Residuals (arXiv:2603.15031) */
 #define SIL_FLAG_FP32_HEAD (1u << 5) /* Keep lm_head in FP32 (omitted on disk when tied_embeddings != 0) */
 #define SIL_FLAG_FP16_HEAD (1u << 6) /* Keep lm_head in FP16 (tied token_emb stored as FP16 on disk) */
+#define SIL_FLAG_MOE       (1u << 7) /* Fine-Grained Sparse MoE (SilMoeConfig follows SilConfig on disk) */
 #define SIL_ATTNRES_MAX_SRC 8
+#define SIL_MOE_MAX_EXPERTS 32
+#define SIL_MOE_MAX_TOPK    4
 #define SIL_SOFTCAP_VAL  30.0f
+
+typedef struct {
+    int32_t n_experts;       /* e.g. 16 routed experts */
+    int32_t top_k;           /* e.g. 2 active routed experts per token */
+    int32_t d_ff_expert;     /* per-expert FFN width, e.g. 1024 or 1152 */
+    int32_t d_ff_shared;     /* shared expert FFN width, e.g. 1024 (0 = none) */
+    int32_t first_moe_layer; /* e.g. 1 (layers 0..first_moe_layer-1 dense d_ff) */
+    int32_t reserved[3];     /* 0 */
+} SilMoeConfig;
 
 static inline int32_t sil_attnres_block_size(int32_t n_layers) {
     return (n_layers <= 6) ? 1 : ((n_layers + 5) / 6);
@@ -76,18 +88,26 @@ typedef struct {
     SilMatrix wk;         /* [n_kv_heads * head_dim, d_model] */
     SilMatrix wv;         /* [n_kv_heads * head_dim, d_model] */
     SilMatrix wo;         /* [d_model, n_heads * head_dim] */
-    SilMatrix w1;         /* [d_ff, d_model] (SwiGLU gate) */
-    SilMatrix w3;         /* [d_ff, d_model] (SwiGLU up) */
-    SilMatrix w2;         /* [d_model, d_ff] (SwiGLU down) */
+    SilMatrix w1;         /* [d_ff, d_model] (dense or shared expert SwiGLU/ReLU2 gate) */
+    SilMatrix w3;         /* [d_ff, d_model] (dense or shared expert up) */
+    SilMatrix w2;         /* [d_model, d_ff] (dense or shared expert down) */
+    /* Fine-Grained Sparse MoE fields (active when is_moe != 0) */
+    int32_t    is_moe;
+    float*     router_w;    /* [n_experts, d_model] FP32 */
+    float*     router_bias; /* [n_experts] FP32 (aux-loss-free balancing bias) */
+    SilMatrix* exp_w1;      /* [n_experts] each [d_ff_expert, d_model] */
+    SilMatrix* exp_w3;      /* [n_experts] each [d_ff_expert, d_model] */
+    SilMatrix* exp_w2;      /* [n_experts] each [d_model, d_ff_expert] */
 } SilLayer;
 
 typedef struct {
-    SilConfig cfg;
-    float*    token_emb;  /* [vocab_size, d_model] FP32 for embedding lookup */
-    float*    rms_final;     /* [d_model] */
-    float*    attnres_final; /* [d_model] when arch_flags & SIL_FLAG_ATTNRES */
-    SilMatrix lm_head;    /* [vocab_size, d_model] (in cfg.quant_type) */
-    SilLayer* layers;     /* [n_layers] */
+    SilConfig    cfg;
+    SilMoeConfig moe;
+    float*       token_emb;     /* [vocab_size, d_model] FP32 for embedding lookup */
+    float*       rms_final;     /* [d_model] */
+    float*       attnres_final; /* [d_model] when arch_flags & SIL_FLAG_ATTNRES */
+    SilMatrix    lm_head;       /* [vocab_size, d_model] (in cfg.quant_type) */
+    SilLayer*    layers;        /* [n_layers] */
 } SilModel;
 
 /* Aligned allocation helpers (64-byte cache-line aligned) */
@@ -105,11 +125,13 @@ void sil_quantize_matrix(const float* src_f32, int32_t rows, int32_t cols, int32
 
 /* Model lifecycle */
 SilModel* sil_model_create(const SilConfig* cfg);
+SilModel* sil_model_create_moe(const SilConfig* cfg, const SilMoeConfig* moe);
 void      sil_model_free(SilModel* m);
 SilModel* sil_model_quantize(const SilModel* fp32_model, int32_t target_quant);
 /* head_mode: 0=target_quant, 1=SIL_FLAG_FP32_HEAD, 2=SIL_FLAG_FP16_HEAD */
 SilModel* sil_model_quantize_opts(const SilModel* fp32_model, int32_t target_quant, int head_mode);
 SilModel* sil_model_create_synthetic(const SilConfig* cfg, uint32_t seed);
+SilModel* sil_model_create_synthetic_moe(const SilConfig* cfg, const SilMoeConfig* moe, uint32_t seed);
 SilModel* sil_model_create_synthetic_direct(const SilConfig* cfg, uint32_t seed);
 
 /* Disk I/O */

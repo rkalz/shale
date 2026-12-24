@@ -2517,6 +2517,134 @@ int cmd_self_test(void) {
     }
 #endif
 
+    /* Fine-Grained Sparse MoE save/load round-trip & cross-backend parity */
+    {
+        SilConfig cm = {0};
+        cm.vocab_size = 256;
+        cm.d_model = 64;
+        cm.n_layers = 2;
+        cm.n_heads = 2;
+        cm.n_kv_heads = 1;
+        cm.head_dim = 32;
+        cm.d_ff = 128;
+        cm.max_seq_len = 64;
+        cm.rope_theta = 10000.0f;
+        cm.rms_eps = 1e-5f;
+        cm.quant_type = SIL_QUANT_FP32;
+        cm.tied_embeddings = 1;
+        cm.arch_flags = SIL_FLAG_QKNORM | SIL_FLAG_VRES | SIL_FLAG_SOFTCAP | SIL_FLAG_ATTNRES | SIL_FLAG_MOE;
+        SilMoeConfig mm = {0};
+        mm.n_experts = 4;
+        mm.top_k = 2;
+        mm.d_ff_expert = 64;
+        mm.d_ff_shared = 64;
+        mm.first_moe_layer = 1;
+
+        SilModel* m_fp32 = sil_model_create_synthetic_moe(&cm, &mm, 98765u);
+        SilModel* m_t158 = m_fp32 ? sil_model_quantize_opts(m_fp32, SIL_QUANT_T158, 2) : NULL;
+        const char* moe_tmp = "shale_selftest_moe.sil";
+        SilModel* m_ld = NULL;
+        if (m_t158 && sil_model_save(m_t158, moe_tmp) == 0) {
+            m_ld = sil_model_load(moe_tmp);
+            remove(moe_tmp);
+        }
+        if (m_ld && (m_ld->cfg.arch_flags & SIL_FLAG_MOE) && m_ld->layers[1].is_moe &&
+            !m_ld->layers[0].is_moe && m_ld->moe.n_experts == 4 && m_ld->moe.top_k == 2) {
+            float* moe_ref_logits  = (float*)malloc((size_t)cm.vocab_size * sizeof(float));
+            float* moe_test_logits = (float*)malloc((size_t)cm.vocab_size * sizeof(float));
+            if (!moe_ref_logits || !moe_test_logits) {
+                printf("  [FAIL] SIL MoE logits buffer allocation failed\n");
+                failures++;
+                free(moe_ref_logits);
+                free(moe_test_logits);
+            } else {
+            const int32_t mseq[8] = { 1, 9, 25, 61, 102, 144, 211, 33 };
+            /* SIL_FLAG_FP16_HEAD rounds tied token_emb on save/load; use reloaded model as ref for backend parity */
+            st_run_scalar(m_ld, SIL_KV_FP32, mseq, 8, moe_ref_logits, ref_next);
+            {
+                SilModel* m_ld2 = NULL;
+                if (sil_model_save(m_ld, moe_tmp) == 0) {
+                    m_ld2 = sil_model_load(moe_tmp);
+                    remove(moe_tmp);
+                }
+                if (m_ld2) {
+                    st_run_scalar(m_ld2, SIL_KV_FP32, mseq, 8, moe_test_logits, test_next);
+                    st_check_logits("SIL MoE save/load round-trip", moe_ref_logits, moe_test_logits, cm.vocab_size,
+                                    ref_next, test_next, 8, 1e-6f, 1, &failures);
+                    sil_model_free(m_ld2);
+                } else {
+                    printf("  [FAIL] SIL MoE second save/load round-trip\n");
+                    failures++;
+                }
+            }
+#if SIL_HAVE_X86_AVX1
+            st_run_avx(m_ld, 0, SIL_KV_FP32, mseq, 8, moe_test_logits, test_next);
+            st_check_logits("CPU AVX1 MoE T158+FP16H+AttnRes", moe_ref_logits, moe_test_logits, cm.vocab_size,
+                            ref_next, test_next, 8, 1e-4f, 1, &failures);
+#endif
+#if SIL_HAVE_X86_AVX2
+            {
+                SilAvx2State* ax = avx2_state_create_opts(m_ld, 4, 0, SIL_KV_FP32);
+                if (ax) {
+                    for (int p = 0; p < 8; p++) test_next[p] = avx2_forward_token(ax, mseq[p], p, (p == 7) ? moe_test_logits : NULL);
+                    avx2_state_free(ax);
+                    st_check_logits("CPU AVX2 MoE T158+FP16H+AttnRes", moe_ref_logits, moe_test_logits, cm.vocab_size,
+                                    ref_next, test_next, 8, 1e-4f, 1, &failures);
+                }
+                SilAvx2State* av = avx2_state_create_opts(m_ld, 4, 1, SIL_KV_FP32);
+                if (av) {
+                    for (int p = 0; p < 8; p++) test_next[p] = avx2_forward_token(av, mseq[p], p, (p == 7) ? moe_test_logits : NULL);
+                    avx2_state_free(av);
+                    st_check_logits("CPU AVX2 VNNI MoE T158+FP16H", moe_ref_logits, moe_test_logits, cm.vocab_size,
+                                    ref_next, test_next, 8, 0.50f, 0, &failures);
+                }
+            }
+#endif
+#if SIL_HAVE_D3D12_PC
+            {
+                SilD3d12PcTarget targets[2] = { SIL_D3D12_PC_RDNA3, SIL_D3D12_PC_XE };
+                const char* tnames[2] = { "RDNA3 RX7900XTX MoE T158", "Intel UHD 770 MoE T158" };
+                for (int ti = 0; ti < 2; ti++) {
+                    SilD3d12PcState* dg = d3d12_pc_state_create_kv(m_ld, targets[ti], SIL_KV_FP32, 0, "kernels");
+                    if (!dg) {
+                        printf("  [SKIP] %s (adapter unavailable)\n", tnames[ti]);
+                        continue;
+                    }
+                    for (int p = 0; p < 8; p++) test_next[p] = d3d12_pc_forward_token(dg, mseq[p], p, (p == 7) ? moe_test_logits : NULL);
+                    st_check_logits(tnames[ti], moe_ref_logits, moe_test_logits, cm.vocab_size,
+                                    ref_next, test_next, 8, 1e-4f, 1, &failures);
+                    if (ti == 0) {
+                        int32_t btoks[8] = {0}, rtoks[8] = {0};
+                        SilScalarState* sc = cpu_scalar_create_kv(m_ld, 1, 0, SIL_KV_FP32);
+                        int32_t cur = 1;
+                        for (int p = 0; p < 8; p++) {
+                            rtoks[p] = cpu_scalar_forward_token(sc, cur, p, NULL);
+                            cur = rtoks[p];
+                        }
+                        cpu_scalar_free(sc);
+                        d3d12_pc_forward_burst(dg, 1, 0, 8, btoks);
+                        int bmatch = 0;
+                        for (int p = 0; p < 8; p++) if (btoks[p] == rtoks[p]) bmatch++;
+                        printf("  [%s] %-34s | match=%d/8\n",
+                               (bmatch == 8) ? "PASS" : "FAIL", "RDNA3 MoE Burst Decode (8 steps)", bmatch);
+                        if (bmatch != 8) failures++;
+                    }
+                    d3d12_pc_state_free(dg);
+                }
+            }
+#endif
+            free(moe_ref_logits);
+            free(moe_test_logits);
+            }
+        } else {
+            printf("  [FAIL] SIL MoE synthetic/save/load round-trip\n");
+            failures++;
+        }
+        sil_model_free(m_ld);
+        sil_model_free(m_t158);
+        sil_model_free(m_fp32);
+    }
+
     sil_model_free(t158_flags);
     sil_model_free(fp32_flags);
     sil_model_free(t158);

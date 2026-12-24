@@ -217,38 +217,60 @@ static inline int32_t sil_lm_head_quant(const SilConfig* cfg) {
     return cfg->quant_type;
 }
 
-static size_t sil_model_est_bytes(const SilConfig* cfg) {
+static size_t sil_model_est_bytes_moe(const SilConfig* cfg, const SilMoeConfig* moe) {
     if (!cfg) return 0;
     int32_t qdim  = cfg->n_heads * cfg->head_dim;
     int32_t kvdim = cfg->n_kv_heads * cfg->head_dim;
+    int use_moe = (moe != NULL && (cfg->arch_flags & SIL_FLAG_MOE) != 0 && moe->n_experts > 0);
     size_t total = (size_t)cfg->vocab_size * (size_t)cfg->d_model * sizeof(float)
                  + (size_t)cfg->d_model * sizeof(float)
                  + sil_matrix_est_bytes(cfg->vocab_size, cfg->d_model, sil_lm_head_quant(cfg));
-    size_t per_layer = (size_t)cfg->d_model * sizeof(float) * 2
-                     + sil_matrix_est_bytes(qdim, cfg->d_model, cfg->quant_type)
-                     + sil_matrix_est_bytes(kvdim, cfg->d_model, cfg->quant_type) * 2
-                     + sil_matrix_est_bytes(cfg->d_model, qdim, cfg->quant_type)
-                     + sil_matrix_est_bytes(cfg->d_ff, cfg->d_model, cfg->quant_type) * 2
-                     + sil_matrix_est_bytes(cfg->d_model, cfg->d_ff, cfg->quant_type);
-    if (cfg->use_subln) {
-        per_layer += ((size_t)qdim + (size_t)cfg->d_ff) * sizeof(float);
-    }
     if (cfg->arch_flags & SIL_FLAG_ATTNRES) {
-        per_layer += (size_t)cfg->d_model * sizeof(float) * 2u;
         total += (size_t)cfg->d_model * sizeof(float);
     }
-    total += per_layer * (size_t)cfg->n_layers;
+    for (int32_t l = 0; l < cfg->n_layers; l++) {
+        size_t per_layer = (size_t)cfg->d_model * sizeof(float) * 2
+                         + sil_matrix_est_bytes(qdim, cfg->d_model, cfg->quant_type)
+                         + sil_matrix_est_bytes(kvdim, cfg->d_model, cfg->quant_type) * 2
+                         + sil_matrix_est_bytes(cfg->d_model, qdim, cfg->quant_type);
+        if (use_moe && l >= moe->first_moe_layer) {
+            if (moe->d_ff_shared > 0) {
+                per_layer += sil_matrix_est_bytes(moe->d_ff_shared, cfg->d_model, cfg->quant_type) * 2
+                           + sil_matrix_est_bytes(cfg->d_model, moe->d_ff_shared, cfg->quant_type);
+            }
+            per_layer += ((size_t)moe->n_experts * (size_t)cfg->d_model + (size_t)moe->n_experts) * sizeof(float);
+            per_layer += (size_t)moe->n_experts * (
+                sil_matrix_est_bytes(moe->d_ff_expert, cfg->d_model, cfg->quant_type) * 2
+              + sil_matrix_est_bytes(cfg->d_model, moe->d_ff_expert, cfg->quant_type));
+        } else {
+            per_layer += sil_matrix_est_bytes(cfg->d_ff, cfg->d_model, cfg->quant_type) * 2
+                       + sil_matrix_est_bytes(cfg->d_model, cfg->d_ff, cfg->quant_type);
+        }
+        if (cfg->use_subln) {
+            int32_t sf = (use_moe && l >= moe->first_moe_layer) ? moe->d_ff_shared : cfg->d_ff;
+            per_layer += ((size_t)qdim + (size_t)(sf > 0 ? sf : 0)) * sizeof(float);
+        }
+        if (cfg->arch_flags & SIL_FLAG_ATTNRES) {
+            per_layer += (size_t)cfg->d_model * sizeof(float) * 2u;
+        }
+        total += per_layer;
+    }
     return total;
 }
 
-SilModel* sil_model_create(const SilConfig* cfg) {
+SilModel* sil_model_create_moe(const SilConfig* cfg, const SilMoeConfig* moe) {
     if (!cfg) return NULL;
-    if (!sil_os_mem_can_alloc(sil_model_est_bytes(cfg), "sil_model_create")) return NULL;
+    int use_moe = (moe != NULL && (cfg->arch_flags & SIL_FLAG_MOE) != 0 &&
+                   moe->n_experts > 0 && moe->n_experts <= SIL_MOE_MAX_EXPERTS &&
+                   moe->top_k > 0 && moe->top_k <= SIL_MOE_MAX_TOPK && moe->top_k <= moe->n_experts &&
+                   moe->d_ff_expert > 0);
+    if (!sil_os_mem_can_alloc(sil_model_est_bytes_moe(cfg, use_moe ? moe : NULL), "sil_model_create_moe")) return NULL;
     SilModel* m = (SilModel*)calloc(1, sizeof(SilModel));
     if (!m) return NULL;
     m->cfg = *cfg;
     m->cfg.magic = SIL_MAGIC;
     m->cfg.version = SIL_VERSION;
+    if (use_moe) m->moe = *moe;
     m->token_emb = (float*)sil_alloc_aligned((size_t)cfg->vocab_size * cfg->d_model * sizeof(float));
     m->rms_final = (float*)sil_alloc_aligned((size_t)cfg->d_model * sizeof(float));
     if (!m->token_emb || !m->rms_final) { sil_model_free(m); return NULL; }
@@ -268,12 +290,15 @@ SilModel* sil_model_create(const SilConfig* cfg) {
         L->rms_att = (float*)sil_alloc_aligned((size_t)cfg->d_model * sizeof(float));
         L->rms_ffn = (float*)sil_alloc_aligned((size_t)cfg->d_model * sizeof(float));
         if (!L->rms_att || !L->rms_ffn) { sil_model_free(m); return NULL; }
+        int32_t l_moe = (use_moe && l >= moe->first_moe_layer) ? 1 : 0;
+        L->is_moe = l_moe;
+        int32_t ffn_w = l_moe ? moe->d_ff_shared : cfg->d_ff;
         if (cfg->use_subln) {
             L->rms_sub_att = (float*)sil_alloc_aligned((size_t)qdim * sizeof(float));
-            L->rms_sub_ffn = (float*)sil_alloc_aligned((size_t)cfg->d_ff * sizeof(float));
-            if (!L->rms_sub_att || !L->rms_sub_ffn) { sil_model_free(m); return NULL; }
+            if (ffn_w > 0) L->rms_sub_ffn = (float*)sil_alloc_aligned((size_t)ffn_w * sizeof(float));
+            if (!L->rms_sub_att || (ffn_w > 0 && !L->rms_sub_ffn)) { sil_model_free(m); return NULL; }
             for (int32_t i = 0; i < qdim; i++) L->rms_sub_att[i] = 1.0f;
-            for (int32_t i = 0; i < cfg->d_ff; i++) L->rms_sub_ffn[i] = 1.0f;
+            for (int32_t i = 0; i < ffn_w; i++) L->rms_sub_ffn[i] = 1.0f;
         }
         if (cfg->arch_flags & SIL_FLAG_ATTNRES) {
             L->attnres_att = (float*)sil_alloc_aligned((size_t)cfg->d_model * sizeof(float));
@@ -286,17 +311,49 @@ SilModel* sil_model_create(const SilConfig* cfg) {
         sil_matrix_alloc(&L->wk, kvdim, cfg->d_model, cfg->quant_type);
         sil_matrix_alloc(&L->wv, kvdim, cfg->d_model, cfg->quant_type);
         sil_matrix_alloc(&L->wo, cfg->d_model, qdim, cfg->quant_type);
-        sil_matrix_alloc(&L->w1, cfg->d_ff, cfg->d_model, cfg->quant_type);
-        sil_matrix_alloc(&L->w3, cfg->d_ff, cfg->d_model, cfg->quant_type);
-        sil_matrix_alloc(&L->w2, cfg->d_model, cfg->d_ff, cfg->quant_type);
-        if (!sil_matrix_is_valid(&L->wq) || !sil_matrix_is_valid(&L->wk) || !sil_matrix_is_valid(&L->wv) ||
-            !sil_matrix_is_valid(&L->wo) || !sil_matrix_is_valid(&L->w1) || !sil_matrix_is_valid(&L->w3) ||
-            !sil_matrix_is_valid(&L->w2)) {
+        if (!sil_matrix_is_valid(&L->wq) || !sil_matrix_is_valid(&L->wk) ||
+            !sil_matrix_is_valid(&L->wv) || !sil_matrix_is_valid(&L->wo)) {
             sil_model_free(m);
             return NULL;
         }
+        if (ffn_w > 0) {
+            sil_matrix_alloc(&L->w1, ffn_w, cfg->d_model, cfg->quant_type);
+            sil_matrix_alloc(&L->w3, ffn_w, cfg->d_model, cfg->quant_type);
+            sil_matrix_alloc(&L->w2, cfg->d_model, ffn_w, cfg->quant_type);
+            if (!sil_matrix_is_valid(&L->w1) || !sil_matrix_is_valid(&L->w3) || !sil_matrix_is_valid(&L->w2)) {
+                sil_model_free(m);
+                return NULL;
+            }
+        }
+        if (l_moe) {
+            int32_t E = moe->n_experts;
+            int32_t dfe = moe->d_ff_expert;
+            L->router_w = (float*)sil_alloc_aligned((size_t)E * (size_t)cfg->d_model * sizeof(float));
+            L->router_bias = (float*)sil_alloc_aligned((size_t)E * sizeof(float));
+            L->exp_w1 = (SilMatrix*)calloc((size_t)E, sizeof(SilMatrix));
+            L->exp_w3 = (SilMatrix*)calloc((size_t)E, sizeof(SilMatrix));
+            L->exp_w2 = (SilMatrix*)calloc((size_t)E, sizeof(SilMatrix));
+            if (!L->router_w || !L->router_bias || !L->exp_w1 || !L->exp_w3 || !L->exp_w2) {
+                sil_model_free(m); return NULL;
+            }
+            memset(L->router_w, 0, (size_t)E * (size_t)cfg->d_model * sizeof(float));
+            memset(L->router_bias, 0, (size_t)E * sizeof(float));
+            for (int32_t e = 0; e < E; e++) {
+                sil_matrix_alloc(&L->exp_w1[e], dfe, cfg->d_model, cfg->quant_type);
+                sil_matrix_alloc(&L->exp_w3[e], dfe, cfg->d_model, cfg->quant_type);
+                sil_matrix_alloc(&L->exp_w2[e], cfg->d_model, dfe, cfg->quant_type);
+                if (!sil_matrix_is_valid(&L->exp_w1[e]) || !sil_matrix_is_valid(&L->exp_w3[e]) ||
+                    !sil_matrix_is_valid(&L->exp_w2[e])) {
+                    sil_model_free(m); return NULL;
+                }
+            }
+        }
     }
     return m;
+}
+
+SilModel* sil_model_create(const SilConfig* cfg) {
+    return sil_model_create_moe(cfg, NULL);
 }
 
 void sil_model_free(SilModel* m) {
@@ -321,6 +378,14 @@ void sil_model_free(SilModel* m) {
             sil_matrix_free(&L->w1);
             sil_matrix_free(&L->w3);
             sil_matrix_free(&L->w2);
+            if (L->is_moe) {
+                int32_t E = m->moe.n_experts;
+                sil_free_aligned(L->router_w);
+                sil_free_aligned(L->router_bias);
+                if (L->exp_w1) { for (int32_t e = 0; e < E; e++) sil_matrix_free(&L->exp_w1[e]); free(L->exp_w1); }
+                if (L->exp_w3) { for (int32_t e = 0; e < E; e++) sil_matrix_free(&L->exp_w3[e]); free(L->exp_w3); }
+                if (L->exp_w2) { for (int32_t e = 0; e < E; e++) sil_matrix_free(&L->exp_w2[e]); free(L->exp_w2); }
+            }
         }
         free(m->layers);
     }
@@ -340,6 +405,7 @@ SilModel* sil_model_quantize_opts(const SilModel* src, int32_t target_quant, int
     SilModel* dst = (SilModel*)calloc(1, sizeof(SilModel));
     if (!dst) return NULL;
     dst->cfg = cfg;
+    dst->moe = src->moe;
     size_t emb_elems = (size_t)cfg.vocab_size * cfg.d_model;
     dst->token_emb = (float*)sil_alloc_aligned(emb_elems * sizeof(float));
     dst->rms_final = (float*)sil_alloc_aligned((size_t)cfg.d_model * sizeof(float));
@@ -359,6 +425,7 @@ SilModel* sil_model_quantize_opts(const SilModel* src, int32_t target_quant, int
     for (int32_t l = 0; l < cfg.n_layers; l++) {
         const SilLayer* sL = &src->layers[l];
         SilLayer* dL = &dst->layers[l];
+        dL->is_moe = sL->is_moe;
         dL->rms_att = (float*)sil_alloc_aligned((size_t)cfg.d_model * sizeof(float));
         dL->rms_ffn = (float*)sil_alloc_aligned((size_t)cfg.d_model * sizeof(float));
         if (!dL->rms_att || !dL->rms_ffn) { sil_model_free(dst); return NULL; }
@@ -367,10 +434,13 @@ SilModel* sil_model_quantize_opts(const SilModel* src, int32_t target_quant, int
         if (cfg.use_subln) {
             int32_t qdim = cfg.n_heads * cfg.head_dim;
             dL->rms_sub_att = (float*)sil_alloc_aligned((size_t)qdim * sizeof(float));
-            dL->rms_sub_ffn = (float*)sil_alloc_aligned((size_t)cfg.d_ff * sizeof(float));
-            if (!dL->rms_sub_att || !dL->rms_sub_ffn) { sil_model_free(dst); return NULL; }
+            if (!dL->rms_sub_att) { sil_model_free(dst); return NULL; }
             memcpy(dL->rms_sub_att, sL->rms_sub_att, (size_t)qdim * sizeof(float));
-            memcpy(dL->rms_sub_ffn, sL->rms_sub_ffn, (size_t)cfg.d_ff * sizeof(float));
+            if (sL->rms_sub_ffn && sL->w1.rows > 0) {
+                dL->rms_sub_ffn = (float*)sil_alloc_aligned((size_t)sL->w1.rows * sizeof(float));
+                if (!dL->rms_sub_ffn) { sil_model_free(dst); return NULL; }
+                memcpy(dL->rms_sub_ffn, sL->rms_sub_ffn, (size_t)sL->w1.rows * sizeof(float));
+            }
         }
         if (cfg.arch_flags & SIL_FLAG_ATTNRES) {
             dL->attnres_att = (float*)sil_alloc_aligned((size_t)cfg.d_model * sizeof(float));
@@ -383,14 +453,39 @@ SilModel* sil_model_quantize_opts(const SilModel* src, int32_t target_quant, int
         sil_quantize_matrix(sL->wk.f32, sL->wk.rows, sL->wk.cols, target_quant, &dL->wk);
         sil_quantize_matrix(sL->wv.f32, sL->wv.rows, sL->wv.cols, target_quant, &dL->wv);
         sil_quantize_matrix(sL->wo.f32, sL->wo.rows, sL->wo.cols, target_quant, &dL->wo);
-        sil_quantize_matrix(sL->w1.f32, sL->w1.rows, sL->w1.cols, target_quant, &dL->w1);
-        sil_quantize_matrix(sL->w3.f32, sL->w3.rows, sL->w3.cols, target_quant, &dL->w3);
-        sil_quantize_matrix(sL->w2.f32, sL->w2.rows, sL->w2.cols, target_quant, &dL->w2);
-        if (!sil_matrix_is_valid(&dL->wq) || !sil_matrix_is_valid(&dL->wk) || !sil_matrix_is_valid(&dL->wv) ||
-            !sil_matrix_is_valid(&dL->wo) || !sil_matrix_is_valid(&dL->w1) || !sil_matrix_is_valid(&dL->w3) ||
-            !sil_matrix_is_valid(&dL->w2)) {
-            sil_model_free(dst);
-            return NULL;
+        if (!sil_matrix_is_valid(&dL->wq) || !sil_matrix_is_valid(&dL->wk) ||
+            !sil_matrix_is_valid(&dL->wv) || !sil_matrix_is_valid(&dL->wo)) {
+            sil_model_free(dst); return NULL;
+        }
+        if (sL->w1.rows > 0) {
+            sil_quantize_matrix(sL->w1.f32, sL->w1.rows, sL->w1.cols, target_quant, &dL->w1);
+            sil_quantize_matrix(sL->w3.f32, sL->w3.rows, sL->w3.cols, target_quant, &dL->w3);
+            sil_quantize_matrix(sL->w2.f32, sL->w2.rows, sL->w2.cols, target_quant, &dL->w2);
+            if (!sil_matrix_is_valid(&dL->w1) || !sil_matrix_is_valid(&dL->w3) || !sil_matrix_is_valid(&dL->w2)) {
+                sil_model_free(dst); return NULL;
+            }
+        }
+        if (sL->is_moe) {
+            int32_t E = src->moe.n_experts;
+            dL->router_w = (float*)sil_alloc_aligned((size_t)E * (size_t)cfg.d_model * sizeof(float));
+            dL->router_bias = (float*)sil_alloc_aligned((size_t)E * sizeof(float));
+            dL->exp_w1 = (SilMatrix*)calloc((size_t)E, sizeof(SilMatrix));
+            dL->exp_w3 = (SilMatrix*)calloc((size_t)E, sizeof(SilMatrix));
+            dL->exp_w2 = (SilMatrix*)calloc((size_t)E, sizeof(SilMatrix));
+            if (!dL->router_w || !dL->router_bias || !dL->exp_w1 || !dL->exp_w3 || !dL->exp_w2) {
+                sil_model_free(dst); return NULL;
+            }
+            memcpy(dL->router_w, sL->router_w, (size_t)E * (size_t)cfg.d_model * sizeof(float));
+            memcpy(dL->router_bias, sL->router_bias, (size_t)E * sizeof(float));
+            for (int32_t e = 0; e < E; e++) {
+                sil_quantize_matrix(sL->exp_w1[e].f32, sL->exp_w1[e].rows, sL->exp_w1[e].cols, target_quant, &dL->exp_w1[e]);
+                sil_quantize_matrix(sL->exp_w3[e].f32, sL->exp_w3[e].rows, sL->exp_w3[e].cols, target_quant, &dL->exp_w3[e]);
+                sil_quantize_matrix(sL->exp_w2[e].f32, sL->exp_w2[e].rows, sL->exp_w2[e].cols, target_quant, &dL->exp_w2[e]);
+                if (!sil_matrix_is_valid(&dL->exp_w1[e]) || !sil_matrix_is_valid(&dL->exp_w3[e]) ||
+                    !sil_matrix_is_valid(&dL->exp_w2[e])) {
+                    sil_model_free(dst); return NULL;
+                }
+            }
         }
     }
     return dst;
@@ -415,10 +510,11 @@ static void fill_rand_f32(float* dst, size_t n, float scale, uint32_t* seed) {
     for (size_t i = 0; i < n; i++) dst[i] = xorshift_f(seed) * scale;
 }
 
-SilModel* sil_model_create_synthetic(const SilConfig* cfg, uint32_t seed) {
+SilModel* sil_model_create_synthetic_moe(const SilConfig* cfg, const SilMoeConfig* moe, uint32_t seed) {
     SilConfig fcfg = *cfg;
     fcfg.quant_type = SIL_QUANT_FP32;
-    SilModel* fp32 = sil_model_create(&fcfg);
+    if (moe) fcfg.arch_flags |= SIL_FLAG_MOE;
+    SilModel* fp32 = sil_model_create_moe(&fcfg, moe);
     if (!fp32) return NULL;
     uint32_t s = seed ? seed : 1337u;
     fill_rand_f32(fp32->token_emb, (size_t)cfg->vocab_size * cfg->d_model, 0.04f, &s);
@@ -432,14 +528,33 @@ SilModel* sil_model_create_synthetic(const SilConfig* cfg, uint32_t seed) {
         fill_rand_f32(L->wk.f32, (size_t)L->wk.rows * L->wk.cols, sc, &s);
         fill_rand_f32(L->wv.f32, (size_t)L->wv.rows * L->wv.cols, sc, &s);
         fill_rand_f32(L->wo.f32, (size_t)L->wo.rows * L->wo.cols, sc * 0.5f, &s);
-        fill_rand_f32(L->w1.f32, (size_t)L->w1.rows * L->w1.cols, sc, &s);
-        fill_rand_f32(L->w3.f32, (size_t)L->w3.rows * L->w3.cols, sc, &s);
-        fill_rand_f32(L->w2.f32, (size_t)L->w2.rows * L->w2.cols, 1.0f / sqrtf((float)cfg->d_ff) * 0.5f, &s);
+        if (L->w1.rows > 0) {
+            fill_rand_f32(L->w1.f32, (size_t)L->w1.rows * L->w1.cols, sc, &s);
+            fill_rand_f32(L->w3.f32, (size_t)L->w3.rows * L->w3.cols, sc, &s);
+            fill_rand_f32(L->w2.f32, (size_t)L->w2.rows * L->w2.cols, 1.0f / sqrtf((float)L->w1.rows) * 0.5f, &s);
+        }
+        if (L->is_moe && moe) {
+            fill_rand_f32(L->router_w, (size_t)moe->n_experts * (size_t)cfg->d_model, sc, &s);
+            fill_rand_f32(L->router_bias, (size_t)moe->n_experts, 0.1f, &s);
+            float sce = 1.0f / sqrtf((float)moe->d_ff_expert) * 0.5f;
+            for (int32_t e = 0; e < moe->n_experts; e++) {
+                fill_rand_f32(L->exp_w1[e].f32, (size_t)L->exp_w1[e].rows * L->exp_w1[e].cols, sc, &s);
+                fill_rand_f32(L->exp_w3[e].f32, (size_t)L->exp_w3[e].rows * L->exp_w3[e].cols, sc, &s);
+                fill_rand_f32(L->exp_w2[e].f32, (size_t)L->exp_w2[e].rows * L->exp_w2[e].cols, sce, &s);
+            }
+        }
     }
     if (cfg->quant_type == SIL_QUANT_FP32) return fp32;
-    SilModel* qm = sil_model_quantize(fp32, cfg->quant_type);
+    int head_mode = 0;
+    if (cfg->arch_flags & SIL_FLAG_FP16_HEAD) head_mode = 2;
+    else if (cfg->arch_flags & SIL_FLAG_FP32_HEAD) head_mode = 1;
+    SilModel* qm = sil_model_quantize_opts(fp32, cfg->quant_type, head_mode);
     sil_model_free(fp32);
     return qm;
+}
+
+SilModel* sil_model_create_synthetic(const SilConfig* cfg, uint32_t seed) {
+    return sil_model_create_synthetic_moe(cfg, NULL, seed);
 }
 
 static uint32_t xs32(uint32_t* s) {
@@ -618,6 +733,11 @@ int sil_model_save(const SilModel* m, const char* path) {
     SilConfig disk_cfg = m->cfg;
     if (sil_is_big_endian()) bswap_cfg(&disk_cfg);
     if (fwrite(&disk_cfg, sizeof(SilConfig), 1, f) != 1) { fclose(f); return -1; }
+    if (m->cfg.arch_flags & SIL_FLAG_MOE) {
+        SilMoeConfig disk_moe = m->moe;
+        if (sil_is_big_endian()) sil_bswap32_array((uint32_t*)&disk_moe, sizeof(SilMoeConfig) / 4u);
+        if (fwrite(&disk_moe, sizeof(SilMoeConfig), 1, f) != 1) { fclose(f); return -1; }
+    }
     size_t emb_n = (size_t)m->cfg.vocab_size * m->cfg.d_model;
     int tied_fp16_head = ((m->cfg.arch_flags & SIL_FLAG_FP16_HEAD) != 0) && m->cfg.tied_embeddings;
     int tied_fp32_head = ((m->cfg.arch_flags & SIL_FLAG_FP32_HEAD) != 0) && m->cfg.tied_embeddings && !tied_fp16_head;
@@ -640,7 +760,9 @@ int sil_model_save(const SilModel* m, const char* path) {
         if (m->cfg.use_subln) {
             size_t qdim = (size_t)m->cfg.n_heads * m->cfg.head_dim;
             if (write_floats_le(f, L->rms_sub_att, qdim) != 0) { fclose(f); return -1; }
-            if (write_floats_le(f, L->rms_sub_ffn, (size_t)m->cfg.d_ff) != 0) { fclose(f); return -1; }
+            if (L->rms_sub_ffn && L->w1.rows > 0) {
+                if (write_floats_le(f, L->rms_sub_ffn, (size_t)L->w1.rows) != 0) { fclose(f); return -1; }
+            }
         }
         if (m->cfg.arch_flags & SIL_FLAG_ATTNRES) {
             if (write_floats_le(f, L->attnres_att, (size_t)m->cfg.d_model) != 0) { fclose(f); return -1; }
@@ -650,9 +772,21 @@ int sil_model_save(const SilModel* m, const char* path) {
         if (write_matrix(f, &L->wk) != 0) { fclose(f); return -1; }
         if (write_matrix(f, &L->wv) != 0) { fclose(f); return -1; }
         if (write_matrix(f, &L->wo) != 0) { fclose(f); return -1; }
-        if (write_matrix(f, &L->w1) != 0) { fclose(f); return -1; }
-        if (write_matrix(f, &L->w3) != 0) { fclose(f); return -1; }
-        if (write_matrix(f, &L->w2) != 0) { fclose(f); return -1; }
+        if (L->w1.rows > 0) {
+            if (write_matrix(f, &L->w1) != 0) { fclose(f); return -1; }
+            if (write_matrix(f, &L->w3) != 0) { fclose(f); return -1; }
+            if (write_matrix(f, &L->w2) != 0) { fclose(f); return -1; }
+        }
+        if (L->is_moe) {
+            int32_t E = m->moe.n_experts;
+            if (write_floats_le(f, L->router_w, (size_t)E * (size_t)m->cfg.d_model) != 0) { fclose(f); return -1; }
+            if (write_floats_le(f, L->router_bias, (size_t)E) != 0) { fclose(f); return -1; }
+            for (int32_t e = 0; e < E; e++) {
+                if (write_matrix(f, &L->exp_w1[e]) != 0) { fclose(f); return -1; }
+                if (write_matrix(f, &L->exp_w3[e]) != 0) { fclose(f); return -1; }
+                if (write_matrix(f, &L->exp_w2[e]) != 0) { fclose(f); return -1; }
+            }
+        }
     }
     fclose(f);
     return 0;
@@ -671,7 +805,12 @@ SilModel* sil_model_load(const char* path) {
         fclose(f);
         return NULL;
     }
-    SilModel* m = sil_model_create(&cfg);
+    SilMoeConfig moe = {0};
+    if (cfg.arch_flags & SIL_FLAG_MOE) {
+        if (fread(&moe, sizeof(SilMoeConfig), 1, f) != 1) { fclose(f); return NULL; }
+        if (sil_is_big_endian()) sil_bswap32_array((uint32_t*)&moe, sizeof(SilMoeConfig) / 4u);
+    }
+    SilModel* m = sil_model_create_moe(&cfg, (cfg.arch_flags & SIL_FLAG_MOE) ? &moe : NULL);
     if (!m) { fclose(f); return NULL; }
     size_t emb_n = (size_t)cfg.vocab_size * cfg.d_model;
     int tied_fp16_head = ((cfg.arch_flags & SIL_FLAG_FP16_HEAD) != 0) && cfg.tied_embeddings;
@@ -700,7 +839,9 @@ SilModel* sil_model_load(const char* path) {
         if (cfg.use_subln) {
             size_t qdim = (size_t)cfg.n_heads * cfg.head_dim;
             if (read_floats_le(f, L->rms_sub_att, qdim) != 0) goto err;
-            if (read_floats_le(f, L->rms_sub_ffn, (size_t)cfg.d_ff) != 0) goto err;
+            if (L->rms_sub_ffn && L->w1.rows > 0) {
+                if (read_floats_le(f, L->rms_sub_ffn, (size_t)L->w1.rows) != 0) goto err;
+            }
         }
         if (cfg.arch_flags & SIL_FLAG_ATTNRES) {
             if (read_floats_le(f, L->attnres_att, (size_t)cfg.d_model) != 0) goto err;
@@ -710,9 +851,21 @@ SilModel* sil_model_load(const char* path) {
         if (read_matrix(f, &L->wk) != 0) goto err;
         if (read_matrix(f, &L->wv) != 0) goto err;
         if (read_matrix(f, &L->wo) != 0) goto err;
-        if (read_matrix(f, &L->w1) != 0) goto err;
-        if (read_matrix(f, &L->w3) != 0) goto err;
-        if (read_matrix(f, &L->w2) != 0) goto err;
+        if (L->w1.rows > 0) {
+            if (read_matrix(f, &L->w1) != 0) goto err;
+            if (read_matrix(f, &L->w3) != 0) goto err;
+            if (read_matrix(f, &L->w2) != 0) goto err;
+        }
+        if (L->is_moe) {
+            int32_t E = m->moe.n_experts;
+            if (read_floats_le(f, L->router_w, (size_t)E * (size_t)cfg.d_model) != 0) goto err;
+            if (read_floats_le(f, L->router_bias, (size_t)E) != 0) goto err;
+            for (int32_t e = 0; e < E; e++) {
+                if (read_matrix(f, &L->exp_w1[e]) != 0) goto err;
+                if (read_matrix(f, &L->exp_w3[e]) != 0) goto err;
+                if (read_matrix(f, &L->exp_w2[e]) != 0) goto err;
+            }
+        }
     }
     fclose(f);
     return m;
@@ -723,6 +876,7 @@ err:
 }
 
 static size_t mat_bytes(const SilMatrix* m) {
+    if (m->rows <= 0 || m->cols <= 0) return 0;
     if (m->quant_type == SIL_QUANT_FP32) return (size_t)m->rows * m->cols * sizeof(float);
     if (m->quant_type == SIL_QUANT_FP16) return (size_t)m->rows * m->cols * sizeof(uint16_t);
     return (size_t)m->rows * (m->quant_type == SIL_QUANT_Q4_0 ? (size_t)(m->padded_cols / 2) : (size_t)(m->padded_cols / 5))
@@ -737,13 +891,17 @@ size_t sil_model_active_bytes(const SilModel* m) {
         const SilLayer* L = &m->layers[l];
         b += (size_t)m->cfg.d_model * sizeof(float) * 2;
         if (m->cfg.use_subln) {
-            b += (size_t)(m->cfg.n_heads * m->cfg.head_dim + m->cfg.d_ff) * sizeof(float);
+            b += (size_t)(m->cfg.n_heads * m->cfg.head_dim + (L->w1.rows > 0 ? L->w1.rows : 0)) * sizeof(float);
         }
         if (m->cfg.arch_flags & SIL_FLAG_ATTNRES) {
             b += (size_t)m->cfg.d_model * sizeof(float) * 2u;
         }
         b += mat_bytes(&L->wq) + mat_bytes(&L->wk) + mat_bytes(&L->wv) + mat_bytes(&L->wo);
-        b += mat_bytes(&L->w1) + mat_bytes(&L->w3) + mat_bytes(&L->w2);
+        if (L->w1.rows > 0) b += mat_bytes(&L->w1) + mat_bytes(&L->w3) + mat_bytes(&L->w2);
+        if (L->is_moe) {
+            b += ((size_t)m->moe.n_experts * (size_t)m->cfg.d_model + (size_t)m->moe.n_experts) * sizeof(float);
+            b += (size_t)m->moe.top_k * (mat_bytes(&L->exp_w1[0]) + mat_bytes(&L->exp_w3[0]) + mat_bytes(&L->exp_w2[0]));
+        }
     }
     return b;
 }

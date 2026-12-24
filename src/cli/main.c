@@ -810,10 +810,11 @@ int main(int argc, char** argv) {
                "  --train-bpe <corpus> <out_bpe> [vocab=4096] [max_mb=4]\n"
                "  --train-check\n"
                "  --train-check-dual\n"
-               "  --train <corpus> <bpe> <out_prefix> [--size 2m|13m|25m|50m|85m|125m|300m] [--steps N] [--batch N] [--seq-len N] [--max-seq N]\n"
+               "  --train <corpus> <bpe> <out_prefix> [--size 2m|13m|25m|50m|85m|125m|300m|moe1.3b|moe1.5b] [--steps N] [--batch N] [--seq-len N] [--max-seq N]\n"
                "          [--grad-accum K] [--dual-gpu] [--hd4000-ga M] [--dual-fp16] [--grad-ckpt] [--qat] [--qat-after N] [--sft] [--orpo] [--orpo-lambda F]\n"
                "          [--subln] [--opt adamw|muon|normuon] [--qknorm] [--vres] [--softcap] [--attnres] [--seed U] [--lr-sched wsd|cosine|decay|constant] [--lr F] [--min-lr F]\n"
                "          [--data-offset U64] [--data-len U64] [--rho-keep F] [--rho-after N] [--rho-ref-loss file.silloss] [--mtp] [--mtp-weight F] [--mtp-warmup N]\n"
+               "          [--moe-experts N] [--moe-top-k N] [--moe-dff N] [--moe-shared-dff N] [--moe-first-layer N] [--moe-bias-lr F]\n"
                "          [--ckpt-every N] [--eval-every N] [--eval-corpus path] [--resume file.silckpt]\n"
                "          [--init-from file_fp32.sil] [--tok-cache file.siltok] [--max-train-mb N] [--profile]\n"
                "  --quantize <in_fp32.sil> <out.sil> <q4|t158> [--fp16-head|--fp32-head|--quant-head]\n"
@@ -922,12 +923,20 @@ int main(int argc, char** argv) {
         int mtp_enable = 0;
         float mtp_weight = 0.3f;
         int mtp_warmup = 0;
+        int32_t moe_experts = 0;
+        int32_t moe_top_k = 2;
+        int32_t moe_dff = 0;
+        int32_t moe_shared_dff = -1;
+        int32_t moe_first_layer = 1;
+        float moe_bias_lr = 1e-3f;
         float custom_lr = -1.0f;
         float custom_min_lr = -1.0f;
         for (int i = 5; i < argc; i++) {
             if (strcmp(argv[i], "--size") == 0 && i + 1 < argc) {
                 const char* sz = argv[++i];
-                if (strcmp(sz, "300m") == 0) model_size = 300;
+                if (strcmp(sz, "moe1.5b") == 0) model_size = 1500;
+                else if (strcmp(sz, "moe1.3b") == 0) model_size = 1300;
+                else if (strcmp(sz, "300m") == 0) model_size = 300;
                 else if (strcmp(sz, "125m") == 0) model_size = 125;
                 else if (strcmp(sz, "85m") == 0) model_size = 85;
                 else if (strcmp(sz, "50m") == 0) model_size = 50;
@@ -997,6 +1006,12 @@ int main(int argc, char** argv) {
             else if (strcmp(argv[i], "--mtp") == 0) { mtp_enable = 1; }
             else if (strcmp(argv[i], "--mtp-weight") == 0 && i + 1 < argc) { mtp_enable = 1; mtp_weight = (float)atof(argv[++i]); }
             else if (strcmp(argv[i], "--mtp-warmup") == 0 && i + 1 < argc) { mtp_enable = 1; mtp_warmup = atoi(argv[++i]); }
+            else if (strcmp(argv[i], "--moe-experts") == 0 && i + 1 < argc) { moe_experts = atoi(argv[++i]); }
+            else if (strcmp(argv[i], "--moe-top-k") == 0 && i + 1 < argc) { moe_top_k = atoi(argv[++i]); }
+            else if (strcmp(argv[i], "--moe-dff") == 0 && i + 1 < argc) { moe_dff = atoi(argv[++i]); }
+            else if (strcmp(argv[i], "--moe-shared-dff") == 0 && i + 1 < argc) { moe_shared_dff = atoi(argv[++i]); }
+            else if (strcmp(argv[i], "--moe-first-layer") == 0 && i + 1 < argc) { moe_first_layer = atoi(argv[++i]); }
+            else if (strcmp(argv[i], "--moe-bias-lr") == 0 && i + 1 < argc) { moe_bias_lr = (float)atof(argv[++i]); }
             else if (strcmp(argv[i], "--profile") == 0) { profile_gpu = 1; }
             else if (strcmp(argv[i], "--lr-sched") == 0 && i + 1 < argc) {
                 const char* ls = argv[++i];
@@ -1079,13 +1094,20 @@ int main(int argc, char** argv) {
         }
 
         SilConfig cfg = {0};
+        if (model_size == 1300 || model_size == 1500) {
+            if (moe_experts <= 0) moe_experts = 16;
+            if (moe_dff <= 0) moe_dff = (model_size == 1500) ? 1152 : 1024;
+            if (moe_shared_dff < 0) moe_shared_dff = 1024;
+        }
+        if (moe_experts > 0) arch_flags |= SIL_FLAG_MOE;
+        int base_sz = (model_size == 1300 || model_size == 1500) ? 300 : model_size;
         cfg.vocab_size = bpe->vocab_size;
-        cfg.d_model    = (model_size == 300) ? 1024 : ((model_size == 125) ? 768  : ((model_size == 85) ? 704  : ((model_size == 50) ? 576  : ((model_size == 25) ? 448  : ((model_size == 13) ? 320 : 160)))));
-        cfg.n_layers   = (model_size == 300) ? 24   : ((model_size == 125) ? 18   : ((model_size == 85) ? 16   : ((model_size == 50) ? 14   : ((model_size == 25) ? 12   : ((model_size == 13) ? 10  : 4)))));
-        cfg.n_heads    = (model_size == 300) ? 16   : ((model_size == 125) ? 12   : ((model_size == 85) ? 22   : ((model_size == 50) ? 18   : ((model_size == 25) ? 14   : ((model_size == 13) ? 10  : 5)))));
-        cfg.n_kv_heads = (model_size == 300) ? 4    : ((model_size == 125) ? 4    : ((model_size == 2)  ? 1    : 2));
-        cfg.head_dim   = (model_size == 300) ? 64   : ((model_size == 125) ? 64   : 32);
-        cfg.d_ff       = (model_size == 300) ? 3072 : ((model_size == 125) ? 2048 : ((model_size == 85) ? 1920 : ((model_size == 50) ? 1664 : ((model_size == 25) ? 1280 : ((model_size == 13) ? 960 : 480)))));
+        cfg.d_model    = (base_sz == 300) ? 1024 : ((base_sz == 125) ? 768  : ((base_sz == 85) ? 704  : ((base_sz == 50) ? 576  : ((base_sz == 25) ? 448  : ((base_sz == 13) ? 320 : 160)))));
+        cfg.n_layers   = (base_sz == 300) ? 24   : ((base_sz == 125) ? 18   : ((base_sz == 85) ? 16   : ((base_sz == 50) ? 14   : ((base_sz == 25) ? 12   : ((base_sz == 13) ? 10  : 4)))));
+        cfg.n_heads    = (base_sz == 300) ? 16   : ((base_sz == 125) ? 12   : ((base_sz == 85) ? 22   : ((base_sz == 50) ? 18   : ((base_sz == 25) ? 14   : ((base_sz == 13) ? 10  : 5)))));
+        cfg.n_kv_heads = (base_sz == 300) ? 4    : ((base_sz == 125) ? 4    : ((base_sz == 2)  ? 1    : 2));
+        cfg.head_dim   = (base_sz == 300) ? 64   : ((base_sz == 125) ? 64   : 32);
+        cfg.d_ff       = (base_sz == 300) ? 3072 : ((base_sz == 125) ? 2048 : ((base_sz == 85) ? 1920 : ((base_sz == 50) ? 1664 : ((base_sz == 25) ? 1280 : ((base_sz == 13) ? 960 : 480)))));
         cfg.max_seq_len = max_seq;
         cfg.rope_theta = 10000.0f;
         cfg.rms_eps    = 1e-5f;
@@ -1094,8 +1116,8 @@ int main(int argc, char** argv) {
         cfg.use_subln = use_subln;
         cfg.arch_flags = arch_flags;
 
-        float def_lr = (model_size == 300) ? 2.5e-4f : ((model_size == 125) ? 3e-4f : ((model_size == 85) ? 3e-4f : ((model_size == 50) ? 4e-4f : ((model_size == 25) ? 5e-4f : ((model_size == 13) ? 8e-4f : 1.5e-3f)))));
-        uint32_t def_seed = (model_size == 300) ? 30026u : ((model_size == 125) ? 12526u : ((model_size == 85) ? 8526u : ((model_size == 50) ? 5026u : ((model_size == 25) ? 3026u : ((model_size == 13) ? 2026u : 1337u)))));
+        float def_lr = (base_sz == 300) ? 2.5e-4f : ((base_sz == 125) ? 3e-4f : ((base_sz == 85) ? 3e-4f : ((base_sz == 50) ? 4e-4f : ((base_sz == 25) ? 5e-4f : ((base_sz == 13) ? 8e-4f : 1.5e-3f)))));
+        uint32_t def_seed = (model_size == 1500) ? 150026u : ((model_size == 1300) ? 130026u : ((base_sz == 300) ? 30026u : ((base_sz == 125) ? 12526u : ((base_sz == 85) ? 8526u : ((base_sz == 50) ? 5026u : ((base_sz == 25) ? 3026u : ((base_sz == 13) ? 2026u : 1337u)))))));
         SilTrainOpts opts = {0};
         opts.batch_size   = batch_size;
         opts.seq_len      = seq_len;
@@ -1147,6 +1169,12 @@ int main(int argc, char** argv) {
         opts.mtp_enable    = mtp_enable;
         opts.mtp_weight    = mtp_weight;
         opts.mtp_warmup    = mtp_warmup;
+        opts.moe_n_experts   = moe_experts;
+        opts.moe_top_k       = moe_top_k;
+        opts.moe_d_ff_expert = (moe_dff > 0) ? moe_dff : cfg.d_ff;
+        opts.moe_d_ff_shared = (moe_shared_dff >= 0) ? moe_shared_dff : 0;
+        opts.moe_first_layer = moe_first_layer;
+        opts.moe_bias_lr     = moe_bias_lr;
 
 #if SIL_HAVE_D3D12_PC
         SilModel* fp32 = NULL;

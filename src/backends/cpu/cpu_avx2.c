@@ -5,6 +5,7 @@
 #include "layers/kv_cache.h"
 #include "layers/activation.h"
 #include "layers/attnres.h"
+#include "layers/moe.h"
 
 #if SIL_HAVE_X86_AVX2
 
@@ -43,6 +44,9 @@ typedef struct {
 typedef struct {
     T158Packed32  wq, wk, wv, wo, w1, w3, w2;
     T158SparseCol w2_col;
+    T158Packed32* ew1;
+    T158Packed32* ew3;
+    T158Packed32* ew2;
 } Avx2LayerPack;
 
 /* Thread pool task descriptors */
@@ -86,6 +90,7 @@ struct SilAvx2State {
     float* v0_cur;
     float* ar_pool;
     float* ar_p;
+    float* moe_tmp;
     float* att;          /* [n_heads * max_seq_len] */
     float* logits;
 
@@ -1000,9 +1005,10 @@ static void run_task_slice(SilAvx2State* st, int tid) {
             break;
         }
         case TASK_FFN_RELU2_W3: {
-            int32_t d_ff = st->m->cfg.d_ff;
+            int32_t d_ff = st->task_w->rows;
             uint64_t zeros = 0;
             const SilMatrix* w3 = st->task_w;
+            const T158Packed32* pw3 = st->task_pw;
             int32_t static_chunk = (d_ff + nt - 1) / nt;
             int32_t once = 0;
             for (;;) {
@@ -1032,9 +1038,8 @@ static void run_task_slice(SilAvx2State* st, int tid) {
                             u = st->fast_vnni
                                 ? gemv_q4_0_row_vnni(w3, st->xq_i8, st->xq_scales, st->xq_sums, r)
                                 : gemv_q4_0_row_f32(w3, st->xb, r);
-                        } else if (st->fast_vnni && st->lpack && st->lpack[st->task_layer].w3.data) {
+                        } else if (st->fast_vnni && pw3 && pw3->data) {
                             /* Fast sparse active-row dot product using the already-built INT8 pair LUT */
-                            const T158Packed32* pw3 = &st->lpack[st->task_layer].w3;
                             int32_t rb = r >> 5;
                             int32_t rl = r & 31;
                             int32_t npb = pw3->n_pbytes;
@@ -1227,11 +1232,19 @@ SilAvx2State* avx2_state_create_opts(const SilModel* m, int num_threads, int fas
     int32_t kv_dim = c->n_kv_heads * c->head_dim;
     int32_t d = c->d_model;
 
+    int32_t max_ff = c->d_ff;
+    if (c->arch_flags & SIL_FLAG_MOE) {
+        if (m->moe.d_ff_shared > max_ff) max_ff = m->moe.d_ff_shared;
+        if (m->moe.d_ff_expert > max_ff) max_ff = m->moe.d_ff_expert;
+    }
     st->x      = (float*)sil_os_alloc_aligned((size_t)d * sizeof(float), 64);
     st->xb     = (float*)sil_os_alloc_aligned((size_t)d * sizeof(float), 64);
     st->xb2    = (float*)sil_os_alloc_aligned((size_t)q_dim * sizeof(float), 64);
-    st->hb     = (float*)sil_os_alloc_aligned((size_t)c->d_ff * sizeof(float), 64);
-    st->hb2    = (float*)sil_os_alloc_aligned((size_t)c->d_ff * sizeof(float), 64);
+    st->hb     = (float*)sil_os_alloc_aligned((size_t)max_ff * sizeof(float), 64);
+    st->hb2    = (float*)sil_os_alloc_aligned((size_t)max_ff * sizeof(float), 64);
+    if (c->arch_flags & SIL_FLAG_MOE) {
+        st->moe_tmp = (float*)sil_os_alloc_aligned((size_t)d * sizeof(float), 64);
+    }
     st->q      = (float*)sil_os_alloc_aligned((size_t)q_dim * sizeof(float), 64);
     st->k      = (float*)sil_os_alloc_aligned((size_t)kv_dim * sizeof(float), 64);
     st->v      = (float*)sil_os_alloc_aligned((size_t)kv_dim * sizeof(float), 64);
@@ -1246,8 +1259,8 @@ SilAvx2State* avx2_state_create_opts(const SilModel* m, int num_threads, int fas
     st->px   = (float*)sil_os_alloc_aligned((size_t)AVX2_PREFILL_K * (size_t)d * sizeof(float), 64);
     st->pxb  = (float*)sil_os_alloc_aligned((size_t)AVX2_PREFILL_K * (size_t)d * sizeof(float), 64);
     st->pxb2 = (float*)sil_os_alloc_aligned((size_t)AVX2_PREFILL_K * (size_t)q_dim * sizeof(float), 64);
-    st->phb  = (float*)sil_os_alloc_aligned((size_t)AVX2_PREFILL_K * (size_t)c->d_ff * sizeof(float), 64);
-    st->phb2 = (float*)sil_os_alloc_aligned((size_t)AVX2_PREFILL_K * (size_t)c->d_ff * sizeof(float), 64);
+    st->phb  = (float*)sil_os_alloc_aligned((size_t)AVX2_PREFILL_K * (size_t)max_ff * sizeof(float), 64);
+    st->phb2 = (float*)sil_os_alloc_aligned((size_t)AVX2_PREFILL_K * (size_t)max_ff * sizeof(float), 64);
     st->pq   = (float*)sil_os_alloc_aligned((size_t)AVX2_PREFILL_K * (size_t)q_dim * sizeof(float), 64);
     st->pk   = (float*)sil_os_alloc_aligned((size_t)AVX2_PREFILL_K * (size_t)kv_dim * sizeof(float), 64);
     st->pv   = (float*)sil_os_alloc_aligned((size_t)AVX2_PREFILL_K * (size_t)kv_dim * sizeof(float), 64);
@@ -1259,7 +1272,7 @@ SilAvx2State* avx2_state_create_opts(const SilModel* m, int num_threads, int fas
 
     int32_t max_in = d;
     if (q_dim > max_in) max_in = q_dim;
-    if (c->d_ff > max_in) max_in = c->d_ff;
+    if (max_ff > max_in) max_in = max_ff;
     int32_t max_pcols = ((max_in + 79) / 80) * 80;
     int32_t max_ng = max_pcols / 5;
     st->t158_lut       = (float*)sil_os_alloc_aligned((size_t)max_ng * 256u * sizeof(float), 64);
@@ -1269,7 +1282,7 @@ SilAvx2State* avx2_state_create_opts(const SilModel* m, int num_threads, int fas
     st->xq_i8          = (int8_t*)sil_os_alloc_aligned((size_t)max_pcols, 64);
     st->xq_scales      = (float*)sil_os_alloc_aligned((size_t)(max_pcols / 32 + 4) * sizeof(float), 64);
     st->xq_sums        = (int32_t*)sil_os_alloc_aligned((size_t)(max_pcols / 32 + 4) * sizeof(int32_t), 64);
-    st->active_idx     = (int32_t*)sil_os_alloc_aligned((size_t)c->d_ff * sizeof(int32_t), 64);
+    st->active_idx     = (int32_t*)sil_os_alloc_aligned((size_t)max_ff * sizeof(int32_t), 64);
 
     size_t kv_elems = (size_t)c->n_layers * (size_t)c->max_seq_len * (size_t)kv_dim;
     if (kv_type == SIL_KV_FP16) {
@@ -1302,11 +1315,26 @@ SilAvx2State* avx2_state_create_opts(const SilModel* m, int num_threads, int fas
                 pack_t158_32(&L->wk, &P->wk);
                 pack_t158_32(&L->wv, &P->wv);
                 pack_t158_32(&L->wo, &P->wo);
-                pack_t158_32(&L->w1, &P->w1);
-                pack_t158_32(&L->w3, &P->w3);
-                pack_t158_32(&L->w2, &P->w2);
+                if (L->w1.rows > 0) {
+                    pack_t158_32(&L->w1, &P->w1);
+                    pack_t158_32(&L->w3, &P->w3);
+                    pack_t158_32(&L->w2, &P->w2);
+                }
+                if (L->is_moe) {
+                    int32_t E = m->moe.n_experts;
+                    P->ew1 = (T158Packed32*)calloc((size_t)E, sizeof(T158Packed32));
+                    P->ew3 = (T158Packed32*)calloc((size_t)E, sizeof(T158Packed32));
+                    P->ew2 = (T158Packed32*)calloc((size_t)E, sizeof(T158Packed32));
+                    if (P->ew1 && P->ew3 && P->ew2) {
+                        for (int32_t e = 0; e < E; e++) {
+                            pack_t158_32(&L->exp_w1[e], &P->ew1[e]);
+                            pack_t158_32(&L->exp_w3[e], &P->ew3[e]);
+                            pack_t158_32(&L->exp_w2[e], &P->ew2[e]);
+                        }
+                    }
+                }
             }
-            if (!(c->arch_flags & SIL_FLAG_SILU) && (size_t)d * (size_t)c->d_ff <= (64u * 1024u * 1024u)) {
+            if (!L->is_moe && !(c->arch_flags & SIL_FLAG_SILU) && L->w2.rows > 0 && (size_t)d * (size_t)L->w2.cols <= (64u * 1024u * 1024u)) {
                 pack_t158_sparse_col(&L->w2, &P->w2_col);
             }
         }
@@ -1366,6 +1394,12 @@ void avx2_state_free(SilAvx2State* st) {
             free_t158_32(&st->lpack[l].w3);
             free_t158_32(&st->lpack[l].w2);
             free_t158_sparse_col(&st->lpack[l].w2_col);
+            if (st->m->layers[l].is_moe) {
+                int32_t E = st->m->moe.n_experts;
+                if (st->lpack[l].ew1) { for (int32_t e = 0; e < E; e++) free_t158_32(&st->lpack[l].ew1[e]); free(st->lpack[l].ew1); }
+                if (st->lpack[l].ew3) { for (int32_t e = 0; e < E; e++) free_t158_32(&st->lpack[l].ew3[e]); free(st->lpack[l].ew3); }
+                if (st->lpack[l].ew2) { for (int32_t e = 0; e < E; e++) free_t158_32(&st->lpack[l].ew2[e]); free(st->lpack[l].ew2); }
+            }
         }
         free(st->lpack);
     }
@@ -1383,6 +1417,7 @@ void avx2_state_free(SilAvx2State* st) {
     sil_os_free_aligned(st->v0_cur);
     sil_os_free_aligned(st->ar_pool);
     sil_os_free_aligned(st->ar_p);
+    sil_os_free_aligned(st->moe_tmp);
     sil_os_free_aligned(st->att);
     sil_os_free_aligned(st->logits);
     sil_os_free_aligned(st->px);
@@ -1510,8 +1545,75 @@ static int32_t avx2_forward_token_internal(SilAvx2State* st, int32_t token, int3
             avx2_residual_add(st->x, st->xb, d);
         }
 
-        /* FFN */
+        /* FFN (dense or Fine-Grained Sparse MoE) */
         avx2_rmsnorm(st->xb, st->x, L->rms_ffn, d, c->rms_eps);
+        if (L->is_moe) {
+            float* dst = use_ar ? st->ar_p : st->x;
+            if (L->w1.rows > 0) {
+                int32_t ff = L->w1.rows;
+                if (c->arch_flags & SIL_FLAG_SILU) {
+                    prepare_input_scratch(st, &L->w1, st->xb);
+                    st->task_w = &L->w1; st->task_pw = P ? &P->w1 : NULL; st->task_x = st->xb; st->task_y = st->hb;
+                    dispatch_parallel(st, TASK_GEMV);
+                    st->task_w = &L->w3; st->task_pw = P ? &P->w3 : NULL; st->task_y = st->hb2;
+                    dispatch_parallel(st, TASK_GEMV);
+                    sil_layer_silu_mul_inplace(st->hb, st->hb2, ff);
+                } else {
+                    run_gemv(st, &L->w1, P ? &P->w1 : NULL, st->xb, st->hb);
+                    if (L->w3.quant_type == SIL_QUANT_T158 && !st->fast_vnni) build_t158_lut_f32(st->xb, d, st->t158_lut);
+                    for (int i = 0; i < st->num_threads; i++) st->worker_zeros[i] = 0;
+                    st->task_layer = l; st->task_w = &L->w3; st->task_pw = P ? &P->w3 : NULL;
+                    dispatch_parallel(st, TASK_FFN_RELU2_W3);
+                    uint64_t zeros = 0;
+                    for (int i = 0; i < st->num_threads; i++) zeros += st->worker_zeros[i];
+                    st->ffn_zero_count += zeros;
+                    st->ffn_total_count += (uint64_t)ff;
+                }
+                if (c->use_subln && L->rms_sub_ffn) avx2_rmsnorm(st->hb, st->hb, L->rms_sub_ffn, ff, c->rms_eps);
+                run_gemv(st, &L->w2, P ? &P->w2 : NULL, st->hb, st->moe_tmp);
+                avx2_residual_add(dst, st->moe_tmp, d);
+            }
+            int32_t top_idx[SIL_MOE_MAX_TOPK];
+            float top_w[SIL_MOE_MAX_TOPK];
+            sil_layer_moe_route(st->xb, L->router_w, L->router_bias, d, m->moe.n_experts, m->moe.top_k, top_idx, top_w);
+            for (int32_t j = 0; j < m->moe.top_k; j++) {
+                int32_t e = top_idx[j];
+                float w = top_w[j];
+                const SilMatrix* ew1 = &L->exp_w1[e];
+                const SilMatrix* ew3 = &L->exp_w3[e];
+                const SilMatrix* ew2 = &L->exp_w2[e];
+                const T158Packed32* pw1 = (P && P->ew1) ? &P->ew1[e] : NULL;
+                const T158Packed32* pw3 = (P && P->ew3) ? &P->ew3[e] : NULL;
+                const T158Packed32* pw2 = (P && P->ew2) ? &P->ew2[e] : NULL;
+                int32_t ff = ew1->rows;
+                if (c->arch_flags & SIL_FLAG_SILU) {
+                    prepare_input_scratch(st, ew1, st->xb);
+                    st->task_w = ew1; st->task_pw = pw1; st->task_x = st->xb; st->task_y = st->hb;
+                    dispatch_parallel(st, TASK_GEMV);
+                    st->task_w = ew3; st->task_pw = pw3; st->task_y = st->hb2;
+                    dispatch_parallel(st, TASK_GEMV);
+                    sil_layer_silu_mul_inplace(st->hb, st->hb2, ff);
+                } else {
+                    run_gemv(st, ew1, pw1, st->xb, st->hb);
+                    if (ew3->quant_type == SIL_QUANT_T158 && !st->fast_vnni) build_t158_lut_f32(st->xb, d, st->t158_lut);
+                    for (int i = 0; i < st->num_threads; i++) st->worker_zeros[i] = 0;
+                    st->task_layer = l; st->task_w = ew3; st->task_pw = pw3;
+                    dispatch_parallel(st, TASK_FFN_RELU2_W3);
+                    uint64_t zeros = 0;
+                    for (int i = 0; i < st->num_threads; i++) zeros += st->worker_zeros[i];
+                    st->ffn_zero_count += zeros;
+                    st->ffn_total_count += (uint64_t)ff;
+                }
+                run_gemv(st, ew2, pw2, st->hb, st->moe_tmp);
+                for (int32_t i = 0; i < d; i++) dst[i] += w * st->moe_tmp[i];
+            }
+            if (use_ar && (((l + 1) % ar_s_blk == 0) || (l == c->n_layers - 1))) {
+                memcpy(st->ar_pool + (size_t)ar_n_comp * d, st->ar_p, (size_t)d * sizeof(float));
+                ar_n_comp++;
+                ar_has_p = 0;
+            }
+            continue;
+        }
         if (c->arch_flags & SIL_FLAG_SILU) {
             prepare_input_scratch(st, &L->w1, st->xb);
             st->task_w = &L->w1; st->task_pw = P ? &P->w1 : NULL; st->task_x = st->xb; st->task_y = st->hb;
@@ -1529,6 +1631,7 @@ static int32_t avx2_forward_token_internal(SilAvx2State* st, int32_t token, int3
             for (int i = 0; i < st->num_threads; i++) st->worker_zeros[i] = 0;
             st->task_layer = l;
             st->task_w = &L->w3;
+            st->task_pw = P ? &P->w3 : NULL;
             dispatch_parallel(st, TASK_FFN_RELU2_W3);
             uint64_t zeros = 0;
             for (int i = 0; i < st->num_threads; i++) zeros += st->worker_zeros[i];
@@ -1585,6 +1688,12 @@ int avx2_prefill_tokens(SilAvx2State* st, const int32_t* tokens, int n_tokens, i
     int32_t half_hd = c->head_dim / 2;
 
     int i = 0;
+    if (c->arch_flags & SIL_FLAG_MOE) {
+        for (; i < n_tokens; i++) {
+            avx2_forward_token_internal(st, tokens[i], start_pos + i, NULL, 1);
+        }
+        return 0;
+    }
     int use_ar = (c->arch_flags & SIL_FLAG_ATTNRES) != 0;
     int32_t ar_s_blk = sil_attnres_block_size(c->n_layers);
     while (i + AVX2_PREFILL_K <= n_tokens) {
