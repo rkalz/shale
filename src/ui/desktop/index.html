@@ -228,6 +228,7 @@
             <option value="avx2">i7-13700K (avx2)</option>
             <option value="xe">Intel UHD 770 (xe)</option>
           </select>
+          <label class="sub" style="display:flex;align-items:center;gap:4px"><input type="checkbox" id="chChatFmt" checked> Chat Fmt</label>
           <label class="sub" style="display:flex;align-items:center;gap:4px"><input type="checkbox" id="chRag"> RAG</label>
           <select id="chRagPack" title="RAG Knowledge Pack" style="max-width:190px"><option value="all_v7">All v7 Packs</option></select>
           <label class="sub">k=<input type="number" id="chRagK" min="1" max="6" value="2" style="width:42px"></label>
@@ -657,6 +658,10 @@ function syncChatDropdowns(d) {
                    ms.find(n => n.includes('t158')) || ms[0];
       if (pref) mSel.value = pref;
     }
+    if (!chatInitDone) {
+      const cf = $('chChatFmt'), mn = mSel.value || '';
+      if (cf) cf.checked = !(mn.includes('_base') || mn.includes('_s1') || mn.includes('_s2') || mn.includes('_s3'));
+    }
   }
   if (bSel.dataset.k !== bsKey) {
     const prev = bSel.value;
@@ -686,6 +691,8 @@ function autoPickBpe() {
   const want = ((mn.includes('v7') || mn.includes('moe')) ? opts.find(o => o.includes('32k')) :
                ((mn.includes('300m') || mn.includes('v6')) ? opts.find(o => o.includes('16k')) : opts.find(o => o.includes('8k')))) || opts[0];
   if (want) $('chBpe').value = want;
+  const cf = $('chChatFmt');
+  if (cf) cf.checked = !(mn.includes('_base') || mn.includes('_s1') || mn.includes('_s2') || mn.includes('_s3'));
 }
 $('chModel').onchange = autoPickBpe;
 function addChatMsg(cls, text, st) {
@@ -721,7 +728,8 @@ async function sendChat() {
         temp: Number($('chTemp').value), top_p: 0.9, min_p: 0.08,
         no_repeat_ngram: 4, use_rag: $('chRag').checked,
         rag_pack: $('chRagPack') ? $('chRagPack').value : 'all_v7',
-        rag_k: Number($('chRagK') ? $('chRagK').value : 1) || 1, chat_fmt: true
+        rag_k: Number($('chRagK') ? $('chRagK').value : 1) || 1,
+        chat_fmt: $('chChatFmt') ? $('chChatFmt').checked : true
       })
     });
     const j = await r.json();

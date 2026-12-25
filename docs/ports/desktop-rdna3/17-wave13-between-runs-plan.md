@@ -8,34 +8,24 @@ This document consolidates every diagnostic finding, hardware telemetry measurem
 
 ---
 
-## 0. Stage 1 Snapshot & Immediate Post-Completion Actions
+## 0. Stage 1 Complete (`step 11,000`, `720.9M` tok) & Verification Status
 
-- **Live Run (`task-3099`):** `Shale-MoE-1.5B` `v7` Stage 1 (`F:\shale-data\logs\v7_moe15b_s1.log`, monitor daemon `task-3333` at `http://localhost:8138`).
-  - Data slice: `[0 .. 1,000,000,000)` of `6,998,753,444` unique `u16-mmap` tokens (`~786.4M` tokens seen across `12,000` steps @ `65,536 tok/step`).
-  - Key flags: `--size moe1.5b --batch 4 --seq-len 1024 --max-seq 2048 --grad-accum 16 --grad-ckpt --rho-keep 0.70 --rho-after 200 --mtp --mtp-weight 0.3 --mtp-warmup 200 --opt normuon --qknorm --vres --softcap --attnres --qat --qat-warmup 500 --moe-bias-lr 0.005 --moe-pe-steps 3 --lr 2.5e-4 --min-lr 1e-4 --lr-sched constant --ckpt-every 500 --eval-every 250`.
-  - **Checkpointing decision:** Keep `--ckpt-every 500` (~55 min/save, ~15.5 GB sequential writes). On the `5 TB` spinning USB3 HDD, sequential writes cause negligible wear and limit max lost work to `< 1` hour.
-- **Last Observed Mid-Run Telemetry (Step `7,200 / 12,000`, `60.0%`):**
-  - Train loss: `2.7189` (`2.5108` at step `7150`) · `t+2` MTP: `3.2399` (`3.0004` at step `7150`) · `qat_a=1.00`.
-  - Best held-out `val_loss`: **`3.6275` (`val_ppl=37.62`)** at step `7,000`.
-  - MoE load balance: **`4.3..9.0%`** (ideal `100%/16 = 6.25%`).
-  - Speed: **`10,033.2 tok/s`** sustained (`~8h 42m` remaining from 4:51 PM).
-  - Live RX 7900 XTX sensors (at step `6,200`): **`100.0%` GFX**, **`347 W / 355 W` TDP (`98%`)**, **`30–41%` Mem Controller**, `2,485 MHz` SCLK / `2,487 MHz` MCLK, `71°C` edge / `94°C` hotspot / `84°C` mem, **`23.0 / 24.5 GB` VRAM** (`~1.5 GB` free).
-
-### Immediate First Commands Once Stage 1 Finishes
-1. Rebuild production `build\win\shale.exe` (and `shale_monitor.exe`) via `scripts/desktop/build_desktop.ps1` (`0` warnings, clean PE imports).
-2. Run `.\build\win\shale.exe --wmma-check` to execute the **10-step GPU `--grpo` check** added to `vk_wmma_train_sanity_check` in commit `1250102` (deferred while Stage 1 trained).
-3. Clean up temporary `build\win\shale_eval.exe` and `build\win\obj_eval\`.
-4. Archive final Stage 1 metrics/curve from `F:\shale-data\logs\v7_moe15b_s1.log` before modifying trainer code.
+- **Stage 1 Run (`v7_moe15b_s1`):** Stopped cleanly after server restart at the intact **`step 11,000`** constant-LR plateau checkpoint (`91.7%` of planned `12K` steps, `720.9M` unique tokens seen at `10,041–10,047 tok/s`, zero schedule penalty since `--lr-sched constant`).
+  - Exported & quantized: `F:\shale-data\models\shale_moe15b_v7_s1_step11k_t158.sil` (**`350.89 MB`**, `T158 + tied FP16 lm_head`, published as GitHub Pre-release **`v1.2.0-moe1.5b-v7-s1`**).
+  - Resumable checkpoint retained: `shale_moe15b_v7_s1.silckpt` (`8,974.7 MB`) + `shale_moe15b_v7_s1_ckpt_fp32.sil` (`5,777.8 MB`).
+  - **Verification:** `build_desktop.ps1` (`0` warnings, clean PE imports), `--self-test` ALL CHECKS PASSED, **`--wmma-check` PASS (incl. 10-step GPU `--grpo` check @ `54,824.6 tok/s`)**, and `--verify` **`100% EXACT` across all 8 backends** (Scalar, AVX1/INT8/KV-FP16/KV-INT8, AVX2, AVX-VNNI, RX 7900 XTX `0.000006`, Intel UHD 770 `0.000010`).
+  - **Checkpointing decision:** Keep `--ckpt-every 500` (~55 min/save) and add rolling **`--ckpt-keep 5`** snapshots (`_ckpt_fp32_s<step>.sil`) for **WSM** trailing-window checkpoint merging ([`arXiv:2507.17634`](https://arxiv.org/abs/2507.17634)).
 
 ---
 
-## 1. Phase 1 — Stage 1 Quality Audit & MoE Expert Inspector (`--inspect-moe`)
+## 1. Phase 1 — Stage 1 Quality Audit & MoE Expert Inspector (`--inspect-moe`) — **COMPLETED**
 
-### 1.1 Generalist + Prose Eval Audit vs. `Shale-300M` v1
-Run `scripts/eval/run_generalist_eval.py` (using `build\win\shale.exe`) + existing `--eval` / `--eval-useful` on `shale_moe15b_v7_s1_t158.sil` (`shale_32k_v7.silbpe`) and compare directly against the published reference ladder:
+### 1.1 Generalist + Balanced Prose Eval Audit vs. `Shale-300M` v1 & External Ladder
+Run `scripts/eval/run_generalist_eval.py` (`--suite fast`, RX 7900 XTX `rdna3`, `10m33s`) + `--eval` / `--eval-useful --rag` on `shale_moe15b_v7_s1_step11k_t158.sil` (`shale_32k_v7.silbpe`):
 
 | Model | Params (Active) | Precision | Train Tokens | `ARC-Easy` | `PIQA` | `HellaSwag` | `GSM8K` | `MBPP` |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`Shale-MoE-1.5B-v7-S1` *(ours, raw flat-LR)*** | `1.5B` (`~300M`) | `T158` (`350.9 MB`) | **`0.72B`** | `41.2%` (**`54.4%` raw**) | **`59.6%`** (`58.4%` raw) | `29.2%` (`33.6%` raw) | `0.0%` *(pre-SFT)* | `0.0%` *(pre-SFT)* |
 | `Shale-300M-v1-Base` *(ours)* | `306M` | `T158` (`89 MB`) | `0.69B` | `43.6%` (`51.6%` raw) | `57.6%` | `31.2%` (`37.2%` raw) | `0.0%` | `0.0%` |
 | `Shale-300M-v1-ORPO` *(ours)* | `306M` | `T158` (`89 MB`) | `0.69B` | **`45.6%`** (`50.8%` raw) | **`58.0%`** | **`33.6%`** (`38.0%` raw) | `0.0%` | `0.0%` |
 | GPT-2 Medium *(OpenAI)* | `355M` | `FP32` | `~10B` | `43.8–49.1%` | `62.9–67.6%` | `31.1–33.3%` | `~0%` | — |
@@ -46,15 +36,20 @@ Run `scripts/eval/run_generalist_eval.py` (using `build\win\shale.exe`) + existi
 | BitNet b1.58 2B4T *(Microsoft)* | `2.0B` | `1.58-bit` (`400 MB`) | `4T` | `74.8%` | `77.1%` | `68.4%` | `58.4%` *(4-shot)* | — |
 | Qwen2.5-1.5B *(Alibaba)* | `1.5B` | `BF16` | `18T` | `76.0%` | `76.1%` | `68.3%` | `56.8%` *(4-shot)* | — |
 
-### 1.2 `--inspect-moe` Expert-Specialization & Knockout Ablation Spec — **CPU Code + Probes + UI Staged (Run Pending Stage 1)**
-**Files:** `src/layers/moe.h`, `src/backends/cpu/cpu_{scalar,avx2}.{h,c}`, `src/eval/eval.{h,c}`, `src/cli/main.c`, `src/ui/desktop/{desktop_monitor.cpp,index.html}`.
-- **Completed while Stage 1 trained (CPU-only, `-Werror`, zero GPU touch):**
-  - Header-only `SilMoeObserver` / `SilMoeRouteInfo` in `src/layers/moe.h` with zero-overhead `NULL` fast path in `cpu_scalar.c` and `cpu_avx2.c`.
-  - Implemented `--inspect-moe` (`RAMP`, `HOPE` co-activation, `PEEP` cosine, `MAESTRO` Markov, `ReLU²` active density, top-6 activating tokens, per-domain `loss`/`ppl`/`bpb`, and optional `--knockout` `ΔLoss` ablation) and `--clone-split-moe` (safe FP32 symmetric perturbation).
-  - Passed `-Werror` builds and `--self-test` on Portable ISO C99, Web `gen_reference.c`, and CPU-only AVX2/VNNI.
-  - Staged `F:\shale-data\v7\eval\moe_probes_v7.tsv`: **`22` fine-grained human sub-domains, `327` passages (`260.0 KB`)**.
-  - Added interactive **`MoE Map`** tab + `GET /api/moe` endpoint in `shale_monitor.exe` (rebuilt, clean PE imports, live on `http://localhost:8138`).
-  - **Pending Stage 1 completion:** run `--inspect-moe --knockout` against `shale_moe15b_v7_s1_t158.sil` and inspect the `23 × 16` heatmap.
+**Balanced Prose & `USEFUL+RAG` (`shale_moe15b_v7_s1_step11k_t158.sil`):**
+- `val_v7_balanced.txt` (`CPU-INT8`): `ValLoss=3.4213` | `PPL=30.61` | `BPB=1.198` | `Top1=37.2%` | `Top5=59.7%` | **`BLiMP=24/24 (100.0%)`** | **`StoryCloze=24/24 (100.0%)`** | **`Gen64=58/64 (90.6%)`**.
+- `USEFUL+RAG` (`rag_wiki_2026.txt`): `InBPB=1.141` | **`OodBPB=1.084`** (`Gap=-0.058`, zero overfitting) | `ECE=0.0365` | **`RealUse=27/32 (84.4%)`** (`RC=14/16`, `Help=13/16`, `Noise=0/12`, raw greedy `Rep4=39.5%`).
+- `AVX-VNNI INT8` (`8P`, live Web Chat): **`146–150 tok/s`** decode / **`193–215 tok/s`** prefill; `rdna3` `--gen-batch`: **`137–158 tok/s`**.
+
+### 1.2 `--inspect-moe` Expert-Specialization & Knockout Ablation — **COMPLETED (`673.42s`, `21` active cats, `368` experts)**
+- **Saved:** `F:\shale-data\evals\results\shale_moe15b_v7_s1_11k_moe.json` (live on `http://localhost:8138` **MoE Map** tab via `GET /api/moe`).
+- **21-Subdomain PPL Spread:** Code **`3.33–7.11`** (`code_sql_shell 3.33`, `code_c_cpp 3.91`, `code_systems_zig_go 5.16`, `code_rust 5.17`, `code_gpu_shaders 7.05`, `code_python 7.11`, `code_js_ts 12.56`), Papers/STEM/Math **`12.30–18.34`** (`papers_cs_ml 12.30`, `oer_physics_chem 15.01`, `math_proofs_latex 15.30`, `chat_instruct_qa 16.02`, `oer_bio_med 16.35`, `papers_nat_sci 16.48`, `wiki2026_history_geo 16.59`, `math_word_arithmetic 18.34`, `se_sysadmin_unix 18.63`), Web/SE **`23.58–33.00`** (`se_programming_qa 23.58`, `web_edu_humanities 23.63`, `web_edu_science 25.67`, `wiki2026_tech_modern 33.00`), **`everyday_diy_cooking 56.17`** (weakest — noisy web/DIY shard!).
+- **Routing & Roles (`368` experts):** Balanced across depth (`L1: 3.56..9.68%`, `L12: 4.57..8.23%`, `L22: 4.46..7.98%`, entropy `2.04–2.42`). Roles: **`160` generalists**, **`38` emerging specialists** (`33–39%` single-domain share), **`170` weak/low-impact** (`L1 E10`: `load=4.4%, ramp=0.00` — classic bias-pushed filler!). **`0` redundant co-firing pairs** (`overlap >= 0.60`). `ReLU²` active neuron density: **`45–55%`**.
+- **Top Critical Experts (Knockout `ΔLoss`):** `L12 E1` (`+0.0187`, math/punctuation), `L17 E9` (`+0.0182`, history/geo), `L21 E13` (`+0.0174`, SQL/shell), `L20 E12` (`+0.0134`, Rust), `L14 E7` (`+0.0133`, nat sci).
+- **Stage 2 Decisions from Inspection:**
+  - Lower **`--moe-bias-lr 0.005 → 0.001`** to let specialists sharpen and stop forcing filler activations like `L1 E10`.
+  - **Skip `--clone-split-moe`** (zero overloaded bottlenecks and zero `>=0.60` redundant pairs).
+  - Fix **`everyday_diy_cooking`** & online `OP_RHO_MASK` noise bias (below).
 
 Probe short fixed passages from all **9 modular `v7` domain shards** (`01_web_edu`, `02_code`, `03_stackexchange`, `04_math_stem`, `05_textbooks_oer`, `06_wikipedia_2026`, `07_papers`, `08_books`, `09_everyday_howto`) and compute:
 1. **`23 × 16 × 9` routing frequency heatmap** (Layers `1..23`, Experts `0..15`, Domains `1..9`) — rendered as a live/static `23 × 16` heatmap tab in `http://localhost:8138`.
@@ -107,12 +102,21 @@ Probe short fixed passages from all **9 modular `v7` domain shards** (`01_web_ed
 3. **3C. Muon Layer-1 Router Input Centering / Normalization ([`arXiv:2610.37914`](https://arxiv.org/abs/2610.37914)):**
    - **File:** `kernels/rdna3_vk_train_ops.comp` (`OP_MOE_GATE_FWD`).
    - Addresses Stage 1's early `0.1..39.9%` spike (Muon drives router inputs at Layer 1 toward a shared mean direction). Subtract batch mean / RMS-normalize router inputs independently before `x · W_gate`.
-4. **3D. Stage 2 Plateau → Stage 3 Cooldown Curriculum:**
-   - **Stage 2 (Plateau):** Stay on `--lr-sched constant` on the next fresh `1B` slice (`--data-offset 1000000000 --data-len 1000000000`, `--ckpt-every 500`), because Stage 1 `val_loss` was still dropping steadily (`-0.046` to `-0.052` per 1K steps at step 5000–5500) and only uses ~11% of the `7.00B` pool. Save plateau checkpoint for future specialist branches.
-   - **Stage 3 (Cooldown):**
-     - Implement **`1 - sqrt(t / T)` decay** (`--lr-sched sqrt_decay`, [`arXiv:2405.18392`](https://arxiv.org/abs/2405.18392)) for a gentler final tail on BitNet 1.58-bit STE weights.
-     - Switch to **long-context `--seq-len 2048 --batch 2 --grad-accum 16`** (same `65,536` tok/step) and **`--rope-theta 50000`** (modern Llama-3/Qwen2.5 style) so positions `1024..2047` are actually trained.
-     - Taper **`--mtp-weight 0.30 → 0.15`**, relax **`--rho-keep 0.70 → 0.85..1.0`** to calibrate formatting/syntax tokens, switch to **`--moe-pe-steps 5`** (or `Turbo-Muon`), and keep router biases frozen (`lr_sched != constant`).
+4. **3D. Stage 2 Plateau → WSM Merge → Stage 3 Annealing & Cooldown Curriculum:**
+   - **Stage 2 (Plateau):** Resume step-`11,000` weights with `--lr-sched constant`, `--moe-bias-lr 0.001`, `--rho-keep 0.85 --rho-drop-top 0.05` (band-pass `OP_RHO_MASK` fixing online noise bias), `--ckpt-every 500 --ckpt-keep 5`, on the next fresh `1B` slice (`--data-offset 1000000000 --data-len 1000000000 --eval-corpus F:\shale-data\v7\val_v7_balanced.txt`).
+   - **WSM / WSD-SWA (`--avg-sil`, [`arXiv:2507.17634`](https://arxiv.org/abs/2507.17634), [`arXiv:2410.05192`](https://arxiv.org/abs/2410.05192)):** Average the last 3–5 trailing `_ckpt_fp32_s<step>.sil` checkpoints for free "synthetic decay" right after Stage 2 (and before final `T158` quantization after Stage 3) to drop iterates off the river-valley walls and smooth `1.58-bit` STE trit-flipping noise.
+   - **Stage 3 (Mid-Training Annealing & Cooldown, [`arXiv:2501.00656`](https://arxiv.org/abs/2501.00656), [`arXiv:2502.02737`](https://arxiv.org/abs/2502.02737), [`arXiv:2506.05209`](https://arxiv.org/abs/2506.05209)):**
+     - **Data-Mix Annealing:** Shift away from noisy web/DIY shards onto highest-density `v7` shards (`05_textbooks_oer`, `06_wikipedia_2026`, `04_math_stem`, clean `02_code`, high-score `01_web_edu`) + **`5–10%` `sft_v7_balanced_v2.txt`**.
+     - Implement **`1 - sqrt(t / T)` decay** (`--lr-sched sqrt_decay`, [`arXiv:2405.18392`](https://arxiv.org/abs/2405.18392)), **`--seq-len 2048 --batch 2 --grad-accum 16`**, **`--rope-theta 50000`**, taper **`--mtp-weight 0.30 → 0.15`**, relax **`--rho-keep 0.85 → 1.0`**, switch to **`--moe-pe-steps 5`** (or `Turbo-Muon`), and keep router biases frozen.
+5. **3E. New High-ROI Human Data Expansion (Anti-Collapse Compliant):**
+   - **Python RLVR (`169 → 5,000+` unit-tested problems):** `codeparrot/apps` (introductory + interview), `BAAI/TACO`, `deepmind/code_contests` (`open-thoughts/CodeContests`).
+   - **Math & STEM:** `EleutherAI/hendrycks_math` (train `7,500`), `HuggingFaceTB/finemath` (`finemath-4plus`, `infiwebmath-4plus`), `MegaMath` (`web-pro` + `code` non-synthetic only).
+   - **Commonsense / Procedural / Science:** Untapped `common-pile/comma_v0.1_training_dataset` subsets (`wikibooks`, `wikiversity`, `pubmed`, `peps`, `ubuntu_irc`), `Essential-Web v1.0` (procedural/tutorial/narrative taxonomy filter), `allenai/openbookqa` (train), `allenai/ai2_arc` (`ARC-Challenge` train only — keep `PIQA`/`HellaSwag` pure OOD).
+6. **3F. Eval Velocity, Few-Shot Base Tracking & UI Polish:**
+   - **Chat Fmt Toggle (`src/ui/desktop/index.html`) — COMPLETED:** Auto-OFF for `_base`/`_s1`/`_s2`/`_s3`, auto-ON for `_sft`/`_orpo`/`_grpo`.
+   - **Few-Shot Base Evals (`scripts/eval/run_generalist_eval.py`):** Add `--few-shot` (`4-shot GSM8K`, `3-shot MBPP`) + base stop strings (`\nQuestion:`, `\n# Task:`).
+   - **`~3×` Faster Evals:** Shared-prompt KV prefix rewind in `--score-mc` + `rdna3_burst` path for greedy `temp=0` `--gen-batch`.
+   - **Verifier-Filtered RFT / STaR (`scripts/rlvr/`):** Before ORPO/GRPO, sample `16` rollouts/prompt on `gsm8k_train` + expanded Python RLVR pool, keep only deterministically passing outputs, run ~200-step SFT warm-up.
 
 ---
 
