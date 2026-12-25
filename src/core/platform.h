@@ -684,7 +684,7 @@ static inline int64_t sil_ftell64(FILE* f) {
 typedef struct {
     const uint8_t* data;
     uint64_t       size;
-#if defined(_WIN32)
+#if defined(_WIN32) && !defined(SIL_XBOX_UWP)
     HANDLE         h_file;
     HANDLE         h_map;
 #endif
@@ -693,7 +693,7 @@ typedef struct {
 static inline int sil_mmap_open(const char* path, SilMmapFile* out) {
     if (!path || !out) return -1;
     memset(out, 0, sizeof(*out));
-#if defined(_WIN32)
+#if defined(_WIN32) && !defined(SIL_XBOX_UWP)
     HANDLE hf = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (hf == INVALID_HANDLE_VALUE) return -1;
     LARGE_INTEGER fsz;
@@ -740,7 +740,7 @@ static inline int sil_mmap_open(const char* path, SilMmapFile* out) {
 
 static inline void sil_mmap_close(SilMmapFile* mf) {
     if (!mf) return;
-#if defined(_WIN32)
+#if defined(_WIN32) && !defined(SIL_XBOX_UWP)
     if (mf->data) UnmapViewOfFile((LPCVOID)mf->data);
     if (mf->h_map) CloseHandle(mf->h_map);
     if (mf->h_file && mf->h_file != INVALID_HANDLE_VALUE) CloseHandle(mf->h_file);
