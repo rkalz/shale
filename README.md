@@ -96,7 +96,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1
 - **Full Index & All Wave Logs**: [`docs/TOC.md`](docs/TOC.md)
 - **Platform Ports**: [Desktop PC (Win + WSL2)](docs/ports/desktop-rdna3.md) | [Web (WASM + WebGPU + WebNN)](docs/ports/web.md) | [Xbox One S (UWP)](docs/ports/xbox-one-s.md)
 - **Benchmarks & Quality**: [`HARDWARE-BENCHMARKS.md`](HARDWARE-BENCHMARKS.md) | [`MODEL-QUALITY.md`](MODEL-QUALITY.md) | [`EXTERNAL-MODELS.md`](EXTERNAL-MODELS.md)
-- **Specs, Citations & Rules**: [`docs/MODEL-ARCHITECTURE.md`](docs/MODEL-ARCHITECTURE.md) | [`docs/SIL-FORMAT.md`](docs/SIL-FORMAT.md) | [`docs/REFERENCES.md`](docs/REFERENCES.md) | [`AGENTS.md`](AGENTS.md)
+- **Specs, Citations & Rules**: [`docs/MODEL-ARCHITECTURE.md`](docs/MODEL-ARCHITECTURE.md) | [`docs/SIL-FORMAT.md`](docs/SIL-FORMAT.md) | [`docs/GLOSSARY.md`](docs/GLOSSARY.md) | [`docs/REFERENCES.md`](docs/REFERENCES.md) | [`AGENTS.md`](AGENTS.md)
 
 ---
 
