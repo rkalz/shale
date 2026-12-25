@@ -935,6 +935,7 @@ int main(int argc, char** argv) {
                "  --backends\n"
                "  --self-test\n"
                "  --train-bpe <corpus> <out_bpe> [vocab=4096] [max_mb=4]\n"
+               "  --build-rag-index <in.txt[,...]> <out.silrag>\n"
                "  --train-check\n"
                "  --train-check-dual\n"
                "  --train <corpus> <bpe> <out_prefix> [--size 2m|13m|25m|50m|85m|125m|300m|moe1.3b|moe1.5b] [--steps N] [--batch N] [--seq-len N] [--max-seq N]\n"
@@ -979,6 +980,30 @@ int main(int argc, char** argv) {
         if (!bpe) return 1;
         bpe_save(bpe, argv[3]);
         bpe_free(bpe);
+        return 0;
+    }
+
+    if (strcmp(argv[1], "--build-rag-index") == 0 && argc >= 4) {
+        double t0 = wall_sec();
+        SilRagIndex* idx = sil_rag_load(argv[2]);
+        if (!idx) {
+            fprintf(stderr, "[RAG] Failed to load source pack(s): %s\n", argv[2]);
+            return 1;
+        }
+        double t1 = wall_sec();
+        if (sil_rag_save(idx, argv[3]) != 0) {
+            fprintf(stderr, "[RAG] Failed to write index: %s\n", argv[3]);
+            sil_rag_free(idx);
+            return 1;
+        }
+        double t2 = wall_sec();
+        long fsz = -1;
+        FILE* ff = fopen(argv[3], "rb");
+        if (ff) { fseek(ff, 0, SEEK_END); fsz = ftell(ff); fclose(ff); }
+        printf("[RAG] Built %s | docs=%d | bytes=%ld (%.2f MB) | build=%.3fs save=%.3fs\n",
+               argv[3], sil_rag_doc_count(idx), fsz, (fsz > 0) ? (double)fsz / (1024.0 * 1024.0) : 0.0,
+               t1 - t0, t2 - t1);
+        sil_rag_free(idx);
         return 0;
     }
 

@@ -2281,21 +2281,35 @@ int cmd_self_test(void) {
         if (!sok) failures++;
     }
 
-    /* 6. Zero-dependency BM25 RAG retrieval check */
+    /* 6. Zero-dependency BM25 RAG retrieval + .silrag mmap round-trip check */
     {
         const char* rag_docs =
             "Jupiter is the largest planet in our solar system and has a Great Red Spot.\n\n"
             "Photosynthesis is the biological process by which green plants convert sunlight into glucose.\n\n"
             "An electric current in metallic wires is measured in units called amperes.\n\n";
+        const char* q = "how do green plants make food with sunlight photosynthesis";
         SilRagIndex* idx = sil_rag_load_buffer(rag_docs, strlen(rag_docs));
         char hit[256] = {0};
-        int n_hits = idx ? sil_rag_query(idx, "how do green plants make food with sunlight photosynthesis", 1, hit, sizeof(hit)) : 0;
-        int rag_ok = (idx && sil_rag_doc_count(idx) == 3 && n_hits == 1 && strstr(hit, "Photosynthesis") != NULL);
-        printf("  [%s] %-34s | docs=%d hits=%d\n",
-               rag_ok ? "PASS" : "FAIL", "BM25 RAG index & top-k query",
-               idx ? sil_rag_doc_count(idx) : 0, n_hits);
+        char hit_mmap[256] = {0};
+        int n_hits = idx ? sil_rag_query(idx, q, 1, hit, sizeof(hit)) : 0;
+        const char* tmp_rag = "shale_selftest_rag.silrag";
+        int save_ok = idx ? (sil_rag_save(idx, tmp_rag) == 0) : 0;
+        SilRagIndex* idx2 = save_ok ? sil_rag_load(tmp_rag) : NULL;
+        int n_hits2 = idx2 ? sil_rag_query(idx2, q, 1, hit_mmap, sizeof(hit_mmap)) : 0;
+        int rag_ok = (idx && idx2 &&
+                      sil_rag_doc_count(idx) == 3 &&
+                      sil_rag_doc_count(idx2) == 3 &&
+                      n_hits == 1 && n_hits2 == 1 &&
+                      strstr(hit, "Photosynthesis") != NULL &&
+                      strcmp(hit, hit_mmap) == 0);
+        printf("  [%s] %-34s | docs=%d hits=%d mmap_parity=%d\n",
+               rag_ok ? "PASS" : "FAIL", "BM25 RAG & .silrag mmap query",
+               idx ? sil_rag_doc_count(idx) : 0, n_hits,
+               (n_hits == n_hits2 && strcmp(hit, hit_mmap) == 0) ? 1 : 0);
         if (!rag_ok) failures++;
+        sil_rag_free(idx2);
         sil_rag_free(idx);
+        remove(tmp_rag);
     }
 
 #if SIL_HAVE_D3D12

@@ -1335,6 +1335,8 @@ static std::string run_chat_generate(const std::string& req_body) {
     if (rag_pack == "all_v7") {
         std::vector<std::string> packs;
         bool has_w26 = (GetFileAttributesA((g_cfg.data_dir + "\\rag_wiki_2026.txt").c_str()) != INVALID_FILE_ATTRIBUTES);
+        FILETIME newest_txt = {0, 0};
+        bool have_txt = false;
         WIN32_FIND_DATAA rfd;
         HANDLE rh = FindFirstFileA((g_cfg.data_dir + "\\rag_*.txt").c_str(), &rfd);
         if (rh != INVALID_HANDLE_VALUE) {
@@ -1342,21 +1344,34 @@ static std::string run_chat_generate(const std::string& req_body) {
                 if (!(rfd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
                     std::string fn = rfd.cFileName;
                     if (has_w26 && fn == "rag_wiki.txt") continue;
-                    if (is_safe_filename(fn, ".txt") && fn.compare(0, 4, "rag_") == 0) packs.push_back(fn);
+                    if (is_safe_filename(fn, ".txt") && fn.compare(0, 4, "rag_") == 0) {
+                        packs.push_back(fn);
+                        if (!have_txt || CompareFileTime(&rfd.ftLastWriteTime, &newest_txt) > 0) {
+                            newest_txt = rfd.ftLastWriteTime;
+                            have_txt = true;
+                        }
+                    }
                 }
             } while (FindNextFileA(rh, &rfd));
             FindClose(rh);
         }
-        std::sort(packs.begin(), packs.end(), [](const std::string& a, const std::string& b) {
-            if (a == "rag_wiki_2026.txt") return true;
-            if (b == "rag_wiki_2026.txt") return false;
-            return a < b;
-        });
-        for (const auto& pn : packs) {
-            if (!rpath.empty()) rpath += ",";
-            rpath += g_cfg.data_dir + "\\" + pn;
+        std::string silrag = g_cfg.data_dir + "\\rag_all_v7.silrag";
+        WIN32_FILE_ATTRIBUTE_DATA sfad;
+        if (have_txt && GetFileAttributesExA(silrag.c_str(), GetFileExInfoStandard, &sfad) &&
+            CompareFileTime(&sfad.ftLastWriteTime, &newest_txt) >= 0) {
+            rpath = silrag;
+        } else {
+            std::sort(packs.begin(), packs.end(), [](const std::string& a, const std::string& b) {
+                if (a == "rag_wiki_2026.txt") return true;
+                if (b == "rag_wiki_2026.txt") return false;
+                return a < b;
+            });
+            for (const auto& pn : packs) {
+                if (!rpath.empty()) rpath += ",";
+                rpath += g_cfg.data_dir + "\\" + pn;
+            }
+            if (rpath.empty()) rpath = g_cfg.data_dir + "\\rag_wiki.txt";
         }
-        if (rpath.empty()) rpath = g_cfg.data_dir + "\\rag_wiki.txt";
     } else if (!rag_pack.empty() && is_safe_filename(rag_pack, ".txt") && rag_pack.compare(0, 4, "rag_") == 0) {
         rpath = g_cfg.data_dir + "\\" + rag_pack;
     } else {

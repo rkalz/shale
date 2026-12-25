@@ -12,8 +12,17 @@ typedef struct SilRagIndex SilRagIndex;
 
 /* Loads \n\n-separated passages (auto-falls back to single-\n if no \n\n exists in legacy packs)
  * from one file or comma-separated multi-file list ("a.txt,b.txt,...") and builds an in-memory
- * global BM25 inverted index. */
+ * global BM25 inverted index. For a single file, auto-detects .silrag binary magic ("SLRG") and
+ * loads zero-copy via sil_mmap_open(). */
 SilRagIndex* sil_rag_load(const char* path);
+
+/* Loads a prebuilt .silrag binary BM25 index zero-copy via sil_mmap_open() (with portable fopen
+ * fallback if mmap is unavailable). */
+SilRagIndex* sil_rag_load_mmap(const char* path);
+
+/* Serializes a BM25 index to a portable .silrag binary file atomically (.tmp + replace).
+ * Returns 0 on success, -1 on error. */
+int sil_rag_save(const SilRagIndex* idx, const char* path);
 
 /* Builds an in-memory BM25 inverted index from a UTF-8 buffer of \n\n-separated (or <|endoftext|>-
  * separated, or legacy single-\n) passages. */

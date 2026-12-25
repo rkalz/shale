@@ -464,13 +464,13 @@ def build_rag_everyday_extended() -> Dict[str, object]:
     return write_pack(out_p, passages)
 
 
-def build_rag_wiki_2026_v2() -> Dict[str, object]:
-    """Expand rag_wiki_2026.txt v2 (~12 MB) from 06_wikipedia_2026.txt (never touches rag_wiki.txt)."""
+def build_rag_wiki_2026_v2(wiki_mb: float = 12.0) -> Dict[str, object]:
+    """Expand rag_wiki_2026.txt v2 (default ~12 MB, configurable via --wiki-mb) from 06_wikipedia_2026.txt (never touches rag_wiki.txt)."""
     out_p = DATA_DIR / "rag_wiki_2026.txt"
     passages = mine_text_domain(
         DOM_DIR / "06_wikipedia_2026.txt",
         "Wiki2026",
-        int(12.0 * MB),
+        int(wiki_mb * MB),
         filter_re=None,
         skip_re=GEO_STUB_RE,
         max_chars=480,
@@ -479,18 +479,62 @@ def build_rag_wiki_2026_v2() -> Dict[str, object]:
     return write_pack(out_p, passages)
 
 
+def build_silrag_index(shale_bin: str, in_paths: List[Path], out_path: Path) -> Dict[str, object]:
+    import subprocess
+    src_arg = ",".join(str(p) for p in in_paths if p.exists())
+    if not src_arg:
+        raise RuntimeError(f"No existing input packs for {out_path}")
+    t0 = time.time()
+    proc = subprocess.run(
+        [shale_bin, "--build-rag-index", src_arg, str(out_path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        check=False,
+    )
+    dt = time.time() - t0
+    if proc.returncode != 0:
+        raise RuntimeError(f"--build-rag-index failed (rc={proc.returncode}):\n{proc.stdout}")
+    log(proc.stdout.strip())
+    return {
+        "file": out_path.name,
+        "bytes": out_path.stat().st_size,
+        "sha256": sha256_file(out_path),
+        "elapsed_sec": round(dt, 2),
+        "sources": [p.name for p in in_paths if p.exists()],
+    }
+
+
 def main() -> int:
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--wiki-mb", type=float, default=12.0, help="Target size in MB for rag_wiki_2026.txt")
+    ap.add_argument("--wiki-only", action="store_true", help="Only rebuild rag_wiki_2026.txt (keep other packs intact)")
+    ap.add_argument("--build-silrag", action="store_true", help="Build rag_wiki_2026.silrag and rag_all_v7.silrag")
+    ap.add_argument("--shale-bin", default="", help="Path to shale binary with --build-rag-index")
+    args = ap.parse_args()
+
     t0 = time.time()
     packs: Dict[str, Dict[str, object]] = {}
-    packs["rag_cli_dev.txt"] = build_rag_cli_dev()
-    packs["rag_reference_almanac.txt"] = build_rag_reference_almanac()
-    packs["rag_everyday_extended.txt"] = build_rag_everyday_extended()
-    packs["rag_wiki_2026.txt"] = build_rag_wiki_2026_v2()
+    if MANIFEST_PATH.exists() and args.wiki_only:
+        try:
+            old = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+            if isinstance(old.get("packs"), dict):
+                packs.update(old["packs"])
+        except Exception:
+            pass
+
+    if not args.wiki_only:
+        packs["rag_cli_dev.txt"] = build_rag_cli_dev()
+        packs["rag_reference_almanac.txt"] = build_rag_reference_almanac()
+        packs["rag_everyday_extended.txt"] = build_rag_everyday_extended()
+    packs["rag_wiki_2026.txt"] = build_rag_wiki_2026_v2(args.wiki_mb)
 
     # Include metadata for existing untouched packs too
-    for fn in ("rag_code_se.txt", "rag_stem_oer.txt", "rag_howto.txt", "rag_shale_docs.txt", "rag_local_custom.txt"):
+    for fn in ("rag_cli_dev.txt", "rag_reference_almanac.txt", "rag_everyday_extended.txt",
+               "rag_code_se.txt", "rag_stem_oer.txt", "rag_howto.txt", "rag_shale_docs.txt", "rag_local_custom.txt"):
         p = DATA_DIR / fn
-        if p.exists():
+        if p.exists() and (not args.wiki_only or fn not in packs or int(packs[fn].get("bytes", -1)) != p.stat().st_size):
             txt = p.read_text(encoding="utf-8", errors="ignore")
             n_docs = len([b for b in txt.split("\n\n") if b.strip()])
             packs[fn] = {
@@ -500,12 +544,26 @@ def main() -> int:
                 "sha256": sha256_file(p),
             }
 
-    manifest = {
+    silrag_indices: Dict[str, Dict[str, object]] = {}
+    if args.build_silrag:
+        if not args.shale_bin:
+            raise SystemExit("--build-silrag requires --shale-bin")
+        ordered_names = sorted(
+            [fn for fn in packs.keys() if fn.startswith("rag_") and fn.endswith(".txt") and fn != "rag_wiki.txt" and (DATA_DIR / fn).exists()],
+            key=lambda a: (0 if a == "rag_wiki_2026.txt" else 1, a),
+        )
+        all_paths = [DATA_DIR / fn for fn in ordered_names]
+        silrag_indices["rag_wiki_2026.silrag"] = build_silrag_index(args.shale_bin, [DATA_DIR / "rag_wiki_2026.txt"], DATA_DIR / "rag_wiki_2026.silrag")
+        silrag_indices["rag_all_v7.silrag"] = build_silrag_index(args.shale_bin, all_paths, DATA_DIR / "rag_all_v7.silrag")
+
+    manifest: Dict[str, object] = {
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "policy": "human-curated / local-system / public-domain / CC-BY-SA; zero AI-generated content",
         "elapsed_sec": round(time.time() - t0, 1),
         "packs": packs,
     }
+    if silrag_indices:
+        manifest["silrag"] = silrag_indices
     MANIFEST_PATH.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     tot_mb = sum(int(v["bytes"]) for v in packs.values()) / MB
     tot_p = sum(int(v["passages"]) for v in packs.values())
