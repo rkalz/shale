@@ -2,6 +2,7 @@
 #define CPU_SCALAR_H
 
 #include "core/silicon_format.h"
+#include "layers/moe.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -13,6 +14,7 @@ SilScalarState* cpu_scalar_create(const SilModel* m, int num_threads, int fast_i
 SilScalarState* cpu_scalar_create_kv(const SilModel* m, int num_threads, int fast_int8, SilKvType kv_type);
 void            cpu_scalar_free(SilScalarState* st);
 void            cpu_scalar_reset_kv(SilScalarState* st);
+void            cpu_scalar_set_moe_observer(SilScalarState* st, const SilMoeObserver* obs);
 int32_t         cpu_scalar_forward_token(SilScalarState* st, int32_t token, int32_t pos, float* out_logits);
 int             cpu_scalar_prefill_tokens(SilScalarState* st, const int32_t* tokens, int n_tokens, int32_t start_pos);
 void            cpu_scalar_build_t158_lut(const float* x, int32_t cols, float* lut_out);

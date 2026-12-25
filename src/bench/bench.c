@@ -12,6 +12,7 @@
 #include "backends/vulkan_wmma/vk_wmma_engine.h"
 #include "runtime/speculative.h"
 #include "runtime/rag.h"
+#include "eval/eval.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -1831,7 +1832,7 @@ int cmd_self_test(void) {
 
     if (!fp32 || !q4 || !t158 || !fp32_flags || !t158_flags) {
         fprintf(stderr, "  [FAIL] Synthetic model allocation failed\n");
-        sil_model_free(t158_flags);
+    sil_model_free(t158_flags);
         sil_model_free(fp32_flags);
         sil_model_free(t158);
         sil_model_free(q4);
@@ -2643,6 +2644,103 @@ int cmd_self_test(void) {
         sil_model_free(m_ld);
         sil_model_free(m_t158);
         sil_model_free(m_fp32);
+    }
+
+    /* Wave 13 CPU-only checks: multi-source BM25 RAG (incl. legacy single-\n), --inspect-moe, --clone-split-moe */
+    {
+        const char* rag_a = "shale_selftest_rag_a.txt";
+        const char* rag_b = "shale_selftest_rag_b.txt";
+        FILE* fa = fopen(rag_a, "wb");
+        FILE* fb = fopen(rag_b, "wb");
+        if (fa && fb) {
+            fputs("[Wiki 2026: Mars] Mars is the fourth planet from the Sun and has two small moons named Phobos and Deimos.\n\n"
+                  "[Wiki 2026: Ocean] Earth oceans cover roughly seventy percent of the planetary surface with saltwater.\n", fa);
+            fputs("Quantum mechanics describes physical nature at the scale of atoms and subatomic particles.\n"
+                  "A compiler translates human-readable source code written in C or Rust into optimized machine instructions.\n"
+                  "photosynthesis converts sunlight carbon dioxide and water into glucose sugar and oxygen gas.\n", fb);
+            fclose(fa);
+            fclose(fb);
+            char comb[128];
+            snprintf(comb, sizeof(comb), "%s,%s", rag_a, rag_b);
+            SilRagIndex* ridx = sil_rag_load(comb);
+            char rbuf[512];
+            int n_docs = ridx ? sil_rag_doc_count(ridx) : 0;
+            int hits = ridx ? sil_rag_query(ridx, "Phobos Deimos moons planet Mars", 3, rbuf, sizeof(rbuf)) : 0;
+            int ok_r = (ridx && n_docs >= 5 && hits >= 1 && strstr(rbuf, "Phobos") != NULL);
+            printf("  [%s] %-34s | docs=%d hits=%d\n", ok_r ? "PASS" : "FAIL", "Multi-source RAG + legacy single-NL", n_docs, hits);
+            if (!ok_r) failures++;
+            if (ridx) sil_rag_free(ridx);
+        } else {
+            if (fa) fclose(fa);
+            if (fb) fclose(fb);
+            printf("  [FAIL] Could not create temp RAG test files\n");
+            failures++;
+        }
+        remove(rag_a);
+        remove(rag_b);
+    }
+    {
+        SilConfig cm = {0};
+        cm.vocab_size = 257; /* 256 byte tokens + EOS=0 */
+        cm.d_model = 64; cm.n_layers = 2; cm.n_heads = 2; cm.n_kv_heads = 1; cm.head_dim = 32;
+        cm.d_ff = 128; cm.max_seq_len = 64; cm.rope_theta = 10000.0f; cm.rms_eps = 1e-5f;
+        cm.quant_type = SIL_QUANT_FP32; cm.tied_embeddings = 1;
+        cm.arch_flags = SIL_FLAG_QKNORM | SIL_FLAG_VRES | SIL_FLAG_SOFTCAP | SIL_FLAG_ATTNRES | SIL_FLAG_MOE;
+        SilMoeConfig mm = {0};
+        mm.n_experts = 4; mm.top_k = 2; mm.d_ff_expert = 64; mm.d_ff_shared = 64; mm.first_moe_layer = 1;
+        const char* p_mod = "shale_selftest_ins_moe.sil";
+        const char* p_spl = "shale_selftest_ins_moe_split.sil";
+        const char* p_bpe = "shale_selftest_ins.silbpe";
+        const char* p_tsv = "shale_selftest_ins_probes.tsv";
+        const char* p_js  = "shale_selftest_ins_out.json";
+
+        SilModel* fm = sil_model_create_synthetic_moe(&cm, &mm, 42424u);
+        char* raw_toks[257];
+        char byte_bufs[257][2];
+        raw_toks[0] = (char*)"<|endoftext|>";
+        for (int i = 0; i < 256; i++) {
+            byte_bufs[i + 1][0] = (char)(i == 0 ? ' ' : i);
+            byte_bufs[i + 1][1] = '\0';
+            raw_toks[i + 1] = byte_bufs[i + 1];
+        }
+        SilBpe* tbpe = bpe_create_v2(BPE_MODE_SHALE, 257, 0, -1, 0, 0, 0, BPE_CHAT_SHALE, raw_toks, NULL, NULL, NULL, NULL);
+        FILE* ft = fopen(p_tsv, "wb");
+        if (ft) {
+            fputs("code_py\tdef hello_world(x): return x * x + 1\n", ft);
+            fputs("prose_en\tThe sun rose slowly over the quiet mountain valley this morning.\n", ft);
+            fclose(ft);
+        }
+        int ok_ins = 0, ok_spl = 0;
+        if (fm && tbpe && sil_model_save(fm, p_mod) == 0 && bpe_save(tbpe, p_bpe) == 0) {
+            if (eval_inspect_moe(p_mod, p_bpe, p_tsv, p_js, "scalar", 1, 32, 1, 16) == 0) {
+                FILE* fj = fopen(p_js, "rb");
+                if (fj) {
+                    char jb[16384];
+                    size_t nr = fread(jb, 1, sizeof(jb) - 1, fj);
+                    jb[nr] = '\0';
+                    fclose(fj);
+                    if (strstr(jb, "\"available\":true") && strstr(jb, "\"ramp\"") && strstr(jb, "\"ko_dloss\"")) {
+                        ok_ins = 1;
+                    }
+                }
+            }
+            if (eval_clone_split_moe(p_mod, p_spl, 1, 0, 2, 1e-3f, 7u) == 0) {
+                SilModel* sm = sil_model_load(p_spl);
+                if (sm && sm->layers[1].is_moe && sm->layers[1].exp_w1[2].f32 != NULL) {
+                    float dsum = 0.0f;
+                    for (int i = 0; i < 64; i++) dsum += fabsf(sm->layers[1].exp_w1[2].f32[i] - sm->layers[1].exp_w1[0].f32[i]);
+                    if (dsum > 0.0f) ok_spl = 1;
+                }
+                if (sm) sil_model_free(sm);
+            }
+        }
+        printf("  [%s] %-34s\n", ok_ins ? "PASS" : "FAIL", "eval_inspect_moe (RAMP+knockout)");
+        printf("  [%s] %-34s\n", ok_spl ? "PASS" : "FAIL", "eval_clone_split_moe (FP32 split)");
+        if (!ok_ins) failures++;
+        if (!ok_spl) failures++;
+        remove(p_mod); remove(p_spl); remove(p_bpe); remove(p_tsv); remove(p_js);
+        if (tbpe) bpe_free(tbpe);
+        if (fm) sil_model_free(fm);
     }
 
     sil_model_free(t158_flags);

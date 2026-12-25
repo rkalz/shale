@@ -659,14 +659,22 @@ static void run_generate(const SilModel* m, const SilBpe* bpe, const char* backe
     char* rag_comb = NULL;
     const char* eff_prompt = prompt;
     if (rag) {
-        char rdoc[440];
-        if (sil_rag_query(rag, prompt, rag_k, rdoc, sizeof(rdoc)) > 0) {
-            size_t rl = strlen(rdoc) + strlen(prompt) + 32u;
-            rag_comb = (char*)malloc(rl);
-            if (rag_comb) {
-                snprintf(rag_comb, rl, "Context: %s\nQuestion: %s", rdoc, prompt);
-                eff_prompt = rag_comb;
+        size_t rcap = (rag_k <= 1) ? 560u : ((size_t)rag_k * 480u);
+        size_t rmax = (size_t)cap * 2u;
+        if (rmax > 3200u) rmax = 3200u;
+        if (rcap > rmax) rcap = rmax;
+        if (rcap < 440u) rcap = 440u;
+        char* rdoc = (char*)malloc(rcap);
+        if (rdoc) {
+            if (sil_rag_query(rag, prompt, rag_k, rdoc, rcap) > 0) {
+                size_t rl = strlen(rdoc) + strlen(prompt) + 32u;
+                rag_comb = (char*)malloc(rl);
+                if (rag_comb) {
+                    snprintf(rag_comb, rl, "Context: %s\nQuestion: %s", rdoc, prompt);
+                    eff_prompt = rag_comb;
+                }
             }
+            free(rdoc);
         }
     }
     char* fmt_buf = NULL;
@@ -832,14 +840,22 @@ static void run_chat_session(const SilModel* m, const SilBpe* bpe, const char* b
         char* rag_comb = NULL;
         const char* eff_line = line;
         if (rag) {
-            char rdoc[440];
-            if (sil_rag_query(rag, line, rag_k, rdoc, sizeof(rdoc)) > 0) {
-                size_t rl = strlen(rdoc) + l + 32u;
-                rag_comb = (char*)malloc(rl);
-                if (rag_comb) {
-                    snprintf(rag_comb, rl, "Context: %s\nQuestion: %s", rdoc, line);
-                    eff_line = rag_comb;
+            size_t rcap = (rag_k <= 1) ? 560u : ((size_t)rag_k * 480u);
+            size_t rmax = (size_t)cap * 2u;
+            if (rmax > 3200u) rmax = 3200u;
+            if (rcap > rmax) rcap = rmax;
+            if (rcap < 440u) rcap = 440u;
+            char* rdoc = (char*)malloc(rcap);
+            if (rdoc) {
+                if (sil_rag_query(rag, line, rag_k, rdoc, rcap) > 0) {
+                    size_t rl = strlen(rdoc) + l + 32u;
+                    rag_comb = (char*)malloc(rl);
+                    if (rag_comb) {
+                        snprintf(rag_comb, rl, "Context: %s\nQuestion: %s", rdoc, line);
+                        eff_line = rag_comb;
+                    }
                 }
+                free(rdoc);
             }
         }
         char* fmt_buf = NULL;
@@ -935,6 +951,8 @@ int main(int argc, char** argv) {
                "  --eval-useful <model.sil> <bpe> <in_valid> <ood_valid> [--chat-fmt] [--rag file.txt]\n"
                "  --score-mc <model.sil> <bpe> <in.tsv> <out.tsv> [--backend B] [--threads N] [--max-items N] [--ctx N]\n"
                "  --gen-batch <model.sil> <bpe> <in.tsv> <out.tsv> [--backend B] [--threads N] [--tokens N] [--n-samples G] [--temp T] [--top-p P] [--min-p F] [--rep-pen R] [--seed U] [--chat-fmt] [--ctx N]\n"
+               "  --inspect-moe <model.sil> <bpe> <probes.tsv> <out.json> [--backend B] [--threads N] [--max-toks N] [--knockout] [--ko-toks N]\n"
+               "  --clone-split-moe <in_fp32.sil> <out_fp32.sil> --layer L --src E0 --dst E1 [--noise F] [--seed U]\n"
                "  --bench <target.sil> [draft.sil]\n"
                "  --bench-power <model.sil> [seconds=2]\n"
                "  --bench-shapes\n"
@@ -1481,6 +1499,37 @@ int main(int argc, char** argv) {
         return eval_gen_batch_tsv(argv[2], argv[3], argv[4], argv[5], backend, threads,
                                   tokens, n_samples, temp, top_p, min_p, rep_pen,
                                   custom_seed, chat_fmt, ctx_override);
+    }
+
+    if (strcmp(argv[1], "--inspect-moe") == 0 && argc >= 6) {
+        const char* backend = "avx2_vnni";
+        int threads = 4;
+        int max_toks = 1024;
+        int do_knockout = 0;
+        int ko_toks = 64;
+        for (int i = 6; i < argc; i++) {
+            if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) backend = argv[++i];
+            else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) threads = atoi(argv[++i]);
+            else if (strcmp(argv[i], "--max-toks") == 0 && i + 1 < argc) max_toks = atoi(argv[++i]);
+            else if (strcmp(argv[i], "--knockout") == 0) do_knockout = 1;
+            else if (strcmp(argv[i], "--ko-toks") == 0 && i + 1 < argc) { ko_toks = atoi(argv[++i]); do_knockout = 1; }
+        }
+        return eval_inspect_moe(argv[2], argv[3], argv[4], argv[5], backend, threads,
+                                max_toks, do_knockout, ko_toks);
+    }
+
+    if (strcmp(argv[1], "--clone-split-moe") == 0 && argc >= 4) {
+        int32_t layer = -1, src_e = -1, dst_e = -1;
+        float noise = 1e-3f;
+        uint32_t seed = 202613u;
+        for (int i = 4; i < argc; i++) {
+            if (strcmp(argv[i], "--layer") == 0 && i + 1 < argc) layer = atoi(argv[++i]);
+            else if (strcmp(argv[i], "--src") == 0 && i + 1 < argc) src_e = atoi(argv[++i]);
+            else if (strcmp(argv[i], "--dst") == 0 && i + 1 < argc) dst_e = atoi(argv[++i]);
+            else if (strcmp(argv[i], "--noise") == 0 && i + 1 < argc) noise = (float)atof(argv[++i]);
+            else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) seed = (uint32_t)strtoul(argv[++i], NULL, 10);
+        }
+        return eval_clone_split_moe(argv[2], argv[3], layer, src_e, dst_e, noise, seed);
     }
 
     if (strcmp(argv[1], "--bench") == 0 && argc >= 3) {

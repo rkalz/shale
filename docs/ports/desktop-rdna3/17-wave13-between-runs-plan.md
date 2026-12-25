@@ -1,6 +1,6 @@
 # 17 — Wave 13 Between-Runs Engineering Specification (Post-Stage-1 Playbook)
 
-> **Status:** Planned & queued — **DO NOT execute until `Shale-MoE-1.5B` `v7` Stage 1 (`task-3099`, `12,000` steps) completes.**  
+> **Status:** Partial CPU-only preparation **completed while `task-3099` runs** (zero GPU touch); GPU/trainer/kernel items remain queued until `Shale-MoE-1.5B` `v7` Stage 1 (`12,000` steps) completes.  
 > **Branch:** `desktop-rdna3` (isolated from `main`)  
 > **Citations:** Full verified arXiv table in [`../../REFERENCES.md`](../../REFERENCES.md)
 
@@ -46,8 +46,15 @@ Run `scripts/eval/run_generalist_eval.py` (using `build\win\shale.exe`) + existi
 | BitNet b1.58 2B4T *(Microsoft)* | `2.0B` | `1.58-bit` (`400 MB`) | `4T` | `74.8%` | `77.1%` | `68.4%` | `58.4%` *(4-shot)* | — |
 | Qwen2.5-1.5B *(Alibaba)* | `1.5B` | `BF16` | `18T` | `76.0%` | `76.1%` | `68.3%` | `56.8%` *(4-shot)* | — |
 
-### 1.2 `--inspect-moe` Expert-Specialization & Knockout Ablation Spec
-**Files:** `src/eval/eval.{h,c}`, `src/cli/main.c`, `src/ui/desktop/{desktop_monitor.cpp,index.html}`.
+### 1.2 `--inspect-moe` Expert-Specialization & Knockout Ablation Spec — **CPU Code + Probes + UI Staged (Run Pending Stage 1)**
+**Files:** `src/layers/moe.h`, `src/backends/cpu/cpu_{scalar,avx2}.{h,c}`, `src/eval/eval.{h,c}`, `src/cli/main.c`, `src/ui/desktop/{desktop_monitor.cpp,index.html}`.
+- **Completed while Stage 1 trained (CPU-only, `-Werror`, zero GPU touch):**
+  - Header-only `SilMoeObserver` / `SilMoeRouteInfo` in `src/layers/moe.h` with zero-overhead `NULL` fast path in `cpu_scalar.c` and `cpu_avx2.c`.
+  - Implemented `--inspect-moe` (`RAMP`, `HOPE` co-activation, `PEEP` cosine, `MAESTRO` Markov, `ReLU²` active density, top-6 activating tokens, per-domain `loss`/`ppl`/`bpb`, and optional `--knockout` `ΔLoss` ablation) and `--clone-split-moe` (safe FP32 symmetric perturbation).
+  - Passed `-Werror` builds and `--self-test` on Portable ISO C99, Web `gen_reference.c`, and CPU-only AVX2/VNNI.
+  - Staged `F:\shale-data\v7\eval\moe_probes_v7.tsv`: **`22` fine-grained human sub-domains, `327` passages (`260.0 KB`)**.
+  - Added interactive **`MoE Map`** tab + `GET /api/moe` endpoint in `shale_monitor.exe` (rebuilt, clean PE imports, live on `http://localhost:8138`).
+  - **Pending Stage 1 completion:** run `--inspect-moe --knockout` against `shale_moe15b_v7_s1_t158.sil` and inspect the `23 × 16` heatmap.
 
 Probe short fixed passages from all **9 modular `v7` domain shards** (`01_web_edu`, `02_code`, `03_stackexchange`, `04_math_stem`, `05_textbooks_oer`, `06_wikipedia_2026`, `07_papers`, `08_books`, `09_everyday_howto`) and compute:
 1. **`23 × 16 × 9` routing frequency heatmap** (Layers `1..23`, Experts `0..15`, Domains `1..9`) — rendered as a live/static `23 × 16` heatmap tab in `http://localhost:8138`.
@@ -91,9 +98,9 @@ Probe short fixed passages from all **9 modular `v7` domain shards** (`01_web_ed
 
 ## 3. Phase 3 — Pretraining & Cooldown Model-Quality Upgrades
 
-1. **3A. Balanced 9-Domain Validation Pack (`F:\shale-data\v7\val_v7_balanced.txt`):**
-   - Fixes the Stage 1 `~0.85`-nat train/val skew (`vk_load_eval_tail` read the final `256 KB` of `pretrain_v7_base.txt`, which landed inside casual DIY prose with typos like `"underneth"`, `"likelyhood"`, `"expoxy"`).
-   - Sample fixed held-out slices proportionally from all 9 domains and pass `--eval-corpus F:\shale-data\v7\val_v7_balanced.txt` in Stages 2 & 3.
+1. **3A. Balanced 9-Domain Validation Pack (`F:\shale-data\v7\val_v7_balanced.txt`) — COMPLETED (CPU-only):**
+   - Built via `scripts/desktop/prepare_v7_post_and_eval_packs.py`: **`194` docs, `505.6 KB`**, proportionally sampled from the tails of all 9 modular `v7` domain shards (fixes Stage 1's ~`0.85`-nat DIY-prose eval skew).
+   - Pass `--eval-corpus F:\shale-data\v7\val_v7_balanced.txt` in Stages 2 & 3.
 2. **3B. Intra-Sequence `<|endoftext|>` Document-Boundary Masking (`doc_id`):**
    - **Files:** `vk_wmma_train.cpp`, `kernels/rdna3_vk_flashattn_wmma.comp` (`fwd`, `dq`, `dkv`).
    - Currently `opts.eot_id` masking is only in the OpenCL trainer, not Vulkan FlashAttention. At `S=1024/2048`, packed windows span `2–4` unrelated documents. Pass `doc_id` per token so `doc_id[q] == doc_id[k]` is enforced and skip mismatched `64×40` KV tiles outright (prevents cross-topic bleed at zero/negative latency cost).
@@ -111,17 +118,17 @@ Probe short fixed passages from all **9 modular `v7` domain shards** (`01_web_ed
 
 ## 4. Phase 4 — Post-Training (`SFT` → `ORPO` → `RLVR / GRPO`) Upgrades
 
-1. **4A. Upgrade `F:\shale-data\v7\sft\sft_code.txt` to Executable Code Synthesis:**
-   - Observed defect: current `sft_code.txt` (`42.1 MB`) is mostly **StackOverflow conversational prose** (*"I've been through a similar situation with Rails..."*), not direct `"Write a function → ```python\ndef ..."`.
-   - Fix before SFT: mix human-authored executable synthesis pairs (disjoint `mbpp_train` `170` reference solutions, RosettaCode, Conala, APPS/CodeContests human solutions, Python stdlib docstring→function pairs) into `sft_v7_balanced.txt` so `MBPP` and GRPO get strong `pass@8` cold-start.
-2. **4B. Clean `<<...>>` Calculator Tags & Expand `F:\shale-data\v7\sft\sft_math.txt`:**
-   - Observed defect: `sft_math.txt` is only `4.05 MB` and retains 2021 external-calculator tags (`40+10 = <<40+10=50>>50`).
-   - Fix before SFT: strip `<<...>>` tags (`40 + 10 = 50`) and expand with human step-by-step math solutions (e.g., `Hendrycks MATH` / `AQuA-RAT` normalized to `#### <answer>`).
-3. **4C. Generalist + Verifiable `orpo_v7.txt` ([`arXiv:2403.07691`](https://arxiv.org/abs/2403.07691)):**
-   - Extend beyond prose helpfulness/anti-repetition by adding verifiable `(passing code/math vs. buggy/rambling)` preference pairs bridging SFT cleanly into RLVR.
-4. **4D. `Dr. GRPO` ([`arXiv:2503.20783`](https://arxiv.org/abs/2503.20783)) + `DAPO` ([`arXiv:2503.14476`](https://arxiv.org/abs/2503.14476)):**
-   - **File:** `vk_wmma_train.cpp` (`--grpo` mode): replace per-rollout length denominator `adv[b] / valid_toks[b]` with **`Dr. GRPO` constant length denominator** (`adv[b] / max_tokens`) to eliminate length bias (stops under-penalizing long rambling wrong answers).
-   - **File:** `scripts/rlvr/run_rlvr_grpo.py`: add **`DAPO` dynamic prompt top-up** when zero-variance groups (`0/8` or `8/8`) are dropped, plus asymmetric `clip_high` option.
-5. **4E. Upgrade Local BM25 RAG Pack to Dec-2026 Wikipedia (`F:\shale-data\rag_wiki_2026.txt` / `rag_wiki.txt`):**
-   - Current `F:\shale-data\rag_wiki.txt` (`2.10 MB`) is sampled from 2016 WikiText-103 with Moses-tokenized punctuation (`south @-@ western`, `1990 :`).
-   - Build a clean, naturally punctuated **Dec-2026 Wikipedia** RAG pack (plus optional technical reference snippets) from `F:\shale-data\v7\domains\06_wikipedia_2026.txt` and wire it into `shale_monitor.exe` / `--eval-useful --rag` (retaining `rag_wiki.txt` for apples-to-apples legacy comparisons if needed).
+1. **4A. Upgrade `F:\shale-data\v7\sft\sft_code.txt` to Executable Code Synthesis — COMPLETED (CPU-only):**
+   - Staged `F:\shale-data\v7\sft\sft_code_v7_exec.txt` (**`16,056` pairs**): `676` disjoint `mbpp_train` 4× phrased anchors (**`1` upstream `mbpp_test` prompt overlap caught & skipped!**), `311` `no_robots` coding pairs, **`6,631` AST-verified Python docstring→function pairs**, `2,438` multi-language (`C/C++/Rust/JS/Go/SQL`) doc→code pairs, and `6,000` code-block-verified technical Q&A pairs.
+2. **4B. Clean `<<...>>` Calculator Tags & Expand `F:\shale-data\v7\sft\sft_math.txt` — COMPLETED (CPU-only):**
+   - Staged `F:\shale-data\v7\sft\sft_math_v7_clean.txt` (**`19,473` pairs**, **`0` `<<...>>` calculator tags remaining**, `0` `gsm8k_test` overlaps): `7,473` cleaned `GSM8K` + **`8,000` `deepmind/aqua_rat` human rationales** + `4,000` cleaned StackExchange math pairs.
+   - Staged combined **`F:\shale-data\v7\sft\sft_v7_balanced_v2.txt` (`43,987` pairs, `21.04 MB`)** with zero internal `\n\n` breaks.
+3. **4C. Generalist + Verifiable `F:\shale-data\v7\orpo_v7.txt` ([`arXiv:2403.07691`](https://arxiv.org/abs/2403.07691)) — COMPLETED (CPU-only):**
+   - Staged **`19,969` pairs**: `13,500` top-margin `UltraFeedback` prose pairs + `3,500` verifier-checked `GSM8K` math pairs + `1,969` executable Python code pairs + `1,000` `SQuAD-v2` unanswerable Reading Comprehension abstention pairs.
+4. **4D. `Dr. GRPO` ([`arXiv:2503.20783`](https://arxiv.org/abs/2503.20783)) + `DAPO` ([`arXiv:2503.14476`](https://arxiv.org/abs/2503.14476)) — `DAPO` COMPLETED, `Dr. GRPO` Pending GPU:**
+   - **Completed (CPU-only):** `scripts/rlvr/run_rlvr_grpo.py` now includes **`DAPO` dynamic prompt top-up** (`--target-groups`, `--max-topup-rounds`, `--dry-run-zero-var-frac`); verified via `test_verifiers.py` (**`5/5` PASS**) and `--dry-run` (`wave=0 kept=4/8 -> wave=1 kept=2/4 -> 6/6`).
+   - **Pending Stage 1 completion:** `vk_wmma_train.cpp` (`--grpo` mode): replace per-rollout length denominator `adv[b] / valid_toks[b]` with **`Dr. GRPO` constant length denominator** (`adv[b] / max_tokens`).
+5. **4E. Multi-Source BM25 RAG Upgrade (`src/runtime/rag.{h,c}`, `src/cli/main.c`, `shale_monitor.exe`) — COMPLETED (CPU-only):**
+   - Fixed `sil_rag_load_buffer` legacy single-`\n` auto-fallback (restores `F:\shale-data\rag_wiki.txt` from **`1` → `7,310` docs**), added `<|endoftext|>` delimiter support, comma-separated multi-file loading, `top_k` cap `4 → 8`, and dynamic `rdoc` buffers.
+   - Staged **`5` modular human-curated packs (`27,000` passages, `10.59 MB`, legacy `rag_wiki.txt` preserved):** `rag_wiki_2026.txt` (`11,221` / `3.81 MB`), `rag_code_se.txt` (`7,383` / `3.34 MB`), `rag_stem_oer.txt` (`3,411` / `1.45 MB`), `rag_howto.txt` (`4,936` / `1.97 MB`), `rag_shale_docs.txt` (`49` / `0.02 MB`).
+   - Added RAG Pack selector (`All v7 Packs (Multi)` + per-pack) + `k` input in `http://localhost:8138` Chat UI (manifest: `F:\shale-data\v7\wave13_data_manifest.json`).

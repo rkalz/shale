@@ -215,12 +215,27 @@ SilRagIndex* sil_rag_load_buffer(const char* buf, size_t len) {
     if (!idx->arena) { free(idx); return NULL; }
 
     size_t clen = 0;
+    const char* eot = "<|endoftext|>";
+    const size_t eot_len = 13u;
     for (size_t i = 0; i < len; i++) {
-        if (buf[i] != '\r') idx->arena[clen++] = buf[i];
+        if (buf[i] == '\r') continue;
+        if (buf[i] == '<' && i + eot_len <= len && memcmp(buf + i, eot, eot_len) == 0) {
+            /* Replace <|endoftext|> marker with \n\n document delimiter */
+            if (clen + 2u > len + 1u) break;
+            if (clen == 0 || idx->arena[clen - 1] != '\n') idx->arena[clen++] = '\n';
+            idx->arena[clen++] = '\n';
+            i += eot_len - 1u;
+            continue;
+        }
+        idx->arena[clen++] = buf[i];
     }
     idx->arena[clen] = '\0';
     idx->arena_len = clen;
     if (rag_rehash(idx, 1024) != 0) { sil_rag_free(idx); return NULL; }
+
+    /* Legacy fallback: if buffer has >= 256 bytes and contains zero "\n\n" breaks,
+     * split passages on single '\n' (fixes legacy wiki packs written one passage per line). */
+    int use_single_nl = (clen >= 256u && strstr(idx->arena, "\n\n") == NULL) ? 1 : 0;
 
     int32_t doc_cap = 128;
     idx->docs = (const char**)malloc((size_t)doc_cap * sizeof(const char*));
@@ -233,9 +248,14 @@ SilRagIndex* sil_rag_load_buffer(const char* buf, size_t len) {
     while (*cur) {
         while (*cur == '\n' || *cur == ' ' || *cur == '\t') cur++;
         if (!*cur) break;
-        char* end = strstr(cur, "\n\n");
-        if (end) *end = '\0';
-        else end = cur + strlen(cur);
+        char* end = use_single_nl ? strchr(cur, '\n') : strstr(cur, "\n\n");
+        size_t step = 0u;
+        if (end) {
+            *end = '\0';
+            step = use_single_nl ? 1u : 2u;
+        } else {
+            end = cur + strlen(cur);
+        }
 
         size_t dlen = strlen(cur);
         while (dlen > 0 && (cur[dlen - 1] == '\n' || cur[dlen - 1] == ' ' || cur[dlen - 1] == '\t')) {
@@ -256,7 +276,7 @@ SilRagIndex* sil_rag_load_buffer(const char* buf, size_t len) {
             idx->doc_dl[did] = (ctx.dl > 0) ? ctx.dl : 1;
             total_dl += (double)idx->doc_dl[did];
         }
-        cur = (*end == '\0' && (size_t)(end - idx->arena) < clen) ? (end + 2) : end;
+        cur = (step > 0u && (size_t)(end - idx->arena) + step <= clen) ? (end + step) : end;
     }
 
     if (idx->n_docs <= 0) { sil_rag_free(idx); return NULL; }
@@ -270,20 +290,137 @@ SilRagIndex* sil_rag_load_buffer(const char* buf, size_t len) {
     return idx;
 }
 
-SilRagIndex* sil_rag_load(const char* path) {
-    if (!path) return NULL;
+static int rag_append_file(const char* path, char** buf_io, size_t* len_io, size_t* cap_io, int add_sep) {
     FILE* f = fopen(path, "rb");
-    if (!f) return NULL;
-    fseek(f, 0, SEEK_END);
-    long fsz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (fsz <= 0) { fclose(f); return NULL; }
-    char* buf = (char*)malloc((size_t)fsz + 1u);
-    if (!buf) { fclose(f); return NULL; }
-    size_t nr = fread(buf, 1, (size_t)fsz, f);
+    if (!f) return -1;
+    size_t start_len = *len_io;
+    if (add_sep && start_len > 0) {
+        if (*len_io + 3u > *cap_io) {
+            size_t nc = (*cap_io > 0) ? (*cap_io * 2u) : 65536u;
+            while (nc < *len_io + 3u) nc *= 2u;
+            char* nb = (char*)realloc(*buf_io, nc);
+            if (!nb) { fclose(f); return -1; }
+            *buf_io = nb;
+            *cap_io = nc;
+        }
+        (*buf_io)[(*len_io)++] = '\n';
+        (*buf_io)[(*len_io)++] = '\n';
+    }
+    char chunk[65536];
+    size_t nr;
+    size_t file_bytes = 0;
+    while ((nr = fread(chunk, 1, sizeof(chunk), f)) > 0) {
+        if (*len_io + nr + 1u > *cap_io) {
+            size_t nc = (*cap_io > 0) ? (*cap_io * 2u) : 131072u;
+            while (nc < *len_io + nr + 1u) nc *= 2u;
+            char* nb = (char*)realloc(*buf_io, nc);
+            if (!nb) { fclose(f); return -1; }
+            *buf_io = nb;
+            *cap_io = nc;
+        }
+        memcpy(*buf_io + *len_io, chunk, nr);
+        *len_io += nr;
+        file_bytes += nr;
+    }
     fclose(f);
-    buf[nr] = '\0';
-    SilRagIndex* idx = sil_rag_load_buffer(buf, nr);
+    if (file_bytes == 0) {
+        *len_io = start_len;
+        return -1;
+    }
+    /* Normalize legacy single-\n-only packs before concatenating with \n\n-separated packs */
+    if (add_sep && file_bytes >= 256u) {
+        size_t seg_off = (start_len > 0) ? (start_len + 2u) : 0u;
+        char* seg = *buf_io + seg_off;
+        size_t seg_len = *len_io - seg_off;
+        int has_dbl = 0;
+        for (size_t i = 0; i + 1u < seg_len; i++) {
+            if (seg[i] == '\n' && seg[i + 1u] == '\n') { has_dbl = 1; break; }
+            if (seg[i] == '\n' && i + 2u < seg_len && seg[i + 1u] == '\r' && seg[i + 2u] == '\n') { has_dbl = 1; break; }
+        }
+        if (!has_dbl) {
+            size_t nl_cnt = 0;
+            for (size_t i = 0; i < seg_len; i++) if (seg[i] == '\n') nl_cnt++;
+            if (nl_cnt > 0) {
+                size_t new_seg_len = seg_len + nl_cnt;
+                if (seg_off + new_seg_len + 1u > *cap_io) {
+                    size_t nc = *cap_io;
+                    while (nc < seg_off + new_seg_len + 1u) nc *= 2u;
+                    char* nb = (char*)realloc(*buf_io, nc);
+                    if (!nb) return -1;
+                    *buf_io = nb;
+                    *cap_io = nc;
+                }
+                char* sptr = *buf_io + seg_off;
+                size_t wi = new_seg_len;
+                for (size_t ri = seg_len; ri > 0; ri--) {
+                    char c = sptr[ri - 1u];
+                    sptr[--wi] = c;
+                    if (c == '\n') sptr[--wi] = '\n';
+                }
+                *len_io = seg_off + new_seg_len;
+            }
+        }
+    }
+    (*buf_io)[*len_io] = '\0';
+    return 0;
+}
+
+SilRagIndex* sil_rag_load(const char* path) {
+    if (!path || !path[0]) return NULL;
+    const char* comma = strchr(path, ',');
+    if (comma == NULL) {
+        char* buf = NULL;
+        size_t blen = 0, bcap = 0;
+        if (rag_append_file(path, &buf, &blen, &bcap, 0) != 0) {
+            free(buf);
+            return NULL;
+        }
+        SilRagIndex* idx = sil_rag_load_buffer(buf, blen);
+        free(buf);
+        return idx;
+    }
+
+    /* If literal filename containing a comma exists on disk, load it directly */
+    FILE* probe = fopen(path, "rb");
+    if (probe) {
+        fclose(probe);
+        char* buf = NULL;
+        size_t blen = 0, bcap = 0;
+        if (rag_append_file(path, &buf, &blen, &bcap, 0) != 0) {
+            free(buf);
+            return NULL;
+        }
+        SilRagIndex* idx = sil_rag_load_buffer(buf, blen);
+        free(buf);
+        return idx;
+    }
+
+    /* Multi-file comma-separated packs ("pack1.txt,pack2.txt,...") */
+    char* buf = NULL;
+    size_t blen = 0, bcap = 0;
+    int n_files = 0;
+    const char* p = path;
+    while (*p) {
+        while (*p == ' ' || *p == '\t') p++;
+        const char* end = strchr(p, ',');
+        const char* seg_end = end ? end : (p + strlen(p));
+        while (seg_end > p && (seg_end[-1] == ' ' || seg_end[-1] == '\t')) seg_end--;
+        size_t plen = (size_t)(seg_end - p);
+        if (plen > 0) {
+            char* one = (char*)malloc(plen + 1u);
+            if (!one) { free(buf); return NULL; }
+            memcpy(one, p, plen);
+            one[plen] = '\0';
+            int rc = rag_append_file(one, &buf, &blen, &bcap, 1);
+            free(one);
+            if (rc != 0) { free(buf); return NULL; }
+            n_files++;
+        }
+        if (!end) break;
+        p = end + 1;
+    }
+    if (n_files == 0 || !buf || blen == 0) { free(buf); return NULL; }
+    SilRagIndex* idx = sil_rag_load_buffer(buf, blen);
     free(buf);
     return idx;
 }
@@ -351,9 +488,9 @@ int sil_rag_query(const SilRagIndex* idx, const char* query, int top_k, char* ou
         }
     }
 
-    if (top_k > 4) top_k = 4;
-    int32_t best_ids[4] = { -1, -1, -1, -1 };
-    float   best_sc[4]  = { 0.0f, 0.0f, 0.0f, 0.0f };
+    if (top_k > 8) top_k = 8;
+    int32_t best_ids[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+    float   best_sc[8]  = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
     int written = 0;
     size_t pos = 0;
 

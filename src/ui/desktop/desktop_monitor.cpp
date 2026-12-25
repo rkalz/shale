@@ -116,6 +116,7 @@ struct Config {
     std::string models_dir = "F:\\shale-data\\models";
     std::string data_dir = "F:\\shale-data";
     std::string shale_exe = "";
+    std::string moe_json_path = "";
     uint64_t tok_per_step = 32768;
 };
 
@@ -753,6 +754,7 @@ static DWORD WINAPI telemetry_thread(LPVOID) {
     int tick_count = 0;
     std::vector<ModelFile> cached_models;
     std::vector<std::string> cached_bpes;
+    std::vector<std::string> cached_rag_packs;
     bool cached_rag_ok = false;
     TrainerState cached_tr;
 
@@ -1001,8 +1003,24 @@ static DWORD WINAPI telemetry_thread(LPVOID) {
                 FindClose(hf);
                 std::sort(cached_bpes.begin(), cached_bpes.end());
             }
-            std::string rpath = g_cfg.data_dir + "\\rag_wiki.txt";
-            cached_rag_ok = (GetFileAttributesA(rpath.c_str()) != INVALID_FILE_ATTRIBUTES);
+            cached_rag_packs.clear();
+            std::string rpat = g_cfg.data_dir + "\\rag_*.txt";
+            WIN32_FIND_DATAA rfd = {};
+            HANDLE hr = FindFirstFileA(rpat.c_str(), &rfd);
+            if (hr != INVALID_HANDLE_VALUE) {
+                do {
+                    if (!(rfd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                        cached_rag_packs.push_back(rfd.cFileName);
+                    }
+                } while (FindNextFileA(hr, &rfd));
+                FindClose(hr);
+                std::sort(cached_rag_packs.begin(), cached_rag_packs.end(), [](const std::string& a, const std::string& b) {
+                    if (a == "rag_wiki_2026.txt") return true;
+                    if (b == "rag_wiki_2026.txt") return false;
+                    return a < b;
+                });
+            }
+            cached_rag_ok = !cached_rag_packs.empty();
         }
         tick_count++;
 
@@ -1140,8 +1158,13 @@ static DWORD WINAPI telemetry_thread(LPVOID) {
             snprintf(b, sizeof(b), "%s\"%s\"", i ? "," : "", json_esc(cached_bpes[i]).c_str());
             j += b;
         }
-        snprintf(b, sizeof(b), "],\"rag_available\":%s}", cached_rag_ok ? "true" : "false");
+        snprintf(b, sizeof(b), "],\"rag_available\":%s,\"rag_packs\":[", cached_rag_ok ? "true" : "false");
         j += b;
+        for (size_t i = 0; i < cached_rag_packs.size(); i++) {
+            snprintf(b, sizeof(b), "%s\"%s\"", i ? "," : "", json_esc(cached_rag_packs[i]).c_str());
+            j += b;
+        }
+        j += "]}";
 
         EnterCriticalSection(&g_json_cs);
         g_json_snapshot.swap(j);
@@ -1282,7 +1305,8 @@ static std::string run_chat_generate(const std::string& req_body) {
     double top_p = std::max(0.1, std::min(1.0, json_get_num(req_body, "top_p", 0.9)));
     double min_p = std::max(0.0, std::min(0.5, json_get_num(req_body, "min_p", 0.08)));
     int no_rep = (int)std::max(0.0, std::min(8.0, json_get_num(req_body, "no_repeat_ngram", 4.0)));
-    int rag_k = (int)std::max(1.0, std::min(4.0, json_get_num(req_body, "rag_k", 1.0)));
+    int rag_k = (int)std::max(1.0, std::min(8.0, json_get_num(req_body, "rag_k", 1.0)));
+    std::string rag_pack = json_get_str(req_body, "rag_pack", "");
     bool use_rag = json_get_bool(req_body, "use_rag", false);
     bool chat_fmt = json_get_bool(req_body, "chat_fmt", true);
 
@@ -1307,7 +1331,25 @@ static std::string run_chat_generate(const std::string& req_body) {
     }
     std::string mpath = g_cfg.models_dir + "\\" + model;
     std::string bpath = g_cfg.data_dir + "\\" + bpe;
-    std::string rpath = g_cfg.data_dir + "\\rag_wiki.txt";
+    std::string rpath;
+    if (rag_pack == "all_v7") {
+        const char* v7_packs[] = {
+            "rag_wiki_2026.txt", "rag_code_se.txt", "rag_stem_oer.txt", "rag_howto.txt", "rag_shale_docs.txt"
+        };
+        for (const char* pn : v7_packs) {
+            std::string full = g_cfg.data_dir + "\\" + pn;
+            if (GetFileAttributesA(full.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                if (!rpath.empty()) rpath += ",";
+                rpath += full;
+            }
+        }
+        if (rpath.empty()) rpath = g_cfg.data_dir + "\\rag_wiki.txt";
+    } else if (!rag_pack.empty() && is_safe_filename(rag_pack, ".txt") && rag_pack.compare(0, 4, "rag_") == 0) {
+        rpath = g_cfg.data_dir + "\\" + rag_pack;
+    } else {
+        std::string w26 = g_cfg.data_dir + "\\rag_wiki_2026.txt";
+        rpath = (GetFileAttributesA(w26.c_str()) != INVALID_FILE_ATTRIBUTES) ? w26 : (g_cfg.data_dir + "\\rag_wiki.txt");
+    }
     if (GetFileAttributesA(exe.c_str()) == INVALID_FILE_ATTRIBUTES)
         return "{\"ok\":false,\"error\":\"shale.exe not found\"}";
 
@@ -1318,7 +1360,8 @@ static std::string run_chat_generate(const std::string& req_body) {
     snprintf(num, sizeof(num), " --tokens %d --temp %.3f --top-p %.3f --min-p %.3f --no-repeat-ngram %d",
              tokens, temp, top_p, min_p, no_rep);
     cmd += num;
-    if (use_rag && GetFileAttributesA(rpath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+    bool rag_ok = !rpath.empty() && (rpath.find(',') != std::string::npos || GetFileAttributesA(rpath.c_str()) != INVALID_FILE_ATTRIBUTES);
+    if (use_rag && rag_ok) {
         snprintf(num, sizeof(num), " --rag-k %d", rag_k);
         cmd += " --rag " + win_quote_arg(rpath) + num;
     }
@@ -1449,6 +1492,16 @@ static DWORD WINAPI client_thread(LPVOID param) {
                 body = g_json_snapshot;
                 LeaveCriticalSection(&g_json_cs);
                 send_http(cs, 200, "OK", "application/json; charset=utf-8", body);
+            } else if (strcmp(path, "/api/moe") == 0) {
+                std::string mp = g_cfg.moe_json_path.empty()
+                    ? (g_cfg.data_dir + "\\evals\\results\\moe_inspect_latest.json")
+                    : g_cfg.moe_json_path;
+                std::string mjson = read_text_shared(mp);
+                if (!mjson.empty() && mjson[0] == '{') {
+                    send_http(cs, 200, "OK", "application/json; charset=utf-8", mjson);
+                } else {
+                    send_http(cs, 200, "OK", "application/json; charset=utf-8", "{\"available\":false}");
+                }
             } else if (strcmp(path, "/api/chat") == 0 && strcmp(method, "POST") == 0) {
                 size_t hdr_end2 = req.find("\r\n\r\n");
                 std::string body = (hdr_end2 != std::string::npos) ? req.substr(hdr_end2 + 4) : "";
@@ -1486,6 +1539,7 @@ int main(int argc, char** argv) {
         else if (a == "--models-dir" && i + 1 < argc) g_cfg.models_dir = argv[++i];
         else if (a == "--data-dir" && i + 1 < argc) g_cfg.data_dir = argv[++i];
         else if (a == "--shale-exe" && i + 1 < argc) g_cfg.shale_exe = argv[++i];
+        else if (a == "--moe-json" && i + 1 < argc) g_cfg.moe_json_path = argv[++i];
         else if (a == "--tok-per-step" && i + 1 < argc) g_cfg.tok_per_step = strtoull(argv[++i], nullptr, 10);
     }
 

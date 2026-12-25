@@ -93,6 +93,19 @@ class TestVerifiers(unittest.TestCase):
         self.assertAlmostEqual(advs[0], -1.0, places=4)
         self.assertAlmostEqual(advs[1], 1.0, places=4)
 
+    def test_dapo_zero_variance_topup(self):
+        import run_rlvr_grpo as R
+
+        batch = [("gsm8k", {"id": f"g{i}", "question": "1+1?", "gold_number": "2"}) for i in range(6)]
+        mock = R.generate_mock_rollouts(batch, g=4, zero_var_frac=0.5, wave_idx=0)
+        kept = 0
+        for _, item in batch:
+            rews = [V.verify_gsm8k(c, item["gold_number"])[0] for c in mock[item["id"]]]
+            _, hv = V.compute_group_advantages(rews)
+            if hv:
+                kept += 1
+        self.assertEqual(kept, 3)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

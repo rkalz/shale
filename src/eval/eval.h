@@ -54,6 +54,18 @@ int eval_gen_batch_tsv(const char* model_path, const char* bpe_path,
                        float min_p, float rep_pen, uint32_t seed,
                        int chat_fmt, int ctx_override);
 
+/* Fine-Grained Sparse MoE inspector (RAMP, HOPE co-activation, PEEP cosine, MAESTRO Markov,
+ * top activating tokens, per-domain loss/BPB, and optional single-expert knockout dLoss). */
+int eval_inspect_moe(const char* model_path, const char* bpe_path,
+                     const char* probes_tsv_path, const char* out_json_path,
+                     const char* backend_name, int num_threads,
+                     int max_toks_per_cat, int do_knockout, int ko_toks_per_cat);
+
+/* Safe FP32 MoE expert clone-and-split (symmetric perturbation breaks symmetry; never merges). */
+int eval_clone_split_moe(const char* in_model_path, const char* out_model_path,
+                         int32_t layer, int32_t src_expert, int32_t dst_expert,
+                         float noise_scale, uint32_t seed);
+
 #ifdef __cplusplus
 }
 #endif

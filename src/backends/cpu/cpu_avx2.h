@@ -2,6 +2,7 @@
 #define SIL_CPU_AVX2_H
 
 #include "core/silicon_format.h"
+#include "layers/moe.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -17,6 +18,7 @@ SilAvx2State* avx2_state_create(const SilModel* m, int num_threads);
 SilAvx2State* avx2_state_create_opts(const SilModel* m, int num_threads, int fast_vnni, SilKvType kv_type);
 void          avx2_state_free(SilAvx2State* st);
 void          avx2_state_reset_kv(SilAvx2State* st);
+void          avx2_set_moe_observer(SilAvx2State* st, const SilMoeObserver* obs);
 
 int32_t       avx2_forward_token(SilAvx2State* st, int32_t token, int32_t pos, float* out_logits);
 int           avx2_prefill_tokens(SilAvx2State* st, const int32_t* tokens, int n_tokens, int32_t start_pos);

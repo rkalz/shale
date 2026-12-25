@@ -91,6 +91,8 @@ struct SilAvx2State {
     float* ar_pool;
     float* ar_p;
     float* moe_tmp;
+    float* moe_obs_prev;
+    const SilMoeObserver* moe_obs;
     float* att;          /* [n_heads * max_seq_len] */
     float* logits;
 
@@ -1244,6 +1246,7 @@ SilAvx2State* avx2_state_create_opts(const SilModel* m, int num_threads, int fas
     st->hb2    = (float*)sil_os_alloc_aligned((size_t)max_ff * sizeof(float), 64);
     if (c->arch_flags & SIL_FLAG_MOE) {
         st->moe_tmp = (float*)sil_os_alloc_aligned((size_t)d * sizeof(float), 64);
+        st->moe_obs_prev = (float*)sil_os_alloc_aligned((size_t)d * sizeof(float), 64);
     }
     st->q      = (float*)sil_os_alloc_aligned((size_t)q_dim * sizeof(float), 64);
     st->k      = (float*)sil_os_alloc_aligned((size_t)kv_dim * sizeof(float), 64);
@@ -1418,6 +1421,7 @@ void avx2_state_free(SilAvx2State* st) {
     sil_os_free_aligned(st->ar_pool);
     sil_os_free_aligned(st->ar_p);
     sil_os_free_aligned(st->moe_tmp);
+    sil_os_free_aligned(st->moe_obs_prev);
     sil_os_free_aligned(st->att);
     sil_os_free_aligned(st->logits);
     sil_os_free_aligned(st->px);
@@ -1463,6 +1467,10 @@ void avx2_state_reset_kv(SilAvx2State* st) {
     }
     st->ffn_zero_count = 0;
     st->ffn_total_count = 0;
+}
+
+void avx2_set_moe_observer(SilAvx2State* st, const SilMoeObserver* obs) {
+    if (st) st->moe_obs = obs;
 }
 
 double avx2_get_ffn_sparsity(const SilAvx2State* st) {
@@ -1573,12 +1581,30 @@ static int32_t avx2_forward_token_internal(SilAvx2State* st, int32_t token, int3
                 run_gemv(st, &L->w2, P ? &P->w2 : NULL, st->hb, st->moe_tmp);
                 avx2_residual_add(dst, st->moe_tmp, d);
             }
+            const SilMoeObserver* obs = st->moe_obs;
             int32_t top_idx[SIL_MOE_MAX_TOPK];
             float top_w[SIL_MOE_MAX_TOPK];
             sil_layer_moe_route(st->xb, L->router_w, L->router_bias, d, m->moe.n_experts, m->moe.top_k, top_idx, top_w);
+            SilMoeRouteInfo info;
+            if (obs && obs->on_route) {
+                memset(&info, 0, sizeof(info));
+                info.layer = l;
+                info.n_experts = m->moe.n_experts;
+                info.top_k = m->moe.top_k;
+                info.token_id = token;
+                info.pos = pos;
+                info.router_entropy = sil_layer_moe_router_entropy(st->xb, L->router_w, d, m->moe.n_experts);
+            }
             for (int32_t j = 0; j < m->moe.top_k; j++) {
                 int32_t e = top_idx[j];
                 float w = top_w[j];
+                if (obs && obs->on_route) {
+                    info.top_idx[j] = e;
+                    info.top_w[j] = w;
+                }
+                if (obs && obs->ko_layer == l && obs->ko_expert == e) {
+                    continue;
+                }
                 const SilMatrix* ew1 = &L->exp_w1[e];
                 const SilMatrix* ew3 = &L->exp_w3[e];
                 const SilMatrix* ew2 = &L->exp_w2[e];
@@ -1586,6 +1612,7 @@ static int32_t avx2_forward_token_internal(SilAvx2State* st, int32_t token, int3
                 const T158Packed32* pw3 = (P && P->ew3) ? &P->ew3[e] : NULL;
                 const T158Packed32* pw2 = (P && P->ew2) ? &P->ew2[e] : NULL;
                 int32_t ff = ew1->rows;
+                uint64_t zeros = 0;
                 if (c->arch_flags & SIL_FLAG_SILU) {
                     prepare_input_scratch(st, ew1, st->xb);
                     st->task_w = ew1; st->task_pw = pw1; st->task_x = st->xb; st->task_y = st->hb;
@@ -1599,14 +1626,32 @@ static int32_t avx2_forward_token_internal(SilAvx2State* st, int32_t token, int3
                     for (int i = 0; i < st->num_threads; i++) st->worker_zeros[i] = 0;
                     st->task_layer = l; st->task_w = ew3; st->task_pw = pw3;
                     dispatch_parallel(st, TASK_FFN_RELU2_W3);
-                    uint64_t zeros = 0;
                     for (int i = 0; i < st->num_threads; i++) zeros += st->worker_zeros[i];
                     st->ffn_zero_count += zeros;
                     st->ffn_total_count += (uint64_t)ff;
                 }
                 run_gemv(st, ew2, pw2, st->hb, st->moe_tmp);
                 for (int32_t i = 0; i < d; i++) dst[i] += w * st->moe_tmp[i];
+                if (obs && obs->on_route) {
+                    double nsq = 0.0;
+                    for (int32_t i = 0; i < d; i++) nsq += (double)st->moe_tmp[i] * (double)st->moe_tmp[i];
+                    float l2 = (float)sqrt(nsq);
+                    info.out_l2[j] = l2;
+                    info.active_frac[j] = (c->arch_flags & SIL_FLAG_SILU)
+                        ? 1.0f
+                        : ((float)(ff > (int32_t)zeros ? (ff - (int32_t)zeros) : 0) / (float)(ff > 0 ? ff : 1));
+                    if (st->moe_obs_prev) {
+                        if (j == 0) {
+                            memcpy(st->moe_obs_prev, st->moe_tmp, (size_t)d * sizeof(float));
+                        } else if (j == 1) {
+                            double dot = 0.0;
+                            for (int32_t i = 0; i < d; i++) dot += (double)st->moe_obs_prev[i] * (double)st->moe_tmp[i];
+                            info.top2_cos = (float)(dot / ((double)info.out_l2[0] * (double)l2 + 1e-12));
+                        }
+                    }
+                }
             }
+            if (obs && obs->on_route) obs->on_route(&info, obs->user);
             if (use_ar && (((l + 1) % ar_s_blk == 0) || (l == c->n_layers - 1))) {
                 memcpy(st->ar_pool + (size_t)ar_n_comp * d, st->ar_p, (size_t)d * sizeof(float));
                 ar_n_comp++;

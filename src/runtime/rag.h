@@ -10,10 +10,13 @@ extern "C" {
 
 typedef struct SilRagIndex SilRagIndex;
 
-/* Loads \n\n-separated passages from disk and builds an in-memory BM25 inverted index. */
+/* Loads \n\n-separated passages (auto-falls back to single-\n if no \n\n exists in legacy packs)
+ * from one file or comma-separated multi-file list ("a.txt,b.txt,...") and builds an in-memory
+ * global BM25 inverted index. */
 SilRagIndex* sil_rag_load(const char* path);
 
-/* Builds an in-memory BM25 inverted index from a UTF-8 buffer of \n\n-separated passages. */
+/* Builds an in-memory BM25 inverted index from a UTF-8 buffer of \n\n-separated (or <|endoftext|>-
+ * separated, or legacy single-\n) passages. */
 SilRagIndex* sil_rag_load_buffer(const char* buf, size_t len);
 
 /* Frees all memory associated with a BM25 index. */

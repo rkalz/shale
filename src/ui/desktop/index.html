@@ -162,6 +162,7 @@
         <div class="ctabs">
           <button class="ctab act" id="ct_loss">Loss Curve</button>
           <button class="ctab" id="ct_mod">Models (F:\)</button>
+          <button class="ctab" id="ct_moe">MoE Map</button>
           <button class="ctab" id="ct_chat">Chat &amp; RAG</button>
         </div>
       </div>
@@ -180,6 +181,23 @@
           <thead><tr><th>Model File</th><th class="r">Size (MB)</th><th class="r">Modified</th></tr></thead>
           <tbody id="modelsTb"></tbody>
         </table>
+      </div>
+      <div class="models-box hide" id="moeBox" style="max-height:245px">
+        <div class="bar" style="margin-bottom:6px">
+          <div class="row">
+            <select id="moeMetric">
+              <option value="pct">Routing %</option>
+              <option value="ramp">RAMP w·‖E‖</option>
+              <option value="ko_dloss">Knockout ΔLoss</option>
+              <option value="act_pct">Active ReLU² %</option>
+            </select>
+            <select id="moeCat"><option value="-1">All Sub-Domains</option></select>
+          </div>
+          <button id="btnMoeRefresh" style="padding:2px 8px;font-size:10.5px">Refresh</button>
+        </div>
+        <div id="moeMsg" class="sub">Click Refresh after Stage 1 finishes and --inspect-moe writes moe_inspect_latest.json.</div>
+        <div id="moeGrid" style="overflow:auto"></div>
+        <div id="moeDet" class="sub" style="margin-top:5px;color:#79c0ff"></div>
       </div>
     </div>
 
@@ -211,6 +229,8 @@
             <option value="xe">Intel UHD 770 (xe)</option>
           </select>
           <label class="sub" style="display:flex;align-items:center;gap:4px"><input type="checkbox" id="chRag"> RAG</label>
+          <select id="chRagPack" title="RAG Knowledge Pack" style="max-width:190px"><option value="all_v7">All v7 Packs</option></select>
+          <label class="sub">k=<input type="number" id="chRagK" min="1" max="6" value="2" style="width:42px"></label>
           <label class="sub">T=<input type="number" id="chTemp" min="0" max="2" step="0.1" value="0.7"></label>
           <label class="sub">Tok=<input type="number" id="chTok" min="16" max="512" step="16" value="160"></label>
         </div>
@@ -645,7 +665,19 @@ function syncChatDropdowns(d) {
     if (bs.includes(prev)) bSel.value = prev;
     else if (!chatInitDone) autoPickBpe();
   }
+  const rPacks = d.rag_packs || [];
+  const rpSel = $('chRagPack');
+  const rpKey = rPacks.join('|');
+  if (rpSel && rpSel.dataset.k !== rpKey) {
+    const prev = rpSel.value;
+    rpSel.dataset.k = rpKey;
+    const opts = ['<option value="all_v7">All v7 Packs (Multi)</option>']
+      .concat(rPacks.map(n => `<option value="${esc(n)}">${esc(n)}</option>`));
+    rpSel.innerHTML = opts.join('');
+    if (prev === 'all_v7' || rPacks.includes(prev)) rpSel.value = prev;
+  }
   $('chRag').disabled = !d.rag_available;
+  if (rpSel) rpSel.disabled = !d.rag_available;
   chatInitDone = true;
 }
 function autoPickBpe() {
@@ -687,7 +719,9 @@ async function sendChat() {
         model, bpe, backend: $('chBe').value, kv: 'fp32',
         prompt, tokens: Number($('chTok').value) || 160,
         temp: Number($('chTemp').value), top_p: 0.9, min_p: 0.08,
-        no_repeat_ngram: 4, use_rag: $('chRag').checked, rag_k: 1, chat_fmt: true
+        no_repeat_ngram: 4, use_rag: $('chRag').checked,
+        rag_pack: $('chRagPack') ? $('chRagPack').value : 'all_v7',
+        rag_k: Number($('chRagK') ? $('chRagK').value : 1) || 1, chat_fmt: true
       })
     });
     const j = await r.json();
@@ -709,17 +743,88 @@ $('btnSend').onclick = sendChat;
 $('btnChatClr').onclick = () => { $('chatMsgs').innerHTML = ''; };
 $('chPrompt').onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendChat(); } };
 
+let moeData = null;
+async function loadMoeMap() {
+  try {
+    const r = await fetch('/api/moe?t=' + Date.now(), { cache: 'no-store' });
+    if (r.ok) moeData = await r.json();
+  } catch (e) {
+    moeData = { available: false };
+  }
+  renderMoeMap();
+}
+function renderMoeMap() {
+  const msg = $('moeMsg'), grid = $('moeGrid'), det = $('moeDet'), catSel = $('moeCat');
+  if (!moeData || !moeData.available) {
+    msg.textContent = 'Staged: 22-subdomain moe_probes_v7.tsv + --inspect-moe ready to run as soon as v7_moe15b_s1 finishes.';
+    grid.innerHTML = ''; det.textContent = '';
+    return;
+  }
+  const cats = moeData.categories || [];
+  const cKey = cats.map(c => c.name).join('|');
+  if (catSel.dataset.k !== cKey) {
+    catSel.dataset.k = cKey;
+    catSel.innerHTML = '<option value="-1">All Sub-Domains</option>' +
+      cats.map((c, i) => `<option value="${i}">${esc(c.name)} (ppl ${c.ppl})</option>`).join('');
+  }
+  const metric = $('moeMetric').value;
+  const ci = Number(catSel.value);
+  const layers = moeData.layers || [];
+  let maxV = 0.001;
+  const valOf = ex => {
+    if (metric === 'pct') return ci >= 0 && ex.by_cat_pct ? ex.by_cat_pct[ci] : ex.pct;
+    if (metric === 'ramp') return ci >= 0 && ex.by_cat_ramp ? ex.by_cat_ramp[ci] : ex.ramp;
+    if (metric === 'ko_dloss') return ci >= 0 && ex.by_cat_ko ? ex.by_cat_ko[ci] : ex.ko_dloss;
+    return ex.act_pct;
+  };
+  for (const ly of layers) for (const ex of ly.experts) maxV = Math.max(maxV, Math.abs(valOf(ex)));
+  msg.textContent = `L=${moeData.n_layers} E=${moeData.n_experts} top_k=${moeData.top_k} • ideal=${moeData.ideal_load_pct}% • knockout=${moeData.has_knockout?'ON':'OFF'}`;
+  let html = '<table style="font-size:9.5px;text-align:center"><thead><tr><th>L</th>';
+  for (let e = 0; e < (moeData.n_experts || 0); e++) html += `<th>E${e}</th>`;
+  html += '</tr></thead><tbody>';
+  for (const ly of layers) {
+    html += `<tr><td style="color:#8b949e">${ly.layer}</td>`;
+    for (const ex of ly.experts) {
+      const v = valOf(ex);
+      const t = Math.max(0, Math.min(1, Math.abs(v) / maxV));
+      const bg = metric === 'ko_dloss' && v > 0 ? `rgba(248,81,73,${(0.12 + 0.78 * t).toFixed(2)})`
+               : `rgba(56,139,253,${(0.10 + 0.80 * t).toFixed(2)})`;
+      html += `<td style="background:${bg};cursor:pointer;padding:2px 3px" data-l="${ly.layer}" data-e="${ex.e}">${v.toFixed(metric==='pct'?1:metric==='act_pct'?0:2)}</td>`;
+    }
+    html += '</tr>';
+  }
+  html += '</tbody></table>';
+  grid.innerHTML = html;
+  grid.querySelectorAll('td[data-l]').forEach(td => {
+    td.onclick = () => {
+      const l = Number(td.dataset.l), e = Number(td.dataset.e);
+      const ly = layers.find(x => x.layer === l);
+      const ex = ly ? ly.experts.find(x => x.e === e) : null;
+      if (!ex) return;
+      const topCat = cats[ex.top_cat] ? cats[ex.top_cat].name : ('#' + ex.top_cat);
+      const toks = (ex.top_tokens || []).map(t => JSON.stringify(t)).join(', ');
+      det.textContent = `L${l} E${e} [${ex.role}] • load=${ex.pct}% • RAMP=${ex.ramp} • ΔLoss=${ex.ko_dloss} • act=${ex.act_pct}% • top=${topCat} (${(ex.top_share*100).toFixed(0)}%) • toks: ${toks}`;
+    };
+  });
+}
+$('btnMoeRefresh').onclick = loadMoeMap;
+$('moeMetric').onchange = renderMoeMap;
+$('moeCat').onchange = renderMoeMap;
+
 function setRightTab(t) {
   lossTab = t;
   $('ct_loss').classList.toggle('act', t === 'loss');
   $('ct_mod').classList.toggle('act', t === 'mod');
+  $('ct_moe').classList.toggle('act', t === 'moe');
   $('ct_chat').classList.toggle('act', t === 'chat');
   $('lossWrap').classList.toggle('hide', t !== 'loss');
   $('modelsBox').classList.toggle('hide', t !== 'mod');
+  $('moeBox').classList.toggle('hide', t !== 'moe');
   $('logPanel').classList.toggle('hide', t === 'chat');
   $('chatPanel').classList.toggle('hide', t !== 'chat');
   if (t === 'loss' && lastData) drawLossChart($('lossCv'), lastData.trainer);
   if (t === 'mod' && lastData) updateUI(lastData);
+  if (t === 'moe') loadMoeMap();
 }
 
 ['gpu0','mem','cpu','gpu1','disk','trn'].forEach(k => {
@@ -735,6 +840,7 @@ $('m_logs').onclick = () => { $('wrap').style.gridTemplateColumns = '1fr'; $('tm
 $('m_chat').onclick = () => { $('wrap').style.gridTemplateColumns = ''; $('tmPanel').classList.remove('hide'); $('rightCol').classList.remove('hide'); setRightTab('chat'); ['m_split','m_tm','m_logs','m_chat'].forEach(id=>$(id).classList.toggle('act',id==='m_chat')); };
 $('ct_loss').onclick = () => setRightTab('loss');
 $('ct_mod').onclick = () => setRightTab('mod');
+$('ct_moe').onclick = () => setRightTab('moe');
 $('ct_chat').onclick = () => setRightTab('chat');
 $('btnPause').onclick = () => { paused = !paused; $('btnPause').textContent = paused ? 'Resume' : 'Pause'; };
 $('btnBot').onclick = () => { const el = $('logs'); el.scrollTop = el.scrollHeight; };

@@ -38,6 +38,8 @@ struct SilScalarState {
     float*    ar_pool;
     float*    ar_p;
     float*    moe_tmp;
+    float*    moe_obs_prev;
+    const SilMoeObserver* moe_obs;
     uint64_t ffn_zero_count;
     uint64_t ffn_total_count;
 };
@@ -145,6 +147,7 @@ SilScalarState* cpu_scalar_create_kv(const SilModel* m, int num_threads, int fas
     st->hb2    = (float*)sil_alloc_aligned((size_t)max_ff * sizeof(float));
     if (c->arch_flags & SIL_FLAG_MOE) {
         st->moe_tmp = (float*)sil_alloc_aligned((size_t)c->d_model * sizeof(float));
+        st->moe_obs_prev = (float*)sil_alloc_aligned((size_t)c->d_model * sizeof(float));
     }
     st->q      = (float*)sil_alloc_aligned((size_t)q_dim * sizeof(float));
     st->k      = (float*)sil_alloc_aligned((size_t)kv_dim * sizeof(float));
@@ -205,6 +208,7 @@ void cpu_scalar_free(SilScalarState* st) {
     sil_free_aligned(st->ar_pool);
     sil_free_aligned(st->ar_p);
     sil_free_aligned(st->moe_tmp);
+    sil_free_aligned(st->moe_obs_prev);
     sil_free_aligned(st->att);
     sil_free_aligned(st->logits);
     sil_free_aligned(st->t158_lut);
@@ -234,23 +238,28 @@ void cpu_scalar_reset_kv(SilScalarState* st) {
     st->ffn_total_count = 0;
 }
 
+void cpu_scalar_set_moe_observer(SilScalarState* st, const SilMoeObserver* obs) {
+    if (st) st->moe_obs = obs;
+}
+
 double cpu_scalar_get_ffn_sparsity(const SilScalarState* st) {
     if (!st || st->ffn_total_count == 0) return 0.0;
     return 100.0 * (double)st->ffn_zero_count / (double)st->ffn_total_count;
 }
 
 static void scalar_ffn_mat_step(SilScalarState* st, const SilMatrix* w1, const SilMatrix* w3, const SilMatrix* w2,
-                                const float* rms_sub_ffn, const float* x_norm, float* out_buf) {
+                                const float* rms_sub_ffn, const float* x_norm, float* out_buf,
+                                uint64_t* out_zeros, int accum_stats) {
     const SilConfig* c = &st->m->cfg;
     int32_t d = c->d_model;
     int32_t ff = w1->rows;
+    uint64_t zeros = 0;
     if (c->arch_flags & SIL_FLAG_SILU) {
         cpu_scalar_gemv(st, w1, x_norm, st->hb);
         cpu_scalar_gemv(st, w3, x_norm, st->hb2);
         sil_layer_silu_mul_inplace(st->hb, st->hb2, ff);
     } else {
         cpu_scalar_gemv(st, w1, x_norm, st->hb);
-        uint64_t zeros = 0;
         if (w3->quant_type == SIL_QUANT_T158) cpu_scalar_build_t158_lut(x_norm, d, st->t158_lut);
         for (int32_t r = 0; r < ff; r++) {
             float g = st->hb[r];
@@ -263,39 +272,83 @@ static void scalar_ffn_mat_step(SilScalarState* st, const SilMatrix* w1, const S
                 st->hb[r] = (g * g) * u;
             }
         }
-        st->ffn_zero_count += zeros;
-        st->ffn_total_count += (uint64_t)ff;
+        if (accum_stats) {
+            st->ffn_zero_count += zeros;
+            st->ffn_total_count += (uint64_t)ff;
+        }
     }
+    if (out_zeros) *out_zeros = zeros;
     if (c->use_subln && rms_sub_ffn) sil_layer_rmsnorm_scalar(st->hb, st->hb, rms_sub_ffn, ff, c->rms_eps);
     cpu_scalar_gemv(st, w2, st->hb, out_buf);
 }
 
 /* Shale-bespoke FFN: sparse ReLU^2 gate-driven W3 zero-skipping + SubLN + W2 residual */
-static void scalar_ffn_shale_sparse_relu2(SilScalarState* st, const SilLayer* L, float* res_dst) {
+static void scalar_ffn_shale_sparse_relu2(SilScalarState* st, const SilLayer* L, float* res_dst,
+                                          int32_t layer_idx, int32_t token_id, int32_t pos) {
     const SilModel* m = st->m;
     const SilConfig* c = &m->cfg;
     int32_t d = c->d_model;
     sil_layer_rmsnorm_scalar(st->xb, st->x, L->rms_ffn, d, c->rms_eps);
     if (L->w1.rows > 0) {
-        scalar_ffn_mat_step(st, &L->w1, &L->w3, &L->w2, L->rms_sub_ffn, st->xb, st->moe_tmp ? st->moe_tmp : st->xb);
+        scalar_ffn_mat_step(st, &L->w1, &L->w3, &L->w2, L->rms_sub_ffn, st->xb, st->moe_tmp ? st->moe_tmp : st->xb, NULL, 1);
         sil_layer_residual_add(res_dst, st->moe_tmp ? st->moe_tmp : st->xb, d);
     }
     if (L->is_moe) {
+        const SilMoeObserver* obs = st->moe_obs;
         int32_t top_idx[SIL_MOE_MAX_TOPK];
         float top_w[SIL_MOE_MAX_TOPK];
         sil_layer_moe_route(st->xb, L->router_w, L->router_bias, d, m->moe.n_experts, m->moe.top_k, top_idx, top_w);
+        SilMoeRouteInfo info;
+        if (obs && obs->on_route) {
+            memset(&info, 0, sizeof(info));
+            info.layer = layer_idx;
+            info.n_experts = m->moe.n_experts;
+            info.top_k = m->moe.top_k;
+            info.token_id = token_id;
+            info.pos = pos;
+            info.router_entropy = sil_layer_moe_router_entropy(st->xb, L->router_w, d, m->moe.n_experts);
+        }
         for (int32_t j = 0; j < m->moe.top_k; j++) {
             int32_t e = top_idx[j];
             float w = top_w[j];
-            scalar_ffn_mat_step(st, &L->exp_w1[e], &L->exp_w3[e], &L->exp_w2[e], NULL, st->xb, st->moe_tmp);
+            if (obs && obs->on_route) {
+                info.top_idx[j] = e;
+                info.top_w[j] = w;
+            }
+            if (obs && obs->ko_layer == layer_idx && obs->ko_expert == e) {
+                continue;
+            }
+            uint64_t zeros = 0;
+            scalar_ffn_mat_step(st, &L->exp_w1[e], &L->exp_w3[e], &L->exp_w2[e], NULL, st->xb, st->moe_tmp, &zeros, 1);
             for (int32_t i = 0; i < d; i++) res_dst[i] += w * st->moe_tmp[i];
+            if (obs && obs->on_route) {
+                double nsq = 0.0;
+                for (int32_t i = 0; i < d; i++) nsq += (double)st->moe_tmp[i] * (double)st->moe_tmp[i];
+                float l2 = (float)sqrt(nsq);
+                info.out_l2[j] = l2;
+                int32_t ff = L->exp_w1[e].rows;
+                info.active_frac[j] = (c->arch_flags & SIL_FLAG_SILU)
+                    ? 1.0f
+                    : ((float)(ff > (int32_t)zeros ? (ff - (int32_t)zeros) : 0) / (float)(ff > 0 ? ff : 1));
+                if (st->moe_obs_prev) {
+                    if (j == 0) {
+                        memcpy(st->moe_obs_prev, st->moe_tmp, (size_t)d * sizeof(float));
+                    } else if (j == 1) {
+                        double dot = 0.0;
+                        for (int32_t i = 0; i < d; i++) dot += (double)st->moe_obs_prev[i] * (double)st->moe_tmp[i];
+                        info.top2_cos = (float)(dot / ((double)info.out_l2[0] * (double)l2 + 1e-12));
+                    }
+                }
+            }
         }
+        if (obs && obs->on_route) obs->on_route(&info, obs->user);
     }
 }
 
 /* External-model compatibility FFN: standard dense SiLU SwiGLU + W2 residual */
-static void scalar_ffn_compat_silu(SilScalarState* st, const SilLayer* L, float* res_dst) {
-    scalar_ffn_shale_sparse_relu2(st, L, res_dst);
+static void scalar_ffn_compat_silu(SilScalarState* st, const SilLayer* L, float* res_dst,
+                                   int32_t layer_idx, int32_t token_id, int32_t pos) {
+    scalar_ffn_shale_sparse_relu2(st, L, res_dst, layer_idx, token_id, pos);
 }
 
 static int32_t cpu_scalar_forward_token_internal(SilScalarState* st, int32_t token, int32_t pos, float* out_logits, int skip_lm_head) {
@@ -434,9 +487,9 @@ static int32_t cpu_scalar_forward_token_internal(SilScalarState* st, int32_t tok
         }
 
         if (c->arch_flags & SIL_FLAG_SILU) {
-            scalar_ffn_compat_silu(st, L, use_ar ? st->ar_p : st->x);
+            scalar_ffn_compat_silu(st, L, use_ar ? st->ar_p : st->x, l, token, pos);
         } else {
-            scalar_ffn_shale_sparse_relu2(st, L, use_ar ? st->ar_p : st->x);
+            scalar_ffn_shale_sparse_relu2(st, L, use_ar ? st->ar_p : st->x, l, token, pos);
         }
         if (use_ar && (((l + 1) % ar_s_blk == 0) || (l == c->n_layers - 1))) {
             memcpy(st->ar_pool + (size_t)ar_n_comp * d, st->ar_p, (size_t)d * sizeof(float));
