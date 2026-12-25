@@ -2,7 +2,7 @@
 """Tier-2 evaluation runner for Shale (CPU-safe by default; zero GPU unless --allow-gpu).
 
 Tasks:
-  MC:  arc_challenge, mmlu
+  MC:  arc_challenge, mmlu, astronomy, prehistory, electrical_engineering, college_cs
   Gen: ifeval, humaneval_plus, mbpp_plus, math500, niah2048
 
 Supports --dry-run to validate dataset loading, prompt formatting, TSV round-trip,
@@ -29,6 +29,10 @@ import tier2_verifiers as T2  # noqa: E402
 MC_TASKS = {
     "arc_challenge": ("arc_challenge_test_250.jsonl", "arc_challenge_test.jsonl"),
     "mmlu": ("mmlu_fast.jsonl", "mmlu_1k.jsonl"),
+    "astronomy": ("mmlu_astronomy.jsonl", "mmlu_astronomy.jsonl"),
+    "prehistory": ("mmlu_prehistory.jsonl", "mmlu_prehistory.jsonl"),
+    "electrical_engineering": ("mmlu_electrical_engineering.jsonl", "mmlu_electrical_engineering.jsonl"),
+    "college_cs": ("mmlu_college_cs.jsonl", "mmlu_college_cs.jsonl"),
 }
 GEN_TASKS = {
     "ifeval": ("ifeval_fast_150.jsonl", "ifeval_prompts.jsonl"),
@@ -327,7 +331,7 @@ def main() -> int:
     ap.add_argument("--bpe", default="")
     ap.add_argument("--tier2-dir", default=r"F:\shale-data\evals\tier2")
     ap.add_argument("--suite", choices=["fast", "full"], default="fast")
-    ap.add_argument("--tasks", default="arc_challenge,mmlu,ifeval,humaneval_plus,mbpp_plus,math500,niah2048")
+    ap.add_argument("--tasks", default="arc_challenge,mmlu,astronomy,prehistory,electrical_engineering,college_cs,ifeval,humaneval_plus,mbpp_plus,math500,niah2048")
     ap.add_argument("--backend", default="avx2_vnni")
     ap.add_argument("--allow-gpu", action="store_true", help="Required to use any GPU backend")
     ap.add_argument("--threads", type=int, default=8)

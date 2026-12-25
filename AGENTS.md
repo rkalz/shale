@@ -22,7 +22,8 @@ Start with the living overview files first, then dive into the chronological wav
 | [`docs/SIL-FORMAT.md`](docs/SIL-FORMAT.md) | Format / systems readers | Exact byte layout of `.sil` (`SIL1` Split-SoA weights), `.silckpt` training checkpoints, and `.silbpe` tokenizers. |
 | [`docs/PORTING-PLAYBOOK.md`](docs/PORTING-PLAYBOOK.md) | Hardware porters | Six hardware-first design rules and porting matrix (`AVX2/VNNI`, `ARM64 NEON`, Apple `Metal`, AMD `GCN/RDNA`, `Intel Xe`, `RVV 1.0`). |
 | [`docs/GLOSSARY.md`](docs/GLOSSARY.md) | Everyone | Plain-English glossary of LLM research, MoE, quantization, eval, multimodal, and hardware abbreviations used across Shale (synced into RAG). |
-| [`docs/REFERENCES.md`](docs/REFERENCES.md) | Researchers / readers | Formal citations mapping arXiv papers **and** public engineering blogs, vendor docs, and open-source repos to exact source files in Shale. |
+| [`docs/REFERENCES.md`](docs/REFERENCES.md) | Researchers / readers | **Model & engine design citations** only: arXiv papers, blogs, vendor tuning docs, and open-source kernels mapped to Shale source files. |
+| [`docs/DATA-SOURCES.md`](docs/DATA-SOURCES.md) | Data / eval readers | **Corpus, open-source code, `.silrag` RAG pack & benchmark sources** with licenses, leakage audits, and builder scripts (kept separate from `REFERENCES.md`). |
 | `docs/01` .. `docs/NN-wave*.md` | Deep dives & history | Chronological per-wave engineering write-ups documenting why each optimization or architectural change happened over time. |
 
 ---
@@ -75,13 +76,17 @@ Start with the living overview files first, then dive into the chronological wav
      ```
 7. **Report Only Observed Outputs**:
    - Never estimate, extrapolate, or rewrite benchmark or loss metrics from memory; record exact numbers emitted by `--eval`, `--verify`, `--bench`, `--profile`, `--train`, and `--generate`.
-8. **Keep Research Citations, Glossary & Offline RAG in Sync**:
-   - Whenever new ML/LLM papers, technical writeups, or roadmap ideas are explored or implemented, add verified citations (arXiv IDs + public writeups) to [`docs/REFERENCES.md`](docs/REFERENCES.md) and pull relevant research abstracts/cards into the offline RAG (`F:\shale-data\rag_llm_research.txt` via [`scripts/desktop/build_llm_research_data.py`](scripts/desktop/build_llm_research_data.py) and `rag_shale_docs.txt`).
-   - Whenever new niche abbreviations, metrics, or architectural terms are introduced, add plain-English entries to [`docs/GLOSSARY.md`](docs/GLOSSARY.md).
+8. **Keep Research Citations, Data Sources, Glossary & Offline RAG in Sync**:
+   - **Model/algorithm/kernel design citations** → [`docs/REFERENCES.md`](docs/REFERENCES.md) (and pull relevant ML/LLM research abstracts into `rag_llm_research.txt` via [`scripts/desktop/build_llm_research_data.py`](scripts/desktop/build_llm_research_data.py)).
+   - **Training corpora, open-source code repos, `.silrag` RAG packs & benchmark datasets** → [`docs/DATA-SOURCES.md`](docs/DATA-SOURCES.md) (keep strictly separate from `docs/REFERENCES.md`).
+   - **New niche abbreviations, metrics, or architectural terms** → plain-English entries in [`docs/GLOSSARY.md`](docs/GLOSSARY.md).
    - After adding/updating docs, glossary, or references, make sure new files are tracked in Git (`git add`, since `build_rag_shale_repo` reads `git ls-files`) and rebuild `rag_shale_docs.txt` + `rag_all_v7.silrag` (CPU-only, zero GPU usage):
      ```bash
      python3 scripts/desktop/build_rag_packs.py --shale-repo-only --build-silrag --shale-bin build/wsl/shale
      ```
+9. **Pair Every New Knowledge Base or Capability with a Disjoint Reference Benchmark**:
+   - Whenever adding a new domain corpus, RAG pack, or model capability, stage a strictly disjoint held-out human-authored reference benchmark in `F:\shale-data\evals\tier2\` and wire it into [`scripts/eval/run_tier2_eval.py`](scripts/eval/run_tier2_eval.py) (e.g., Astrophysics → `MMLU-Astronomy`, Multilingual → `FLORES-200`, Speech → `LibriSpeech`/`FLEURS`, Vision/Video → `TextVQA`/`DocVQA`/`POPE`/`MMMU`/`Video-MME`).
+   - Audit every new training shard and RAG pack for zero overlap against the paired eval (exact question + 16-word shingle check) and record before/after (`base` vs. `+RAG`) scores alongside **apples-to-apples peer GGUF baselines** (via `--import-gguf` + `run_tier2_eval.py`) so every data/feature addition has an honest cross-model reference point.
 
 ---
 

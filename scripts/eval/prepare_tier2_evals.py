@@ -206,14 +206,22 @@ def build_mmlu(cache_dir: Path, out_dir: Path) -> Tuple[List[Dict[str, Any]], Di
         })
     fast = stratified_sample(rows, lambda x: x["subject"], per_group=5, seed=2026)
     s1k = stratified_sample(rows, lambda x: x["subject"], per_group=20, seed=2027)
+    astro_rows = [r for r in rows if r["subject"] == "astronomy"]
+    prehist_rows = [r for r in rows if r["subject"] == "prehistory"]
+    ee_rows = [r for r in rows if r["subject"] == "electrical_engineering"]
+    cs_rows = [r for r in rows if r["subject"] == "college_computer_science"]
     n_subj = len({r["subject"] for r in rows})
     meta = {
         "n_subjects": n_subj,
         "total_available": len(rows),
         "fast": write_jsonl(out_dir / "mmlu_fast.jsonl", fast),
         "full": write_jsonl(out_dir / "mmlu_1k.jsonl", s1k),
+        "astronomy": write_jsonl(out_dir / "mmlu_astronomy.jsonl", astro_rows),
+        "prehistory": write_jsonl(out_dir / "mmlu_prehistory.jsonl", prehist_rows),
+        "electrical_engineering": write_jsonl(out_dir / "mmlu_electrical_engineering.jsonl", ee_rows),
+        "college_cs": write_jsonl(out_dir / "mmlu_college_cs.jsonl", cs_rows),
     }
-    log(f"[MMLU] subjects={n_subj} available={len(rows)} fast={len(fast)} 1k={len(s1k)}")
+    log(f"[MMLU] subjects={n_subj} available={len(rows)} fast={len(fast)} 1k={len(s1k)} astronomy={len(astro_rows)} prehistory={len(prehist_rows)} ee={len(ee_rows)} cs={len(cs_rows)}")
     return rows, meta
 
 

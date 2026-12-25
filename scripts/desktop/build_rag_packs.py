@@ -633,7 +633,8 @@ def main() -> int:
     # Include metadata for existing untouched packs too (including rag_llm_research.txt & rag_shale_codebase.txt)
     for fn in ("rag_wiki_2026.txt", "rag_cli_dev.txt", "rag_reference_almanac.txt", "rag_everyday_extended.txt",
                "rag_code_se.txt", "rag_stem_oer.txt", "rag_howto.txt", "rag_shale_docs.txt",
-               "rag_shale_codebase.txt", "rag_local_custom.txt", "rag_llm_research.txt"):
+               "rag_shale_codebase.txt", "rag_local_custom.txt", "rag_llm_research.txt", "rag_astronomy.txt",
+               "rag_ancient_linguistics.txt", "rag_systems_hw_fpga.txt"):
         p = DATA_DIR / fn
         if p.exists() and (not partial or fn not in packs or int(packs[fn].get("bytes", -1)) != p.stat().st_size):
             txt = p.read_text(encoding="utf-8", errors="ignore")
