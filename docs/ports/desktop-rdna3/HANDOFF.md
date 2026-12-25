@@ -94,5 +94,6 @@ ssh rofael@localhost "cd /mnt/c/Users/aleez/.gemini/antigravity/scratch/shale &&
      - Upgrade `sft_code.txt` with direct executable code-synthesis pairs (not just StackOverflow forum prose) and strip `<<...>>` calculator tags + broaden `sft_math.txt`.
      - Build generalist + verifiable `orpo_v7.txt`.
      - **`Dr. GRPO`** length-unbiased denominator ([`arXiv:2503.20783`](https://arxiv.org/abs/2503.20783); constant norm instead of per-rollout `valid_toks[b]`) + **`DAPO`** dynamic zero-variance prompt top-up ([`arXiv:2503.14476`](https://arxiv.org/abs/2503.14476)).
+     - Upgrade local BM25 RAG pack from 2016 WikiText-103 (` @-@ ` punctuation) to clean **Dec-2026 Wikipedia** from `F:\shale-data\v7\domains\06_wikipedia_2026.txt`.
   5. **Execute Next Runs:** Launch `v7` Stage 2 (`--data-offset 1000000000`), keeping `--ckpt-every 500`, followed by Stage 3 cooldown, SFT, ORPO, and RLVR/GRPO.
 - **Note:** Windows AC standby sleep is disabled (`powercfg /change standby-timeout-ac 0`). Desktop monitor daemon runs at `http://localhost:8138`.

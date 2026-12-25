@@ -122,3 +122,6 @@ Probe short fixed passages from all **9 modular `v7` domain shards** (`01_web_ed
 4. **4D. `Dr. GRPO` ([`arXiv:2503.20783`](https://arxiv.org/abs/2503.20783)) + `DAPO` ([`arXiv:2503.14476`](https://arxiv.org/abs/2503.14476)):**
    - **File:** `vk_wmma_train.cpp` (`--grpo` mode): replace per-rollout length denominator `adv[b] / valid_toks[b]` with **`Dr. GRPO` constant length denominator** (`adv[b] / max_tokens`) to eliminate length bias (stops under-penalizing long rambling wrong answers).
    - **File:** `scripts/rlvr/run_rlvr_grpo.py`: add **`DAPO` dynamic prompt top-up** when zero-variance groups (`0/8` or `8/8`) are dropped, plus asymmetric `clip_high` option.
+5. **4E. Upgrade Local BM25 RAG Pack to Dec-2026 Wikipedia (`F:\shale-data\rag_wiki_2026.txt` / `rag_wiki.txt`):**
+   - Current `F:\shale-data\rag_wiki.txt` (`2.10 MB`) is sampled from 2016 WikiText-103 with Moses-tokenized punctuation (`south @-@ western`, `1990 :`).
+   - Build a clean, naturally punctuated **Dec-2026 Wikipedia** RAG pack (plus optional technical reference snippets) from `F:\shale-data\v7\domains\06_wikipedia_2026.txt` and wire it into `shale_monitor.exe` / `--eval-useful --rag` (retaining `rag_wiki.txt` for apples-to-apples legacy comparisons if needed).
