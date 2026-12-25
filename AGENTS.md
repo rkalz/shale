@@ -21,6 +21,7 @@ Start with the living overview files first, then dive into the chronological wav
 | [`docs/DEAD-ENDS.md`](docs/DEAD-ENDS.md) | Contributors / researchers | **Negative results log**: rejected, reverted, or opt-in experiments with exact measured regressions/trade-offs and hardware root causes. |
 | [`docs/SIL-FORMAT.md`](docs/SIL-FORMAT.md) | Format / systems readers | Exact byte layout of `.sil` (`SIL1` Split-SoA weights), `.silckpt` training checkpoints, and `.silbpe` tokenizers. |
 | [`docs/PORTING-PLAYBOOK.md`](docs/PORTING-PLAYBOOK.md) | Hardware porters | Six hardware-first design rules and porting matrix (`AVX2/VNNI`, `ARM64 NEON`, Apple `Metal`, AMD `GCN/RDNA`, `Intel Xe`, `RVV 1.0`). |
+| [`docs/GLOSSARY.md`](docs/GLOSSARY.md) | Everyone | Plain-English glossary of LLM research, MoE, quantization, eval, multimodal, and hardware abbreviations used across Shale (synced into RAG). |
 | [`docs/REFERENCES.md`](docs/REFERENCES.md) | Researchers / readers | Formal citations mapping arXiv papers **and** public engineering blogs, vendor docs, and open-source repos to exact source files in Shale. |
 | `docs/01` .. `docs/NN-wave*.md` | Deep dives & history | Chronological per-wave engineering write-ups documenting why each optimization or architectural change happened over time. |
 
@@ -74,6 +75,13 @@ Start with the living overview files first, then dive into the chronological wav
      ```
 7. **Report Only Observed Outputs**:
    - Never estimate, extrapolate, or rewrite benchmark or loss metrics from memory; record exact numbers emitted by `--eval`, `--verify`, `--bench`, `--profile`, `--train`, and `--generate`.
+8. **Keep Research Citations, Glossary & Offline RAG in Sync**:
+   - Whenever new ML/LLM papers, technical writeups, or roadmap ideas are explored or implemented, add verified citations (arXiv IDs + public writeups) to [`docs/REFERENCES.md`](docs/REFERENCES.md) and pull relevant research abstracts/cards into the offline RAG (`F:\shale-data\rag_llm_research.txt` via [`scripts/desktop/build_llm_research_data.py`](scripts/desktop/build_llm_research_data.py) and `rag_shale_docs.txt`).
+   - Whenever new niche abbreviations, metrics, or architectural terms are introduced, add plain-English entries to [`docs/GLOSSARY.md`](docs/GLOSSARY.md).
+   - After adding/updating docs, glossary, or references, make sure new files are tracked in Git (`git add`, since `build_rag_shale_repo` reads `git ls-files`) and rebuild `rag_shale_docs.txt` + `rag_all_v7.silrag` (CPU-only, zero GPU usage):
+     ```bash
+     python3 scripts/desktop/build_rag_packs.py --shale-repo-only --build-silrag --shale-bin build/wsl/shale
+     ```
 
 ---
 
