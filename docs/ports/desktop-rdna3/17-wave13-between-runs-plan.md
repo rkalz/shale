@@ -170,6 +170,7 @@ Probe short fixed passages from all **9 modular `v7` domain shards** (`01_web_ed
 | **Systems / RE / Sec** | Assembly semantics, bug classes, binary reasoning | MITRE ATT&CK, CWE/CVE lists, console memory maps |
 | **Foreign Languages** | Grammar, idiomatic phrasing, cross-lingual alignment, translation reasoning | Wiktionary bilingual dictionaries, Wikivoyage phrasebooks, verb conjugation/grammar tables |
 | **Speech / ASR** | Acoustics, phonemes, accents, noise robustness, punctuation, voice-to-chat reasoning | Domain jargon/hotwords, codebase symbols, personal names, `.silrag` context biasing |
+| **Vision & Video (VLM)** | Visual perception, OCR, diagram/chart reading, spatial & temporal reasoning | Part/spec lookup, appliance/hardware manuals, encyclopedic facts queried from visual descriptions/OCR via `.silrag` |
 
 ### 3-Question Decision Test
 1. **Does this teach *how* to think/write or *what* a specific fact is?** → How = weights; What = RAG.
@@ -230,3 +231,22 @@ At Shale's 1.5B T158 scale (~350 MB), offloading memorization to fast BM25 RAG f
   - **Multilingual / Speech Translation (32-expert synergy):** `Multilingual LibriSpeech (MLS)`, `Common Voice`, `CoVoST 2`.
   - **Strictly disjoint evals (WER):** `LibriSpeech test-clean` / `test-other`, `Common Voice test`, and `FLEURS`.
 - **RAG context biasing:** Prepend top-K `.silrag` snippets or domain hotwords before audio tokens so rare jargon, codebase symbols, and personal names spell accurately on the fly without retraining.
+
+---
+
+## Wave 15+ Roadmap: Vision & Video (VLM + Shared Multimodal Hook)
+
+- **Shared Multimodal Hook (`sil_engine_prefill_embeds()`):** Continuous prefix-embedding prefill path shared across Audio-LLM and Vision/Video — zero overhead or extra memory when running text-only.
+- **Photos First (Compact ViT + Token Merger + Projector):**
+  - Minimal zero-dep C PNG/JPEG decode → `384×384` (optional dynamic `AnyRes` tiling later for dense text/screenshots).
+  - Compact ViT (`~22M–86M` params, `~15–50 MB` in `Q4_0`/`T158`, `16×16` patches with `2D-RoPE`, e.g., imported open-weight `SigLIP-B/16` or `DINOv2-Small` rather than training a vision tower from scratch).
+  - `2×2` spatial pixel-shuffle token merger (`576 → 144` visual tokens, or `3×3 → 64`) + 2-layer MLP projector into Shale's `d_model` embedding space, keeping CPU prefill fast and leaving most of `ctx=2048` free for chat + RAG.
+  - **Training:** Freeze the text backbone and vision tower to train projector + multimodal alignment in ~1–2 overnight RX 7900 XTX runs; pair with dedicated **vision experts** at the 32-expert milestone so photo understanding does not crowd out English/code/math.
+- **Videos Later (Same Vision Encoder + Temporal Sampling):**
+  - Sample `1 FPS` or motion-change keyframes with `4×4` spatial pooling (`36` tokens/frame → a 30s clip is `1,080` tokens, fitting inside `ctx=2048`; longer clips via keyframe dedup + `4K–8K` RoPE extension).
+  - Interleaving `[frame_tokens, audio_tokens]` in the same `d_model` space unlocks true offline omni-modal video+speech understanding.
+- **Human-only data & disjoint evals (strict anti-collapse — skip GPT-4 synthetic VLM sets like `LLaVA-Instruct` / `ShareGPT4V`):**
+  - **Captions & grounding:** `COCO Captions`, `Flickr30k`, `Visual Genome`, `WIT`, `CC3M`/`CC12M`.
+  - **VQA, OCR & diagrams:** `VQAv2`, `OK-VQA` (pairs naturally with `.silrag`), `DocVQA`/`TextVQA`/`InfographicVQA`, `ChartQA` (human split), `AI2D`.
+  - **Video (later):** `ActivityNet Captions`, `MSR-VTT`, `NExT-QA`, `Ego4D`.
+  - **Disjoint evals:** `TextVQA`, `DocVQA`, `AI2D`, `POPE`, `MMStar`/`MMMU`, and `Video-MME`.

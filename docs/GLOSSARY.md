@@ -147,6 +147,9 @@
 - **SQuAD v2:** Reading-comprehension dataset that *includes unanswerable questions*, used to teach RAG abstention ("not in the provided context").
 - **`FLORES-200` / `chrF++` / `BLEU`:** Multilingual translation benchmark (`FLORES-200`) scored by character/word n-gram overlap (`chrF++` handles morphology better than `BLEU`; higher is better).
 - **WER / `FLEURS`:** **Word Error Rate** (`(substitutions + deletions + insertions) / total words`, lower is better) used for speech recognition; `FLEURS` is the multilingual speech counterpart to `FLORES-200`.
+- **POPE (Polling-based Object Probing Evaluation):** Yes/no visual hallucination benchmark asking whether specific objects are present in an image.
+- **MMMU / MMStar (Massive Multi-discipline Multimodal Understanding):** Multi-discipline vision-language reasoning benchmarks covering charts, diagrams, science, and real-world photos (`MMStar` filters out items solvable by text alone).
+- **Video-MME:** Multi-domain video understanding benchmark spanning short, medium, and long clips with optional subtitles/audio.
 
 ---
 
@@ -159,6 +162,13 @@
 - **Log-Mel Spectrogram:** 2D time-frequency audio representation compressed onto the human-perceptual Mel pitch scale and log amplitude — the standard input to speech encoders.
 - **Conformer:** Hybrid speech encoder block combining self-attention (global context) with depthwise convolutions (local phoneme patterns).
 - **CTC (Connectionist Temporal Classification):** Sequence alignment loss allowing speech encoders to output variable-length text directly without pre-aligned frame timestamps.
+- **VLM (Vision-Language Model):** Multimodal model combining a vision encoder with an LLM backbone so it can read, describe, and reason over images (and sampled video frames).
+- **ViT (Vision Transformer):** Transformer architecture that splits an image into fixed patches (e.g., `16×16` pixels) and processes them as tokens using self-attention.
+- **2D-RoPE (2D Rotary Position Embedding):** Extends RoPE to encode both horizontal (`x`) and vertical (`y`) patch coordinates for vision encoders and dynamic image aspect ratios.
+- **AnyRes (Any-Resolution Tiling):** Splits high-resolution images or screenshots into a grid of tiles plus a downsampled thumbnail so small text/UI details remain legible without distorting aspect ratio.
+- **OCR (Optical Character Recognition):** Extracting readable text from images, screenshots, receipts, diagrams, or scanned documents.
+- **SigLIP / DINOv2:** Compact open-weight pretrained vision encoders (`SigLIP` aligns images and text via sigmoid contrastive loss; `DINOv2` learns strong self-supervised spatial features) ideal for importing into a lightweight VLM.
+- **VQA (Visual Question Answering):** Task of answering natural-language questions grounded in an image (e.g., `VQAv2`, `OK-VQA`, `TextVQA`, `DocVQA`, `ChartQA`).
 
 ---
 
