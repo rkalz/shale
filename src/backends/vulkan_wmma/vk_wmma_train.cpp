@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <algorithm>
 #include <vector>
 
 static uint32_t vk_as_u32(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
@@ -49,7 +50,7 @@ static uint8_t* vk_read_spv(const char* spv_dir, const char* name, size_t* out_s
     return buf;
 }
 
-struct VkWmmaPushTr { uint32_t M, N, K, accum; };
+struct VkWmmaPushTr { uint32_t M, N, K, accum, dyn_mode; };
 
 struct VkTBuf {
     VkBuffer buf = VK_NULL_HANDLE;
@@ -155,8 +156,10 @@ struct VkTrCtx {
     VkPipeline p_glu_f = VK_NULL_HANDLE, p_glu_b = VK_NULL_HANDLE;
     VkPipeline p_ce = VK_NULL_HANDLE, p_scale_rows_f16 = VK_NULL_HANDLE, p_rho_mask = VK_NULL_HANDLE, p_adamw = VK_NULL_HANDLE, p_gnorm = VK_NULL_HANDLE, p_reduce_sum = VK_NULL_HANDLE;
     VkPipeline p_muon_prep = VK_NULL_HANDLE, p_muon_scale = VK_NULL_HANDLE, p_normuon_apply = VK_NULL_HANDLE;
+    VkPipeline p_muon_aol_rows = VK_NULL_HANDLE, p_muon_aol_apply = VK_NULL_HANDLE, p_muon_aol_x = VK_NULL_HANDLE;
     VkPipeline p_moe_gate_f = VK_NULL_HANDLE, p_moe_assign = VK_NULL_HANDLE, p_moe_gather_f16 = VK_NULL_HANDLE, p_moe_scatter_add = VK_NULL_HANDLE;
     VkPipeline p_moe_bwd_prep = VK_NULL_HANDLE, p_moe_bwd_scatter = VK_NULL_HANDLE, p_moe_gate_dw = VK_NULL_HANDLE;
+    VkPipeline p_moe_gate_center = VK_NULL_HANDLE;
 
     VkDescriptorPool dpool = VK_NULL_HANDLE;
     VkDescriptorPool dpool_cache = VK_NULL_HANDLE;
@@ -172,9 +175,9 @@ struct VkTrCtx {
     static constexpr uint32_t DS_CAP = 32768u;
     static constexpr uint32_t DS_MAX_ALLOC = 15000u;
     struct DsKey {
-        VkBuffer bufs[8];
-        VkDeviceSize offsets[8];
-        VkDeviceSize sizes[8];
+        VkBuffer bufs[9];
+        VkDeviceSize offsets[9];
+        VkDeviceSize sizes[9];
         uint32_t nbufs;
         uint32_t is_wmma;
     };
@@ -337,8 +340,8 @@ struct VkTrCtx {
                         VkDescriptorSetAllocateInfo dsai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, dpool_cache, 1, &dsl };
                         VkDescriptorSet ds = VK_NULL_HANDLE;
                         if (vkAllocateDescriptorSets(dev, &dsai, &ds) == VK_SUCCESS) {
-                            VkDescriptorBufferInfo bi[8];
-                            VkWriteDescriptorSet ws[8] = {};
+                            VkDescriptorBufferInfo bi[9];
+                            VkWriteDescriptorSet ws[9] = {};
                             for (uint32_t i = 0; i < nbufs; i++) {
                                 bi[i] = { key.bufs[i], key.offsets[i], key.sizes[i] };
                                 ws[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -363,8 +366,8 @@ struct VkTrCtx {
         VkDescriptorSet ds = VK_NULL_HANDLE;
         VkResult ar = vkAllocateDescriptorSets(dev, &dsai, &ds);
         if (ar != VK_SUCCESS) { fprintf(stderr, "[VK-TRAIN] vkAllocateDescriptorSets FAILED: %d\n", (int)ar); return VK_NULL_HANDLE; }
-        VkDescriptorBufferInfo bi[8];
-        VkWriteDescriptorSet ws[8] = {};
+        VkDescriptorBufferInfo bi[9];
+        VkWriteDescriptorSet ws[9] = {};
         for (uint32_t i = 0; i < nbufs; i++) {
             bi[i] = { key.bufs[i], key.offsets[i], key.sizes[i] };
             ws[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -543,25 +546,25 @@ struct VkTrCtx {
         #undef LOAD_D
         vkGetDeviceQueue(dev, qfam, 0, &queue);
 
-        /* WMMA layout: 3 SSBOs, 16 B push constants */
-        VkDescriptorSetLayoutBinding bw[3] = {};
-        for (uint32_t i = 0; i < 3; i++) {
+        /* WMMA layout: 4 SSBOs (A, B, C, BufCnt), 20 B push constants */
+        VkDescriptorSetLayoutBinding bw[4] = {};
+        for (uint32_t i = 0; i < 4; i++) {
             bw[i].binding = i; bw[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             bw[i].descriptorCount = 1; bw[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
         }
-        VkDescriptorSetLayoutCreateInfo dsl_w_ci = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 3, bw };
+        VkDescriptorSetLayoutCreateInfo dsl_w_ci = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 4, bw };
         if (vkCreateDescriptorSetLayout(dev, &dsl_w_ci, nullptr, &dsl_wmma) != VK_SUCCESS) return false;
         VkPushConstantRange pcr_w = { VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(VkWmmaPushTr) };
         VkPipelineLayoutCreateInfo pl_w_ci = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &dsl_wmma, 1, &pcr_w };
         if (vkCreatePipelineLayout(dev, &pl_w_ci, nullptr, &pl_wmma) != VK_SUCCESS) return false;
 
-        /* Op layout: 8 SSBOs, 64 B push constants */
-        VkDescriptorSetLayoutBinding bo[8] = {};
-        for (uint32_t i = 0; i < 8; i++) {
+        /* Op layout: 9 SSBOs (B0..B7 + B8 optional doc_id), 64 B push constants */
+        VkDescriptorSetLayoutBinding bo[9] = {};
+        for (uint32_t i = 0; i < 9; i++) {
             bo[i].binding = i; bo[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             bo[i].descriptorCount = 1; bo[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
         }
-        VkDescriptorSetLayoutCreateInfo dsl_o_ci = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 8, bo };
+        VkDescriptorSetLayoutCreateInfo dsl_o_ci = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 9, bo };
         if (vkCreateDescriptorSetLayout(dev, &dsl_o_ci, nullptr, &dsl_op) != VK_SUCCESS) return false;
         VkPushConstantRange pcr_o = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 16u * 4u };
         VkPipelineLayoutCreateInfo pl_o_ci = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &dsl_op, 1, &pcr_o };
@@ -615,17 +618,21 @@ struct VkTrCtx {
             !make_pipe(spv_dir, "tr_muon_prep.spv", pl_op, false, &p_muon_prep) ||
             !make_pipe(spv_dir, "tr_muon_scale.spv", pl_op, false, &p_muon_scale) ||
             !make_pipe(spv_dir, "tr_normuon_apply.spv", pl_op, false, &p_normuon_apply) ||
+            !make_pipe(spv_dir, "tr_muon_aol_rows.spv", pl_op, false, &p_muon_aol_rows) ||
+            !make_pipe(spv_dir, "tr_muon_aol_apply.spv", pl_op, false, &p_muon_aol_apply) ||
+            !make_pipe(spv_dir, "tr_muon_aol_x.spv", pl_op, false, &p_muon_aol_x) ||
             !make_pipe(spv_dir, "tr_moe_gate_fwd.spv", pl_op, false, &p_moe_gate_f) ||
             !make_pipe(spv_dir, "tr_moe_assign_slots.spv", pl_op, false, &p_moe_assign) ||
             !make_pipe(spv_dir, "tr_moe_gather_f16.spv", pl_op, false, &p_moe_gather_f16) ||
             !make_pipe(spv_dir, "tr_moe_scatter_add.spv", pl_op, false, &p_moe_scatter_add) ||
             !make_pipe(spv_dir, "tr_moe_bwd_prep.spv", pl_op, false, &p_moe_bwd_prep) ||
             !make_pipe(spv_dir, "tr_moe_bwd_scatter.spv", pl_op, false, &p_moe_bwd_scatter) ||
-            !make_pipe(spv_dir, "tr_moe_gate_bwd_dw.spv", pl_op, false, &p_moe_gate_dw)) {
+            !make_pipe(spv_dir, "tr_moe_gate_bwd_dw.spv", pl_op, false, &p_moe_gate_dw) ||
+            !make_pipe(spv_dir, "tr_moe_gate_grad_center.spv", pl_op, false, &p_moe_gate_center)) {
             return false;
         }
 
-        VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 262144u };
+        VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 294912u };
         VkDescriptorPoolCreateInfo dpci = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 32768u, 1, &ps };
         VkCommandPoolCreateInfo cpci = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, 0, qfam };
         VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0 };
@@ -637,7 +644,7 @@ struct VkTrCtx {
             if (vkCreateFence(dev, &fci, nullptr, &fence_ring[s]) != VK_SUCCESS) return false;
         }
         select_slot(0);
-        VkDescriptorPoolSize psc = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 131072u };
+        VkDescriptorPoolSize psc = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 147456u };
         VkDescriptorPoolCreateInfo dpcic = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, nullptr, 0, 16384u, 1, &psc };
         if (vkCreateDescriptorPool(dev, &dpcic, nullptr, &dpool_cache) != VK_SUCCESS) return false;
         ds_table = (DsEntry*)calloc((size_t)DS_CAP, sizeof(DsEntry));
@@ -740,8 +747,12 @@ struct VkTrCtx {
     }
 
     void dispatch_op(VkPipeline pipe, const uint32_t p[16], const VkTBuf* const bufs[8],
-                     uint32_t gx, uint32_t gy = 1u, uint32_t gz = 1u, bool emit_bar = true) {
-        VkDescriptorSet ds = get_ds(false, bufs, 8u);
+                     uint32_t gx, uint32_t gy = 1u, uint32_t gz = 1u, bool emit_bar = true,
+                     const VkTBuf* b8 = nullptr) {
+        const VkTBuf* bufs9[9];
+        for (uint32_t i = 0; i < 8u; i++) bufs9[i] = bufs[i];
+        bufs9[8] = b8 ? b8 : &dummy;
+        VkDescriptorSet ds = get_ds(false, bufs9, 9u);
         if (!ds) return;
         int bkt = 8; /* misc_ops */
         if (pipe == p_zero || pipe == p_ste_f16) bkt = 0;
@@ -754,7 +765,9 @@ struct VkTrCtx {
                  pipe == p_fa_wmma_dkv[0] || pipe == p_fa_wmma_dkv[1] || pipe == p_fa_wmma_dkv[2]) bkt = 6;
         else if (pipe == p_rms_f || pipe == p_add_rms_f || pipe == p_rms_dx || pipe == p_rms_dw ||
                  pipe == p_ar_fwd || pipe == p_ar_bwd_dx || pipe == p_ar_bwd_dw) bkt = 7;
-        else if (pipe == p_gnorm || pipe == p_reduce_sum || pipe == p_adamw || pipe == p_muon_prep || pipe == p_muon_scale || pipe == p_normuon_apply) bkt = 9;
+        else if (pipe == p_gnorm || pipe == p_reduce_sum || pipe == p_adamw || pipe == p_muon_prep || pipe == p_muon_scale ||
+                 pipe == p_normuon_apply || pipe == p_muon_aol_rows || pipe == p_muon_aol_apply || pipe == p_muon_aol_x ||
+                 pipe == p_moe_gate_center) bkt = 9;
         uint32_t pt = prof_t0();
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl_op, 0, 1, &ds, 0, nullptr);
@@ -766,16 +779,17 @@ struct VkTrCtx {
 
     void dispatch_wmma(uint32_t mode, const VkTBuf* A, const VkTBuf* B, VkTBuf* C,
                        uint32_t M, uint32_t N, uint32_t K, uint32_t accum,
-                       bool emit_bar = true, bool force_64 = false, uint32_t batch_z = 1u) {
-        const VkTBuf* bufs[3] = { A, B, C };
-        VkDescriptorSet ds = get_ds(true, bufs, 3u);
+                       bool emit_bar = true, bool force_64 = false, uint32_t batch_z = 1u,
+                       const VkTBuf* cnt_buf = nullptr, uint32_t dyn_mode = 0u) {
+        const VkTBuf* bufs[4] = { A, B, C, cnt_buf ? cnt_buf : &dummy };
+        VkDescriptorSet ds = get_ds(true, bufs, 4u);
         if (!ds) return;
         uint32_t tiles128 = ((M + 127u) / 128u) * ((N + 127u) / 128u) * batch_z;
         bool use_64 = force_64 || (tiles128 < 24u);
         uint32_t pt = prof_t0();
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, use_64 ? p_wmma64[mode] : p_wmma[mode]);
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl_wmma, 0, 1, &ds, 0, nullptr);
-        VkWmmaPushTr pc = { M, N, K, accum };
+        VkWmmaPushTr pc = { M, N, K, accum, cnt_buf ? dyn_mode : 0u };
         vkCmdPushConstants(cb, pl_wmma, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
         if (use_64) vkCmdDispatch(cb, (N + 63u) / 64u, (M + 63u) / 64u, batch_z);
         else        vkCmdDispatch(cb, (N + 127u) / 128u, (M + 127u) / 128u, batch_z);
@@ -786,15 +800,15 @@ struct VkTrCtx {
     void dispatch_wmma_tn_sk(const VkTBuf* A, const VkTBuf* B, VkTBuf* partial_C,
                              uint32_t M, uint32_t N, uint32_t K, uint32_t sk,
                              bool emit_bar = false, bool force_64 = false) {
-        const VkTBuf* bufs[3] = { A, B, partial_C };
-        VkDescriptorSet ds = get_ds(true, bufs, 3u);
+        const VkTBuf* bufs[4] = { A, B, partial_C, &dummy };
+        VkDescriptorSet ds = get_ds(true, bufs, 4u);
         if (!ds) return;
         uint32_t t128 = ((M + 127u) / 128u) * ((N + 127u) / 128u) * sk;
         bool use_64 = force_64 || (t128 < 96u);
         uint32_t pt = prof_t0();
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, use_64 ? p_wmma64_tn_sk : p_wmma_tn_sk);
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl_wmma, 0, 1, &ds, 0, nullptr);
-        VkWmmaPushTr pc = { M, N, K, 0u };
+        VkWmmaPushTr pc = { M, N, K, 0u, 0u };
         vkCmdPushConstants(cb, pl_wmma, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
         if (use_64) vkCmdDispatch(cb, (N + 63u) / 64u, (M + 63u) / 64u, sk);
         else        vkCmdDispatch(cb, (N + 127u) / 128u, (M + 127u) / 128u, sk);
@@ -810,23 +824,26 @@ struct VkTrCtx {
 
     void ar_fwd(const VkTBuf* pool, const VkTBuf* part, const VkTBuf* w_q, VkTBuf* y_out, VkTBuf* meta,
                 uint32_t BS, uint32_t d, uint32_t n_comp, uint32_t has_p, float eps, bool emit_bar = true,
-                const VkTBuf* rms_w = nullptr, VkTBuf* inv_rms = nullptr, VkTBuf* y_f16 = nullptr) {
-        uint32_t p[16] = { BS, d, n_comp, has_p, vk_as_u32(eps), rms_w ? 1u : 0u };
+                const VkTBuf* rms_w = nullptr, VkTBuf* inv_rms = nullptr, VkTBuf* y_f16 = nullptr,
+                uint32_t pool_f16 = 0u) {
+        uint32_t p[16] = { BS, d, n_comp, has_p, vk_as_u32(eps), rms_w ? 1u : 0u, pool_f16 };
         const VkTBuf* b[8] = { pool, part, w_q, y_out, meta, rms_w, inv_rms, y_f16 };
         dispatch_op(p_ar_fwd, p, b, BS, 1u, 1u, emit_bar);
     }
 
     void ar_bwd_dx(const VkTBuf* pool, const VkTBuf* part, const VkTBuf* w_q, const VkTBuf* dy,
                    const VkTBuf* meta, VkTBuf* d_pool, VkTBuf* d_part, VkTBuf* dz,
-                   uint32_t BS, uint32_t d, uint32_t n_comp, uint32_t has_p, bool emit_bar = true) {
-        uint32_t p[16] = { BS, d, n_comp, has_p };
+                   uint32_t BS, uint32_t d, uint32_t n_comp, uint32_t has_p, bool emit_bar = true,
+                   uint32_t pool_f16 = 0u) {
+        uint32_t p[16] = { BS, d, n_comp, has_p, 0u, 0u, pool_f16 };
         const VkTBuf* b[8] = { pool, part, w_q, dy, meta, d_pool, d_part, dz };
         dispatch_op(p_ar_bwd_dx, p, b, BS, 1u, 1u, emit_bar);
     }
 
     void ar_bwd_dw(const VkTBuf* pool, const VkTBuf* part, const VkTBuf* meta, const VkTBuf* dz,
-                   VkTBuf* dw_q, uint32_t BS, uint32_t d, uint32_t n_comp, uint32_t has_p, bool emit_bar = true) {
-        uint32_t p[16] = { BS, d, n_comp, has_p };
+                   VkTBuf* dw_q, uint32_t BS, uint32_t d, uint32_t n_comp, uint32_t has_p, bool emit_bar = true,
+                   uint32_t pool_f16 = 0u) {
+        uint32_t p[16] = { BS, d, n_comp, has_p, 0u, 0u, pool_f16 };
         const VkTBuf* b[8] = { pool, part, meta, dz, dw_q };
         dispatch_op(p_ar_bwd_dw, p, b, (d + 31u) / 32u, 1u, 1u, emit_bar);
     }
@@ -915,8 +932,9 @@ struct VkTrCtx {
         const VkTBuf* b[8] = { rcos, rsin, QK, f16_dst };
         dispatch_op(p_rope, p, b, (BS * nh + 3u) / 4u, 1u, 1u, emit_bar);
     }
-    void attn_pre_d(const VkTBuf* O, const VkTBuf* dO, VkTBuf* Dvec, uint32_t BS_nh, uint32_t hd, bool emit_bar = true) {
-        uint32_t p[16] = { BS_nh, hd };
+    void attn_pre_d(const VkTBuf* O, const VkTBuf* dO, VkTBuf* Dvec, uint32_t BS_nh, uint32_t hd,
+                    bool emit_bar = true, uint32_t o_is_f16 = 0u) {
+        uint32_t p[16] = { BS_nh, hd, o_is_f16 };
         const VkTBuf* b[8] = { O, dO, Dvec };
         dispatch_op(p_attn_pre_d, p, b, (BS_nh + 3u) / 4u, 1u, 1u, emit_bar);
     }
@@ -933,35 +951,38 @@ struct VkTrCtx {
         return 1.0f;
     }
     void attn_fwd(const VkTBuf* Q, const VkTBuf* K, const VkTBuf* V, VkTBuf* O, VkTBuf* LSE,
-                  uint32_t B, uint32_t S, uint32_t nh, uint32_t n_kv, uint32_t hd, VkTBuf* o_f16 = nullptr) {
+                  uint32_t B, uint32_t S, uint32_t nh, uint32_t n_kv, uint32_t hd, VkTBuf* o_f16 = nullptr,
+                  const VkTBuf* doc_id = nullptr, uint32_t use_doc = 0u) {
         int hi = fa_hd_idx(hd);
-        uint32_t p[16] = { B, S, nh, n_kv, hd, o_f16 ? 1u : 0u };
+        uint32_t p[16] = { B, S, nh, n_kv, hd, o_f16 ? 1u : 0u, doc_id ? use_doc : 0u };
         const VkTBuf* b[8] = { Q, K, V, O, LSE, o_f16 };
         if (hi >= 0 && S >= 16u) {
             uint32_t br = (hd == 128u) ? 32u : 64u;
-            dispatch_op(p_fa_wmma_f[hi], p, b, (S + br - 1u) / br, nh, B);
+            dispatch_op(p_fa_wmma_f[hi], p, b, (S + br - 1u) / br, nh, B, true, doc_id);
         } else {
-            dispatch_op(p_attn_f, p, b, (S + 3u) / 4u, nh, B);
+            dispatch_op(p_attn_f, p, b, (S + 3u) / 4u, nh, B, true, doc_id);
             if (o_f16) cast_f16(O, o_f16, B * S, nh * hd, B * S, nh * hd);
         }
     }
     void attn_bwd_dq(const VkTBuf* Q, const VkTBuf* K, const VkTBuf* V, const VkTBuf* O, const VkTBuf* dO,
                      const VkTBuf* LSE, VkTBuf* dQ, VkTBuf* Dvec,
-                     uint32_t B, uint32_t S, uint32_t nh, uint32_t n_kv, uint32_t hd, bool emit_bar = true) {
+                     uint32_t B, uint32_t S, uint32_t nh, uint32_t n_kv, uint32_t hd, bool emit_bar = true,
+                     const VkTBuf* doc_id = nullptr, uint32_t use_doc = 0u) {
         int hi = fa_hd_idx(hd);
-        uint32_t p[16] = { B, S, nh, n_kv, hd, vk_as_u32(fa_grad_scale(B, S)) };
+        uint32_t p[16] = { B, S, nh, n_kv, hd, vk_as_u32(fa_grad_scale(B, S)), doc_id ? use_doc : 0u };
         const VkTBuf* b[8] = { Q, K, V, O, dO, LSE, dQ, Dvec };
-        if (hi >= 0 && S >= 16u) dispatch_op(p_fa_wmma_dq[hi], p, b, (S + 63u) / 64u, nh, B, emit_bar);
-        else dispatch_op(p_attn_dq, p, b, (S + 3u) / 4u, nh, B, emit_bar);
+        if (hi >= 0 && S >= 16u) dispatch_op(p_fa_wmma_dq[hi], p, b, (S + 63u) / 64u, nh, B, emit_bar, doc_id);
+        else dispatch_op(p_attn_dq, p, b, (S + 3u) / 4u, nh, B, emit_bar, doc_id);
     }
     void attn_bwd_dkv(const VkTBuf* Q, const VkTBuf* K, const VkTBuf* V, const VkTBuf* dO,
                       const VkTBuf* LSE, const VkTBuf* Dvec, VkTBuf* dK, VkTBuf* dV,
-                      uint32_t B, uint32_t S, uint32_t nh, uint32_t n_kv, uint32_t hd, bool emit_bar = true) {
+                      uint32_t B, uint32_t S, uint32_t nh, uint32_t n_kv, uint32_t hd, bool emit_bar = true,
+                      const VkTBuf* doc_id = nullptr, uint32_t use_doc = 0u) {
         int hi = fa_hd_idx(hd);
-        uint32_t p[16] = { B, S, nh, n_kv, hd, vk_as_u32(fa_grad_scale(B, S)) };
+        uint32_t p[16] = { B, S, nh, n_kv, hd, vk_as_u32(fa_grad_scale(B, S)), doc_id ? use_doc : 0u };
         const VkTBuf* b[8] = { Q, K, V, dO, LSE, Dvec, dK, dV };
-        if (hi >= 0 && S >= 16u) dispatch_op(p_fa_wmma_dkv[hi], p, b, (S + 63u) / 64u, n_kv, B, emit_bar);
-        else dispatch_op(p_attn_dkv, p, b, (S + 3u) / 4u, n_kv, B, emit_bar);
+        if (hi >= 0 && S >= 16u) dispatch_op(p_fa_wmma_dkv[hi], p, b, (S + 63u) / 64u, n_kv, B, emit_bar, doc_id);
+        else dispatch_op(p_attn_dkv, p, b, (S + 3u) / 4u, n_kv, B, emit_bar, doc_id);
     }
     uint32_t gnorm_part(const VkTBuf* G, VkTBuf* part_buf, uint32_t n, uint32_t dst_off, bool emit_bar = false) {
         uint32_t gx = (n + 1023u) / 1024u;
@@ -1027,12 +1048,13 @@ struct VkTrCtx {
         }
     }
 
-    /* 24-way lockstep batched Polar Express (arXiv:2505.16932) + NorMuon (arXiv:2510.05491) */
+    /* 24-way lockstep batched Polar Express (arXiv:2505.16932) + Turbo-Muon AOL (arXiv:2512.04632) + NorMuon (arXiv:2510.05491) */
     template <typename ParamT>
     void polar_express_wmma_batch(ParamT* const* params, uint32_t count,
                                   float lr, float wd, float beta2, uint32_t use_nm, float bc2, float gscale,
                                   VkTBuf* pe_X, VkTBuf* pe_X2, VkTBuf* pe_A, VkTBuf* pe_A2,
-                                  VkTBuf* pe_f16_A, VkTBuf* pe_f16_B, VkTBuf* pe_part, VkTBuf* pe_frob) {
+                                  VkTBuf* pe_f16_A, VkTBuf* pe_f16_B, VkTBuf* pe_part, VkTBuf* pe_frob,
+                                  VkTBuf* pe_aol_s = nullptr, uint32_t pe_steps = 5u) {
         if (count == 0u) return;
         static const float pe_c[5][3] = {
             { 8.2872120f / 1.01f, -23.5958865f / 1.030301f, 17.3003873f / 1.05101005f },
@@ -1041,12 +1063,25 @@ struct VkTrCtx {
             { 3.3184197f / 1.01f,  -2.4884880f / 1.030301f,  0.5100489f / 1.05101005f },
             { 2.3006520f,          -1.6689040f,              0.4188073f }
         };
+        static const float pe_c3[3][3] = {
+            { 6.6855201f, -17.8112698f, 12.6195413f },
+            { 2.5242203f,  -1.8346390f,  0.4240004f },
+            { 1.9367379f,  -1.3231114f,  0.3872773f }
+        };
+        static const float pe_c4[4][3] = {
+            { 8.0132362f, -22.9257570f, 16.5994148f },
+            { 3.6071102f,  -2.6488091f,  0.5119943f },
+            { 2.6536095f,  -1.9392248f,  0.4350409f },
+            { 1.9691369f,  -1.3573440f,  0.3906718f }
+        };
         uint32_t M = params[0]->rows, N = params[0]->cols, n = M * N;
         uint32_t gdim = (M <= N) ? M : N;
         uint32_t g2 = gdim * gdim;
         uint32_t max_dim = (M > N) ? M : N;
         float ms = 0.2f * sqrtf((float)max_dim);
         uint32_t gx_n = (n + 1023u) / 1024u;
+        if (pe_steps < 3u || pe_steps > 5u) pe_steps = 5u;
+        bool use_aol = (pe_aol_s != nullptr && pe_steps <= 4u);
 
         /* Stage 1: Batched Nesterov momentum prep */
         for (uint32_t s = 0; s < count; s++) {
@@ -1070,14 +1105,35 @@ struct VkTrCtx {
         }
         bar();
 
-        /* Stage 3: 5 lockstep Polar Express iterations (6 barriers/iter, fused axpby+f16!) */
-        for (int k = 0; k < 5; k++) {
-            float a = pe_c[k][0], b = pe_c[k][1], c = pe_c[k][2];
+        /* Stage 3: pe_steps lockstep Polar Express / Turbo-Muon iterations */
+        for (uint32_t k = 0u; k < pe_steps; k++) {
+            const float* ck = (pe_steps == 5u) ? pe_c[k] : ((pe_steps == 4u) ? pe_c4[k] : pe_c3[k]);
+            float a = ck[0], b = ck[1], c = ck[2];
             if (M <= N) {
                 for (uint32_t s = 0; s < count; s++) dispatch_wmma(1u, &pe_f16_A[s], &pe_f16_A[s], &pe_A[s], M, M, N, 0u, false);
                 bar();
-                for (uint32_t s = 0; s < count; s++) cast_f16(&pe_A[s], &pe_f16_B[s], M, M, M, M, false);
-                bar();
+                if (use_aol && k == 0u) {
+                    for (uint32_t s = 0; s < count; s++) {
+                        uint32_t pa[16] = { M };
+                        VkTBuf sbuf = pe_aol_s->sub((VkDeviceSize)s * 1024ULL * 4ULL, (VkDeviceSize)M * 4ULL);
+                        const VkTBuf* ba[8] = { &pe_A[s], &sbuf };
+                        dispatch_op(p_muon_aol_rows, pa, ba, M, 1u, 1u, false);
+                    }
+                    bar();
+                    for (uint32_t s = 0; s < count; s++) {
+                        uint32_t pa[16] = { M };
+                        VkTBuf sbuf = pe_aol_s->sub((VkDeviceSize)s * 1024ULL * 4ULL, (VkDeviceSize)M * 4ULL);
+                        const VkTBuf* ba[8] = { &pe_A[s], &sbuf, &pe_f16_B[s] };
+                        dispatch_op(p_muon_aol_apply, pa, ba, M, 1u, 1u, false);
+                        uint32_t px[16] = { M, N, 1u };
+                        const VkTBuf* bx[8] = { &pe_X[s], &sbuf, &pe_f16_A[s] };
+                        dispatch_op(p_muon_aol_x, px, bx, M, 1u, 1u, false);
+                    }
+                    bar();
+                } else {
+                    for (uint32_t s = 0; s < count; s++) cast_f16(&pe_A[s], &pe_f16_B[s], M, M, M, M, false);
+                    bar();
+                }
                 for (uint32_t s = 0; s < count; s++) dispatch_wmma(0u, &pe_f16_B[s], &pe_f16_B[s], &pe_A2[s], M, M, M, 0u, false);
                 bar();
                 for (uint32_t s = 0; s < count; s++) axpby(&dummy, &pe_A[s], &pe_A2[s], g2, b, c, false, &pe_f16_B[s], 2u);
@@ -1087,8 +1143,28 @@ struct VkTrCtx {
             } else {
                 for (uint32_t s = 0; s < count; s++) dispatch_wmma(2u, &pe_f16_A[s], &pe_f16_A[s], &pe_A[s], N, N, M, 0u, false);
                 bar();
-                for (uint32_t s = 0; s < count; s++) cast_f16(&pe_A[s], &pe_f16_B[s], N, N, N, N, false);
-                bar();
+                if (use_aol && k == 0u) {
+                    for (uint32_t s = 0; s < count; s++) {
+                        uint32_t pa[16] = { N };
+                        VkTBuf sbuf = pe_aol_s->sub((VkDeviceSize)s * 1024ULL * 4ULL, (VkDeviceSize)N * 4ULL);
+                        const VkTBuf* ba[8] = { &pe_A[s], &sbuf };
+                        dispatch_op(p_muon_aol_rows, pa, ba, N, 1u, 1u, false);
+                    }
+                    bar();
+                    for (uint32_t s = 0; s < count; s++) {
+                        uint32_t pa[16] = { N };
+                        VkTBuf sbuf = pe_aol_s->sub((VkDeviceSize)s * 1024ULL * 4ULL, (VkDeviceSize)N * 4ULL);
+                        const VkTBuf* ba[8] = { &pe_A[s], &sbuf, &pe_f16_B[s] };
+                        dispatch_op(p_muon_aol_apply, pa, ba, N, 1u, 1u, false);
+                        uint32_t px[16] = { M, N, 0u };
+                        const VkTBuf* bx[8] = { &pe_X[s], &sbuf, &pe_f16_A[s] };
+                        dispatch_op(p_muon_aol_x, px, bx, M, 1u, 1u, false);
+                    }
+                    bar();
+                } else {
+                    for (uint32_t s = 0; s < count; s++) cast_f16(&pe_A[s], &pe_f16_B[s], N, N, N, N, false);
+                    bar();
+                }
                 for (uint32_t s = 0; s < count; s++) dispatch_wmma(0u, &pe_f16_B[s], &pe_f16_B[s], &pe_A2[s], N, N, N, 0u, false);
                 bar();
                 for (uint32_t s = 0; s < count; s++) axpby(&dummy, &pe_A[s], &pe_A2[s], g2, b, c, false, &pe_f16_B[s], 2u);
@@ -1097,7 +1173,7 @@ struct VkTrCtx {
                 bar();
             }
             for (uint32_t s = 0; s < count; s++) {
-                axpby(&pe_X[s], &pe_X[s], &pe_X2[s], n, a, 1.0f, false, (k < 4) ? &pe_f16_A[s] : nullptr, (k < 4) ? 1u : 0u);
+                axpby(&pe_X[s], &pe_X[s], &pe_X2[s], n, a, 1.0f, false, (k + 1u < pe_steps) ? &pe_f16_A[s] : nullptr, (k + 1u < pe_steps) ? 1u : 0u);
             }
             bar();
         }
@@ -1111,13 +1187,14 @@ struct VkTrCtx {
         bar();
     }
 
-    /* 3D batched Polar Express + NorMuon across E stacked experts in ONE contiguous param */
+    /* 3D batched Polar Express + Turbo-Muon AOL (arXiv:2512.04632) + NorMuon across E stacked experts */
     template <typename ParamT>
     void polar_express_wmma_stacked(ParamT* param, uint32_t E, uint32_t M, uint32_t N,
                                     uint32_t pe_steps,
                                     float lr, float wd, float beta2, uint32_t use_nm, float bc2, float gscale,
                                     VkTBuf* blk_X, VkTBuf* blk_X2, VkTBuf* blk_A, VkTBuf* blk_A2,
-                                    VkTBuf* blk_f16_A, VkTBuf* blk_f16_B, VkTBuf* pe_part, VkTBuf* pe_frob) {
+                                    VkTBuf* blk_f16_A, VkTBuf* blk_f16_B, VkTBuf* pe_part, VkTBuf* pe_frob,
+                                    VkTBuf* pe_aol_s = nullptr) {
         if (E == 0u) return;
         static const float pe_c[5][3] = {
             { 8.2872120f / 1.01f, -23.5958865f / 1.030301f, 17.3003873f / 1.05101005f },
@@ -1126,7 +1203,17 @@ struct VkTrCtx {
             { 3.3184197f / 1.01f,  -2.4884880f / 1.030301f,  0.5100489f / 1.05101005f },
             { 2.3006520f,          -1.6689040f,              0.4188073f }
         };
-        static const float ns_c[3] = { 3.4445f, -4.7750f, 2.0315f };
+        static const float pe_c3[3][3] = {
+            { 6.6855201f, -17.8112698f, 12.6195413f },
+            { 2.5242203f,  -1.8346390f,  0.4240004f },
+            { 1.9367379f,  -1.3231114f,  0.3872773f }
+        };
+        static const float pe_c4[4][3] = {
+            { 8.0132362f, -22.9257570f, 16.5994148f },
+            { 3.6071102f,  -2.6488091f,  0.5119943f },
+            { 2.6536095f,  -1.9392248f,  0.4350409f },
+            { 1.9691369f,  -1.3573440f,  0.3906718f }
+        };
         uint32_t n = M * N;
         uint32_t En = E * n;
         uint32_t gdim = (M <= N) ? M : N;
@@ -1136,6 +1223,7 @@ struct VkTrCtx {
         uint32_t gx_n = (n + 1023u) / 1024u;
         uint32_t gx_En = param->m_bf16 ? (((En >> 1) + 511u) / 512u) : ((En + 1023u) / 1024u);
         if (pe_steps < 3u || pe_steps > 5u) pe_steps = 5u;
+        bool use_aol = (pe_aol_s != nullptr && pe_steps <= 4u);
 
         /* Stage 1: Single Nesterov momentum prep across all E experts (optional BF16 packed m) */
         {
@@ -1160,20 +1248,43 @@ struct VkTrCtx {
             dispatch_op(p_muon_scale, p, b, gx_n, E, 1u, true);
         }
 
-        /* Stage 3: pe_steps iterations (5 = Polar Express, 3..4 = Newton-Schulz) via 3D batched WMMA */
+        /* Stage 3: pe_steps iterations (5 = Polar Express, 3..4 = Turbo-Muon AOL + NS) via 3D batched WMMA */
         for (uint32_t k = 0u; k < pe_steps; k++) {
-            float a = (pe_steps == 5u) ? pe_c[k][0] : ns_c[0];
-            float b = (pe_steps == 5u) ? pe_c[k][1] : ns_c[1];
-            float c = (pe_steps == 5u) ? pe_c[k][2] : ns_c[2];
+            const float* ck = (pe_steps == 5u) ? pe_c[k] : ((pe_steps == 4u) ? pe_c4[k] : pe_c3[k]);
+            float a = ck[0], b = ck[1], c = ck[2];
             if (M <= N) {
                 dispatch_wmma(1u, blk_f16_A, blk_f16_A, blk_A, M, M, N, 0u, true, false, E);
-                cast_f16(blk_A, blk_f16_B, E * M, M, E * M, M, true);
+                if (use_aol && k == 0u) {
+                    uint32_t pa[16] = { M };
+                    const VkTBuf* ba[8] = { blk_A, pe_aol_s };
+                    dispatch_op(p_muon_aol_rows, pa, ba, M, E, 1u, true);
+                    const VkTBuf* bap[8] = { blk_A, pe_aol_s, blk_f16_B };
+                    dispatch_op(p_muon_aol_apply, pa, bap, M, E, 1u, false);
+                    uint32_t px[16] = { M, N, 1u };
+                    const VkTBuf* bx[8] = { blk_X, pe_aol_s, blk_f16_A };
+                    dispatch_op(p_muon_aol_x, px, bx, M, E, 1u, false);
+                    bar();
+                } else {
+                    cast_f16(blk_A, blk_f16_B, E * M, M, E * M, M, true);
+                }
                 dispatch_wmma(0u, blk_f16_B, blk_f16_B, blk_A2, M, M, M, 0u, true, false, E);
                 axpby(&dummy, blk_A, blk_A2, E * g2, b, c, true, blk_f16_B, 2u);
                 dispatch_wmma(0u, blk_f16_B, blk_f16_A, blk_X2, M, N, M, 0u, true, false, E);
             } else {
                 dispatch_wmma(2u, blk_f16_A, blk_f16_A, blk_A, N, N, M, 0u, true, false, E);
-                cast_f16(blk_A, blk_f16_B, E * N, N, E * N, N, true);
+                if (use_aol && k == 0u) {
+                    uint32_t pa[16] = { N };
+                    const VkTBuf* ba[8] = { blk_A, pe_aol_s };
+                    dispatch_op(p_muon_aol_rows, pa, ba, N, E, 1u, true);
+                    const VkTBuf* bap[8] = { blk_A, pe_aol_s, blk_f16_B };
+                    dispatch_op(p_muon_aol_apply, pa, bap, N, E, 1u, false);
+                    uint32_t px[16] = { M, N, 0u };
+                    const VkTBuf* bx[8] = { blk_X, pe_aol_s, blk_f16_A };
+                    dispatch_op(p_muon_aol_x, px, bx, M, E, 1u, false);
+                    bar();
+                } else {
+                    cast_f16(blk_A, blk_f16_B, E * N, N, E * N, N, true);
+                }
                 dispatch_wmma(0u, blk_f16_B, blk_f16_B, blk_A2, N, N, N, 0u, true, false, E);
                 axpby(&dummy, blk_A, blk_A2, E * g2, b, c, true, blk_f16_B, 2u);
                 dispatch_wmma(0u, blk_f16_A, blk_f16_B, blk_X2, M, N, N, 0u, true, false, E);
@@ -1219,7 +1330,8 @@ struct VkTrCtx {
                 &p_fa_wmma_dkv[0], &p_fa_wmma_dkv[1], &p_fa_wmma_dkv[2],
                 &p_glu_f, &p_glu_b,
                 &p_ce, &p_scale_rows_f16, &p_rho_mask, &p_adamw, &p_gnorm, &p_reduce_sum, &p_muon_prep, &p_muon_scale, &p_normuon_apply,
-                &p_moe_gate_f, &p_moe_assign, &p_moe_gather_f16, &p_moe_scatter_add, &p_moe_bwd_prep, &p_moe_bwd_scatter, &p_moe_gate_dw
+                &p_muon_aol_rows, &p_muon_aol_apply, &p_muon_aol_x,
+                &p_moe_gate_f, &p_moe_assign, &p_moe_gather_f16, &p_moe_scatter_add, &p_moe_bwd_prep, &p_moe_bwd_scatter, &p_moe_gate_dw, &p_moe_gate_center
             };
             for (auto p : ps) if (*p) { vkDestroyPipeline(dev, *p, nullptr); *p = VK_NULL_HANDLE; }
             if (pl_op) vkDestroyPipelineLayout(dev, pl_op, nullptr);
@@ -1334,7 +1446,9 @@ struct VkLayer {
     bool is_moe = false;
     int32_t n_exp = 0;
     VkParam w_gate;
-    VkTBuf b_gate, true_counts, moe_topk_meta, moe_slot_tok;
+    VkTBuf b_gate, true_counts, moe_mb_counts, moe_topk_meta, moe_slot_tok;
+    VkTBuf sac_ao_f16, sac_lse;
+    bool use_sac = false;
     VkParam ew1_all, ew3_all, ew2_all;
     VkLayerAct act;
     void release(VkTrCtx& ctx) {
@@ -1347,8 +1461,11 @@ struct VkLayer {
         w_gate.release(ctx);
         ctx.free_buf(&b_gate);
         ctx.free_buf(&true_counts);
+        ctx.free_buf(&moe_mb_counts);
         ctx.free_buf(&moe_topk_meta);
         ctx.free_buf(&moe_slot_tok);
+        ctx.free_buf(&sac_ao_f16);
+        ctx.free_buf(&sac_lse);
         ew1_all.release(ctx); ew3_all.release(ctx); ew2_all.release(ctx);
         act.release(ctx);
     }
@@ -1380,7 +1497,11 @@ struct VkAsyncCkptJob {
     uint8_t* opt_blob = nullptr;
     size_t   opt_bytes = 0;
     SilModel* fp32_model = nullptr;
+    int      ckpt_keep = 0;
 };
+
+static std::vector<int> g_vk_kept_steps;
+static char g_vk_kept_prefix[448] = {};
 
 static DWORD WINAPI vk_ckpt_writer_thread(LPVOID param) {
     VkAsyncCkptJob* job = (VkAsyncCkptJob*)param;
@@ -1402,6 +1523,25 @@ static DWORD WINAPI vk_ckpt_writer_thread(LPVOID param) {
     int m_ok = 0;
     if (job->fp32_model && sil_model_save(job->fp32_model, tmp_m) == 0) {
         m_ok = (sil_atomic_replace_file(tmp_m, dst_m) == 0);
+        if (m_ok && job->ckpt_keep > 0) {
+            if (strcmp(g_vk_kept_prefix, job->prefix) != 0) {
+                g_vk_kept_steps.clear();
+                snprintf(g_vk_kept_prefix, sizeof(g_vk_kept_prefix), "%s", job->prefix);
+            }
+            char tmp_s[544], dst_s[544];
+            snprintf(tmp_s, sizeof(tmp_s), "%s_ckpt_fp32_s%06d.sil.tmp", job->prefix, job->hdr.step);
+            snprintf(dst_s, sizeof(dst_s), "%s_ckpt_fp32_s%06d.sil", job->prefix, job->hdr.step);
+            if (sil_model_save(job->fp32_model, tmp_s) == 0 && sil_atomic_replace_file(tmp_s, dst_s) == 0) {
+                g_vk_kept_steps.push_back(job->hdr.step);
+                while ((int)g_vk_kept_steps.size() > job->ckpt_keep) {
+                    int old_s = g_vk_kept_steps.front();
+                    g_vk_kept_steps.erase(g_vk_kept_steps.begin());
+                    char old_p[544];
+                    snprintf(old_p, sizeof(old_p), "%s_ckpt_fp32_s%06d.sil", job->prefix, old_s);
+                    remove(old_p);
+                }
+            }
+        }
     }
     if (ck_ok || m_ok) {
         printf("  [CKPT]     Saved async %s + %s (step %d)\n",
@@ -1614,9 +1754,15 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
     }
     const uint32_t EC = E * C_cap;
     const bool use_grad_ckpt     = (opts->grad_ckpt != 0);
+    const uint32_t sac_full_n    = (use_grad_ckpt && opts->sac_full_layers > 0)
+                                   ? ((uint32_t)opts->sac_full_layers < L ? (uint32_t)opts->sac_full_layers : L)
+                                   : 0u;
+    const uint32_t ce_chunk      = (BS >= 1024u && (BS % 1024u) == 0u) ? 1024u : BS;
     const bool use_rho           = (!orpo_ok && !grpo_ok && opts->rho_keep > 0.0f && opts->rho_keep < 0.999f);
     const bool use_rho_ref       = (use_rho && opts->rho_ref_u8 != nullptr && opts->rho_ref_n > 0ULL && !sft_ok);
     const float rho_ref_scale    = (opts->rho_ref_scale > 0.0f) ? opts->rho_ref_scale : 0.05f;
+    const float rho_drop_top     = (opts->rho_drop_top >= 0.0f) ? opts->rho_drop_top : (use_rho_ref ? 0.0f : 0.02f);
+    const bool use_doc_mask      = (!sft_ok && !orpo_ok && !grpo_ok && opts->eot_id >= 0);
     const bool use_mtp           = (opts->mtp_enable != 0 && !orpo_ok && !grpo_ok);
     const float mtp_weight       = (opts->mtp_weight > 0.0f) ? opts->mtp_weight : 0.3f;
     const uint32_t ar_s_blk      = (uint32_t)sil_attnres_block_size((int32_t)L);
@@ -1650,11 +1796,12 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
         printf("[VK-TRAIN] Initialized weights from %s\n", opts->init_path);
     }
 
-    printf("[VK-TRAIN] %s | WMMA 128x128 FP16->FP32 | Wave32 FlashAttn | opt=%s | qat=%d (warmup=%d) | grad_ckpt=%d | rho=%.2f%s | mtp=%d(w=%.2f) | flags=0x%x\n",
+    printf("[VK-TRAIN] %s | WMMA 128x128 FP16->FP32 | Wave32 FlashAttn | opt=%s | qat=%d (warmup=%d) | grad_ckpt=%d(sac_full=%u) | ce_chunk=%u | doc=%d | rho=%.2f(drop=%.2f)%s | mtp=%d(w=%.2f) | flags=0x%x\n",
            ctx.dev_props.deviceName,
            (muon_mode == 2) ? "normuon(polar-express)" : ((muon_mode == 1) ? "muon(polar-express)" : "adamw"),
-           opts->qat_t158, opts->qat_warmup, use_grad_ckpt ? 1 : 0,
-           use_rho ? opts->rho_keep : 1.0f, use_rho_ref ? "(ref)" : "",
+           opts->qat_t158, opts->qat_warmup, use_grad_ckpt ? 1 : 0, sac_full_n, ce_chunk,
+           use_doc_mask ? 1 : 0,
+           use_rho ? opts->rho_keep : 1.0f, use_rho ? rho_drop_top : 0.0f, use_rho_ref ? "(ref)" : "",
            use_mtp ? 1 : 0, use_mtp ? mtp_weight : 0.0f, cfg->arch_flags);
     if (use_moe) {
         printf("[VK-TRAIN] MoE: %u/%u layers routed | E=%u top_k=%u C_cap=%u(cap=%.2f) | d_ff_e=%u d_ff_s=%u | bias_lr=%.4g | pe=%u%s\n",
@@ -1823,19 +1970,26 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
         }
         if (ly.is_moe) {
             ctx.alloc_buf(&ly.true_counts, (VkDeviceSize)E * 4ULL);
+            ctx.alloc_buf(&ly.moe_mb_counts, (VkDeviceSize)E * 4ULL);
             ctx.alloc_buf(&ly.moe_topk_meta, (VkDeviceSize)BS * K_moe * 4ULL * 4ULL);
             ctx.alloc_buf(&ly.moe_slot_tok, (VkDeviceSize)EC * 4ULL);
-            ctx.begin(); ctx.zero(&ly.true_counts, E); ctx.end_and_wait();
+            ctx.begin(); ctx.zero(&ly.true_counts, E); ctx.zero(&ly.moe_mb_counts, E); ctx.end_and_wait();
         }
-        if (!use_attnres || !use_grad_ckpt) {
+        bool layer_ckpt = (use_grad_ckpt && (l < L - sac_full_n));
+        if (!use_attnres || !layer_ckpt) {
             ctx.alloc_buf(&ly.x_in, (VkDeviceSize)BS * d * 4ULL);
         }
-        if (use_attnres && (!use_grad_ckpt || ar_hp_att[l] != 0u)) {
+        if (use_attnres && (!layer_ckpt || ar_hp_att[l] != 0u)) {
             ctx.alloc_buf(&ly.ar_p_att, (VkDeviceSize)BS * d * 4ULL);
         }
-        if (!use_grad_ckpt) {
+        if (!layer_ckpt) {
+            ly.use_sac = false;
             ly.act.alloc(ctx, BS, d, qdim, kvdim, nh, n_kv, l_dff, use_qknorm, use_attnres, false,
                          ly.is_moe, EC, d_ff_e);
+        } else {
+            ly.use_sac = true;
+            ctx.alloc_buf(&ly.sac_ao_f16, (VkDeviceSize)BS * qdim * 2ULL);
+            ctx.alloc_buf(&ly.sac_lse, (VkDeviceSize)BS * nh * 4ULL);
         }
     }
     if (init_m) { sil_model_free(init_m); init_m = nullptr; }
@@ -1860,14 +2014,14 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
     }
 
     VkTBuf x_f, inv_f, logits, losses, d_in, d_tmp, d_q, d_k, d_v, d_ao, d_ffn, attn_out;
-    VkTBuf ids_in, ids_tgt, emb_toks, emb_off, emb_pos, gnorm_part_buf, gnorm_sq, rope_cos, rope_sin, v0_saved, dv0_acc;
+    VkTBuf ids_in, ids_tgt, d_doc_id, emb_toks, emb_off, emb_pos, gnorm_part_buf, gnorm_sq, rope_cos, rope_sin, v0_saved, dv0_acc;
     VkTBuf sk_buf[3], ar_pool, d_ar_pool, ar_meta_final, ar_dz, d_p, d_seq_scales, d_seq_scales_ring[2];
     VkTBuf d_ref_losses, d_tok_mask, d_rho_stats;
     VkTBuf ids_mtp_in, ids_tgt2, mtp_e, mtp_u, mtp_de, mtp_h_f16, mtp_e_f16, mtp_inv_h, mtp_inv_e, mtp_inv_o, mtp_losses, mtp_loss_sum;
     const uint32_t pe_slots = (muon_mode != 0) ? (use_moe ? 8u : (L < 24u ? (L ? L : 1u) : 24u)) : 0u;
     VkTBuf pe_blk_X, pe_blk_X2, pe_blk_A, pe_blk_A2, pe_blk_f16_A, pe_blk_f16_B;
     VkTBuf pe_X[24], pe_X2[24], pe_A[24], pe_A2[24], pe_f16_A[24], pe_f16_B[24];
-    VkTBuf pe_part, pe_frob;
+    VkTBuf pe_part, pe_frob, pe_aol_s;
 
     {
         auto umax64 = [](VkDeviceSize a, VkDeviceSize b) { return a > b ? a : b; };
@@ -1875,7 +2029,8 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
         for (int s = 0; s < 3; s++) ctx.alloc_buf(&sk_buf[s], max_sk);
     }
     if (use_attnres) {
-        ctx.alloc_buf(&ar_pool, (VkDeviceSize)SIL_ATTNRES_MAX_SRC * BS * d * 4ULL);
+        /* FP16 ar_pool halves AttnRes read bandwidth & saves ~67 MB VRAM; d_ar_pool stays FP32! */
+        ctx.alloc_buf(&ar_pool, (VkDeviceSize)SIL_ATTNRES_MAX_SRC * BS * d * 2ULL);
         ctx.alloc_buf(&d_ar_pool, (VkDeviceSize)SIL_ATTNRES_MAX_SRC * BS * d * 4ULL);
         ctx.alloc_buf(&ar_meta_final, (VkDeviceSize)BS * 24ULL * 4ULL);
         ctx.alloc_buf(&ar_dz, (VkDeviceSize)BS * 8ULL * 4ULL);
@@ -1884,7 +2039,7 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
 
     ctx.alloc_buf(&x_f, (VkDeviceSize)BS * d * 4);
     ctx.alloc_buf(&inv_f, (VkDeviceSize)BS * 4);
-    ctx.alloc_buf(&logits, (VkDeviceSize)BS * V_pad * 4);
+    ctx.alloc_buf(&logits, (VkDeviceSize)ce_chunk * V_pad * 4);
     ctx.alloc_buf(&losses, (VkDeviceSize)BS * 4);
     ctx.alloc_buf(&d_in, (VkDeviceSize)BS * d * 4);
     ctx.alloc_buf(&d_tmp, (VkDeviceSize)BS * d * 4);
@@ -1896,6 +2051,7 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
     ctx.alloc_buf(&attn_out, (VkDeviceSize)BS * d * 4);
     ctx.alloc_buf(&ids_in, (VkDeviceSize)BS * 4);
     ctx.alloc_buf(&ids_tgt, (VkDeviceSize)BS * 4);
+    if (use_doc_mask) ctx.alloc_buf(&d_doc_id, (VkDeviceSize)BS * 4);
     ctx.alloc_buf(&emb_toks, (VkDeviceSize)(BS + 256u) * 4);
     ctx.alloc_buf(&emb_off, (VkDeviceSize)(BS + 257u) * 4);
     ctx.alloc_buf(&emb_pos, (VkDeviceSize)BS * 4);
@@ -1964,16 +2120,18 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
         uint32_t pe_cnt_max = (pe_slots > E) ? pe_slots : E;
         ctx.alloc_buf(&pe_part, (VkDeviceSize)pe_cnt_max * 256ULL * 4ULL);
         ctx.alloc_buf(&pe_frob, (VkDeviceSize)pe_cnt_max * 4ULL);
+        uint32_t aol_stride = (max_g > 1024u) ? max_g : 1024u;
+        ctx.alloc_buf(&pe_aol_s, (VkDeviceSize)pe_cnt_max * aol_stride * 4ULL);
     }
 
     const VkDeviceSize moe_cnt_rb_off = (((VkDeviceSize)((uint64_t)ga * BS + 8ULL + (uint64_t)ga * 3ULL) * 4ULL) + 15ULL) & ~15ULL;
     const VkDeviceSize rb_total_bytes = moe_cnt_rb_off + (VkDeviceSize)n_moe_layers * E * 4ULL;
-    VkDeviceSize up_need = (VkDeviceSize)(8u * BS + 524u + B) * 4ULL;
+    VkDeviceSize up_need = (VkDeviceSize)(9u * BS + 528u + B) * 4ULL;
     if ((VkDeviceSize)n_moe_layers * E * 4ULL > up_need) up_need = (VkDeviceSize)n_moe_layers * E * 4ULL;
     ctx.ensure_up(up_need);
     ctx.ensure_rb(rb_total_bytes);
     /* Pre-allocate FP16 scratch buffers so ensure_f16 NEVER frees a VkBuffer mid-command-buffer!
-     * Only f16_A holds [BS, V_pad] dlogits; f16_B/C/D are sized for body tensors (saves ~1.2 GB at V=32K). */
+     * CCE (arXiv:2411.09009): f16_A holds [ce_chunk, V_pad] dlogits -> fits in 96 MB Infinity Cache! */
     {
         auto umax64 = [](VkDeviceSize a, VkDeviceSize b) { return a > b ? a : b; };
         VkDeviceSize max_f16_body = (VkDeviceSize)BS * max_dense_ff;
@@ -1984,7 +2142,7 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
         max_f16_body = umax64(max_f16_body, (VkDeviceSize)d_ff_e * d);
         max_f16_body = umax64(max_f16_body, (VkDeviceSize)qdim * d);
         max_f16_body = umax64(max_f16_body, (VkDeviceSize)d * d);
-        VkDeviceSize max_f16_vocab = umax64((VkDeviceSize)BS * V_pad, max_f16_body);
+        VkDeviceSize max_f16_vocab = umax64((VkDeviceSize)ce_chunk * V_pad, max_f16_body);
         ctx.ensure_f16(&ctx.f16_A, max_f16_vocab * 2ULL);
         ctx.ensure_f16(&ctx.f16_B, max_f16_body * 2ULL);
         ctx.ensure_f16(&ctx.f16_C, max_f16_body * 2ULL);
@@ -2008,6 +2166,7 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
 
     int32_t* h_in = (int32_t*)malloc((size_t)BS * 4);
     int32_t* h_tgt = (int32_t*)malloc((size_t)BS * 4);
+    uint32_t* h_doc_id = use_doc_mask ? (uint32_t*)malloc((size_t)BS * 4) : nullptr;
     float* h_ref_loss = use_rho_ref ? (float*)malloc((size_t)BS * 4) : nullptr;
     int32_t* h_mtp_in = use_mtp ? (int32_t*)malloc((size_t)BS * 4) : nullptr;
     int32_t* h_tgt2 = use_mtp ? (int32_t*)malloc((size_t)BS * 4) : nullptr;
@@ -2029,13 +2188,15 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
         ctx.bar();
     };
 
-    auto run_layer_fwd = [&](uint32_t l, VkLayerAct& act, bool write_next, bool is_recomp) {
+    auto run_layer_fwd = [&](uint32_t l, VkLayerAct& act, bool write_next, bool is_recomp, bool doc_on) {
         VkLayer& ly = layers[l];
-        VkTBuf* x_in_ptr = (use_attnres && use_grad_ckpt) ? &act.x_in_ar : &ly.x_in;
+        VkTBuf* x_in_ptr = (use_attnres && ly.use_sac) ? &act.x_in_ar : &ly.x_in;
+        const VkTBuf* doc_ptr = doc_on ? &d_doc_id : nullptr;
+        uint32_t doc_flag = doc_on ? 1u : 0u;
         if (use_attnres) {
             ctx.ar_fwd(&ar_pool, &ly.ar_p_att, &ly.ar_att.w, x_in_ptr, &act.ar_meta_att,
                        BS, d, ar_nc_att[l], ar_hp_att[l], cfg->rms_eps, true,
-                       &ly.rms_att.w, &act.inv_att, &act.xn_att_f16);
+                       &ly.rms_att.w, &act.inv_att, &act.xn_att_f16, 1u);
         } else if (l == 0 || is_recomp) {
             ctx.rms_fwd(&ly.x_in, &ly.rms_att.w, &ctx.dummy, &act.inv_att, BS, d, cfg->rms_eps, 1u, &act.xn_att_f16, true, 2u);
         }
@@ -2063,8 +2224,13 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
             }
         }
 
-        ctx.attn_fwd(&act.q, &act.k, &act.v, &act.ao, &act.lse, B, S, nh, n_kv, hd, &act.ao_f16);
-        ctx.dispatch_wmma(1u, &act.ao_f16, &ly.wo.w16, &attn_out, BS, d, qdim, 0u);
+        VkTBuf* ao_f16_ptr = ly.use_sac ? &ly.sac_ao_f16 : &act.ao_f16;
+        VkTBuf* lse_ptr    = ly.use_sac ? &ly.sac_lse    : &act.lse;
+        /* SAC: skip FlashAttention forward recompute completely during backward! */
+        if (!(is_recomp && ly.use_sac)) {
+            ctx.attn_fwd(&act.q, &act.k, &act.v, &act.ao, lse_ptr, B, S, nh, n_kv, hd, ao_f16_ptr, doc_ptr, doc_flag);
+        }
+        ctx.dispatch_wmma(1u, ao_f16_ptr, &ly.wo.w16, &attn_out, BS, d, qdim, 0u);
         if (use_attnres) {
             if (ar_hp_att[l] == 0u) {
                 ctx.bar_c2t(); ctx.copy_buf(&attn_out, &act.ar_p_ffn, (VkDeviceSize)BS * d * 4ULL); ctx.bar_t2c();
@@ -2073,7 +2239,7 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
             }
             ctx.ar_fwd(&ar_pool, &act.ar_p_ffn, &ly.ar_ffn.w, &act.x_mid, &act.ar_meta_ffn,
                        BS, d, ar_nc_att[l], 1u, cfg->rms_eps, true,
-                       &ly.rms_ffn.w, &act.inv_ffn, &act.xn_ffn_f16);
+                       &ly.rms_ffn.w, &act.inv_ffn, &act.xn_ffn_f16, 1u);
         } else {
             ctx.add_rms_fwd(&ly.x_in, &attn_out, &ly.rms_ffn.w, &act.x_mid, &ctx.dummy, &act.inv_ffn, BS, d, cfg->rms_eps, &act.xn_ffn_f16, true, 2u);
         }
@@ -2098,7 +2264,7 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
                 const VkTBuf* bg[8] = { &act.xn_ffn_f16, &ly.w_gate.w, &ly.b_gate, &ly.moe_topk_meta, &ly.moe_slot_tok, &moe_slot_cursor, &ly.true_counts };
                 ctx.dispatch_op(ctx.p_moe_gate_f, pg, bg, BS, 1u, 1u, true);
                 uint32_t pa[16] = { BS, E, K_moe, C_cap };
-                const VkTBuf* ba[8] = { &ly.moe_topk_meta, &ly.moe_slot_tok, &ly.true_counts };
+                const VkTBuf* ba[8] = { &ly.moe_topk_meta, &ly.moe_slot_tok, &ly.true_counts, &ly.moe_mb_counts };
                 ctx.dispatch_op(ctx.p_moe_assign, pa, ba, E, 1u, 1u, true);
             }
             {
@@ -2113,8 +2279,9 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
             const VkTBuf* ew1_16 = persist_exp_w16 ? &ly.ew1_all.w16 : &exp_w16_1_all;
             const VkTBuf* ew3_16 = persist_exp_w16 ? &ly.ew3_all.w16 : &exp_w16_3_all;
             const VkTBuf* ew2_16 = persist_exp_w16 ? &ly.ew2_all.w16 : &exp_w16_2_all;
-            ctx.dispatch_wmma(1u, &act.moe_xn_f16, ew1_16, &act.moe_g, C_cap, d_ff_e, d, 0u, false, false, E);
-            ctx.dispatch_wmma(1u, &act.moe_xn_f16, ew3_16, &act.moe_u, C_cap, d_ff_e, d, 0u, false, false, E);
+            /* SonicMoE: skip empty 128-row tiles using per-layer active token counts */
+            ctx.dispatch_wmma(1u, &act.moe_xn_f16, ew1_16, &act.moe_g, C_cap, d_ff_e, d, 0u, false, false, E, &ly.moe_mb_counts, 1u);
+            ctx.dispatch_wmma(1u, &act.moe_xn_f16, ew3_16, &act.moe_u, C_cap, d_ff_e, d, 0u, false, false, E, &ly.moe_mb_counts, 1u);
             ctx.bar();
             if (d_ff_s > 0u) {
                 uint32_t ps[16] = { BS * d_ff_s, use_silu, 2u };
@@ -2129,7 +2296,7 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
             if (write_next && d_ff_s > 0u) {
                 ctx.dispatch_wmma(1u, &act.ffn_act_f16, &ly.w2.w16, &attn_out, BS, d, d_ff_s, 0u, false);
             }
-            ctx.dispatch_wmma(1u, &act.moe_act_f16, ew2_16, &act.moe_out, C_cap, d, d_ff_e, 0u, false, false, E);
+            ctx.dispatch_wmma(1u, &act.moe_act_f16, ew2_16, &act.moe_out, C_cap, d, d_ff_e, 0u, false, false, E, &ly.moe_mb_counts, 1u);
             ctx.bar();
             if (!write_next) return;
             VkTBuf* ffn_y = use_attnres ? &x_f : ((l + 1u < L) ? &layers[l + 1u].x_in : &x_f);
@@ -2147,45 +2314,51 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
         if (use_attnres) {
             if (ar_commit[l]) {
                 ctx.axpby(&d_tmp, &act.ar_p_ffn, &x_f, BS * d, 1.0f, 1.0f);
-                ctx.bar_c2t();
-                ctx.copy_buf(&d_tmp, &ar_pool, (VkDeviceSize)BS * d * 4ULL, 0,
-                             (VkDeviceSize)ar_commit_slot[l] * BS * d * 4ULL);
-                ctx.bar_t2c();
+                VkTBuf dst_s = ar_pool.sub((VkDeviceSize)ar_commit_slot[l] * BS * d * 2ULL, (VkDeviceSize)BS * d * 2ULL);
+                ctx.cast_f16(&d_tmp, &dst_s, BS, d, BS, d, true);
             } else {
                 ctx.axpby(&layers[l + 1u].ar_p_att, &act.ar_p_ffn, &x_f, BS * d, 1.0f, 1.0f);
             }
         } else if (l + 1u < L) {
             VkLayer& nly = layers[l + 1u];
-            VkLayerAct& nact = use_grad_ckpt ? scratch_act : nly.act;
+            VkLayerAct& nact = nly.use_sac ? scratch_act : nly.act;
             ctx.add_rms_fwd(&nly.x_in, &act.x_mid, &nly.rms_att.w, &nly.x_in, &ctx.dummy, &nact.inv_att, BS, d, cfg->rms_eps, &nact.xn_att_f16, true, 2u);
         } else {
             ctx.add_rms_fwd(&x_f, &act.x_mid, &p_rms_f.w, &x_f, &ctx.dummy, &inv_f, BS, d, cfg->rms_eps, &ctx.f16_B, true, 2u);
         }
     };
 
-    auto run_fwd_graph = [&](uint32_t valid_cnt, bool with_loss_grad) {
+    auto run_fwd_graph = [&](uint32_t valid_cnt, bool with_loss_grad, bool doc_on) {
         {
             uint32_t p[16] = { BS, d };
-            const VkTBuf* b[8] = { &p_emb.w, &ids_in, use_attnres ? &ar_pool : &layers[0].x_in };
+            const VkTBuf* b[8] = { &p_emb.w, &ids_in, use_attnres ? &d_tmp : &layers[0].x_in };
             ctx.dispatch_op(ctx.p_emb_f, p, b, BS);
+            if (use_attnres) {
+                VkTBuf ar0 = ar_pool.sub(0, (VkDeviceSize)BS * d * 2ULL);
+                ctx.cast_f16(&d_tmp, &ar0, BS, d, BS, d, true);
+            }
         }
         for (uint32_t l = 0; l < L; l++) {
-            VkLayerAct& act = use_grad_ckpt ? scratch_act : layers[l].act;
-            run_layer_fwd(l, act, true, false);
+            VkLayerAct& act = layers[l].use_sac ? scratch_act : layers[l].act;
+            run_layer_fwd(l, act, true, false, doc_on);
         }
         if (use_attnres) {
             ctx.ar_fwd(&ar_pool, &ctx.dummy, &p_ar_final.w, &x_f, &ar_meta_final,
                        BS, d, ar_final_nc, 0u, cfg->rms_eps, true,
-                       &p_rms_f.w, &inv_f, &ctx.f16_B);
+                       &p_rms_f.w, &inv_f, &ctx.f16_B, 1u);
         }
-        ctx.dispatch_wmma(1u, &ctx.f16_B, &lm_ptr->w16, &logits, BS, V_pad, d, 0u);
-        {
-            /* AMP loss scaling: keep CE grad unscaled (1.0) so FP16 non-target gradients
-             * never underflow below 5.96e-8; unscale by 1/total_valid_toks at clip/opt. */
-            float ce_scale = (with_loss_grad && valid_cnt > 0u) ? 1.0f : 0.0f;
-            uint32_t p[16] = { BS, V, V_pad, vk_as_u32(ce_scale), with_loss_grad ? 1u : 0u, use_softcap };
-            const VkTBuf* b[8] = { &logits, &ids_tgt, &ctx.f16_A, &losses };
-            ctx.dispatch_op(ctx.p_ce, p, b, BS);
+        /* Chunked LM head fwd + Cross-Entropy (when evaluating or single-chunk) */
+        if (!with_loss_grad || (ce_chunk == BS && !orpo_ok)) {
+            for (uint32_t c0 = 0; c0 < BS; c0 += ce_chunk) {
+                VkTBuf h_sl   = ctx.f16_B.sub((VkDeviceSize)c0 * d * 2ULL, (VkDeviceSize)ce_chunk * d * 2ULL);
+                VkTBuf tgt_sl = ids_tgt.sub((VkDeviceSize)c0 * 4ULL, (VkDeviceSize)ce_chunk * 4ULL);
+                VkTBuf los_sl = losses.sub((VkDeviceSize)c0 * 4ULL, (VkDeviceSize)ce_chunk * 4ULL);
+                ctx.dispatch_wmma(1u, &h_sl, &lm_ptr->w16, &logits, ce_chunk, V_pad, d, 0u);
+                float ce_scale = (with_loss_grad && valid_cnt > 0u) ? 1.0f : 0.0f;
+                uint32_t p[16] = { ce_chunk, V, V_pad, vk_as_u32(ce_scale), with_loss_grad ? 1u : 0u, use_softcap };
+                const VkTBuf* b[8] = { &logits, &tgt_sl, &ctx.f16_A, &los_sl };
+                ctx.dispatch_op(ctx.p_ce, p, b, ce_chunk);
+            }
         }
     };
 
@@ -2385,7 +2558,9 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
                     float adv = opts->grpo_adv[si];
                     if (adv > grpo_clip) adv = grpo_clip;
                     else if (adv < -grpo_clip) adv = -grpo_clip;
-                    h_seq_scales[b] = (rv > 0u) ? (float)((double)adv * (grpo_amp / (double)rv)) : 0.0f;
+                    /* Dr. GRPO (arXiv:2503.20783): constant denominator removes length bias */
+                    double grpo_den = (opts->grpo_norm_len > 0) ? (double)opts->grpo_norm_len : (double)S;
+                    h_seq_scales[b] = (rv > 0u) ? (float)((double)adv * (grpo_amp / grpo_den)) : 0.0f;
                 }
             } else if (sft_ok) {
                 for (uint32_t b = 0; b < B; b++) {
@@ -2417,6 +2592,15 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
                                 ? ((float)opts->rho_ref_u8[ridx] * rho_ref_scale)
                                 : 0.0f;
                         }
+                    }
+                }
+            }
+            if (use_doc_mask) {
+                for (uint32_t b = 0; b < B; b++) {
+                    uint32_t doc = 0u;
+                    for (uint32_t s = 0; s < S; s++) {
+                        h_doc_id[b * S + s] = doc;
+                        if (h_in[b * S + s] == opts->eot_id) doc++;
                     }
                 }
             }
@@ -2475,6 +2659,7 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
             const VkDeviceSize off_mtpi   = (VkDeviceSize)(6u * BS + 520u) * 4ULL;
             const VkDeviceSize off_tgt2   = (VkDeviceSize)(7u * BS + 520u) * 4ULL;
             const VkDeviceSize off_scales = (VkDeviceSize)(8u * BS + 520u) * 4ULL;
+            const VkDeviceSize off_doc    = (VkDeviceSize)(8u * BS + 524u + B) * 4ULL;
             uint8_t* up_b = (uint8_t*)ctx.stage_up_ring_ptr[slot];
             memcpy(up_b, h_in, (size_t)BS * 4u);
             memcpy(up_b + (size_t)BS * 4u, h_tgt, (size_t)BS * 4u);
@@ -2483,6 +2668,7 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
             memcpy(up_b + (size_t)(4u * BS + 516u) * 4u, h_csr_pos, (size_t)BS * 4u);
             if (use_rho_ref) memcpy(up_b + off_ref, h_ref_loss, (size_t)BS * 4u);
             if (grpo_ok) memcpy(up_b + off_scales, h_seq_scales.data(), (size_t)B * 4u);
+            if (use_doc_mask) memcpy(up_b + off_doc, h_doc_id, (size_t)BS * 4u);
             if (use_mtp) {
                 memcpy(up_b + off_mtpi, h_mtp_in, (size_t)BS * 4u);
                 memcpy(up_b + off_tgt2, h_tgt2, (size_t)BS * 4u);
@@ -2555,6 +2741,7 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
             ctx.copy_buf(&ctx.stage_up_ring[slot], &emb_pos, (VkDeviceSize)BS * 4ULL, (VkDeviceSize)(4u * BS + 516u) * 4ULL, 0);
             if (use_rho_ref) ctx.copy_buf(&ctx.stage_up_ring[slot], &d_ref_losses, (VkDeviceSize)BS * 4ULL, off_ref, 0);
             if (grpo_ok) ctx.copy_buf(&ctx.stage_up_ring[slot], &d_seq_scales_ring[slot], (VkDeviceSize)B * 4ULL, off_scales, 0);
+            if (use_doc_mask) ctx.copy_buf(&ctx.stage_up_ring[slot], &d_doc_id, (VkDeviceSize)BS * 4ULL, off_doc, 0);
             if (use_mtp) {
                 ctx.copy_buf(&ctx.stage_up_ring[slot], &ids_mtp_in, (VkDeviceSize)BS * 4ULL, off_mtpi, 0);
                 ctx.copy_buf(&ctx.stage_up_ring[slot], &ids_tgt2, (VkDeviceSize)BS * 4ULL, off_tgt2, 0);
@@ -2564,24 +2751,19 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
             mb_valid_t2[(size_t)g] = valid_t2;
 
             total_valid_toks += (uint64_t)valid_cnt;
-            run_fwd_graph(valid_cnt, true);
-
-            if (rho_active) {
-                float drop_top = use_rho_ref ? 0.0f : 0.02f;
-                uint32_t p_rm[16] = { BS, vk_as_u32(opts->rho_keep), vk_as_u32(drop_top), use_rho_ref ? 1u : 0u };
-                const VkTBuf* b_rm[8] = { &losses, use_rho_ref ? &d_ref_losses : &ctx.dummy, &ids_tgt, &d_tok_mask, &d_rho_stats };
-                ctx.dispatch_op(ctx.p_rho_mask, p_rm, b_rm, 1u, 1u, 1u, true);
-                uint32_t p_sc[16] = { BS, S, V_pad, 1u };
-                const VkTBuf* b_sc[8] = { &ctx.f16_A, &d_tok_mask };
-                uint32_t tot_u = BS * (V_pad >> 1);
-                ctx.dispatch_op(ctx.p_scale_rows_f16, p_sc, b_sc, (tot_u + 255u) / 256u, 1u, 1u, true);
-                ctx.bar_c2t();
-                ctx.copy_buf(&d_rho_stats, &ctx.stage_rb, 8ULL, 0,
-                             (VkDeviceSize)((uint64_t)ga * BS + 4ULL + (uint64_t)g * 2ULL) * 4ULL);
-                ctx.bar_t2c();
-            }
+            run_fwd_graph(valid_cnt, true, use_doc_mask);
 
             if (orpo_ok) {
+                /* Pass 1: chunked forward CE loss (write_g=0) -> host computes ORPO weights */
+                for (uint32_t c0 = 0; c0 < BS; c0 += ce_chunk) {
+                    VkTBuf h_sl   = ctx.f16_B.sub((VkDeviceSize)c0 * d * 2ULL, (VkDeviceSize)ce_chunk * d * 2ULL);
+                    VkTBuf tgt_sl = ids_tgt.sub((VkDeviceSize)c0 * 4ULL, (VkDeviceSize)ce_chunk * 4ULL);
+                    VkTBuf los_sl = losses.sub((VkDeviceSize)c0 * 4ULL, (VkDeviceSize)ce_chunk * 4ULL);
+                    ctx.dispatch_wmma(1u, &h_sl, &lm_ptr->w16, &logits, ce_chunk, V_pad, d, 0u);
+                    uint32_t p[16] = { ce_chunk, V, V_pad, 0u, 0u, use_softcap };
+                    const VkTBuf* b[8] = { &logits, &tgt_sl, &ctx.f16_A, &los_sl };
+                    ctx.dispatch_op(ctx.p_ce, p, b, ce_chunk);
+                }
                 ctx.bar_c2t();
                 ctx.copy_buf(&losses, &ctx.stage_rb, (VkDeviceSize)BS * 4ULL, 0, (VkDeviceSize)g * BS * 4ULL);
                 ctx.end_and_wait();
@@ -2617,31 +2799,78 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
                 orpo_step_loss += mb_orpo / (double)n_pairs;
                 ctx.upload(&d_seq_scales, h_seq_scales.data(), (VkDeviceSize)B * 4ULL);
                 ctx.begin();
-                {
-                    uint32_t p_sc[16] = { BS, S, V_pad, 0u };
+                /* Pass 2: chunked ORPO LM fwd + CE bwd + scale + LM dW/dX */
+                for (uint32_t c0 = 0; c0 < BS; c0 += ce_chunk) {
+                    VkTBuf h_sl   = ctx.f16_B.sub((VkDeviceSize)c0 * d * 2ULL, (VkDeviceSize)ce_chunk * d * 2ULL);
+                    VkTBuf tgt_sl = ids_tgt.sub((VkDeviceSize)c0 * 4ULL, (VkDeviceSize)ce_chunk * 4ULL);
+                    VkTBuf los_sl = losses.sub((VkDeviceSize)c0 * 4ULL, (VkDeviceSize)ce_chunk * 4ULL);
+                    VkTBuf din_sl = d_in.sub((VkDeviceSize)c0 * d * 4ULL, (VkDeviceSize)ce_chunk * d * 4ULL);
+                    ctx.dispatch_wmma(1u, &h_sl, &lm_ptr->w16, &logits, ce_chunk, V_pad, d, 0u);
+                    float ce_scale = (valid_cnt > 0u) ? 1.0f : 0.0f;
+                    uint32_t p_ce[16] = { ce_chunk, V, V_pad, vk_as_u32(ce_scale), 1u, use_softcap };
+                    const VkTBuf* b_ce[8] = { &logits, &tgt_sl, &ctx.f16_A, &los_sl };
+                    ctx.dispatch_op(ctx.p_ce, p_ce, b_ce, ce_chunk);
+                    uint32_t p_sc[16] = { ce_chunk, S, V_pad, 0u, c0 };
                     const VkTBuf* b_sc[8] = { &ctx.f16_A, &d_seq_scales };
-                    uint32_t tot_u = BS * (V_pad >> 1);
+                    uint32_t tot_u = ce_chunk * (V_pad >> 1);
                     ctx.dispatch_op(ctx.p_scale_rows_f16, p_sc, b_sc, (tot_u + 255u) / 256u, 1u, 1u, true);
+                    ctx.cur_wmma_bkt = 3;
+                    ctx.dispatch_wmma(2u, &ctx.f16_A, &h_sl, &lm_ptr->g, V_pad, d, ce_chunk, 1u, false);
+                    ctx.cur_wmma_bkt = 4;
+                    ctx.dispatch_wmma(0u, &ctx.f16_A, &lm_ptr->w16, &din_sl, ce_chunk, d, V_pad, 0u, false);
+                    ctx.bar();
                 }
-            } else if (grpo_ok) {
-                uint32_t p_sc[16] = { BS, S, V_pad, 0u };
-                const VkTBuf* b_sc[8] = { &ctx.f16_A, &d_seq_scales_ring[slot] };
-                uint32_t tot_u = BS * (V_pad >> 1);
-                ctx.dispatch_op(ctx.p_scale_rows_f16, p_sc, b_sc, (tot_u + 255u) / 256u, 1u, 1u, true);
+            } else {
+                /* Single-pass CCE chunked LM head fwd + CE + Rho-1 / GRPO + LM dW/dX */
+                for (uint32_t c0 = 0; c0 < BS; c0 += ce_chunk) {
+                    VkTBuf h_sl   = ctx.f16_B.sub((VkDeviceSize)c0 * d * 2ULL, (VkDeviceSize)ce_chunk * d * 2ULL);
+                    VkTBuf tgt_sl = ids_tgt.sub((VkDeviceSize)c0 * 4ULL, (VkDeviceSize)ce_chunk * 4ULL);
+                    VkTBuf los_sl = losses.sub((VkDeviceSize)c0 * 4ULL, (VkDeviceSize)ce_chunk * 4ULL);
+                    VkTBuf din_sl = d_in.sub((VkDeviceSize)c0 * d * 4ULL, (VkDeviceSize)ce_chunk * d * 4ULL);
+                    if (ce_chunk < BS) {
+                        ctx.dispatch_wmma(1u, &h_sl, &lm_ptr->w16, &logits, ce_chunk, V_pad, d, 0u);
+                        float ce_scale = (valid_cnt > 0u) ? 1.0f : 0.0f;
+                        uint32_t p_ce[16] = { ce_chunk, V, V_pad, vk_as_u32(ce_scale), 1u, use_softcap };
+                        const VkTBuf* b_ce[8] = { &logits, &tgt_sl, &ctx.f16_A, &los_sl };
+                        ctx.dispatch_op(ctx.p_ce, p_ce, b_ce, ce_chunk);
+                    }
+                    if (rho_active) {
+                        VkTBuf ref_sl = use_rho_ref ? d_ref_losses.sub((VkDeviceSize)c0 * 4ULL, (VkDeviceSize)ce_chunk * 4ULL) : ctx.dummy;
+                        VkTBuf msk_sl = d_tok_mask.sub((VkDeviceSize)c0 * 4ULL, (VkDeviceSize)ce_chunk * 4ULL);
+                        uint32_t p_rm[16] = { ce_chunk, vk_as_u32(opts->rho_keep), vk_as_u32(rho_drop_top), use_rho_ref ? 1u : 0u, (c0 > 0u) ? 1u : 0u };
+                        const VkTBuf* b_rm[8] = { &los_sl, use_rho_ref ? &ref_sl : &ctx.dummy, &tgt_sl, &msk_sl, &d_rho_stats };
+                        ctx.dispatch_op(ctx.p_rho_mask, p_rm, b_rm, 1u, 1u, 1u, true);
+                        uint32_t p_sc[16] = { ce_chunk, S, V_pad, 1u, 0u };
+                        const VkTBuf* b_sc[8] = { &ctx.f16_A, &msk_sl };
+                        uint32_t tot_u = ce_chunk * (V_pad >> 1);
+                        ctx.dispatch_op(ctx.p_scale_rows_f16, p_sc, b_sc, (tot_u + 255u) / 256u, 1u, 1u, true);
+                    } else if (grpo_ok) {
+                        uint32_t p_sc[16] = { ce_chunk, S, V_pad, 0u, c0 };
+                        const VkTBuf* b_sc[8] = { &ctx.f16_A, &d_seq_scales_ring[slot] };
+                        uint32_t tot_u = ce_chunk * (V_pad >> 1);
+                        ctx.dispatch_op(ctx.p_scale_rows_f16, p_sc, b_sc, (tot_u + 255u) / 256u, 1u, 1u, true);
+                    }
+                    ctx.cur_wmma_bkt = 3;
+                    ctx.dispatch_wmma(2u, &ctx.f16_A, &h_sl, &lm_ptr->g, V_pad, d, ce_chunk, 1u, false);
+                    ctx.cur_wmma_bkt = 4;
+                    ctx.dispatch_wmma(0u, &ctx.f16_A, &lm_ptr->w16, &din_sl, ce_chunk, d, V_pad, 0u, false);
+                    ctx.bar();
+                }
+                if (rho_active) {
+                    ctx.bar_c2t();
+                    ctx.copy_buf(&d_rho_stats, &ctx.stage_rb, 8ULL, 0,
+                                 (VkDeviceSize)((uint64_t)ga * BS + 4ULL + (uint64_t)g * 2ULL) * 4ULL);
+                    ctx.bar_t2c();
+                }
             }
 
-            /* Backward LM head & final RMSNorm (f16_A=dlogits, f16_B=d_tmp already in FP16!) */
-            ctx.cur_wmma_bkt = 3;
-            ctx.dispatch_wmma(2u, &ctx.f16_A, &ctx.f16_B, &lm_ptr->g, V_pad, d, BS, 1u, false);
-            ctx.cur_wmma_bkt = 4;
-            ctx.dispatch_wmma(0u, &ctx.f16_A, &lm_ptr->w16, &d_in, BS, d, V_pad, 0u, false);
-            ctx.bar();
+            /* Final RMSNorm backward */
             ctx.rms_bwd_dx(&d_in, &x_f, &p_rms_f.w, &inv_f, &d_tmp, BS, d, 0u, 1u, false, (use_attnres || use_mtp) ? nullptr : &ctx.f16_A);
             ctx.rms_bwd_dw(&d_in, &x_f, &inv_f, &p_rms_f.g, BS, d, false);
             ctx.bar();
             ctx.bar_c2t(); ctx.copy_buf(&d_tmp, &d_in, (VkDeviceSize)BS * d * 4ULL); ctx.bar_t2c();
 
-            /* Wave 11D: Curriculum t+2 Multi-Token Prediction (MTP) head fwd + bwd (reuses logits & f16_A/B!) */
+            /* Wave 11D + 13: Chunked Curriculum t+2 Multi-Token Prediction (MTP) head fwd + bwd */
             if (use_mtp) {
                 ctx.rms_fwd(&x_f, &p_mtp_rms_h.w, &ctx.dummy, &mtp_inv_h, BS, d, cfg->rms_eps, 1u, &mtp_h_f16, false, 2u);
                 {
@@ -2653,12 +2882,22 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
                 ctx.dispatch_wmma(1u, &mtp_h_f16, &p_mtp_wh.w16, &mtp_u, BS, d, d, 0u, true);
                 ctx.dispatch_wmma(1u, &mtp_e_f16, &p_mtp_we.w16, &mtp_u, BS, d, d, 1u, true);
                 ctx.rms_fwd(&mtp_u, &p_mtp_rms_o.w, &ctx.dummy, &mtp_inv_o, BS, d, cfg->rms_eps, 1u, &ctx.f16_B, true, 2u);
-                ctx.dispatch_wmma(1u, &ctx.f16_B, &lm_ptr->w16, &logits, BS, V_pad, d, 0u, true);
-                {
-                    float mtp_sc = (valid_t2 > 0u) ? (mtp_w_eff * (rho_active ? opts->rho_keep : 1.0f)) : 0.0f;
-                    uint32_t pm[16] = { BS, V, V_pad, vk_as_u32(mtp_sc), 1u, use_softcap };
-                    const VkTBuf* bm[8] = { &logits, &ids_tgt2, &ctx.f16_A, &mtp_losses };
-                    ctx.dispatch_op(ctx.p_ce, pm, bm, BS, 1u, 1u, true);
+
+                float mtp_sc = (valid_t2 > 0u) ? (mtp_w_eff * (rho_active ? opts->rho_keep : 1.0f)) : 0.0f;
+                for (uint32_t c0 = 0; c0 < BS; c0 += ce_chunk) {
+                    VkTBuf h_sl   = ctx.f16_B.sub((VkDeviceSize)c0 * d * 2ULL, (VkDeviceSize)ce_chunk * d * 2ULL);
+                    VkTBuf tgt_sl = ids_tgt2.sub((VkDeviceSize)c0 * 4ULL, (VkDeviceSize)ce_chunk * 4ULL);
+                    VkTBuf los_sl = mtp_losses.sub((VkDeviceSize)c0 * 4ULL, (VkDeviceSize)ce_chunk * 4ULL);
+                    VkTBuf tmp_sl = d_tmp.sub((VkDeviceSize)c0 * d * 4ULL, (VkDeviceSize)ce_chunk * d * 4ULL);
+                    ctx.dispatch_wmma(1u, &h_sl, &lm_ptr->w16, &logits, ce_chunk, V_pad, d, 0u, true);
+                    uint32_t pm[16] = { ce_chunk, V, V_pad, vk_as_u32(mtp_sc), 1u, use_softcap };
+                    const VkTBuf* bm[8] = { &logits, &tgt_sl, &ctx.f16_A, &los_sl };
+                    ctx.dispatch_op(ctx.p_ce, pm, bm, ce_chunk, 1u, 1u, true);
+                    ctx.cur_wmma_bkt = 3;
+                    ctx.dispatch_wmma(2u, &ctx.f16_A, &h_sl, &lm_ptr->g, V_pad, d, ce_chunk, 1u, false);
+                    ctx.cur_wmma_bkt = 4;
+                    ctx.dispatch_wmma(0u, &ctx.f16_A, &lm_ptr->w16, &tmp_sl, ce_chunk, d, V_pad, 0u, false);
+                    ctx.bar();
                 }
                 ctx.reduce_sum(&mtp_losses, &mtp_loss_sum, BS, 0u, 0u, 0u, 1u, true);
                 ctx.bar_c2t();
@@ -2666,12 +2905,7 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
                              (VkDeviceSize)((uint64_t)ga * BS + 4ULL + (uint64_t)ga * 2ULL + (uint64_t)g) * 4ULL);
                 ctx.bar_t2c();
 
-                /* MTP backward */
-                ctx.cur_wmma_bkt = 3;
-                ctx.dispatch_wmma(2u, &ctx.f16_A, &ctx.f16_B, &lm_ptr->g, V_pad, d, BS, 1u, false);
-                ctx.cur_wmma_bkt = 4;
-                ctx.dispatch_wmma(0u, &ctx.f16_A, &lm_ptr->w16, &d_tmp, BS, d, V_pad, 0u, false);
-                ctx.bar();
+                /* MTP MLP backward */
                 ctx.rms_bwd_dx(&d_tmp, &mtp_u, &p_mtp_rms_o.w, &mtp_inv_o, &mtp_de, BS, d, 0u, 1u, false, &ctx.f16_A);
                 ctx.rms_bwd_dw(&d_tmp, &mtp_u, &mtp_inv_o, &p_mtp_rms_o.g, BS, d, false);
                 ctx.bar();
@@ -2702,9 +2936,9 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
                 ctx.zero(&d_p, BS * d, false);
                 ctx.bar();
                 ctx.ar_bwd_dx(&ar_pool, &ctx.dummy, &p_ar_final.w, &d_in, &ar_meta_final,
-                              &d_ar_pool, &ctx.dummy, &ar_dz, BS, d, ar_final_nc, 0u);
+                              &d_ar_pool, &ctx.dummy, &ar_dz, BS, d, ar_final_nc, 0u, true, 1u);
                 ctx.ar_bwd_dw(&ar_pool, &ctx.dummy, &ar_meta_final, &ar_dz, &p_ar_final.g,
-                              BS, d, ar_final_nc, 0u);
+                              BS, d, ar_final_nc, 0u, true, 1u);
             }
 
             auto t128_cnt = [](uint32_t M, uint32_t N) { return ((M + 127u) / 128u) * ((N + 127u) / 128u); };
@@ -2718,11 +2952,15 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
 
             for (int32_t l = (int32_t)L - 1; l >= 0; l--) {
                 VkLayer& ly = layers[l];
-                VkLayerAct& act = use_grad_ckpt ? scratch_act : ly.act;
-                if (use_grad_ckpt) {
-                    run_layer_fwd((uint32_t)l, scratch_act, false, true);
+                VkLayerAct& act = ly.use_sac ? scratch_act : ly.act;
+                if (ly.use_sac) {
+                    run_layer_fwd((uint32_t)l, scratch_act, false, true, use_doc_mask);
                 }
-                VkTBuf* x_in_ref = (use_attnres && use_grad_ckpt) ? &act.x_in_ar : &ly.x_in;
+                VkTBuf* x_in_ref = (use_attnres && ly.use_sac) ? &act.x_in_ar : &ly.x_in;
+                VkTBuf* ao_f16_ptr = ly.use_sac ? &ly.sac_ao_f16 : &act.ao_f16;
+                VkTBuf* lse_ptr    = ly.use_sac ? &ly.sac_lse    : &act.lse;
+                const VkTBuf* doc_ptr = use_doc_mask ? &d_doc_id : nullptr;
+                uint32_t doc_flag = use_doc_mask ? 1u : 0u;
 
                 if (use_attnres) {
                     if (ar_commit[l]) {
@@ -2768,7 +3006,7 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
                     ctx.dispatch_wmma(0u, &ctx.f16_B, &ly.w3.w16, &d_tmp, BS, d, dff, 1u, false);
                     ctx.bar();
                 } else {
-                    if (!use_grad_ckpt) prepare_layer_exp_w16((uint32_t)l, qat_alpha);
+                    if (!ly.use_sac) prepare_layer_exp_w16((uint32_t)l, qat_alpha);
                     if (d_ff_s > 0u) {
                         uint32_t sk_w2 = pick_sk(d, d_ff_s);
                         ctx.cur_wmma_bkt = 3;
@@ -2812,9 +3050,10 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
                     const VkTBuf* ew1_16 = persist_exp_w16 ? &ly.ew1_all.w16 : &exp_w16_1_all;
                     const VkTBuf* ew3_16 = persist_exp_w16 ? &ly.ew3_all.w16 : &exp_w16_3_all;
                     const VkTBuf* ew2_16 = persist_exp_w16 ? &ly.ew2_all.w16 : &exp_w16_2_all;
+                    /* SonicMoE: clamp k_end=cnt[e] for TN dW and skip empty m0>=cnt[e] for NN dX */
                     ctx.cur_wmma_bkt = 3;
-                    ctx.dispatch_wmma(2u, &moe_dout_f16, &act.moe_act_f16, &ly.ew2_all.g, d, d_ff_e, C_cap, exp_dw_acc, false, false, E);
-                    ctx.dispatch_wmma(0u, &moe_dout_f16, ew2_16, &moe_dffn, C_cap, d_ff_e, d, 0u, false, false, E);
+                    ctx.dispatch_wmma(2u, &moe_dout_f16, &act.moe_act_f16, &ly.ew2_all.g, d, d_ff_e, C_cap, exp_dw_acc, false, false, E, &ly.moe_mb_counts, 2u);
+                    ctx.dispatch_wmma(0u, &moe_dout_f16, ew2_16, &moe_dffn, C_cap, d_ff_e, d, 0u, false, false, E, &ly.moe_mb_counts, 1u);
                     ctx.bar();
                     {
                         uint32_t pg[16] = { EC * d_ff_e, use_silu, 1u };
@@ -2822,12 +3061,12 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
                         ctx.dispatch_op(ctx.p_glu_b, pg, bg, ((EC * d_ff_e >> 1) + 511u) / 512u, 1u, 1u, true);
                     }
                     ctx.cur_wmma_bkt = 3;
-                    ctx.dispatch_wmma(2u, &moe_dg_f16, &act.moe_xn_f16, &ly.ew1_all.g, d_ff_e, d, C_cap, exp_dw_acc, false, false, E);
-                    ctx.dispatch_wmma(2u, &moe_du_f16, &act.moe_xn_f16, &ly.ew3_all.g, d_ff_e, d, C_cap, exp_dw_acc, false, false, E);
-                    ctx.dispatch_wmma(0u, &moe_dg_f16, ew1_16, &moe_dxn, C_cap, d, d_ff_e, 0u, false, false, E);
+                    ctx.dispatch_wmma(2u, &moe_dg_f16, &act.moe_xn_f16, &ly.ew1_all.g, d_ff_e, d, C_cap, exp_dw_acc, false, false, E, &ly.moe_mb_counts, 2u);
+                    ctx.dispatch_wmma(2u, &moe_du_f16, &act.moe_xn_f16, &ly.ew3_all.g, d_ff_e, d, C_cap, exp_dw_acc, false, false, E, &ly.moe_mb_counts, 2u);
+                    ctx.dispatch_wmma(0u, &moe_dg_f16, ew1_16, &moe_dxn, C_cap, d, d_ff_e, 0u, false, false, E, &ly.moe_mb_counts, 1u);
                     ctx.bar();
                     ctx.cur_wmma_bkt = 4;
-                    ctx.dispatch_wmma(0u, &moe_du_f16, ew3_16, &moe_dxn, C_cap, d, d_ff_e, 1u, false, false, E);
+                    ctx.dispatch_wmma(0u, &moe_du_f16, ew3_16, &moe_dxn, C_cap, d, d_ff_e, 1u, false, false, E, &ly.moe_mb_counts, 1u);
                     ctx.bar();
                     {
                         uint32_t ps[16] = { BS, d, K_moe, C_cap, (d_ff_s > 0u) ? 1u : 0u };
@@ -2847,26 +3086,26 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
 
                 if (use_attnres) {
                     ctx.ar_bwd_dx(&ar_pool, &act.ar_p_ffn, &ly.ar_ffn.w, &d_in, &act.ar_meta_ffn,
-                                  &d_ar_pool, &d_p, &ar_dz, BS, d, ar_nc_att[l], 1u, true);
+                                  &d_ar_pool, &d_p, &ar_dz, BS, d, ar_nc_att[l], 1u, true, 1u);
                     ctx.ar_bwd_dw(&ar_pool, &act.ar_p_ffn, &act.ar_meta_ffn, &ar_dz, &ly.ar_ffn.g,
-                                  BS, d, ar_nc_att[l], 1u, false);
+                                  BS, d, ar_nc_att[l], 1u, false, 1u);
                     ctx.cast_f16(&d_p, &ctx.f16_A, BS, d, BS, d, false);
                     ctx.bar();
                 }
 
-                /* Attention backward (zero-cast FP16 ao/d_in + concurrent dQ/dKV + direct-FP16 RoPE!) */
+                /* Attention backward (SAC reads ao_f16 directly + doc_id masking!) */
                 uint32_t sk_wo = pick_sk(d, qdim);
                 ctx.cur_wmma_bkt = 3;
-                if (sk_wo > 1u) ctx.dispatch_wmma_tn_sk(&ctx.f16_A, &act.ao_f16, &sk_buf[0], d, qdim, BS, sk_wo, false);
-                else            ctx.dispatch_wmma(2u, &ctx.f16_A, &act.ao_f16, &ly.wo.g, d, qdim, BS, 1u, false);
+                if (sk_wo > 1u) ctx.dispatch_wmma_tn_sk(&ctx.f16_A, ao_f16_ptr, &sk_buf[0], d, qdim, BS, sk_wo, false);
+                else            ctx.dispatch_wmma(2u, &ctx.f16_A, ao_f16_ptr, &ly.wo.g, d, qdim, BS, 1u, false);
                 ctx.cur_wmma_bkt = 4;
                 ctx.dispatch_wmma(0u, &ctx.f16_A, &ly.wo.w16, &d_ao, BS, qdim, d, 0u, false);
                 ctx.bar();
                 if (sk_wo > 1u) ctx.splitk_accum(&sk_buf[0], &ly.wo.g, d * qdim, sk_wo, 1u, false);
-                ctx.attn_pre_d(&act.ao, &d_ao, &act.dvec, BS * nh, hd, false);
+                ctx.attn_pre_d(ao_f16_ptr, &d_ao, &act.dvec, BS * nh, hd, false, 1u);
                 ctx.bar();
-                ctx.attn_bwd_dq(&act.q, &act.k, &act.v, &act.ao, &d_ao, &act.lse, &d_q, &act.dvec, B, S, nh, n_kv, hd, false);
-                ctx.attn_bwd_dkv(&act.q, &act.k, &act.v, &d_ao, &act.lse, &act.dvec, &d_k, &d_v, B, S, nh, n_kv, hd, false);
+                ctx.attn_bwd_dq(&act.q, &act.k, &act.v, &act.ao, &d_ao, lse_ptr, &d_q, &act.dvec, B, S, nh, n_kv, hd, false, doc_ptr, doc_flag);
+                ctx.attn_bwd_dkv(&act.q, &act.k, &act.v, &d_ao, lse_ptr, &act.dvec, &d_k, &d_v, B, S, nh, n_kv, hd, false, doc_ptr, doc_flag);
                 ctx.bar();
 
                 if (use_vres) {
@@ -2928,9 +3167,9 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
                 if (use_attnres) {
                     ctx.ar_bwd_dx(&ar_pool, &ly.ar_p_att, &ly.ar_att.w, &d_in, &act.ar_meta_att,
                                   &d_ar_pool, (ar_hp_att[l] != 0u) ? &d_p : &ctx.dummy, &ar_dz,
-                                  BS, d, ar_nc_att[l], ar_hp_att[l], true);
+                                  BS, d, ar_nc_att[l], ar_hp_att[l], true, 1u);
                     ctx.ar_bwd_dw(&ar_pool, &ly.ar_p_att, &act.ar_meta_att, &ar_dz, &ly.ar_att.g,
-                                  BS, d, ar_nc_att[l], ar_hp_att[l], (l == 0));
+                                  BS, d, ar_nc_att[l], ar_hp_att[l], (l == 0), 1u);
                 }
             }
 
@@ -3036,7 +3275,7 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
                 ctx.vkUnmapMemory(ctx.dev, ctx.stage_rb.mem);
             }
         }
-        bool update_moe_bias = (use_moe && n_moe_layers > 0u && opts->lr_sched != 2);
+        bool update_moe_bias = (use_moe && n_moe_layers > 0u && opts->lr_sched != 2 && opts->lr_sched != 4);
         if (use_moe && n_moe_layers > 0u) {
             double total_assign = (double)BS * (double)K_moe * (double)ga;
             double avg_load = total_assign / (double)E;
@@ -3070,13 +3309,14 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
 
         float lr = opts->lr > 0.0f ? opts->lr : 1e-3f;
         float min_lr = opts->min_lr > 0.0f ? opts->min_lr : lr * 0.1f;
-        if (opts->lr_sched == 2) {
-            /* decay: linear cooldown lr -> min_lr across this stage (no warmup) */
+        if (opts->lr_sched == 2 || opts->lr_sched == 4) {
+            /* decay (linear) / sqrt_decay (1 - sqrt(t/T), arXiv:2405.18392) cooldown across this stage */
             int stage_len = opts->steps - start_step;
             float prog = (stage_len > 1) ? ((float)(step - start_step - 1) / (float)(stage_len - 1)) : 1.0f;
             if (prog < 0.0f) prog = 0.0f;
             if (prog > 1.0f) prog = 1.0f;
-            lr = lr + (min_lr - lr) * prog;
+            if (opts->lr_sched == 4) lr = min_lr + (lr - min_lr) * (1.0f - sqrtf(prog));
+            else                     lr = lr + (min_lr - lr) * prog;
         } else if (opts->lr_sched == 3) {
             /* constant: warmup only when starting fresh (start_step == 0), then flat lr */
             if (start_step == 0 && opts->steps > 1) {
@@ -3136,6 +3376,10 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
                 ctx.adamw(&ly.ar_ffn.w, &ly.ar_ffn.m, &ly.ar_ffn.v, &ly.ar_ffn.g, ly.ar_ffn.n, lr, 0.0f, bc1, bc2, gscale, false);
             }
             if (ly.is_moe) {
+                /* Zero common-mode drift on router weight grads (arXiv:2610.37914) */
+                uint32_t pgc[16] = { E, d };
+                const VkTBuf* bgc[8] = { &ly.w_gate.g };
+                ctx.dispatch_op(ctx.p_moe_gate_center, pgc, bgc, (d + 255u) / 256u, 1u, 1u, true);
                 ctx.adamw(&ly.w_gate.w, &ly.w_gate.m, &ly.w_gate.v, &ly.w_gate.g, ly.w_gate.n, lr, 0.0f, bc1, bc2, gscale, false);
             }
             if (muon_mode == 0) {
@@ -3165,7 +3409,8 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
                     ctx.polar_express_wmma_batch(batch, cnt, lr, opts->weight_decay, 0.95f,
                                                  (muon_mode == 2) ? 1u : 0u, bc2, gscale,
                                                  pe_X, pe_X2, pe_A, pe_A2,
-                                                 pe_f16_A, pe_f16_B, &pe_part, &pe_frob);
+                                                 pe_f16_A, pe_f16_B, &pe_part, &pe_frob,
+                                                 &pe_aol_s, 5u);
                 }
             };
             std::vector<VkParam*> l_wq, l_wk, l_wv, l_wo;
@@ -3190,13 +3435,13 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
                     VkLayer& ly = layers[l];
                     ctx.polar_express_wmma_stacked(&ly.ew1_all, E, d_ff_e, d, moe_pe_steps, lr, opts->weight_decay, 0.95f,
                                                    nm_flag, bc2, gscale, &pe_blk_X, &pe_blk_X2, &pe_blk_A, &pe_blk_A2,
-                                                   &pe_blk_f16_A, &pe_blk_f16_B, &pe_part, &pe_frob);
+                                                   &pe_blk_f16_A, &pe_blk_f16_B, &pe_part, &pe_frob, &pe_aol_s);
                     ctx.polar_express_wmma_stacked(&ly.ew3_all, E, d_ff_e, d, moe_pe_steps, lr, opts->weight_decay, 0.95f,
                                                    nm_flag, bc2, gscale, &pe_blk_X, &pe_blk_X2, &pe_blk_A, &pe_blk_A2,
-                                                   &pe_blk_f16_A, &pe_blk_f16_B, &pe_part, &pe_frob);
+                                                   &pe_blk_f16_A, &pe_blk_f16_B, &pe_part, &pe_frob, &pe_aol_s);
                     ctx.polar_express_wmma_stacked(&ly.ew2_all, E, d, d_ff_e, moe_pe_steps, lr, opts->weight_decay, 0.95f,
                                                    nm_flag, bc2, gscale, &pe_blk_X, &pe_blk_X2, &pe_blk_A, &pe_blk_A2,
-                                                   &pe_blk_f16_A, &pe_blk_f16_B, &pe_part, &pe_frob);
+                                                   &pe_blk_f16_A, &pe_blk_f16_B, &pe_part, &pe_frob, &pe_aol_s);
                 }
             }
         } else {
@@ -3282,7 +3527,7 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
                 ctx.copy_buf(&ctx.stage_up_ring[0], &ids_in, (VkDeviceSize)BS * 4ULL, 0, 0);
                 ctx.copy_buf(&ctx.stage_up_ring[0], &ids_tgt, (VkDeviceSize)BS * 4ULL, (VkDeviceSize)BS * 4ULL, 0);
                 ctx.bar_t2c();
-                run_fwd_graph(BS, false);
+                run_fwd_graph(BS, false, false);
                 ctx.bar_c2t();
                 ctx.copy_buf(&losses, &ctx.stage_rb, (VkDeviceSize)BS * 4ULL, 0, 0);
                 ctx.end_and_wait();
@@ -3324,6 +3569,7 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
             job->hdr.pad_reserved = 0;
             job->hdr.moe = moe_cfg;
             snprintf(job->prefix, sizeof(job->prefix), "%s", opts->out_prefix);
+            job->ckpt_keep = opts->ckpt_keep;
             job->opt_bytes = total_opt;
             job->opt_blob = (uint8_t*)malloc(total_opt);
             job->fp32_model = export_vk_fp32_model(ctx, cfg, use_moe ? &moe_cfg : nullptr, tied, p_emb, p_rms_f, p_ar_final, p_lm, layers);
@@ -3357,6 +3603,7 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
     SilModel* out = export_vk_fp32_model(ctx, cfg, use_moe ? &moe_cfg : nullptr, tied, p_emb, p_rms_f, p_ar_final, p_lm, layers);
     if (eval_toks) free(eval_toks);
     free(h_in); free(h_tgt); free(h_loss);
+    if (h_doc_id) free(h_doc_id);
     if (h_ref_loss) free(h_ref_loss);
     if (h_mtp_in) free(h_mtp_in);
     if (h_tgt2) free(h_tgt2);
@@ -3385,7 +3632,7 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
     ctx.free_buf(&losses); ctx.free_buf(&d_in); ctx.free_buf(&d_tmp);
     ctx.free_buf(&d_q); ctx.free_buf(&d_k); ctx.free_buf(&d_v); ctx.free_buf(&d_ao);
     ctx.free_buf(&d_ffn); ctx.free_buf(&attn_out);
-    ctx.free_buf(&ids_in); ctx.free_buf(&ids_tgt);
+    ctx.free_buf(&ids_in); ctx.free_buf(&ids_tgt); ctx.free_buf(&d_doc_id);
     ctx.free_buf(&emb_toks); ctx.free_buf(&emb_off); ctx.free_buf(&emb_pos);
     ctx.free_buf(&gnorm_part_buf); ctx.free_buf(&gnorm_sq);
     ctx.free_buf(&rope_cos); ctx.free_buf(&rope_sin);
@@ -3406,7 +3653,7 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
     ctx.free_buf(&mtp_losses); ctx.free_buf(&mtp_loss_sum);
     ctx.free_buf(&pe_blk_X); ctx.free_buf(&pe_blk_X2); ctx.free_buf(&pe_blk_A); ctx.free_buf(&pe_blk_A2);
     ctx.free_buf(&pe_blk_f16_A); ctx.free_buf(&pe_blk_f16_B);
-    ctx.free_buf(&pe_part); ctx.free_buf(&pe_frob);
+    ctx.free_buf(&pe_part); ctx.free_buf(&pe_frob); ctx.free_buf(&pe_aol_s);
     return out;
 }
 
@@ -4404,7 +4651,602 @@ extern "C" int vk_wmma_train_sanity_check(const char* spv_dir) {
         printf("  [%s] VK 3D Batched WMMA (bz=4 NN/NT/TN accum=0/1 64+128) | max_err=%.6f\n", ok ? "PASS" : "FAIL", max_e);
     }
 
+    /* 10. Wave 13 (2A): SonicMoE dyn_mode=1 (skip m0>=cnt) & dyn_mode=2 (clamp k_end=cnt, incl cnt=0 accum=0/1) */
+    {
+        const uint32_t BZ = 4u, M = 128u, N = 128u, K = 256u;
+        uint32_t hCnt[4] = { 0u, 37u, 128u, 256u };
+        VkTBuf dCnt; ctx.alloc_buf(&dCnt, 256ULL); ctx.upload(&dCnt, hCnt, sizeof(hCnt));
+        float max_e1 = 0.0f, max_e2_0 = 0.0f, max_e2_1 = 0.0f;
+        /* dyn_mode=1: NT fwd with M=256 (active_m=cnt[bz]) */
+        {
+            const uint32_t MM = 256u, NN = 128u, KK = 64u;
+            size_t na = (size_t)BZ * MM * KK, nb = (size_t)BZ * NN * KK, nc = (size_t)BZ * MM * NN;
+            float* hA = (float*)malloc(na * 4); float* hB = (float*)malloc(nb * 4); float* hC = (float*)malloc(nc * 4);
+            for (size_t i = 0; i < na; i++) hA[i] = vk_rand_u(&rng, 0.25f);
+            for (size_t i = 0; i < nb; i++) hB[i] = vk_rand_u(&rng, 0.25f);
+            VkTBuf dA, dB, dC, dA16, dB16;
+            ctx.alloc_buf(&dA, na * 4); ctx.alloc_buf(&dB, nb * 4); ctx.alloc_buf(&dC, nc * 4);
+            ctx.alloc_buf(&dA16, na * 2); ctx.alloc_buf(&dB16, nb * 2);
+            ctx.upload(&dA, hA, na * 4); ctx.upload(&dB, hB, nb * 4);
+            ctx.begin();
+            ctx.cast_f16(&dA, &dA16, BZ * MM, KK, BZ * MM, KK, false);
+            ctx.cast_f16(&dB, &dB16, BZ * NN, KK, BZ * NN, KK, false);
+            ctx.bar();
+            ctx.dispatch_wmma(1u, &dA16, &dB16, &dC, MM, NN, KK, 0u, true, false, BZ, &dCnt, 1u);
+            ctx.end_and_wait();
+            ctx.download(&dC, hC, nc * 4);
+            for (uint32_t bz = 0u; bz < BZ; bz++) {
+                uint32_t am = hCnt[bz] < MM ? hCnt[bz] : MM;
+                for (uint32_t r = 0u; r < am; r += 13u) {
+                    for (uint32_t c = 0u; c < NN; c += 29u) {
+                        double ref = 0.0;
+                        for (uint32_t k = 0u; k < KK; k++) ref += (double)hA[((size_t)bz * MM + r) * KK + k] * (double)hB[((size_t)bz * NN + c) * KK + k];
+                        float e = fabsf(hC[((size_t)bz * MM + r) * NN + c] - (float)ref);
+                        if (!isfinite(e) || e > max_e1) max_e1 = isfinite(e) ? e : 999.0f;
+                    }
+                }
+            }
+            ctx.free_buf(&dA); ctx.free_buf(&dB); ctx.free_buf(&dC); ctx.free_buf(&dA16); ctx.free_buf(&dB16);
+            free(hA); free(hB); free(hC);
+        }
+        /* dyn_mode=2: TN dW with K=256 (active_k=cnt[bz], accum=0 and accum=1) */
+        for (uint32_t acc_f = 0u; acc_f <= 1u; acc_f++) {
+            size_t na = (size_t)BZ * K * M, nb = (size_t)BZ * K * N, nc = (size_t)BZ * M * N;
+            float* hA = (float*)malloc(na * 4); float* hB = (float*)malloc(nb * 4);
+            float* hC0 = (float*)malloc(nc * 4); float* hC = (float*)malloc(nc * 4);
+            for (size_t i = 0; i < na; i++) hA[i] = vk_rand_u(&rng, 0.25f);
+            for (size_t i = 0; i < nb; i++) hB[i] = vk_rand_u(&rng, 0.25f);
+            for (size_t i = 0; i < nc; i++) hC0[i] = vk_rand_u(&rng, 0.5f);
+            VkTBuf dA, dB, dC, dA16, dB16;
+            ctx.alloc_buf(&dA, na * 4); ctx.alloc_buf(&dB, nb * 4); ctx.alloc_buf(&dC, nc * 4);
+            ctx.alloc_buf(&dA16, na * 2); ctx.alloc_buf(&dB16, nb * 2);
+            ctx.upload(&dA, hA, na * 4); ctx.upload(&dB, hB, nb * 4); ctx.upload(&dC, hC0, nc * 4);
+            ctx.begin();
+            ctx.cast_f16(&dA, &dA16, BZ * K, M, BZ * K, M, false);
+            ctx.cast_f16(&dB, &dB16, BZ * K, N, BZ * K, N, false);
+            ctx.bar();
+            ctx.dispatch_wmma(2u, &dA16, &dB16, &dC, M, N, K, acc_f, true, false, BZ, &dCnt, 2u);
+            ctx.end_and_wait();
+            ctx.download(&dC, hC, nc * 4);
+            float* me_p = acc_f ? &max_e2_1 : &max_e2_0;
+            for (uint32_t bz = 0u; bz < BZ; bz++) {
+                uint32_t ak = hCnt[bz] < K ? hCnt[bz] : K;
+                for (uint32_t s = 0u; s < 32u; s++) {
+                    uint32_t r = (s * 37u + bz * 13u) % M;
+                    uint32_t c = (s * 71u + bz * 29u) % N;
+                    double ref = acc_f ? (double)hC0[((size_t)bz * M + r) * N + c] : 0.0;
+                    for (uint32_t k = 0u; k < ak; k++) ref += (double)hA[((size_t)bz * K + k) * M + r] * (double)hB[((size_t)bz * K + k) * N + c];
+                    float e = fabsf(hC[((size_t)bz * M + r) * N + c] - (float)ref);
+                    if (!isfinite(e) || e > *me_p) *me_p = isfinite(e) ? e : 999.0f;
+                }
+            }
+            ctx.free_buf(&dA); ctx.free_buf(&dB); ctx.free_buf(&dC); ctx.free_buf(&dA16); ctx.free_buf(&dB16);
+            free(hA); free(hB); free(hC0); free(hC);
+        }
+        ctx.free_buf(&dCnt);
+        int ok = (max_e1 < 0.05f && max_e2_0 < 0.05f && max_e2_1 < 0.05f);
+        if (!ok) fails++;
+        printf("  [%s] VK SonicMoE dyn_mode=1/2 (cnt=0,37,128,256) | e1=%.5f e2_a0=%.5f e2_a1=%.5f\n",
+               ok ? "PASS" : "FAIL", max_e1, max_e2_0, max_e2_1);
+    }
+
+    /* 11. Wave 13 (2C): FP16 ar_pool Block AttnRes Fwd+Bwd FD check */
+    {
+        const uint32_t BS = 8, d = 64, nc = 3, hp = 1;
+        const float eps_r = 1e-5f;
+        uint32_t psz = nc * BS * d, bsz = BS * d;
+        float* hS = (float*)malloc(psz * 4); float* hP = (float*)malloc(bsz * 4);
+        float* hW = (float*)malloc(d * 4); float* hdY = (float*)malloc(bsz * 4);
+        float* hdS = (float*)malloc(psz * 4); float* hdW = (float*)malloc(d * 4);
+        for (uint32_t i = 0; i < psz; i++) hS[i] = vk_rand_u(&rng, 0.8f);
+        for (uint32_t i = 0; i < bsz; i++) { hP[i] = vk_rand_u(&rng, 0.8f); hdY[i] = vk_rand_u(&rng, 0.5f); }
+        for (uint32_t i = 0; i < d; i++) hW[i] = vk_rand_u(&rng, 0.4f);
+        VkTBuf dSf, dSh, dP, dW, dY, ddY, dMeta, ddS, ddP, ddW, dDz;
+        ctx.alloc_buf(&dSf, psz * 4); ctx.alloc_buf(&dSh, psz * 2); ctx.alloc_buf(&dP, bsz * 4);
+        ctx.alloc_buf(&dW, d * 4); ctx.alloc_buf(&dY, bsz * 4); ctx.alloc_buf(&ddY, bsz * 4);
+        ctx.alloc_buf(&dMeta, BS * 24 * 4); ctx.alloc_buf(&ddS, psz * 4);
+        ctx.alloc_buf(&ddP, bsz * 4); ctx.alloc_buf(&ddW, d * 4); ctx.alloc_buf(&dDz, BS * 8 * 4);
+        ctx.upload(&dSf, hS, psz * 4); ctx.upload(&dP, hP, bsz * 4); ctx.upload(&dW, hW, d * 4); ctx.upload(&ddY, hdY, bsz * 4);
+        ctx.begin();
+        ctx.cast_f16(&dSf, &dSh, nc * BS, d, nc * BS, d, true);
+        ctx.zero(&ddS, psz, false); ctx.zero(&ddP, bsz, false); ctx.zero(&ddW, d, false); ctx.bar();
+        ctx.ar_fwd(&dSh, &dP, &dW, &dY, &dMeta, BS, d, nc, hp, eps_r, true, nullptr, nullptr, nullptr, 1u);
+        ctx.ar_bwd_dx(&dSh, &dP, &dW, &ddY, &dMeta, &ddS, &ddP, &dDz, BS, d, nc, hp, true, 1u);
+        ctx.ar_bwd_dw(&dSh, &dP, &dMeta, &dDz, &ddW, BS, d, nc, hp, true, 1u);
+        ctx.end_and_wait();
+        ctx.download(&ddS, hdS, psz * 4); ctx.download(&ddW, hdW, d * 4);
+        auto ar_loss = [&](const float* Sp, const float* Pp, const float* Wp) -> double {
+            double tot = 0.0;
+            for (uint32_t r = 0; r < BS; r++) {
+                double z[4], mx = -1e30;
+                for (uint32_t k = 0; k < 4; k++) {
+                    const float* sv = (k < nc) ? (Sp + (k * BS + r) * d) : (Pp + r * d);
+                    double ss = 0.0, dw = 0.0;
+                    for (uint32_t i = 0; i < d; i++) { ss += (double)sv[i] * sv[i]; dw += (double)Wp[i] * sv[i]; }
+                    z[k] = dw / sqrt(ss / (double)d + (double)eps_r);
+                    if (z[k] > mx) mx = z[k];
+                }
+                double a[4], se = 0.0;
+                for (uint32_t k = 0; k < 4; k++) { a[k] = exp(z[k] - mx); se += a[k]; }
+                for (uint32_t k = 0; k < 4; k++) a[k] /= se;
+                for (uint32_t i = 0; i < d; i++) {
+                    double yv = 0.0;
+                    for (uint32_t k = 0; k < 4; k++) {
+                        const float* sv = (k < nc) ? (Sp + (k * BS + r) * d) : (Pp + r * d);
+                        yv += a[k] * sv[i];
+                    }
+                    tot += yv * hdY[r * d + i];
+                }
+            }
+            return tot;
+        };
+        float eps_fd = 1e-3f;
+        uint32_t is = (1u * BS + 3u) * d + 17u, iw = 23u;
+        float os = hS[is]; hS[is] = os + eps_fd; double lp = ar_loss(hS, hP, hW); hS[is] = os - eps_fd; double lm = ar_loss(hS, hP, hW); hS[is] = os;
+        float es = fabsf(hdS[is] - (float)((lp - lm) / (2.0 * eps_fd)));
+        float ow = hW[iw]; hW[iw] = ow + eps_fd; lp = ar_loss(hS, hP, hW); hW[iw] = ow - eps_fd; lm = ar_loss(hS, hP, hW); hW[iw] = ow;
+        float ew = fabsf(hdW[iw] - (float)((lp - lm) / (2.0 * eps_fd)));
+        int ok = (es < 3e-3f && ew < 3e-3f);
+        if (!ok) fails++;
+        printf("  [%s] VK FP16 ar_pool AttnRes FD | dS_e=%.5f dW_e=%.5f\n", ok ? "PASS" : "FAIL", es, ew);
+        ctx.free_buf(&dSf); ctx.free_buf(&dSh); ctx.free_buf(&dP); ctx.free_buf(&dW); ctx.free_buf(&dY);
+        ctx.free_buf(&ddY); ctx.free_buf(&dMeta); ctx.free_buf(&ddS); ctx.free_buf(&ddP); ctx.free_buf(&ddW); ctx.free_buf(&dDz);
+        free(hS); free(hP); free(hW); free(hdY); free(hdS); free(hdW);
+    }
+
+    /* 12. Wave 13 (2D): Turbo-Muon 3-step AOL orthogonalization check (64x128, E=2) */
+    {
+        const uint32_t E = 2u, M = 64u, N = 128u, n = M * N;
+        struct DummyP { uint32_t rows, cols; int m_bf16; VkTBuf g, m, w, v_row; } dp = { M, N, 0, {}, {}, {}, {} };
+        float* hG = (float*)malloc((size_t)E * n * 4);
+        float* hW = (float*)calloc((size_t)E * n, 4);
+        for (uint32_t i = 0; i < E * n; i++) hG[i] = vk_rand_u(&rng, 1.0f);
+        /* Give rows uneven scales so AOL preconditioning visibly helps */
+        for (uint32_t r = 0; r < M; r++) {
+            float sc = (r % 8u == 0u) ? 5.0f : 0.25f;
+            for (uint32_t c = 0; c < N; c++) hG[r * N + c] *= sc;
+        }
+        ctx.alloc_buf(&dp.g, (VkDeviceSize)E * n * 4); ctx.alloc_buf(&dp.m, (VkDeviceSize)E * n * 4);
+        ctx.alloc_buf(&dp.w, (VkDeviceSize)E * n * 4); ctx.alloc_buf(&dp.v_row, (VkDeviceSize)E * M * 4);
+        ctx.upload(&dp.g, hG, (VkDeviceSize)E * n * 4);
+        ctx.begin(); ctx.zero(&dp.m, E * n, false); ctx.zero(&dp.w, E * n, false); ctx.zero(&dp.v_row, E * M, true); ctx.end_and_wait();
+        VkTBuf bX, bX2, bA, bA2, bF16A, bF16B, bPart, bFrob, bAol;
+        ctx.alloc_buf(&bX, (VkDeviceSize)E * n * 4); ctx.alloc_buf(&bX2, (VkDeviceSize)E * n * 4);
+        ctx.alloc_buf(&bA, (VkDeviceSize)E * M * M * 4); ctx.alloc_buf(&bA2, (VkDeviceSize)E * M * M * 4);
+        ctx.alloc_buf(&bF16A, (VkDeviceSize)E * n * 2); ctx.alloc_buf(&bF16B, (VkDeviceSize)E * M * M * 2);
+        ctx.alloc_buf(&bPart, (VkDeviceSize)E * 256 * 4); ctx.alloc_buf(&bFrob, (VkDeviceSize)E * 4);
+        ctx.alloc_buf(&bAol, (VkDeviceSize)E * M * 4);
+        ctx.begin();
+        ctx.polar_express_wmma_stacked(&dp, E, M, N, 3u, 1.0f, 0.0f, 0.95f, 0u, 1.0f, 1.0f,
+                                       &bX, &bX2, &bA, &bA2, &bF16A, &bF16B, &bPart, &bFrob, &bAol);
+        ctx.end_and_wait();
+        ctx.download(&dp.w, hW, (VkDeviceSize)E * n * 4);
+        float ms = 0.2f * sqrtf((float)N);
+        double err_sq = 0.0;
+        for (uint32_t i = 0; i < M; i++) {
+            for (uint32_t j = 0; j < M; j++) {
+                double s = 0.0;
+                for (uint32_t k = 0; k < N; k++) s += ((double)hW[i * N + k] / ms) * ((double)hW[j * N + k] / ms);
+                double diff = s - (i == j ? 1.0 : 0.0);
+                err_sq += diff * diff;
+            }
+        }
+        float ortho_err = (float)sqrt(err_sq / (double)M);
+        int ok = (ortho_err < 0.25f && isfinite(ortho_err));
+        if (!ok) fails++;
+        printf("  [%s] VK Turbo-Muon 3-step AOL (64x128 skewed) | ||OO^T-I||_F/sqrt(M)=%.4f\n", ok ? "PASS" : "FAIL", ortho_err);
+        ctx.free_buf(&dp.g); ctx.free_buf(&dp.m); ctx.free_buf(&dp.w); ctx.free_buf(&dp.v_row);
+        ctx.free_buf(&bX); ctx.free_buf(&bX2); ctx.free_buf(&bA); ctx.free_buf(&bA2);
+        ctx.free_buf(&bF16A); ctx.free_buf(&bF16B); ctx.free_buf(&bPart); ctx.free_buf(&bFrob); ctx.free_buf(&bAol);
+        free(hG); free(hW);
+    }
+
+    /* 13. Wave 13 (3B): FlashAttention doc_id boundary masking FD check (mid-sequence boundary at pos=32) */
+    {
+        const uint32_t B = 1, S = 64, nh = 4, n_kv = 2, hd = 64;
+        uint32_t qsz = B * S * nh * hd, kvsz = B * S * n_kv * hd;
+        float* hQ = (float*)malloc(qsz * 4); float* hK = (float*)malloc(kvsz * 4);
+        float* hV = (float*)malloc(kvsz * 4); float* hdO = (float*)malloc(qsz * 4);
+        float* hdQ = (float*)malloc(qsz * 4); float* hdK = (float*)malloc(kvsz * 4); float* hdV = (float*)malloc(kvsz * 4);
+        uint32_t hDoc[64];
+        for (uint32_t i = 0; i < S; i++) hDoc[i] = (i < 32u) ? 0u : 1u;
+        for (uint32_t i = 0; i < qsz; i++) { hQ[i] = vk_rand_u(&rng, 0.5f); hdO[i] = vk_rand_u(&rng, 0.5f); }
+        for (uint32_t i = 0; i < kvsz; i++) { hK[i] = vk_rand_u(&rng, 0.5f); hV[i] = vk_rand_u(&rng, 0.5f); }
+        VkTBuf dQ, dK, dV, dO, dLse, ddO, ddQ, ddK, ddV, dD, dDoc;
+        ctx.alloc_buf(&dQ, qsz * 4); ctx.alloc_buf(&dK, kvsz * 4); ctx.alloc_buf(&dV, kvsz * 4);
+        ctx.alloc_buf(&dO, qsz * 4); ctx.alloc_buf(&dLse, B * S * nh * 4);
+        ctx.alloc_buf(&ddO, qsz * 4); ctx.alloc_buf(&ddQ, qsz * 4);
+        ctx.alloc_buf(&ddK, kvsz * 4); ctx.alloc_buf(&ddV, kvsz * 4); ctx.alloc_buf(&dD, B * S * nh * 4);
+        ctx.alloc_buf(&dDoc, sizeof(hDoc));
+        ctx.upload(&dQ, hQ, qsz * 4); ctx.upload(&dK, hK, kvsz * 4);
+        ctx.upload(&dV, hV, kvsz * 4); ctx.upload(&ddO, hdO, qsz * 4); ctx.upload(&dDoc, hDoc, sizeof(hDoc));
+        ctx.begin();
+        ctx.attn_fwd(&dQ, &dK, &dV, &dO, &dLse, B, S, nh, n_kv, hd, nullptr, &dDoc, 1u);
+        ctx.attn_pre_d(&dO, &ddO, &dD, B * S * nh, hd, true, 0u);
+        ctx.attn_bwd_dq(&dQ, &dK, &dV, &dO, &ddO, &dLse, &ddQ, &dD, B, S, nh, n_kv, hd, false, &dDoc, 1u);
+        ctx.attn_bwd_dkv(&dQ, &dK, &dV, &ddO, &dLse, &dD, &ddK, &ddV, B, S, nh, n_kv, hd, false, &dDoc, 1u);
+        ctx.bar(); ctx.end_and_wait();
+        ctx.download(&ddQ, hdQ, qsz * 4); ctx.download(&ddK, hdK, kvsz * 4); ctx.download(&ddV, hdV, kvsz * 4);
+        auto loss_fn = [&](const float* Qp, const float* Kp, const float* Vp) -> double {
+            double tot = 0.0; float inv = 1.0f / sqrtf((float)hd);
+            for (uint32_t h = 0; h < nh; h++) {
+                uint32_t kvh = h / (nh / n_kv);
+                for (uint32_t qp = 0; qp < S; qp++) {
+                    float sc[64]; float mx = -1e30f;
+                    uint32_t t_start = (hDoc[qp] == 0u) ? 0u : 32u;
+                    for (uint32_t t = t_start; t <= qp; t++) {
+                        float dp = 0.0f;
+                        for (uint32_t i = 0; i < hd; i++) dp += Qp[(qp * nh + h) * hd + i] * Kp[(t * n_kv + kvh) * hd + i];
+                        sc[t] = dp * inv; if (sc[t] > mx) mx = sc[t];
+                    }
+                    float se = 0.0f;
+                    for (uint32_t t = t_start; t <= qp; t++) { sc[t] = expf(sc[t] - mx); se += sc[t]; }
+                    for (uint32_t i = 0; i < hd; i++) {
+                        float ov = 0.0f;
+                        for (uint32_t t = t_start; t <= qp; t++) ov += (sc[t] / se) * Vp[(t * n_kv + kvh) * hd + i];
+                        tot += (double)ov * hdO[(qp * nh + h) * hd + i];
+                    }
+                }
+            }
+            return tot;
+        };
+        float eps = 1e-3f;
+        uint32_t iq = (40u * nh + 1u) * hd + 5u;
+        uint32_t ik = (20u * n_kv + 0u) * hd + 9u; /* doc 0 key must get zero grad from doc 1! */
+        float oq = hQ[iq]; hQ[iq] = oq + eps; double lp = loss_fn(hQ, hK, hV); hQ[iq] = oq - eps; double lm = loss_fn(hQ, hK, hV); hQ[iq] = oq;
+        float eq = fabsf(hdQ[iq] - (float)((lp - lm) / (2.0 * eps)));
+        float okv = hK[ik]; hK[ik] = okv + eps; lp = loss_fn(hQ, hK, hV); hK[ik] = okv - eps; lm = loss_fn(hQ, hK, hV); hK[ik] = okv;
+        float ek = fabsf(hdK[ik] - (float)((lp - lm) / (2.0 * eps)));
+        float ov = hV[ik]; hV[ik] = ov + eps; lp = loss_fn(hQ, hK, hV); hV[ik] = ov - eps; lm = loss_fn(hQ, hK, hV); hV[ik] = ov;
+        float ev = fabsf(hdV[ik] - (float)((lp - lm) / (2.0 * eps)));
+        int ok = (eq <= 5e-3f && ek <= 5e-3f && ev <= 5e-3f);
+        if (!ok) fails++;
+        printf("  [%s] VK WMMA FlashAttn doc_id Boundary FD | dQ_e=%.5f dK_e=%.5f dV_e=%.5f\n",
+               ok ? "PASS" : "FAIL", eq, ek, ev);
+        ctx.free_buf(&dQ); ctx.free_buf(&dK); ctx.free_buf(&dV); ctx.free_buf(&dO); ctx.free_buf(&dLse);
+        ctx.free_buf(&ddO); ctx.free_buf(&ddQ); ctx.free_buf(&ddK); ctx.free_buf(&ddV); ctx.free_buf(&dD); ctx.free_buf(&dDoc);
+        free(hQ); free(hK); free(hV); free(hdO); free(hdQ); free(hdK); free(hdV);
+    }
+
     return fails ? -1 : 0;
+}
+
+extern "C" int vk_wmma_reseed_moe_ckpt(const char* in_ckpt, const char* out_ckpt,
+                                       const int32_t* layers_arr, const int32_t* experts_arr,
+                                       int n_targets, int mode_clone, float noise_scale,
+                                       uint32_t seed, const char* out_fp32_sil) {
+    if (!in_ckpt || !out_ckpt || !layers_arr || !experts_arr || n_targets <= 0) return -1;
+    FILE* fi = fopen(in_ckpt, "rb");
+    if (!fi) { fprintf(stderr, "[RESEED] Cannot open %s\n", in_ckpt); return -1; }
+    VkCkptHdr hdr = {};
+    if (fread(&hdr, sizeof(VkCkptHdr), 1, fi) != 1 || hdr.magic != VK_CKPT_MAGIC || hdr.version != VK_CKPT_VERSION) {
+        fprintf(stderr, "[RESEED] Unsupported or corrupt checkpoint header (magic=0x%x ver=%u)\n", hdr.magic, hdr.version);
+        fclose(fi);
+        return -1;
+    }
+    const SilConfig* cfg = &hdr.cfg;
+    const SilMoeConfig* moe = &hdr.moe;
+    if (!(cfg->arch_flags & SIL_FLAG_MOE) || moe->n_experts <= 0) {
+        fprintf(stderr, "[RESEED] Checkpoint is not a Sparse MoE model.\n");
+        fclose(fi);
+        return -1;
+    }
+    const uint32_t L = (uint32_t)cfg->n_layers;
+    const uint32_t V = (uint32_t)cfg->vocab_size;
+    const uint32_t d = (uint32_t)cfg->d_model;
+    const uint32_t qdim = (uint32_t)(cfg->n_heads * cfg->head_dim);
+    const uint32_t kvdim = (uint32_t)(cfg->n_kv_heads * cfg->head_dim);
+    const uint32_t dff = (uint32_t)cfg->d_ff;
+    const uint32_t E = (uint32_t)moe->n_experts;
+    const uint32_t d_ff_e = (uint32_t)moe->d_ff_expert;
+    const uint32_t d_ff_s = (uint32_t)moe->d_ff_shared;
+    const uint32_t first_moe = (uint32_t)moe->first_moe_layer;
+    const int use_attnres = (cfg->arch_flags & SIL_FLAG_ATTNRES) != 0u;
+    const int use_mtp = (hdr.mtp_enabled != 0);
+    const int tied = (hdr.tied != 0);
+    const int muon_on = (hdr.muon_mode != 0);
+    const float ws = 0.02f / sqrtf((float)(L > 0u ? L : 1u));
+    uint32_t rng = seed ? seed : 20261301u;
+
+    /* Per-layer mask of targeted experts */
+    std::vector<std::vector<bool>> is_tgt(L, std::vector<bool>(E, false));
+    int valid_targets = 0;
+    for (int i = 0; i < n_targets; i++) {
+        int32_t li = layers_arr[i], ei = experts_arr[i];
+        if (li >= (int32_t)first_moe && li < (int32_t)L && ei >= 0 && ei < (int32_t)E) {
+            if (!is_tgt[(size_t)li][(size_t)ei]) {
+                is_tgt[(size_t)li][(size_t)ei] = true;
+                valid_targets++;
+            }
+        } else {
+            fprintf(stderr, "[RESEED] Skipping out-of-range target L%d:E%d\n", li, ei);
+        }
+    }
+    if (valid_targets == 0) { fclose(fi); return -1; }
+
+    struct ParamDesc { uint32_t rows, cols, n; int muon_s; int m_bf16; int32_t layer; int kind; };
+    /* kind: 0=other, 1=w_gate, 2=ew1, 3=ew3, 4=ew2 */
+    std::vector<ParamDesc> pdescs;
+    auto push_p = [&](uint32_t r, uint32_t c, int m_on, int bf16_on, int32_t li, int kind) {
+        uint32_t n = r * c;
+        pdescs.push_back({ r, c, n, m_on, (bf16_on && m_on && ((n & 1u) == 0u)) ? 1 : 0, li, kind });
+    };
+    push_p(V, d, 0, 0, -1, 0); /* p_emb */
+    push_p(1, d, 0, 0, -1, 0); /* p_rms_f */
+    if (use_attnres) push_p(1, d, 0, 0, -1, 0);
+    if (!tied) push_p(V, d, 0, 0, -1, 0);
+    if (use_mtp) {
+        push_p(1, d, 0, 0, -1, 0); push_p(1, d, 0, 0, -1, 0); push_p(1, d, 0, 0, -1, 0);
+        push_p(d, d, 0, 0, -1, 0); push_p(d, d, 0, 0, -1, 0);
+    }
+    for (uint32_t l = 0; l < L; l++) {
+        bool is_m = (l >= first_moe);
+        push_p(1, d, 0, 0, (int32_t)l, 0); /* rms_att */
+        push_p(1, d, 0, 0, (int32_t)l, 0); /* rms_ffn */
+        if (use_attnres) { push_p(1, d, 0, 0, (int32_t)l, 0); push_p(1, d, 0, 0, (int32_t)l, 0); }
+        push_p(qdim, d, muon_on, 0, (int32_t)l, 0);
+        push_p(kvdim, d, muon_on, 0, (int32_t)l, 0);
+        push_p(kvdim, d, muon_on, 0, (int32_t)l, 0);
+        push_p(d, qdim, muon_on, 0, (int32_t)l, 0);
+        if (!is_m) {
+            push_p(dff, d, muon_on, 0, (int32_t)l, 0);
+            push_p(dff, d, muon_on, 0, (int32_t)l, 0);
+            push_p(d, dff, muon_on, 0, (int32_t)l, 0);
+        } else {
+            if (d_ff_s > 0u) {
+                push_p(d_ff_s, d, muon_on, 0, (int32_t)l, 0);
+                push_p(d_ff_s, d, muon_on, 0, (int32_t)l, 0);
+                push_p(d, d_ff_s, muon_on, 0, (int32_t)l, 0);
+            }
+            push_p(E, d, 0, 0, (int32_t)l, 1); /* w_gate */
+            push_p(E * d_ff_e, d, muon_on, muon_on, (int32_t)l, 2); /* ew1_all */
+            push_p(E * d_ff_e, d, muon_on, muon_on, (int32_t)l, 3); /* ew3_all */
+            push_p(E * d, d_ff_e, muon_on, muon_on, (int32_t)l, 4); /* ew2_all */
+        }
+    }
+
+    char tmp_ck[544];
+    snprintf(tmp_ck, sizeof(tmp_ck), "%s.tmp", out_ckpt);
+    FILE* fo = fopen(tmp_ck, "wb");
+    if (!fo) { fprintf(stderr, "[RESEED] Cannot open %s\n", tmp_ck); fclose(fi); return -1; }
+    if (fwrite(&hdr, sizeof(VkCkptHdr), 1, fo) != 1) { fclose(fo); fclose(fi); return -1; }
+
+    SilModel* fp32_out = nullptr;
+    if (out_fp32_sil && out_fp32_sil[0]) {
+        SilConfig scfg = *cfg; scfg.quant_type = SIL_QUANT_FP32;
+        fp32_out = sil_model_create_moe(&scfg, moe);
+    }
+
+    size_t max_b = (size_t)E * 4u;
+    for (const auto& pd : pdescs) {
+        size_t bw = (size_t)pd.n * 4u;
+        if (bw > max_b) max_b = bw;
+    }
+    uint8_t* wbuf = (uint8_t*)malloc(max_b);
+    uint8_t* mbuf = (uint8_t*)malloc(max_b);
+    uint8_t* sbuf = (uint8_t*)malloc(max_b);
+    if (!wbuf || !mbuf || !sbuf) {
+        free(wbuf); free(mbuf); free(sbuf);
+        if (fp32_out) sil_model_free(fp32_out);
+        fclose(fo); fclose(fi); return -1;
+    }
+
+    int ok = 1;
+    size_t idx = 0;
+    /* Helper to advance fp32_out pointers in exact order */
+    auto copy_non_moe_fp32 = [&](const ParamDesc& pd, const float* wf) {
+        if (!fp32_out) return;
+        (void)pd; (void)wf;
+    };
+    (void)copy_non_moe_fp32;
+
+    if (fp32_out) {
+        /* Read & mirror top-level params */
+    }
+    size_t top_emb_idx = 0, top_rmsf_idx = 1, top_arf_idx = use_attnres ? 2 : 999999;
+    size_t top_lm_idx = (!tied) ? (use_attnres ? 3 : 2) : 999999;
+
+    for (const auto& pd : pdescs) {
+        size_t bw = (size_t)pd.n * 4u;
+        size_t bm = pd.m_bf16 ? ((size_t)pd.n * 2u) : ((size_t)pd.n * 4u);
+        size_t bs = (size_t)(pd.muon_s ? pd.rows : pd.n) * 4u;
+        if (fread(wbuf, 1, bw, fi) != bw || fread(mbuf, 1, bm, fi) != bm || fread(sbuf, 1, bs, fi) != bs) {
+            fprintf(stderr, "[RESEED] Unexpected EOF reading param %zu\n", idx);
+            ok = 0; break;
+        }
+        float* wf = (float*)wbuf;
+        if (pd.layer >= 0 && pd.kind == 1) {
+            /* w_gate [E, d]: re-seed targeted rows to median active L2 norm & zero AdamW m/v */
+            size_t li = (size_t)pd.layer;
+            bool any_t = false;
+            std::vector<float> norms;
+            for (uint32_t e = 0; e < E; e++) {
+                if (is_tgt[li][e]) { any_t = true; continue; }
+                double ss = 0.0;
+                for (uint32_t c = 0; c < d; c++) ss += (double)wf[e * d + c] * (double)wf[e * d + c];
+                norms.push_back((float)sqrt(ss));
+            }
+            if (any_t) {
+                float med_n = 0.02f * sqrtf((float)d);
+                if (!norms.empty()) {
+                    std::sort(norms.begin(), norms.end());
+                    med_n = norms[norms.size() / 2];
+                }
+                float* mf = (float*)mbuf;
+                float* vf = (float*)sbuf;
+                for (uint32_t e = 0; e < E; e++) {
+                    if (!is_tgt[li][e]) continue;
+                    double ss = 0.0;
+                    for (uint32_t c = 0; c < d; c++) {
+                        float r = vk_rand_u(&rng, 1.0f);
+                        wf[e * d + c] = r;
+                        ss += (double)r * (double)r;
+                    }
+                    float sc = (ss > 1e-12) ? (med_n / (float)sqrt(ss)) : 0.02f;
+                    for (uint32_t c = 0; c < d; c++) {
+                        wf[e * d + c] *= sc;
+                        mf[e * d + c] = 0.0f;
+                        vf[e * d + c] = 0.0f;
+                    }
+                }
+            }
+        } else if (pd.layer >= 0 && (pd.kind == 2 || pd.kind == 3 || pd.kind == 4)) {
+            /* Stacked expert weights: [E * r_e, c_e] */
+            size_t li = (size_t)pd.layer;
+            uint32_t r_e = pd.rows / E;
+            uint32_t c_e = pd.cols;
+            uint32_t en = r_e * c_e;
+            int src_e = -1;
+            if (mode_clone) {
+                double best_n = -1.0;
+                for (uint32_t e = 0; e < E; e++) {
+                    if (is_tgt[li][e]) continue;
+                    double ss = 0.0;
+                    for (uint32_t i = 0; i < en; i++) ss += (double)wf[(size_t)e * en + i] * (double)wf[(size_t)e * en + i];
+                    if (ss > best_n) { best_n = ss; src_e = (int)e; }
+                }
+            }
+            float init_sc = (pd.kind == 4) ? ws : 0.02f;
+            float* vr = (float*)sbuf;
+            for (uint32_t e = 0; e < E; e++) {
+                if (!is_tgt[li][e]) continue;
+                float* dst_w = wf + (size_t)e * en;
+                if (mode_clone && src_e >= 0) {
+                    const float* sw = wf + (size_t)src_e * en;
+                    for (uint32_t i = 0; i < en; i++) dst_w[i] = sw[i] + vk_rand_u(&rng, noise_scale > 0.0f ? noise_scale : 1e-3f);
+                } else {
+                    for (uint32_t i = 0; i < en; i++) dst_w[i] = vk_rand_u(&rng, init_sc);
+                }
+                /* Zero momentum m (BF16 or FP32) and v_row (or AdamW v) for expert e */
+                size_t m_off = pd.m_bf16 ? ((size_t)e * en * 2u) : ((size_t)e * en * 4u);
+                size_t m_len = pd.m_bf16 ? ((size_t)en * 2u) : ((size_t)en * 4u);
+                memset(mbuf + m_off, 0, m_len);
+                if (pd.muon_s) {
+                    memset(vr + (size_t)e * r_e, 0, (size_t)r_e * 4u);
+                } else {
+                    memset(sbuf + (size_t)e * en * 4u, 0, (size_t)en * 4u);
+                }
+            }
+        }
+        if (fwrite(wbuf, 1, bw, fo) != bw || fwrite(mbuf, 1, bm, fo) != bm || fwrite(sbuf, 1, bs, fo) != bs) {
+            fprintf(stderr, "[RESEED] Write error on param %zu\n", idx);
+            ok = 0; break;
+        }
+        if (fp32_out && idx == top_emb_idx) {
+            memcpy(fp32_out->token_emb, wf, bw);
+            if (tied) memcpy(fp32_out->lm_head.f32, wf, bw);
+        } else if (fp32_out && idx == top_rmsf_idx) {
+            memcpy(fp32_out->rms_final, wf, bw);
+        } else if (fp32_out && idx == top_arf_idx) {
+            memcpy(fp32_out->attnres_final, wf, bw);
+        } else if (fp32_out && idx == top_lm_idx) {
+            memcpy(fp32_out->lm_head.f32, wf, bw);
+        }
+        idx++;
+    }
+
+    /* Router biases b_gate [E] per MoE layer */
+    if (ok) {
+        size_t bb = (size_t)E * 4u;
+        for (uint32_t l = first_moe; l < L; l++) {
+            if (fread(wbuf, 1, bb, fi) != bb) { ok = 0; break; }
+            float* bf = (float*)wbuf;
+            for (uint32_t e = 0; e < E; e++) {
+                if (is_tgt[l][e]) bf[e] = 0.0f;
+            }
+            if (fwrite(wbuf, 1, bb, fo) != bb) { ok = 0; break; }
+        }
+    }
+
+    free(wbuf); free(mbuf); free(sbuf);
+    fclose(fi);
+    fclose(fo);
+    if (!ok) {
+        if (fp32_out) sil_model_free(fp32_out);
+        remove(tmp_ck);
+        return -1;
+    }
+    if (sil_atomic_replace_file(tmp_ck, out_ckpt) != 0) {
+        if (fp32_out) sil_model_free(fp32_out);
+        return -1;
+    }
+    /* Optional FP32 .sil export directly from written checkpoint for inspection */
+    if (out_fp32_sil && out_fp32_sil[0] && fp32_out) {
+        FILE* f2 = fopen(out_ckpt, "rb");
+        if (f2) {
+            VkCkptHdr h2 = {};
+            if (fread(&h2, sizeof(VkCkptHdr), 1, f2) == 1) {
+                for (size_t pi = 0; pi < pdescs.size(); pi++) {
+                    const auto& pd = pdescs[pi];
+                    size_t bw = (size_t)pd.n * 4u;
+                    size_t bm = pd.m_bf16 ? ((size_t)pd.n * 2u) : ((size_t)pd.n * 4u);
+                    size_t bs = (size_t)(pd.muon_s ? pd.rows : pd.n) * 4u;
+                    if (pd.layer < 0) {
+                        if (sil_fseek64(f2, (int64_t)(bw + bm + bs), SEEK_CUR) != 0) break;
+                    } else {
+                        break;
+                    }
+                }
+                /* Re-read layers cleanly */
+                sil_fseek64(f2, (int64_t)sizeof(VkCkptHdr), SEEK_SET);
+                uint8_t* tmp = (uint8_t*)malloc(max_b);
+                if (tmp) {
+                    std::vector<int> lcursor(L, 0);
+                    for (size_t pi = 0; pi < pdescs.size(); pi++) {
+                        const auto& pd = pdescs[pi];
+                        size_t bw = (size_t)pd.n * 4u;
+                        size_t bm = pd.m_bf16 ? ((size_t)pd.n * 2u) : ((size_t)pd.n * 4u);
+                        size_t bs = (size_t)(pd.muon_s ? pd.rows : pd.n) * 4u;
+                        if (pd.layer < 0) { sil_fseek64(f2, (int64_t)(bw + bm + bs), SEEK_CUR); continue; }
+                        if (fread(tmp, 1, bw, f2) != bw) break;
+                        sil_fseek64(f2, (int64_t)(bm + bs), SEEK_CUR);
+                        SilLayer* ol = &fp32_out->layers[pd.layer];
+                        int k = lcursor[(size_t)pd.layer]++;
+                        if (k == 0) memcpy(ol->rms_att, tmp, bw);
+                        else if (k == 1) memcpy(ol->rms_ffn, tmp, bw);
+                        else if (use_attnres && k == 2) memcpy(ol->attnres_att, tmp, bw);
+                        else if (use_attnres && k == 3) memcpy(ol->attnres_ffn, tmp, bw);
+                        else {
+                            int b = use_attnres ? (k - 4) : (k - 2);
+                            if (b == 0) memcpy(ol->wq.f32, tmp, bw);
+                            else if (b == 1) memcpy(ol->wk.f32, tmp, bw);
+                            else if (b == 2) memcpy(ol->wv.f32, tmp, bw);
+                            else if (b == 3) memcpy(ol->wo.f32, tmp, bw);
+                            else if (!ol->is_moe) {
+                                if (b == 4) memcpy(ol->w1.f32, tmp, bw);
+                                else if (b == 5) memcpy(ol->w3.f32, tmp, bw);
+                                else if (b == 6) memcpy(ol->w2.f32, tmp, bw);
+                            } else {
+                                int mb = (d_ff_s > 0u) ? (b - 7) : (b - 4);
+                                if (d_ff_s > 0u && b == 4) memcpy(ol->w1.f32, tmp, bw);
+                                else if (d_ff_s > 0u && b == 5) memcpy(ol->w3.f32, tmp, bw);
+                                else if (d_ff_s > 0u && b == 6) memcpy(ol->w2.f32, tmp, bw);
+                                else if (mb == 0) memcpy(ol->router_w, tmp, bw);
+                                else if (mb >= 1 && mb <= 3) {
+                                    size_t en = (size_t)pd.n / E;
+                                    for (uint32_t e = 0; e < E; e++) {
+                                        float* dst = (mb == 1) ? ol->exp_w1[e].f32 : ((mb == 2) ? ol->exp_w3[e].f32 : ol->exp_w2[e].f32);
+                                        memcpy(dst, tmp + (size_t)e * en * 4u, en * 4u);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for (uint32_t l = first_moe; l < L; l++) {
+                        if (fread(fp32_out->layers[l].router_bias, 1, (size_t)E * 4u, f2) != (size_t)E * 4u) break;
+                    }
+                    free(tmp);
+                }
+            }
+            fclose(f2);
+        }
+        sil_model_save(fp32_out, out_fp32_sil);
+        printf("[RESEED] Exported FP32 model -> %s\n", out_fp32_sil);
+    }
+    if (fp32_out) sil_model_free(fp32_out);
+    printf("[RESEED] Re-seeded %d expert(s) (mode=%s, step=%d) -> %s\n",
+           valid_targets, mode_clone ? "clone" : "kaiming", hdr.step, out_ckpt);
+    return 0;
 }
 
 #endif

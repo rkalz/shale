@@ -69,6 +69,7 @@ layout(std430, set = 0, binding = 4) buffer B4 { uint u[]; } b4;
 layout(std430, set = 0, binding = 5) buffer B5 { uint u[]; } b5;
 layout(std430, set = 0, binding = 6) buffer B6 { uint u[]; } b6;
 layout(std430, set = 0, binding = 7) buffer B7 { uint u[]; } b7;
+layout(std430, set = 0, binding = 8) buffer B8 { uint u[]; } b8; /* optional doc_id[B * S] */
 
 #define LD_F(buf, idx) uintBitsToFloat(buf.u[idx])
 #define ST_F(buf, idx, val) buf.u[idx] = floatBitsToUint(val)
@@ -90,6 +91,7 @@ shared float sD[FA_NSG * 16];
 shared float sDP[FA_NSG * 512];
 shared float sLSE[32];
 shared float sD[32];
+shared uint  sQDoc[32];
 #endif
 
 void sg_sync() {
@@ -187,8 +189,17 @@ void main() {
 
     float m_max = -1e30;
     float l_sum = 0.0;
+    uint use_doc = pc.p6;
+    uint qdoc = (use_doc != 0u && qpos < S) ? b8.u[b * S + qpos] : 0u;
+    uint qdoc_min = (use_doc != 0u && q_base < S) ? b8.u[b * S + q_base] : 0u;
 
     for (uint t0 = 0u; t0 <= q_max; t0 += 32u) {
+        uint kdoc_lo = 0u, kdoc_hi = 0u;
+        if (use_doc != 0u) {
+            kdoc_lo = b8.u[b * S + t0];
+            kdoc_hi = b8.u[b * S + min(t0 + 31u, S - 1u)];
+            if (kdoc_hi < qdoc_min) continue;
+        }
         load_tile_f16(tid, b, kvh, t0, S, kvdim, 0u, 1.0, 1u); /* sA = K */
         load_tile_f16(tid, b, kvh, t0, S, kvdim, 1u, 1.0, 2u); /* sB = V */
         barrier();
@@ -212,7 +223,8 @@ void main() {
         /* Online softmax across 2 lanes per row (full-tile fast path skips branch) */
         float sv[16];
         float lm = -1e30;
-        bool full_tile = (qpos < S && (t0 + 31u) <= qpos);
+        bool doc_same = (use_doc == 0u) || (kdoc_lo == qdoc && kdoc_hi == qdoc);
+        bool full_tile = (qpos < S && (t0 + 31u) <= qpos && doc_same);
         if (full_tile) {
             for (uint j = 0u; j < 16u; j++) {
                 float v = sS[sS_off + r_sg * 32u + c0 + j] * inv_sqrt_hd_l2;
@@ -222,7 +234,8 @@ void main() {
         } else {
             for (uint j = 0u; j < 16u; j++) {
                 uint kpos = t0 + c0 + j;
-                bool ok = (qpos < S && kpos <= qpos && kpos < S);
+                bool ok = (qpos < S && kpos <= qpos && kpos < S &&
+                           (use_doc == 0u || b8.u[b * S + kpos] == qdoc));
                 float v = ok ? (sS[sS_off + r_sg * 32u + c0 + j] * inv_sqrt_hd_l2) : -1e30;
                 sv[j] = v;
                 lm = max(lm, v);
@@ -354,8 +367,17 @@ void main() {
 
     float lse_l2 = sLSE[sg * 16u + r_sg];
     float D_sc   = sD[sg * 16u + r_sg];
+    uint use_doc = pc.p6;
+    uint qdoc = (use_doc != 0u && qpos < S) ? b8.u[b * S + qpos] : 0u;
+    uint qdoc_min = (use_doc != 0u && q_base < S) ? b8.u[b * S + q_base] : 0u;
 
     for (uint t0 = 0u; t0 <= q_max; t0 += 32u) {
+        uint kdoc_lo = 0u, kdoc_hi = 0u;
+        if (use_doc != 0u) {
+            kdoc_lo = b8.u[b * S + t0];
+            kdoc_hi = b8.u[b * S + min(t0 + 31u, S - 1u)];
+            if (kdoc_hi < qdoc_min) continue;
+        }
         load_tile_f16(tid, b, kvh, t0, S, kvdim, 0u, 1.0, 1u); /* sA = K */
         load_tile_f16(tid, b, kvh, t0, S, kvdim, 1u, 1.0, 2u); /* sB = V */
         barrier();
@@ -385,7 +407,8 @@ void main() {
         coopMatStore(dp1, sDP, sS_off + 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
         sg_sync();
 
-        bool full_tile = (qpos < S && (t0 + 31u) <= qpos);
+        bool doc_same = (use_doc == 0u) || (kdoc_lo == qdoc && kdoc_hi == qdoc);
+        bool full_tile = (qpos < S && (t0 + 31u) <= qpos && doc_same);
         if (full_tile) {
             for (uint j = 0u; j < 16u; j++) {
                 uint idx_s = sS_off + r_sg * 32u + c0 + j;
@@ -396,7 +419,8 @@ void main() {
         } else {
             for (uint j = 0u; j < 16u; j++) {
                 uint kpos = t0 + c0 + j;
-                bool ok = (qpos < S && kpos <= qpos && kpos < S);
+                bool ok = (qpos < S && kpos <= qpos && kpos < S &&
+                           (use_doc == 0u || b8.u[b * S + kpos] == qdoc));
                 float ds = 0.0;
                 if (ok) {
                     uint idx_s = sS_off + r_sg * 32u + c0 + j;
@@ -474,15 +498,21 @@ void main() {
     barrier();
 #endif
 
+    uint use_doc = pc.p6;
+    uint kdoc = (use_doc != 0u && kpos < S) ? b8.u[b * S + kpos] : 0u;
+    uint kdoc_max = (use_doc != 0u && k_base < S) ? b8.u[b * S + min(k_base + uint(FA_BR - 1), S - 1u)] : 0u;
+
     for (uint g = 0u; g < kv_mul; g++) {
         uint h = kvh * kv_mul + g;
         for (uint q0 = k_base; q0 < S; q0 += 32u) {
+            if (use_doc != 0u && b8.u[b * S + q0] > kdoc_max) break;
             load_tile_f16(tid, b, h, q0, S, qdim, 0u, 1.0,  0u); /* sA = Q */
             load_tile_f16(tid, b, h, q0, S, qdim, 1u, g_sc, 3u); /* sB = dO * g_sc */
             if (tid < 32u) {
                 uint qp = q0 + tid;
                 sLSE[tid] = (qp < S) ? (LD_F(b4, (b * S + qp) * nh + h) * float(LOG2E)) : 0.0;
                 sD[tid]   = (qp < S) ? (LD_F(b5, (b * S + qp) * nh + h) * g_sc) : 0.0;
+                sQDoc[tid] = (use_doc != 0u && qp < S) ? b8.u[b * S + qp] : 0u;
             }
             barrier();
 
@@ -514,7 +544,8 @@ void main() {
 
             /* Zero-sdS path: hold dS in registers and reuse sP (fits bwd_dkv hd=64 in 29.75 KB LDS!) */
             float16_t ds_r[16];
-            bool full_tile = (kpos < S && (q0 + 31u) < S && kpos <= q0);
+            bool doc_same = (use_doc == 0u) || (sQDoc[0] == kdoc && sQDoc[31] == kdoc);
+            bool full_tile = (kpos < S && (q0 + 31u) < S && kpos <= q0 && doc_same);
             if (full_tile) {
                 for (uint j = 0u; j < 16u; j++) {
                     uint qq = c0 + j;
@@ -528,7 +559,8 @@ void main() {
                 for (uint j = 0u; j < 16u; j++) {
                     uint qq = c0 + j;
                     uint qp = q0 + qq;
-                    bool ok = (kpos < S && qp < S && kpos <= qp);
+                    bool ok = (kpos < S && qp < S && kpos <= qp &&
+                               (use_doc == 0u || sQDoc[qq] == kdoc));
                     float pv = 0.0, ds = 0.0;
                     if (ok) {
                         uint idx_s = sS_off + r_sg * 32u + qq;

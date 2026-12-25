@@ -50,6 +50,10 @@ Run `scripts/eval/run_generalist_eval.py` (`--suite fast`, RX 7900 XTX `rdna3`, 
   - Lower **`--moe-bias-lr 0.005 → 0.001`** to let specialists sharpen and stop forcing filler activations like `L1 E10`.
   - **Skip `--clone-split-moe`** (zero overloaded bottlenecks and zero `>=0.60` redundant pairs).
   - Fix **`everyday_diy_cooking`** & online `OP_RHO_MASK` noise bias (below).
+  - **8 Dead Early "Zombie" Experts (`act < 4%, ramp < 0.35`, all `L1–L6`):** `L1 E10` (`0.1%, 0.003`), `L5 E01` (`0.3%, 0.011`), `L6 E15` (`0.4%, 0.087`), `L6 E00` (`0.8%, 0.109`), `L5 E14` (`1.7%, 0.153`), `L4 E06` (`2.1%, 0.330`), `L6 E10` (`2.6%, 0.311`), `L5 E06` (`3.7%, 0.293`) — plus borderline `L1 E09` (`6.9%, 0.249`). Surgically re-seed those 8 via **`--reseed-moe`** directly in `shale_moe15b_v7_s1.silckpt` (reset weights + router bias to `0` + NorMuon momentum `m`/`v_row` + AdamW `w_gate` momentum, matching median active `w_gate` row L2 norm) before Stage 2.
+  - **Do NOT prune active negative-KO experts yet** (`L11 E03` `ko=-0.0138`, `L21 E05`, `L15 E02`, `L11 E08`, `L9 E05`): they have `48–55%` activations and positive home-domain knockouts — re-audit after Stage 3 cooldown (`gamma=0`) + WSM/WSD-SWA.
+  - **21-Category BPB Rebalancing Dial (Stage 2 & Stage 3):** Upweight `code_js_ts` (`1.474` BPB / `12.6` PPL), `everyday_diy_cooking` (`1.382` / `56.2`), `papers_nat_sci` (`1.236`), `se_sysadmin_unix` (`1.200`), `wiki2026_tech_modern` (`1.185` / `33.0`), `web_edu_science` (`1.143` / `25.7`), `math_word_arithmetic` (`1.108`), `math_proofs_latex` (`1.086`); trim thriving `code_sql_shell` (`0.567`), `code_c_cpp` (`0.575`), `code_systems_zig_go` (`0.712`), `code_python` (`0.752`), `code_rust` (`0.805`).
+  - **Multi-Wave Roadmap (`Wave 13 → 14 → 15+`):** Wave 13 (now): GPU throughput + `Shale-MoE-1.5B` Stage 2/3 annealing (`3B–6B` tok) + `SFT v2 → RFT/STaR → ORPO v7 → Dr. GRPO/DAPO` + 5-pack RAG. Wave 14: test-time `<think>` RLVR + sandboxed Python REPL tool use + Tier-2 evals (`ARC-Challenge`, `MMLU`, `IFEval`, `HumanEval+/MBPP+`, `MATH-500`, `NIAH-2048`). Wave 15+: warm-grow the trained `24L` checkpoint (`16 → 32` experts `~3B` MoE keeping `~300M` active for fast CPU decode, or `24L → 30/32L` `G_stack` depth growth, or WSD specialist branches with prose experts `L1 E12, L3 E06, L17 E09, L20 E09` frozen).
 
 Probe short fixed passages from all **9 modular `v7` domain shards** (`01_web_edu`, `02_code`, `03_stackexchange`, `04_math_stem`, `05_textbooks_oer`, `06_wikipedia_2026`, `07_papers`, `08_books`, `09_everyday_howto`) and compute:
 1. **`23 × 16 × 9` routing frequency heatmap** (Layers `1..23`, Experts `0..15`, Domains `1..9`) — rendered as a live/static `23 × 16` heatmap tab in `http://localhost:8138`.
@@ -136,3 +140,38 @@ Probe short fixed passages from all **9 modular `v7` domain shards** (`01_web_ed
    - Fixed `sil_rag_load_buffer` legacy single-`\n` auto-fallback (restores `F:\shale-data\rag_wiki.txt` from **`1` → `7,310` docs**), added `<|endoftext|>` delimiter support, comma-separated multi-file loading, `top_k` cap `4 → 8`, and dynamic `rdoc` buffers.
    - Staged **`5` modular human-curated packs (`27,000` passages, `10.59 MB`, legacy `rag_wiki.txt` preserved):** `rag_wiki_2026.txt` (`11,221` / `3.81 MB`), `rag_code_se.txt` (`7,383` / `3.34 MB`), `rag_stem_oer.txt` (`3,411` / `1.45 MB`), `rag_howto.txt` (`4,936` / `1.97 MB`), `rag_shale_docs.txt` (`49` / `0.02 MB`).
    - Added RAG Pack selector (`All v7 Packs (Multi)` + per-pack) + `k` input in `http://localhost:8138` Chat UI (manifest: `F:\shale-data\v7\wave13_data_manifest.json`).
+
+---
+
+## Standing Policy: Weights vs. RAG (350 MB T158 Scale)
+
+**Core Rule:** Train *skills, reasoning, and mental models* into the weights. Put *exact facts, long-tail trivia, fresh info, and personal/niche lookups* into offline BM25 RAG packs.
+
+### What Belongs in the Weights (RAG Cannot Replace This)
+- **Fluency & natural register:** everyday prose, clear explanations, dialogue, tone, formatting.
+- **Reasoning & problem solving:** multi-step math, debugging logic, causal commonsense (`PIQA` / `HellaSwag`), instruction decomposition.
+- **Core coding & language idioms:** Python, C, Rust, JS, SQL, and assembly control flow, algorithms, data structures, clean patterns.
+- **Conceptual scaffolding:** broad mental models of science, history, computing, and daily life so retrieved passages make sense in context.
+- **RAG-reading & abstention behavior:** synthesizing retrieved snippets, quoting accurately, ignoring noisy hits, and abstaining (*"not in the provided context"*) when retrieval misses (via `SQuAD v2` SFT/ORPO).
+
+### What Belongs in RAG (Wastes Weights to Memorize)
+- **Exact identifiers, flags & lookup tables:** CLI flags (`git`, `tar`, `ffmpeg`), API signatures, man pages, HTTP/error codes, CWE/CVE/MITRE IDs, hardware register/MMIO addresses, unit conversions.
+- **Long-tail facts & encyclopedic detail:** obscure Wikipedia entries, specific recipes, travel details, historical dates, exact physical constants.
+- **Time-varying information:** recent news, library releases, new vulnerabilities, updated docs (seconds to update a text pack vs. a 24-hour GPU run).
+- **Private, local, or niche material:** personal Markdown notes, dotfiles, active codebases, appliance/car/motherboard manuals (`rag_local_custom.txt` via `scripts/desktop/index_local_rag.py`).
+- **High-precision verbatim specs:** license text, config templates, exact pinouts/specs where "95% right" is broken.
+
+### Overlap Rule — Train the Principles, RAG the Catalog
+| Domain | Train Into Weights | Put Into RAG |
+|---|---|---|
+| **Coding** | Algorithms, idioms, debugging, syntax | Full man pages, stdlib flags, repo source files |
+| **Science & STEM** | How physics/math/bio concepts work & interact | Constants, periodic table data, formula sheets, papers |
+| **Everyday / DIY** | Practical reasoning & troubleshooting flow | Specific recipes, measurements, appliance manuals |
+| **Systems / RE / Sec** | Assembly semantics, bug classes, binary reasoning | MITRE ATT&CK, CWE/CVE lists, console memory maps |
+
+### 3-Question Decision Test
+1. **Does this teach *how* to think/write or *what* a specific fact is?** → How = weights; What = RAG.
+2. **Will it be stale in 6–12 months or change per user?** → RAG.
+3. **If the model is off by one digit/flag/address, does it break?** → RAG.
+
+At Shale's 1.5B T158 scale (~350 MB), offloading memorization to fast BM25 RAG frees the 16 routed experts per layer to become stronger general reasoners and readers.

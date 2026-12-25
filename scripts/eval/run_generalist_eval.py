@@ -10,12 +10,13 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
+import re
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "rlvr"))
 import verifiers as V  # noqa: E402
@@ -111,16 +112,95 @@ def run_mc_task(
     }
 
 
-def format_gsm8k_prompt(question: str, chat_fmt: bool) -> str:
+def strip_gsm8k_calc_tags(text: str) -> str:
+    return re.sub(r"<<[^>]*>>", "", text).strip()
+
+
+def load_few_shot_prefix(
+    task: str,
+    rlvr_dir: Path,
+    eval_rows: List[Dict[str, Any]],
+) -> tuple[str, List[str]]:
+    """Build deterministic, test-disjoint few-shot prefix from training pools."""
+    if task == "gsm8k":
+        train_path = rlvr_dir / "gsm8k_train.jsonl"
+        if not train_path.exists():
+            raise RuntimeError(f"Missing {train_path} for --few-shot GSM8K")
+        test_qs = {r["question"].strip().lower() for r in eval_rows}
+        train_rows = load_jsonl(train_path)
+        picked: List[Dict[str, Any]] = []
+        for r in train_rows:
+            if r["question"].strip().lower() in test_qs:
+                continue
+            if len(r.get("answer_text", "")) > 450:
+                continue
+            picked.append(r)
+            if len(picked) >= 4:
+                break
+        if len(picked) < 4:
+            raise RuntimeError("Could not pick 4 disjoint GSM8K few-shot examples")
+        chunks = []
+        for r in picked:
+            ans = strip_gsm8k_calc_tags(r["answer_text"])
+            chunks.append(f"Question: {r['question'].strip()}\nAnswer: {ans}")
+        return "\n\n".join(chunks) + "\n\n", [str(r["id"]) for r in picked]
+
+    if task == "mbpp":
+        train_path = rlvr_dir / "mbpp_train.jsonl"
+        if not train_path.exists():
+            raise RuntimeError(f"Missing {train_path} for --few-shot MBPP")
+        test_ids = {str(r["id"]) for r in eval_rows}
+        test_prompts = {r["prompt"].strip().lower() for r in eval_rows}
+        train_rows = load_jsonl(train_path)
+        preferred_ids = ["mbpp_602", "mbpp_604", "mbpp_606"]
+        by_id = {str(r["id"]): r for r in train_rows}
+        picked = []
+        for pid in preferred_ids:
+            r = by_id.get(pid)
+            if r and pid not in test_ids and r["prompt"].strip().lower() not in test_prompts:
+                picked.append(r)
+        if len(picked) < 3:
+            seen = {str(r["id"]) for r in picked}
+            for r in train_rows:
+                rid = str(r["id"])
+                if rid in seen or rid in test_ids or r["prompt"].strip().lower() in test_prompts:
+                    continue
+                if r.get("reference_code") and len(r["reference_code"]) <= 300:
+                    picked.append(r)
+                    seen.add(rid)
+                if len(picked) >= 3:
+                    break
+        if len(picked) < 3:
+            raise RuntimeError("Could not pick 3 disjoint MBPP few-shot examples")
+        chunks = []
+        for r in picked:
+            hint = f"\nExample test: {r['test_list'][0]}" if r.get("test_list") else ""
+            code = r["reference_code"].strip()
+            chunks.append(f"# Task: {r['prompt'].strip()}{hint}\n```python\n{code}\n```")
+        return "\n\n".join(chunks) + "\n\n", [str(r["id"]) for r in picked]
+
+    return "", []
+
+
+def format_gsm8k_prompt(question: str, chat_fmt: bool, few_shot_prefix: str = "") -> str:
     if chat_fmt:
         return f"Solve this math word problem step by step and end with '#### <number>'.\n\n{question}"
+    if few_shot_prefix:
+        return f"{few_shot_prefix}Question: {question}\nAnswer:"
     return f"Question: {question}\nLet's solve this step by step and end with '#### <number>'.\nAnswer:"
 
 
-def format_mbpp_prompt(prompt: str, test_list: List[str], chat_fmt: bool) -> str:
+def format_mbpp_prompt(
+    prompt: str,
+    test_list: List[str],
+    chat_fmt: bool,
+    few_shot_prefix: str = "",
+) -> str:
     hint = f"\nExample test: {test_list[0]}" if test_list else ""
     if chat_fmt:
         return f"Write a Python function to solve the following task. Return only valid Python code.\n\n{prompt}{hint}"
+    if few_shot_prefix:
+        return f"{few_shot_prefix}# Task: {prompt}{hint}\n```python\n"
     return f"# Task: {prompt}{hint}\n```python\n"
 
 
@@ -135,29 +215,52 @@ def run_gen_task(
     tokens: int,
     ctx: int,
     chat_fmt: bool,
+    few_shot: bool,
+    rlvr_dir: Path,
+    no_burst: bool,
     tmp_dir: Path,
 ) -> Dict[str, Any]:
     rows = load_jsonl(data_path)
     by_id = {str(r["id"]): r for r in rows}
+    few_shot_prefix = ""
+    shot_ids: List[str] = []
+    stops: List[str] = []
+    if few_shot and not chat_fmt:
+        few_shot_prefix, shot_ids = load_few_shot_prefix(task, rlvr_dir, rows)
+        if task == "gsm8k":
+            stops = ["\\nQuestion:"]
+        elif task == "mbpp":
+            stops = ["\\n# Task:", "\\n```"]
+    elif not chat_fmt:
+        if task == "gsm8k":
+            stops = ["\\nQuestion:"]
+        elif task == "mbpp":
+            stops = ["\\n# Task:", "\\n```"]
+
+    gen_backend = "rdna3_burst" if (backend == "rdna3" and not no_burst) else backend
+    gen_ctx = max(ctx, 1024) if (few_shot and ctx > 0 and ctx < 1024) else ctx
+
     in_tsv = tmp_dir / f"{task}_in.tsv"
     out_tsv = tmp_dir / f"{task}_out.tsv"
     with in_tsv.open("w", encoding="utf-8", newline="\n") as f:
         for r in rows:
             if task == "gsm8k":
-                p = format_gsm8k_prompt(r["question"], chat_fmt)
+                p = format_gsm8k_prompt(r["question"], chat_fmt, few_shot_prefix)
             else:
-                p = format_mbpp_prompt(r["prompt"], r.get("test_list", []), chat_fmt)
+                p = format_mbpp_prompt(r["prompt"], r.get("test_list", []), chat_fmt, few_shot_prefix)
             f.write(f"{r['id']}\t{V.escape_tsv(p)}\n")
 
     cmd = [
         shale, "--gen-batch", model, bpe, str(in_tsv), str(out_tsv),
-        "--backend", backend, "--threads", str(threads),
+        "--backend", gen_backend, "--threads", str(threads),
         "--tokens", str(tokens), "--n-samples", "1", "--temp", "0.0",
     ]
+    for st in stops:
+        cmd += ["--stop", st]
     if chat_fmt:
         cmd.append("--chat-fmt")
-    if ctx > 0:
-        cmd += ["--ctx", str(ctx)]
+    if gen_ctx > 0:
+        cmd += ["--ctx", str(gen_ctx)]
     t0 = time.time()
     proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False)
     dt = time.time() - t0
@@ -207,11 +310,17 @@ def run_gen_task(
 
     n = len(preds)
     summary_line = [ln for ln in proc.stdout.splitlines() if "[GEN-BATCH]" in ln]
-    print(f"  [{task}] acc={100.0 * ok / n if n else 0.0:.2f}% ({ok}/{n}) | " +
+    shot_tag = f" shots={len(shot_ids)}" if shot_ids else ""
+    print(f"  [{task}] backend={gen_backend}{shot_tag} acc={100.0 * ok / n if n else 0.0:.2f}% ({ok}/{n}) | " +
           (summary_line[-1] if summary_line else f"elapsed={dt:.2f}s"))
     return {
         "task": task,
         "type": "gen",
+        "backend": gen_backend,
+        "few_shot": bool(shot_ids),
+        "shot_ids": shot_ids,
+        "stops": stops,
+        "ctx": gen_ctx,
         "n": n,
         "acc": (ok / n) if n else 0.0,
         "ok": ok,
@@ -226,9 +335,12 @@ def main() -> int:
     ap.add_argument("--model", required=True)
     ap.add_argument("--bpe", required=True)
     ap.add_argument("--eval-dir", default=r"F:\shale-data\evals")
+    ap.add_argument("--rlvr-dir", default=r"F:\shale-data\rlvr")
     ap.add_argument("--suite", choices=["fast", "full"], default="fast")
     ap.add_argument("--tasks", default="arc_easy,piqa,hellaswag,gsm8k,mbpp")
     ap.add_argument("--backend", default="avx2_vnni")
+    ap.add_argument("--no-burst", action="store_true", help="Disable auto-routing greedy --gen-batch to rdna3_burst when --backend rdna3")
+    ap.add_argument("--few-shot", action="store_true", help="Use test-disjoint 4-shot GSM8K and 3-shot MBPP prompts + stop strings for base models")
     ap.add_argument("--threads", type=int, default=8)
     ap.add_argument("--tokens", type=int, default=192)
     ap.add_argument("--ctx", type=int, default=512)
@@ -237,6 +349,7 @@ def main() -> int:
     args = ap.parse_args()
 
     eval_dir = Path(args.eval_dir)
+    rlvr_dir = Path(args.rlvr_dir)
     tasks = [t.strip() for t in args.tasks.split(",") if t.strip()]
     idx_file = 0 if args.suite == "fast" else 1
     results: Dict[str, Any] = {
@@ -244,12 +357,14 @@ def main() -> int:
         "bpe": args.bpe,
         "suite": args.suite,
         "backend": args.backend,
+        "no_burst": bool(args.no_burst),
+        "few_shot": bool(args.few_shot),
         "threads": args.threads,
         "chat_fmt_gen": bool(args.chat_fmt),
         "tasks": {},
     }
 
-    print(f"[EVAL] Model={args.model} | suite={args.suite} | backend={args.backend} | threads={args.threads} | chat_fmt_gen={args.chat_fmt}")
+    print(f"[EVAL] Model={args.model} | suite={args.suite} | backend={args.backend} | threads={args.threads} | few_shot={args.few_shot} | chat_fmt_gen={args.chat_fmt}")
     with tempfile.TemporaryDirectory(prefix="shale_geval_") as td:
         tmp_dir = Path(td)
         for t in tasks:
@@ -263,7 +378,8 @@ def main() -> int:
                 p = eval_dir / GEN_TASKS[t][idx_file]
                 results["tasks"][t] = run_gen_task(
                     args.shale, args.model, args.bpe, t, p,
-                    args.backend, args.threads, args.tokens, args.ctx, args.chat_fmt, tmp_dir,
+                    args.backend, args.threads, args.tokens, args.ctx,
+                    args.chat_fmt, args.few_shot, rlvr_dir, args.no_burst, tmp_dir,
                 )
             else:
                 print(f"  [WARN] Unknown task '{t}', skipping.")

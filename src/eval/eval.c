@@ -1291,8 +1291,10 @@ int eval_score_mc_tsv(const char* model_path, const char* bpe_path,
     int32_t tok_cap = max_seq + 512;
     int32_t bos = eval_bos_id(bpe);
     float* logits = (float*)malloc((size_t)V * sizeof(float));
+    float* shared_logits = (float*)malloc((size_t)V * sizeof(float));
     int32_t* ptoks = (int32_t*)malloc((size_t)tok_cap * sizeof(int32_t));
-    int32_t* ftoks = (int32_t*)malloc((size_t)tok_cap * sizeof(int32_t));
+    int32_t* c_ftoks[8];
+    for (int c = 0; c < 8; c++) c_ftoks[c] = (int32_t*)malloc((size_t)tok_cap * sizeof(int32_t));
     char* line = NULL;
     size_t line_cap = 0, line_len = 0;
     size_t txt_cap = 16384u;
@@ -1334,46 +1336,82 @@ int eval_score_mc_tsv(const char* model_path, const char* bpe_path,
         ptoks[0] = bos;
         int32_t np = 1 + bpe_encode(bpe, prompt_buf, plen_raw, ptoks + 1, tok_cap - 1);
 
-        double raw_sc[8];
-        double norm_sc[8];
-        int pred_raw = 0, pred_norm = 0;
+        int32_t c_nf[8] = {0}, c_lcp[8] = {0};
+        size_t c_clen[8] = {0};
+        int any_overflow = 0;
+        int32_t shared_pref = -1;
         for (int c = 0; c < n_choices; c++) {
             size_t clen_raw = eval_unescape_tsv(fields[3 + c], flens[3 + c], choice_buf, txt_cap);
+            c_clen[c] = clen_raw;
             size_t full_len = plen_raw + clen_raw;
-            if (full_len + 1u >= txt_cap * 2u) {
-                full_len = txt_cap * 2u - 2u;
-            }
+            if (full_len + 1u >= txt_cap * 2u) full_len = txt_cap * 2u - 2u;
             size_t copy_p = (plen_raw < full_len) ? plen_raw : full_len;
             size_t copy_c = full_len - copy_p;
             memcpy(full_buf, prompt_buf, copy_p);
             memcpy(full_buf + copy_p, choice_buf, copy_c);
             full_buf[full_len] = '\0';
 
-            ftoks[0] = bos;
-            int32_t nf = 1 + bpe_encode(bpe, full_buf, full_len, ftoks + 1, tok_cap - 1);
+            c_ftoks[c][0] = bos;
+            int32_t nf = 1 + bpe_encode(bpe, full_buf, full_len, c_ftoks[c] + 1, tok_cap - 1);
             int32_t lcp = 0;
             int32_t min_n = (np < nf) ? np : nf;
-            while (lcp < min_n && ptoks[lcp] == ftoks[lcp]) lcp++;
+            while (lcp < min_n && ptoks[lcp] == c_ftoks[c][lcp]) lcp++;
             if (lcp < 1) lcp = 1;
             if (lcp >= nf) lcp = (nf > 1) ? (nf - 1) : 1;
 
             if (nf > max_seq) {
+                any_overflow = 1;
                 int32_t drop = nf - max_seq;
-                memmove(ftoks, ftoks + drop, (size_t)max_seq * sizeof(int32_t));
+                memmove(c_ftoks[c], c_ftoks[c] + drop, (size_t)max_seq * sizeof(int32_t));
                 nf = max_seq;
                 lcp = (lcp > drop) ? (lcp - drop) : 1;
                 if (lcp >= nf) lcp = (nf > 1) ? (nf - 1) : 1;
             }
+            c_nf[c] = nf;
+            c_lcp[c] = lcp;
+            int32_t sp = lcp - 1;
+            if (shared_pref < 0 || sp < shared_pref) shared_pref = sp;
+        }
 
+        /* Shared-prompt KV prefix rewind + cached last-token logits (prefills prompt once/item!) */
+        int use_shared = (!any_overflow && shared_pref >= 0 && shared_logits != NULL);
+        if (use_shared) {
+            sil_engine_reset_kv(eng);
+            if (shared_pref > 0) {
+                sil_engine_prefill(eng, ptoks, shared_pref, 0);
+            }
+            sil_engine_forward_token(eng, ptoks[shared_pref], shared_pref, shared_logits);
+        }
+
+        double raw_sc[8];
+        double norm_sc[8];
+        int pred_raw = 0, pred_norm = 0;
+        for (int c = 0; c < n_choices; c++) {
+            int32_t nf = c_nf[c];
+            int32_t lcp = c_lcp[c];
+            const int32_t* ftoks = c_ftoks[c];
+            size_t clen_raw = c_clen[c];
             double sum_lp = 0.0;
             if (nf >= 2) {
-                sil_engine_reset_kv(eng);
-                if (lcp > 1) {
-                    sil_engine_prefill(eng, ftoks, lcp - 1, 0);
-                }
-                for (int32_t pos = lcp - 1; pos < nf - 1; pos++) {
-                    sil_engine_forward_token(eng, ftoks[pos], pos, logits);
-                    sum_lp += (double)compute_logprob_and_ranks(logits, V, ftoks[pos + 1], NULL, NULL);
+                if (use_shared) {
+                    int32_t start_pos = shared_pref;
+                    if (lcp - 1 == shared_pref) {
+                        sum_lp += (double)compute_logprob_and_ranks(shared_logits, V, ftoks[shared_pref + 1], NULL, NULL);
+                        start_pos = shared_pref + 1;
+                    }
+                    for (int32_t pos = start_pos; pos < nf - 1; pos++) {
+                        sil_engine_forward_token(eng, ftoks[pos], pos, logits);
+                        if (pos >= lcp - 1) {
+                            sum_lp += (double)compute_logprob_and_ranks(logits, V, ftoks[pos + 1], NULL, NULL);
+                        }
+                    }
+                } else {
+                    sil_engine_reset_kv(eng);
+                    if (lcp > 1) sil_engine_prefill(eng, ftoks, lcp - 1, 0);
+                    for (int32_t pos = lcp - 1; pos < nf - 1; pos++) {
+                        sil_engine_forward_token(eng, ftoks[pos], pos, logits);
+                        sum_lp += (double)compute_logprob_and_ranks(logits, V, ftoks[pos + 1], NULL, NULL);
+                    }
                 }
             }
             raw_sc[c] = sum_lp;
@@ -1407,7 +1445,8 @@ int eval_score_mc_tsv(const char* model_path, const char* bpe_path,
     fflush(stdout);
 
     free(full_buf); free(choice_buf); free(prompt_buf); free(line);
-    free(ftoks); free(ptoks); free(logits);
+    for (int c = 0; c < 8; c++) free(c_ftoks[c]);
+    free(ptoks); free(shared_logits); free(logits);
     fclose(fout); fclose(fin);
     sil_engine_free(eng);
     bpe_free(bpe);
@@ -1420,7 +1459,8 @@ int eval_gen_batch_tsv(const char* model_path, const char* bpe_path,
                        const char* backend_name, int num_threads,
                        int max_new, int n_samples, float temp, float top_p,
                        float min_p, float rep_pen, uint32_t seed,
-                       int chat_fmt, int ctx_override) {
+                       int chat_fmt, int ctx_override,
+                       const char* const* stops, int n_stops) {
     double t0 = sil_now_sec();
     SilModel* m = sil_model_load(model_path);
     SilBpe* bpe = bpe_load(bpe_path);
@@ -1525,14 +1565,64 @@ int eval_gen_batch_tsv(const char* model_path, const char* bpe_path,
             size_t out_len = 0;
             out_buf[0] = '\0';
             int gen = 0;
-            for (int step = 0; step < max_new && pos < max_seq - 1; step++) {
+            int can_burst = (!logits && sil_engine_can_burst(eng));
+            for (int step = 0; step < max_new && pos < max_seq - 1; ) {
+                int stopped = 0;
+                if (can_burst) {
+                    int chunk = max_new - step;
+                    if (chunk > 32) chunk = 32;
+                    if (pos + chunk > max_seq - 1) chunk = max_seq - 1 - pos;
+                    int32_t btoks[32];
+                    if (chunk > 0 && sil_engine_forward_burst(eng, tok, pos, chunk, btoks) == 0) {
+                        for (int bi = 0; bi < chunk; bi++) {
+                            int32_t next = btoks[bi];
+                            if (hist_len < tok_cap) history[hist_len++] = next;
+                            pos++; step++; gen++;
+                            if (bpe_is_stop(bpe, next)) { stopped = 1; break; }
+                            int32_t piece_len = 0;
+                            const char* piece = bpe_decode_token(bpe, next, &piece_len);
+                            if (piece && piece_len > 0) {
+                                size_t avail = out_cap - 1u - out_len;
+                                size_t cp = ((size_t)piece_len < avail) ? (size_t)piece_len : avail;
+                                if (cp > 0) {
+                                    memcpy(out_buf + out_len, piece, cp);
+                                    out_len += cp;
+                                    out_buf[out_len] = '\0';
+                                }
+                                const char* hit = NULL;
+                                if (chat_fmt) {
+                                    for (int s = 0; s < 4; s++) {
+                                        const char* h = strstr(out_buf, chat_stops[s]);
+                                        if (h && (!hit || h < hit)) hit = h;
+                                    }
+                                }
+                                if (stops && n_stops > 0) {
+                                    for (int s = 0; s < n_stops; s++) {
+                                        if (!stops[s] || !stops[s][0]) continue;
+                                        const char* h = strstr(out_buf, stops[s]);
+                                        if (h && (!hit || h < hit)) hit = h;
+                                    }
+                                }
+                                if (hit) {
+                                    out_len = (size_t)(hit - out_buf);
+                                    out_buf[out_len] = '\0';
+                                    stopped = 1;
+                                    break;
+                                }
+                            }
+                            tok = next;
+                        }
+                        if (stopped) break;
+                        continue;
+                    }
+                    can_burst = 0;
+                }
                 int32_t next = sil_engine_forward_token(eng, tok, pos, logits);
                 if (logits) {
                     next = eval_sample_logits(logits, V, temp, top_p, min_p, rep_pen, history, hist_len, &rng);
                 }
                 if (hist_len < tok_cap) history[hist_len++] = next;
-                pos++;
-                gen++;
+                pos++; step++; gen++;
                 if (bpe_is_stop(bpe, next)) break;
                 int32_t piece_len = 0;
                 const char* piece = bpe_decode_token(bpe, next, &piece_len);
@@ -1544,17 +1634,24 @@ int eval_gen_batch_tsv(const char* model_path, const char* bpe_path,
                         out_len += cp;
                         out_buf[out_len] = '\0';
                     }
+                    const char* hit = NULL;
                     if (chat_fmt) {
-                        const char* hit = NULL;
                         for (int s = 0; s < 4; s++) {
                             const char* h = strstr(out_buf, chat_stops[s]);
                             if (h && (!hit || h < hit)) hit = h;
                         }
-                        if (hit) {
-                            out_len = (size_t)(hit - out_buf);
-                            out_buf[out_len] = '\0';
-                            break;
+                    }
+                    if (stops && n_stops > 0) {
+                        for (int s = 0; s < n_stops; s++) {
+                            if (!stops[s] || !stops[s][0]) continue;
+                            const char* h = strstr(out_buf, stops[s]);
+                            if (h && (!hit || h < hit)) hit = h;
                         }
+                    }
+                    if (hit) {
+                        out_len = (size_t)(hit - out_buf);
+                        out_buf[out_len] = '\0';
+                        break;
                     }
                 }
                 tok = next;
@@ -2210,5 +2307,156 @@ int eval_clone_split_moe(const char* in_model_path, const char* out_model_path,
     }
     printf("[CLONE-SPLIT] layer=%d src=%d -> dst=%d (noise=%.2e) saved %s\n",
            layer, src_expert, dst_expert, noise_scale, out_model_path);
+    return 0;
+}
+
+static void avg_accum_f32(double* acc, const float* src, size_t n, double w) {
+    for (size_t i = 0; i < n; i++) acc[i] += w * (double)src[i];
+}
+static void avg_store_f32(float* dst, const double* acc, size_t n) {
+    for (size_t i = 0; i < n; i++) dst[i] = (float)acc[i];
+}
+
+int eval_avg_sil(const char* out_model_path, const char* const* in_paths,
+                 const double* weights, int n_models) {
+    if (!out_model_path || !in_paths || n_models < 1) {
+        fprintf(stderr, "[AVG-SIL] Need output path and at least 1 input FP32 .sil model.\n");
+        return 1;
+    }
+    double wsum = 0.0;
+    for (int i = 0; i < n_models; i++) wsum += weights ? weights[i] : 1.0;
+    if (wsum <= 0.0) {
+        fprintf(stderr, "[AVG-SIL] Weights must sum to > 0.\n");
+        return 1;
+    }
+    SilModel* base = sil_model_load(in_paths[0]);
+    if (!base || base->cfg.quant_type != SIL_QUANT_FP32) {
+        fprintf(stderr, "[AVG-SIL] Failed to load FP32 base model %s\n", in_paths[0]);
+        if (base) sil_model_free(base);
+        return 1;
+    }
+    const SilConfig* cfg = &base->cfg;
+    int V = cfg->vocab_size, d = cfg->d_model, L = cfg->n_layers;
+    int qd = cfg->n_heads * cfg->head_dim, kvd = cfg->n_kv_heads * cfg->head_dim;
+    int dff = cfg->d_ff, tied = cfg->tied_embeddings ? 1 : 0;
+    int use_ar = (cfg->arch_flags & SIL_FLAG_ATTNRES) != 0u;
+    int use_moe = (cfg->arch_flags & SIL_FLAG_MOE) != 0u;
+    int E = use_moe ? base->moe.n_experts : 0;
+    int dffe = use_moe ? base->moe.d_ff_expert : 0;
+    int dffs = use_moe ? base->moe.d_ff_shared : 0;
+
+    /* Allocate FP64 accumulators */
+    size_t max_n = (size_t)V * (size_t)d;
+    if ((size_t)dff * d > max_n) max_n = (size_t)dff * d;
+    if (use_moe && (size_t)dffe * d > max_n) max_n = (size_t)dffe * d;
+    if (use_moe && (size_t)dffs * d > max_n) max_n = (size_t)dffs * d;
+    double* tmp_acc = (double*)calloc(max_n, sizeof(double));
+    if (!tmp_acc) { sil_model_free(base); return 1; }
+
+    /* Accumulate across all models tensor-by-tensor (RAM-light: loads 1 extra model at a time) */
+    SilModel* out = use_moe ? sil_model_create_moe(cfg, &base->moe) : sil_model_create(cfg);
+    if (!out) { free(tmp_acc); sil_model_free(base); return 1; }
+    double w0 = (weights ? weights[0] : 1.0) / wsum;
+    #define AVG_TENSOR(dst_ptr, src0_ptr, count) do { \
+        for (size_t _i = 0; _i < (count); _i++) (dst_ptr)[_i] = (float)(w0 * (double)(src0_ptr)[_i]); \
+    } while (0)
+    AVG_TENSOR(out->token_emb, base->token_emb, (size_t)V * d);
+    AVG_TENSOR(out->rms_final, base->rms_final, (size_t)d);
+    if (use_ar) AVG_TENSOR(out->attnres_final, base->attnres_final, (size_t)d);
+    if (!tied) AVG_TENSOR(out->lm_head.f32, base->lm_head.f32, (size_t)V * d);
+    for (int l = 0; l < L; l++) {
+        const SilLayer* bl = &base->layers[l];
+        SilLayer* ol = &out->layers[l];
+        AVG_TENSOR(ol->rms_att, bl->rms_att, (size_t)d);
+        AVG_TENSOR(ol->rms_ffn, bl->rms_ffn, (size_t)d);
+        if (use_ar) { AVG_TENSOR(ol->attnres_att, bl->attnres_att, (size_t)d); AVG_TENSOR(ol->attnres_ffn, bl->attnres_ffn, (size_t)d); }
+        AVG_TENSOR(ol->wq.f32, bl->wq.f32, (size_t)qd * d);
+        AVG_TENSOR(ol->wk.f32, bl->wk.f32, (size_t)kvd * d);
+        AVG_TENSOR(ol->wv.f32, bl->wv.f32, (size_t)kvd * d);
+        AVG_TENSOR(ol->wo.f32, bl->wo.f32, (size_t)d * qd);
+        if (!ol->is_moe) {
+            AVG_TENSOR(ol->w1.f32, bl->w1.f32, (size_t)dff * d);
+            AVG_TENSOR(ol->w3.f32, bl->w3.f32, (size_t)dff * d);
+            AVG_TENSOR(ol->w2.f32, bl->w2.f32, (size_t)d * dff);
+        } else {
+            if (dffs > 0) {
+                AVG_TENSOR(ol->w1.f32, bl->w1.f32, (size_t)dffs * d);
+                AVG_TENSOR(ol->w3.f32, bl->w3.f32, (size_t)dffs * d);
+                AVG_TENSOR(ol->w2.f32, bl->w2.f32, (size_t)d * dffs);
+            }
+            AVG_TENSOR(ol->router_w, bl->router_w, (size_t)E * d);
+            AVG_TENSOR(ol->router_bias, bl->router_bias, (size_t)E);
+            for (int e = 0; e < E; e++) {
+                AVG_TENSOR(ol->exp_w1[e].f32, bl->exp_w1[e].f32, (size_t)dffe * d);
+                AVG_TENSOR(ol->exp_w3[e].f32, bl->exp_w3[e].f32, (size_t)dffe * d);
+                AVG_TENSOR(ol->exp_w2[e].f32, bl->exp_w2[e].f32, (size_t)d * dffe);
+            }
+        }
+    }
+    #undef AVG_TENSOR
+    (void)avg_accum_f32; (void)avg_store_f32;
+    sil_model_free(base);
+
+    for (int mi = 1; mi < n_models; mi++) {
+        SilModel* m = sil_model_load(in_paths[mi]);
+        if (!m || m->cfg.quant_type != SIL_QUANT_FP32 ||
+            m->cfg.vocab_size != V || m->cfg.d_model != d || m->cfg.n_layers != L ||
+            m->cfg.n_heads != out->cfg.n_heads || m->cfg.n_kv_heads != out->cfg.n_kv_heads ||
+            m->cfg.head_dim != out->cfg.head_dim || m->cfg.d_ff != dff ||
+            (use_moe && memcmp(&m->moe, &out->moe, sizeof(SilMoeConfig)) != 0)) {
+            fprintf(stderr, "[AVG-SIL] Shape/quant mismatch loading %s\n", in_paths[mi]);
+            if (m) sil_model_free(m);
+            free(tmp_acc); sil_model_free(out);
+            return 1;
+        }
+        double wi = (weights ? weights[mi] : 1.0) / wsum;
+        #define ADD_TENSOR(dst_ptr, src_ptr, count) do { \
+            for (size_t _i = 0; _i < (count); _i++) (dst_ptr)[_i] += (float)(wi * (double)(src_ptr)[_i]); \
+        } while (0)
+        ADD_TENSOR(out->token_emb, m->token_emb, (size_t)V * d);
+        ADD_TENSOR(out->rms_final, m->rms_final, (size_t)d);
+        if (use_ar) ADD_TENSOR(out->attnres_final, m->attnres_final, (size_t)d);
+        if (!tied) ADD_TENSOR(out->lm_head.f32, m->lm_head.f32, (size_t)V * d);
+        for (int l = 0; l < L; l++) {
+            const SilLayer* ml = &m->layers[l];
+            SilLayer* ol = &out->layers[l];
+            ADD_TENSOR(ol->rms_att, ml->rms_att, (size_t)d);
+            ADD_TENSOR(ol->rms_ffn, ml->rms_ffn, (size_t)d);
+            if (use_ar) { ADD_TENSOR(ol->attnres_att, ml->attnres_att, (size_t)d); ADD_TENSOR(ol->attnres_ffn, ml->attnres_ffn, (size_t)d); }
+            ADD_TENSOR(ol->wq.f32, ml->wq.f32, (size_t)qd * d);
+            ADD_TENSOR(ol->wk.f32, ml->wk.f32, (size_t)kvd * d);
+            ADD_TENSOR(ol->wv.f32, ml->wv.f32, (size_t)kvd * d);
+            ADD_TENSOR(ol->wo.f32, ml->wo.f32, (size_t)d * qd);
+            if (!ol->is_moe) {
+                ADD_TENSOR(ol->w1.f32, ml->w1.f32, (size_t)dff * d);
+                ADD_TENSOR(ol->w3.f32, ml->w3.f32, (size_t)dff * d);
+                ADD_TENSOR(ol->w2.f32, ml->w2.f32, (size_t)d * dff);
+            } else {
+                if (dffs > 0) {
+                    ADD_TENSOR(ol->w1.f32, ml->w1.f32, (size_t)dffs * d);
+                    ADD_TENSOR(ol->w3.f32, ml->w3.f32, (size_t)dffs * d);
+                    ADD_TENSOR(ol->w2.f32, ml->w2.f32, (size_t)d * dffs);
+                }
+                ADD_TENSOR(ol->router_w, ml->router_w, (size_t)E * d);
+                ADD_TENSOR(ol->router_bias, ml->router_bias, (size_t)E);
+                for (int e = 0; e < E; e++) {
+                    ADD_TENSOR(ol->exp_w1[e].f32, ml->exp_w1[e].f32, (size_t)dffe * d);
+                    ADD_TENSOR(ol->exp_w3[e].f32, ml->exp_w3[e].f32, (size_t)dffe * d);
+                    ADD_TENSOR(ol->exp_w2[e].f32, ml->exp_w2[e].f32, (size_t)d * dffe);
+                }
+            }
+        }
+        #undef ADD_TENSOR
+        sil_model_free(m);
+    }
+    if (tied) memcpy(out->lm_head.f32, out->token_emb, (size_t)V * d * sizeof(float));
+    free(tmp_acc);
+    int rc = sil_model_save(out, out_model_path);
+    sil_model_free(out);
+    if (rc != 0) {
+        fprintf(stderr, "[AVG-SIL] Failed to save %s\n", out_model_path);
+        return 1;
+    }
+    printf("[AVG-SIL] Averaged %d FP32 checkpoints -> %s\n", n_models, out_model_path);
     return 0;
 }

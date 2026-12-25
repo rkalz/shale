@@ -11,7 +11,7 @@
 #include <string.h>
 
 struct VkWmmaPush {
-    uint32_t M, N, K, accum;
+    uint32_t M, N, K, accum, dyn_mode;
 };
 
 static uint8_t* read_spv_file(const char* spv_dir, const char* filename, size_t* out_sz) {
@@ -272,8 +272,8 @@ struct VkWmmaCtx {
         #undef LOAD_D
         vkGetDeviceQueue(dev, qfam, 0, &queue);
 
-        VkDescriptorSetLayoutBinding bindings[3] = {};
-        for (uint32_t i = 0; i < 3; i++) {
+        VkDescriptorSetLayoutBinding bindings[4] = {};
+        for (uint32_t i = 0; i < 4; i++) {
             bindings[i].binding = i;
             bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             bindings[i].descriptorCount = 1;
@@ -281,7 +281,7 @@ struct VkWmmaCtx {
         }
         VkDescriptorSetLayoutCreateInfo dslci = {};
         dslci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
-        dslci.bindingCount = 3;
+        dslci.bindingCount = 4;
         dslci.pBindings = bindings;
         if (vkCreateDescriptorSetLayout(dev, &dslci, nullptr, &dsl) != VK_SUCCESS) return false;
 
@@ -300,7 +300,7 @@ struct VkWmmaCtx {
             return false;
         }
 
-        VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 };
+        VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4 };
         VkDescriptorPoolCreateInfo dpci = {};
         dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
         dpci.maxSets = 1;
@@ -383,15 +383,15 @@ extern "C" int vk_wmma_gemm_fp16(const uint16_t* a_f16, const uint16_t* b_f16, f
     VkDescriptorSetAllocateInfo dsai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, ctx.dpool, 1, &ctx.dsl };
     VkDescriptorSet ds = 0;
     ctx.vkAllocateDescriptorSets(ctx.dev, &dsai, &ds);
-    VkDescriptorBufferInfo bi[3] = { { bA, 0, sa }, { bB, 0, sb }, { bC, 0, sc } };
-    VkWriteDescriptorSet ws[3] = {};
-    for (uint32_t i = 0; i < 3; i++) {
+    VkDescriptorBufferInfo bi[4] = { { bA, 0, sa }, { bB, 0, sb }, { bC, 0, sc }, { bC, 0, sc } };
+    VkWriteDescriptorSet ws[4] = {};
+    for (uint32_t i = 0; i < 4; i++) {
         ws[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         ws[i].dstSet = ds; ws[i].dstBinding = i;
         ws[i].descriptorCount = 1; ws[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         ws[i].pBufferInfo = &bi[i];
     }
-    ctx.vkUpdateDescriptorSets(ctx.dev, 3, ws, 0, nullptr);
+    ctx.vkUpdateDescriptorSets(ctx.dev, 4, ws, 0, nullptr);
 
     VkCommandBufferAllocateInfo cbai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, ctx.cpool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1 };
     VkCommandBuffer cb = 0;
@@ -400,7 +400,7 @@ extern "C" int vk_wmma_gemm_fp16(const uint16_t* a_f16, const uint16_t* b_f16, f
     ctx.vkBeginCommandBuffer(cb, &bi_cmd);
     ctx.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, ctx.pipes[mode]);
     ctx.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, ctx.pl, 0, 1, &ds, 0, nullptr);
-    VkWmmaPush pc = { M, N, K, 0u };
+    VkWmmaPush pc = { M, N, K, 0u, 0u };
     ctx.vkCmdPushConstants(cb, ctx.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
     ctx.vkCmdDispatch(cb, (N + 127u) / 128u, (M + 127u) / 128u, 1);
     ctx.vkEndCommandBuffer(cb);
@@ -484,15 +484,15 @@ extern "C" int vk_wmma_sanity_check(const char* spv_dir) {
         VkDescriptorSetAllocateInfo dsai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, ctx.dpool, 1, &ctx.dsl };
         VkDescriptorSet ds = 0;
         ctx.vkAllocateDescriptorSets(ctx.dev, &dsai, &ds);
-        VkDescriptorBufferInfo bi[3] = { { bA, 0, sa }, { bB, 0, sb }, { bC, 0, sc } };
-        VkWriteDescriptorSet ws[3] = {};
-        for (uint32_t i = 0; i < 3; i++) {
+        VkDescriptorBufferInfo bi[4] = { { bA, 0, sa }, { bB, 0, sb }, { bC, 0, sc }, { bC, 0, sc } };
+        VkWriteDescriptorSet ws[4] = {};
+        for (uint32_t i = 0; i < 4; i++) {
             ws[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             ws[i].dstSet = ds; ws[i].dstBinding = i;
             ws[i].descriptorCount = 1; ws[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             ws[i].pBufferInfo = &bi[i];
         }
-        ctx.vkUpdateDescriptorSets(ctx.dev, 3, ws, 0, nullptr);
+        ctx.vkUpdateDescriptorSets(ctx.dev, 4, ws, 0, nullptr);
 
         const char* modes[3] = { "NN", "NT", "TN" };
         for (uint32_t mode = 0; mode < 3; mode++) {
@@ -502,7 +502,7 @@ extern "C" int vk_wmma_sanity_check(const char* spv_dir) {
                 ctx.vkBeginCommandBuffer(cb, &bci);
                 ctx.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, ctx.pipes[mode]);
                 ctx.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, ctx.pl, 0, 1, &ds, 0, nullptr);
-                VkWmmaPush pc = { M, N, K, accum };
+                VkWmmaPush pc = { M, N, K, accum, 0u };
                 ctx.vkCmdPushConstants(cb, ctx.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
                 for (int i = 0; i < it_n; i++) ctx.vkCmdDispatch(cb, (N + 127u) / 128u, (M + 127u) / 128u, 1);
                 ctx.vkEndCommandBuffer(cb);
@@ -571,7 +571,7 @@ extern "C" int vk_wmma_sanity_check(const char* spv_dir) {
             ctx.vkBeginCommandBuffer(cb, &bci);
             ctx.vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, ctx.pipes[2]);
             ctx.vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, ctx.pl, 0, 1, &ds, 0, nullptr);
-            VkWmmaPush pc = { M, N, K, 1u };
+            VkWmmaPush pc = { M, N, K, 1u, 0u };
             ctx.vkCmdPushConstants(cb, ctx.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
             ctx.vkCmdDispatch(cb, (N + 127u) / 128u, (M + 127u) / 128u, 1);
             ctx.vkEndCommandBuffer(cb);
@@ -628,6 +628,14 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
                                          const SilTrainOpts* opts, const char* spv_dir) {
     (void)cfg; (void)tokens; (void)n_tokens; (void)opts; (void)spv_dir;
     return nullptr;
+}
+extern "C" int vk_wmma_reseed_moe_ckpt(const char* in_ckpt, const char* out_ckpt,
+                                       const int32_t* layers_arr, const int32_t* experts_arr,
+                                       int n_targets, int mode_clone, float noise_scale,
+                                       uint32_t seed, const char* out_fp32_sil) {
+    (void)in_ckpt; (void)out_ckpt; (void)layers_arr; (void)experts_arr;
+    (void)n_targets; (void)mode_clone; (void)noise_scale; (void)seed; (void)out_fp32_sil;
+    return -1;
 }
 
 #endif

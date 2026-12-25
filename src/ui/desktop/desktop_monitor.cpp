@@ -1333,15 +1333,28 @@ static std::string run_chat_generate(const std::string& req_body) {
     std::string bpath = g_cfg.data_dir + "\\" + bpe;
     std::string rpath;
     if (rag_pack == "all_v7") {
-        const char* v7_packs[] = {
-            "rag_wiki_2026.txt", "rag_code_se.txt", "rag_stem_oer.txt", "rag_howto.txt", "rag_shale_docs.txt"
-        };
-        for (const char* pn : v7_packs) {
-            std::string full = g_cfg.data_dir + "\\" + pn;
-            if (GetFileAttributesA(full.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                if (!rpath.empty()) rpath += ",";
-                rpath += full;
-            }
+        std::vector<std::string> packs;
+        bool has_w26 = (GetFileAttributesA((g_cfg.data_dir + "\\rag_wiki_2026.txt").c_str()) != INVALID_FILE_ATTRIBUTES);
+        WIN32_FIND_DATAA rfd;
+        HANDLE rh = FindFirstFileA((g_cfg.data_dir + "\\rag_*.txt").c_str(), &rfd);
+        if (rh != INVALID_HANDLE_VALUE) {
+            do {
+                if (!(rfd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+                    std::string fn = rfd.cFileName;
+                    if (has_w26 && fn == "rag_wiki.txt") continue;
+                    if (is_safe_filename(fn, ".txt") && fn.compare(0, 4, "rag_") == 0) packs.push_back(fn);
+                }
+            } while (FindNextFileA(rh, &rfd));
+            FindClose(rh);
+        }
+        std::sort(packs.begin(), packs.end(), [](const std::string& a, const std::string& b) {
+            if (a == "rag_wiki_2026.txt") return true;
+            if (b == "rag_wiki_2026.txt") return false;
+            return a < b;
+        });
+        for (const auto& pn : packs) {
+            if (!rpath.empty()) rpath += ",";
+            rpath += g_cfg.data_dir + "\\" + pn;
         }
         if (rpath.empty()) rpath = g_cfg.data_dir + "\\rag_wiki.txt";
     } else if (!rag_pack.empty() && is_safe_filename(rag_pack, ".txt") && rag_pack.compare(0, 4, "rag_") == 0) {

@@ -1034,15 +1034,19 @@ int main(int argc, char** argv) {
         float orpo_lambda = 0.1f;
         int grpo_mode = 0;
         float grpo_clip = 2.0f;
+        int grpo_norm_len = 0;
         int use_muon = 0;
         int use_subln = 0;
         uint32_t arch_flags = 0;
         uint32_t custom_seed = 0;
         int lr_sched = 1; /* default WSD */
         int ckpt_every = 100;
+        int ckpt_keep = 0;
         int eval_every = 100;
         int max_train_mb = 12;
         int max_seq = 256;
+        int sac_full_layers = 0;
+        float custom_rope_theta = 10000.0f;
         int profile_gpu = 0;
         const char* resume_path = NULL;
         const char* init_path = NULL;
@@ -1052,6 +1056,7 @@ int main(int argc, char** argv) {
         uint64_t data_offset = 0ULL;
         uint64_t data_len = 0ULL;
         float rho_keep = 0.0f;
+        float rho_drop_top = -1.0f;
         int rho_after = 0;
         int mtp_enable = 0;
         float mtp_weight = 0.3f;
@@ -1109,6 +1114,9 @@ int main(int argc, char** argv) {
             else if (strcmp(argv[i], "--orpo-lambda") == 0 && i + 1 < argc) { orpo_mode = 1; orpo_lambda = (float)atof(argv[++i]); }
             else if (strcmp(argv[i], "--grpo") == 0) { grpo_mode = 1; }
             else if (strcmp(argv[i], "--grpo-clip") == 0 && i + 1 < argc) { grpo_mode = 1; grpo_clip = (float)atof(argv[++i]); }
+            else if (strcmp(argv[i], "--grpo-norm-len") == 0 && i + 1 < argc) { grpo_mode = 1; grpo_norm_len = atoi(argv[++i]); }
+            else if (strcmp(argv[i], "--sac-full") == 0 && i + 1 < argc) { sac_full_layers = atoi(argv[++i]); }
+            else if (strcmp(argv[i], "--rope-theta") == 0 && i + 1 < argc) { custom_rope_theta = (float)atof(argv[++i]); }
             else if (strcmp(argv[i], "--subln") == 0) { use_subln = 1; }
             else if (strcmp(argv[i], "--qknorm") == 0) { arch_flags |= SIL_FLAG_QKNORM; }
             else if (strcmp(argv[i], "--vres") == 0) { arch_flags |= SIL_FLAG_VRES; }
@@ -1122,6 +1130,7 @@ int main(int argc, char** argv) {
                 else use_muon = 0;
             }
             else if (strcmp(argv[i], "--ckpt-every") == 0 && i + 1 < argc) { ckpt_every = atoi(argv[++i]); }
+            else if (strcmp(argv[i], "--ckpt-keep") == 0 && i + 1 < argc) { ckpt_keep = atoi(argv[++i]); }
             else if (strcmp(argv[i], "--eval-every") == 0 && i + 1 < argc) { eval_every = atoi(argv[++i]); }
             else if (strcmp(argv[i], "--eval-corpus") == 0 && i + 1 < argc) { eval_corpus = argv[++i]; }
             else if (strcmp(argv[i], "--lr") == 0 && i + 1 < argc) { custom_lr = (float)atof(argv[++i]); }
@@ -1138,6 +1147,7 @@ int main(int argc, char** argv) {
             else if (strcmp(argv[i], "--data-offset") == 0 && i + 1 < argc) { data_offset = (uint64_t)strtoull(argv[++i], NULL, 10); }
             else if (strcmp(argv[i], "--data-len") == 0 && i + 1 < argc) { data_len = (uint64_t)strtoull(argv[++i], NULL, 10); }
             else if (strcmp(argv[i], "--rho-keep") == 0 && i + 1 < argc) { rho_keep = (float)atof(argv[++i]); }
+            else if (strcmp(argv[i], "--rho-drop-top") == 0 && i + 1 < argc) { rho_drop_top = (float)atof(argv[++i]); }
             else if (strcmp(argv[i], "--rho-after") == 0 && i + 1 < argc) { rho_after = atoi(argv[++i]); }
             else if (strcmp(argv[i], "--rho-ref-loss") == 0 && i + 1 < argc) { rho_ref_path = argv[++i]; }
             else if (strcmp(argv[i], "--mtp") == 0) { mtp_enable = 1; }
@@ -1157,6 +1167,7 @@ int main(int argc, char** argv) {
                 if (strcmp(ls, "cosine") == 0) lr_sched = 0;
                 else if (strcmp(ls, "decay") == 0) lr_sched = 2;
                 else if (strcmp(ls, "constant") == 0) lr_sched = 3;
+                else if (strcmp(ls, "sqrt_decay") == 0) lr_sched = 4;
                 else lr_sched = 1;
             }
         }
@@ -1258,7 +1269,7 @@ int main(int argc, char** argv) {
         cfg.head_dim   = (base_sz == 300) ? 64   : ((base_sz == 125) ? 64   : 32);
         cfg.d_ff       = (base_sz == 300) ? 3072 : ((base_sz == 125) ? 2048 : ((base_sz == 85) ? 1920 : ((base_sz == 50) ? 1664 : ((base_sz == 25) ? 1280 : ((base_sz == 13) ? 960 : 480)))));
         cfg.max_seq_len = max_seq;
-        cfg.rope_theta = 10000.0f;
+        cfg.rope_theta = (custom_rope_theta > 0.0f) ? custom_rope_theta : 10000.0f;
         cfg.rms_eps    = 1e-5f;
         cfg.quant_type = SIL_QUANT_FP32;
         cfg.tied_embeddings = 1;
@@ -1308,15 +1319,19 @@ int main(int argc, char** argv) {
         opts.orpo_n_pairs  = orpo_n;
         opts.grpo_mode     = grpo_mode;
         opts.grpo_adv_clip = grpo_clip;
+        opts.grpo_norm_len = grpo_norm_len;
         opts.grpo_in       = grpo_in;
         opts.grpo_tgt      = grpo_tgt;
         opts.grpo_adv      = grpo_adv;
         opts.grpo_n_seqs   = grpo_n;
+        opts.ckpt_keep     = ckpt_keep;
+        opts.sac_full_layers = sac_full_layers;
         opts.tokens_u16    = tok_map.u16;
         opts.n_tokens_u16  = tok_map.u16 ? tok_map.n_tok : 0ULL;
         opts.data_offset   = data_offset;
         opts.data_len      = data_len;
         opts.rho_keep      = rho_keep;
+        opts.rho_drop_top  = rho_drop_top;
         opts.rho_after     = rho_after;
         opts.rho_ref_u8    = rho_ref_u8;
         opts.rho_ref_n     = rho_ref_n;
@@ -1483,6 +1498,9 @@ int main(int argc, char** argv) {
         uint32_t custom_seed = 0;
         int chat_fmt = 0;
         int ctx_override = 0;
+        const char* stops[8] = {0};
+        char stop_bufs[8][128];
+        int n_stops = 0;
         for (int i = 6; i < argc; i++) {
             if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) backend = argv[++i];
             else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) threads = atoi(argv[++i]);
@@ -1495,10 +1513,23 @@ int main(int argc, char** argv) {
             else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) custom_seed = (uint32_t)strtoul(argv[++i], NULL, 10);
             else if (strcmp(argv[i], "--chat-fmt") == 0) chat_fmt = 1;
             else if (strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) ctx_override = atoi(argv[++i]);
+            else if (strcmp(argv[i], "--stop") == 0 && i + 1 < argc && n_stops < 8) {
+                const char* src = argv[++i];
+                size_t j = 0;
+                for (size_t k = 0; src[k] && j + 1 < sizeof(stop_bufs[0]); k++) {
+                    if (src[k] == '\\' && src[k + 1] == 'n') { stop_bufs[n_stops][j++] = '\n'; k++; }
+                    else if (src[k] == '\\' && src[k + 1] == 't') { stop_bufs[n_stops][j++] = '\t'; k++; }
+                    else if (src[k] == '\\' && src[k + 1] == 'r') { stop_bufs[n_stops][j++] = '\r'; k++; }
+                    else stop_bufs[n_stops][j++] = src[k];
+                }
+                stop_bufs[n_stops][j] = '\0';
+                stops[n_stops] = stop_bufs[n_stops];
+                n_stops++;
+            }
         }
         return eval_gen_batch_tsv(argv[2], argv[3], argv[4], argv[5], backend, threads,
                                   tokens, n_samples, temp, top_p, min_p, rep_pen,
-                                  custom_seed, chat_fmt, ctx_override);
+                                  custom_seed, chat_fmt, ctx_override, stops, n_stops);
     }
 
     if (strcmp(argv[1], "--inspect-moe") == 0 && argc >= 6) {
@@ -1530,6 +1561,63 @@ int main(int argc, char** argv) {
             else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) seed = (uint32_t)strtoul(argv[++i], NULL, 10);
         }
         return eval_clone_split_moe(argv[2], argv[3], layer, src_e, dst_e, noise, seed);
+    }
+
+    if (strcmp(argv[1], "--avg-sil") == 0 && argc >= 4) {
+        const char* out_p = argv[2];
+        const char* in_ps[64];
+        double wts[64];
+        int n_in = 0, has_w = 0;
+        for (int i = 3; i < argc; i++) {
+            if (strcmp(argv[i], "--weights") == 0 && i + 1 < argc) {
+                has_w = 1;
+                const char* ws = argv[++i];
+                int wi = 0;
+                while (*ws && wi < 64) {
+                    wts[wi++] = atof(ws);
+                    const char* cm = strchr(ws, ',');
+                    if (!cm) break;
+                    ws = cm + 1;
+                }
+            } else if (n_in < 64) {
+                in_ps[n_in++] = argv[i];
+            }
+        }
+        return eval_avg_sil(out_p, in_ps, has_w ? wts : NULL, n_in);
+    }
+
+    if (strcmp(argv[1], "--reseed-moe") == 0 && argc >= 4) {
+#if SIL_HAVE_VULKAN_WMMA && defined(_WIN32)
+        const char* out_fp32 = NULL;
+        int32_t l_arr[128], e_arr[128];
+        int n_tgt = 0, mode_clone = 0;
+        float noise = 1e-3f;
+        uint32_t seed = 20261301u;
+        for (int i = 4; i < argc; i++) {
+            if (strcmp(argv[i], "--experts") == 0 && i + 1 < argc) {
+                const char* s = argv[++i];
+                while (*s && n_tgt < 128) {
+                    int li = -1, ei = -1;
+                    if (sscanf(s, "%d:%d", &li, &ei) == 2) { l_arr[n_tgt] = li; e_arr[n_tgt] = ei; n_tgt++; }
+                    const char* cm = strchr(s, ',');
+                    if (!cm) break;
+                    s = cm + 1;
+                }
+            } else if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) {
+                mode_clone = (strcmp(argv[++i], "clone") == 0) ? 1 : 0;
+            } else if (strcmp(argv[i], "--noise") == 0 && i + 1 < argc) {
+                noise = (float)atof(argv[++i]);
+            } else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) {
+                seed = (uint32_t)strtoul(argv[++i], NULL, 10);
+            } else if (strcmp(argv[i], "--out-fp32") == 0 && i + 1 < argc) {
+                out_fp32 = argv[++i];
+            }
+        }
+        return vk_wmma_reseed_moe_ckpt(argv[2], argv[3], l_arr, e_arr, n_tgt, mode_clone, noise, seed, out_fp32);
+#else
+        fprintf(stderr, "[RESEED] --reseed-moe requires a Windows Vulkan WMMA build.\n");
+        return 1;
+#endif
     }
 
     if (strcmp(argv[1], "--bench") == 0 && argc >= 3) {

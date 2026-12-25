@@ -83,7 +83,9 @@ $vkOps = @(
     @("OP_SCALE_ROWS_F16","tr_scale_rows_f16"), @("OP_RHO_MASK","tr_rho_mask"),
     @("OP_MOE_GATE_FWD","tr_moe_gate_fwd"), @("OP_MOE_ASSIGN_SLOTS","tr_moe_assign_slots"), @("OP_MOE_GATHER_F16","tr_moe_gather_f16"),
     @("OP_MOE_SCATTER_ADD","tr_moe_scatter_add"), @("OP_MOE_BWD_PREP","tr_moe_bwd_prep"),
-    @("OP_MOE_BWD_SCATTER","tr_moe_bwd_scatter"), @("OP_MOE_GATE_BWD_DW","tr_moe_gate_bwd_dw")
+    @("OP_MOE_BWD_SCATTER","tr_moe_bwd_scatter"), @("OP_MOE_GATE_BWD_DW","tr_moe_gate_bwd_dw"),
+    @("OP_MUON_AOL_ROWS","tr_muon_aol_rows"), @("OP_MUON_AOL_APPLY","tr_muon_aol_apply"),
+    @("OP_MUON_AOL_X","tr_muon_aol_x"), @("OP_MOE_GATE_GRAD_CENTER","tr_moe_gate_grad_center")
 )
 foreach ($p in $vkOps) {
     & $glslang -V --target-env vulkan1.3 "-D$($p[0])" kernels\rdna3_vk_train_ops.comp -o "$spvDir\$($p[1]).spv" | Out-Null
