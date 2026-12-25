@@ -210,6 +210,10 @@ def build_mmlu(cache_dir: Path, out_dir: Path) -> Tuple[List[Dict[str, Any]], Di
     prehist_rows = [r for r in rows if r["subject"] == "prehistory"]
     ee_rows = [r for r in rows if r["subject"] == "electrical_engineering"]
     cs_rows = [r for r in rows if r["subject"] == "college_computer_science"]
+    sec_rows = [r for r in rows if r["subject"] == "computer_security"]
+    alg_rows = [r for r in rows if r["subject"] == "abstract_algebra"]
+    cmath_rows = [r for r in rows if r["subject"] == "college_mathematics"]
+    flogic_rows = [r for r in rows if r["subject"] == "formal_logic"]
     n_subj = len({r["subject"] for r in rows})
     meta = {
         "n_subjects": n_subj,
@@ -220,8 +224,12 @@ def build_mmlu(cache_dir: Path, out_dir: Path) -> Tuple[List[Dict[str, Any]], Di
         "prehistory": write_jsonl(out_dir / "mmlu_prehistory.jsonl", prehist_rows),
         "electrical_engineering": write_jsonl(out_dir / "mmlu_electrical_engineering.jsonl", ee_rows),
         "college_cs": write_jsonl(out_dir / "mmlu_college_cs.jsonl", cs_rows),
+        "computer_security": write_jsonl(out_dir / "mmlu_computer_security.jsonl", sec_rows),
+        "abstract_algebra": write_jsonl(out_dir / "mmlu_abstract_algebra.jsonl", alg_rows),
+        "college_mathematics": write_jsonl(out_dir / "mmlu_college_mathematics.jsonl", cmath_rows),
+        "formal_logic": write_jsonl(out_dir / "mmlu_formal_logic.jsonl", flogic_rows),
     }
-    log(f"[MMLU] subjects={n_subj} available={len(rows)} fast={len(fast)} 1k={len(s1k)} astronomy={len(astro_rows)} prehistory={len(prehist_rows)} ee={len(ee_rows)} cs={len(cs_rows)}")
+    log(f"[MMLU] subjects={n_subj} available={len(rows)} fast={len(fast)} 1k={len(s1k)} astronomy={len(astro_rows)} prehistory={len(prehist_rows)} ee={len(ee_rows)} cs={len(cs_rows)} sec={len(sec_rows)} alg={len(alg_rows)} cmath={len(cmath_rows)} flogic={len(flogic_rows)}")
     return rows, meta
 
 

@@ -126,6 +126,7 @@
 ## 7. Evaluation Metrics & Benchmarks
 
 - **ValLoss (Validation Loss):** Mean cross-entropy loss (nats/token, lower is better) on held-out text never seen during training.
+- **Data Leakage (Train/Test Contamination):** When a held-out evaluation benchmark question or verbatim validation passage accidentally appears in training or SFT data (e.g., `SFT v3`), allowing memorization and inflating scores. Shale audits both exact question matches and 16-word shingles to enforce `0` leaks.
 - **PPL (Perplexity):** `exp(ValLoss)` — intuitive measure of model uncertainty (roughly "how many equally likely words the model is guessing between"; lower is better).
 - **BPB (Bits Per Byte):** Compression-normalized loss (`ValLoss / (ln(2) * bytes_per_token)`), allowing fair apples-to-apples comparisons across models with different tokenizers and vocab sizes (lower is better).
 - **ECE (Expected Calibration Error):** Measures how closely a model's stated confidence probabilities match its actual accuracy (lower is better).
@@ -140,7 +141,8 @@
 - **MATH-500:** 500 competition-level math problems spanning algebra, geometry, number theory, and calculus, graded via nested `\boxed{}` extraction.
 - **MBPP / MBPP+ (Mostly Basic Python Problems):** Introductory Python coding problems verified by executing hidden unit tests (`+` adds much stricter EvalPlus edge-case tests).
 - **HumanEval+:** 164 handwritten Python function synthesis problems graded by EvalPlus unit tests.
-- **MMLU (Massive Multitask Language Understanding):** 57-subject multiple-choice exam spanning STEM, humanities, law, medicine, and social sciences.
+- **MMLU (Massive Multitask Language Understanding):** 57-subject, 4-choice (`25%` random baseline) multiple-choice exam (`14,042` questions) spanning STEM, humanities, law, medicine, and social sciences.
+- **MMLU-Pro:** Harder 10-choice (`10%` random baseline) upgrade to MMLU removing trivial items and emphasizing multi-step college/Master's-level reasoning across 14 domains.
 - **IFEval (Instruction Following Eval):** Deterministic checklist benchmark verifying verifiable formatting constraints (word counts, JSON, bullet rules, forbidden words, casing).
 - **NIAH (`NIAH-2048`, Needle In A Haystack):** Long-context retrieval test hiding a unique fact inside ~2K tokens of filler and checking whether the model recalls it accurately.
 - **BLiMP (Benchmark of Linguistic Minimal Pairs):** Grammar sensitivity test checking whether the model assigns higher probability to grammatical vs. slightly ungrammatical English sentences.

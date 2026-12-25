@@ -2,7 +2,8 @@
 """Tier-2 evaluation runner for Shale (CPU-safe by default; zero GPU unless --allow-gpu).
 
 Tasks:
-  MC:  arc_challenge, mmlu, astronomy, prehistory, electrical_engineering, college_cs
+  MC:  arc_challenge, mmlu, astronomy, prehistory, electrical_engineering, college_cs,
+       computer_security, abstract_algebra, college_mathematics, formal_logic
   Gen: ifeval, humaneval_plus, mbpp_plus, math500, niah2048
 
 Supports --dry-run to validate dataset loading, prompt formatting, TSV round-trip,
@@ -33,6 +34,10 @@ MC_TASKS = {
     "prehistory": ("mmlu_prehistory.jsonl", "mmlu_prehistory.jsonl"),
     "electrical_engineering": ("mmlu_electrical_engineering.jsonl", "mmlu_electrical_engineering.jsonl"),
     "college_cs": ("mmlu_college_cs.jsonl", "mmlu_college_cs.jsonl"),
+    "computer_security": ("mmlu_computer_security.jsonl", "mmlu_computer_security.jsonl"),
+    "abstract_algebra": ("mmlu_abstract_algebra.jsonl", "mmlu_abstract_algebra.jsonl"),
+    "college_mathematics": ("mmlu_college_mathematics.jsonl", "mmlu_college_mathematics.jsonl"),
+    "formal_logic": ("mmlu_formal_logic.jsonl", "mmlu_formal_logic.jsonl"),
 }
 GEN_TASKS = {
     "ifeval": ("ifeval_fast_150.jsonl", "ifeval_prompts.jsonl"),
@@ -331,7 +336,7 @@ def main() -> int:
     ap.add_argument("--bpe", default="")
     ap.add_argument("--tier2-dir", default=r"F:\shale-data\evals\tier2")
     ap.add_argument("--suite", choices=["fast", "full"], default="fast")
-    ap.add_argument("--tasks", default="arc_challenge,mmlu,astronomy,prehistory,electrical_engineering,college_cs,ifeval,humaneval_plus,mbpp_plus,math500,niah2048")
+    ap.add_argument("--tasks", default="arc_challenge,mmlu,astronomy,prehistory,electrical_engineering,college_cs,computer_security,abstract_algebra,college_mathematics,formal_logic,ifeval,humaneval_plus,mbpp_plus,math500,niah2048")
     ap.add_argument("--backend", default="avx2_vnni")
     ap.add_argument("--allow-gpu", action="store_true", help="Required to use any GPU backend")
     ap.add_argument("--threads", type=int, default=8)
