@@ -175,3 +175,26 @@ Probe short fixed passages from all **9 modular `v7` domain shards** (`01_web_ed
 3. **If the model is off by one digit/flag/address, does it break?** → RAG.
 
 At Shale's 1.5B T158 scale (~350 MB), offloading memorization to fast BM25 RAG frees the 16 routed experts per layer to become stronger general reasoners and readers.
+
+---
+
+## Stage 2 Learnings & Pre-Stage-3 Checklist
+
+*(Captured mid-Stage 2 at `step 14,500–16,800/26,000` on branch `wave13-phase2-3`; verified by the CPU-only WSM-5 vs. single-`14.5k` audit and the 6-point pre-flight `.siltok` fix.)*
+
+### Observed Mid-Run Findings
+- **WSM-5 checkpoint averaging (`arXiv:2507.17634`) hides valley-bouncing noise:** Single `s014500` looked worse than Stage 1 (`1.0370 BPB`, `ARC-Easy 36.40%` norm), while averaging `s012500..s014500` improved **21/21 domains** (`1.0047 BPB`, `-0.015` to `-0.058` per domain) and jumped `ARC-Easy` **`+6.40 pp` norm** (`42.80%`, gap shrunk `+15.6 → +11.2 pp`).
+- **BPB rebalancing worked, with slight trimmed-code drift:** Starved domains dropped strongly (`code_js_ts` `-0.373`, `code_gpu_shaders` `-0.237`, `web_edu_science` `-0.212`, `papers_cs_ml` `-0.144`, `wiki2026_tech_modern` `-0.144`, `math_word_arithmetic` `-0.115`, `everyday_diy_cooking` `-0.103`), while trimmed code drifted up (`code_sql_shell` `+0.472`, `code_systems_zig_go` `+0.196`, `code_rust` `+0.159`, `se_programming_qa` `+0.108`). *(Caveat: Stage 1 probe sampled `509` tok/domain vs `1,018` tok/domain in Stage 2.)*
+- **Re-seeded early experts revived:** All 8 (`L1:10, L4:6, L5:1/6/14, L6:0/10/15`) climbed from `0.1–3.7%` to `3.9–10.9%` activity (`8 → 1` dead at `act<4%, ramp<0.35`, with `L6:E10` on the `3.9%` edge), though amplitude (`ramp`) was still maturing (`0.01–0.09` at step `14.5k`).
+- **`.siltok` single-byte ID bug caught & fixed (`bb909e8`):** Raw HF `tokenizer.json` IDs had `23.15%`–`24.38%` permuted single-byte tokens (`1..256`) vs `shale_32k_v7.silbpe`; permanently fixed via `build_hf_to_silbpe_lut()` and verified (`val_loss` recovered `3.8365 → 2.7013`).
+
+### Action Checklist (Between Stage 2 Completion & Stage 3 Launch)
+1. **Rebuild Windows binaries (`shale.exe` + `shale_monitor.exe`):** Run `build_desktop.ps1` once Stage 2 releases file locks to pick up `.silrag` binary mmap loading (`2.15 ms` for `234,865` docs) and `desktop_monitor.cpp` auto-selection; verify with `shale.exe --self-test` and `--wmma-check`.
+2. **WSM-average Stage 2 before evaluating:** Run `--avg-sil` over the final 5 rolling checkpoints (`s024000..s026000`) into `s2_wsm5_{fp32,t158}.sil` and evaluate WSM-5. Keep resuming Stage 3 from `shale_moe15b_v7_s2.silckpt` so NorMuon momentum + router biases stay warm into cooldown.
+3. **Check code drift & Stage 3 mix before encoding/launching:** Inspect `s2_wsm5` BPB at step `26,000`. If `code_sql_shell`, `code_rust`, `code_systems_zig_go`, or `se_programming_qa` remain elevated, re-encode `pretrain_v7_stage3_anneal_32k.siltok` (~8 min CPU) bumping `02_code.txt` (~12%) and `03_stackexchange.txt` (~8%) — and scrub the `4/200` 16-gram overlaps with `val_v7_balanced.txt` spotted during the pre-flight audit.
+4. **Verify re-seeded expert maturity (no re-seed before cooldown):** Run `--inspect-moe --knockout` on `s2_wsm5` at step `26,000` (15k steps post-reseed) to confirm `ramp` grew properly. Do not re-seed right before cooldown; let `sqrt_decay` (freezes router bias `gamma = 0`) + WSD-SWA settle all 368 experts.
+5. **Stage 3 training knobs:**
+   - Relax Rho-1 masking to `--rho-keep 1.0` (no masking during cooldown) to finish calibrating short/common tokens.
+   - Run a 2-step `--profile` at `--seq-len 2048 --batch 2 --grad-accum 32 --sac-full 2` to verify VRAM and `tok/s` for native `S=2048` annealing (`NIAH-2048`, RAG, math/code).
+   - Keep `--ckpt-keep 5` for end-of-Stage-3 WSD-SWA (`--avg-sil`) before final T158 quantization.
+6. **Baseline evals & mandatory pre-launch canary gate:** Run Generalist fast few-shot + Tier-2 fast (`ARC-Challenge`, `MMLU`, `MATH-500`, `HumanEval+`, `MBPP+`, `NIAH-2048`) + `shale_self_review.py` on `s2_wsm5_t158.sil`. Before launching Stage 3, always run `preflight_sanity.py` + a 5-step GPU canary (`val_loss` + decoded token check).
