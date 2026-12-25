@@ -168,6 +168,7 @@ Probe short fixed passages from all **9 modular `v7` domain shards** (`01_web_ed
 | **Science & STEM** | How physics/math/bio concepts work & interact | Constants, periodic table data, formula sheets, papers |
 | **Everyday / DIY** | Practical reasoning & troubleshooting flow | Specific recipes, measurements, appliance manuals |
 | **Systems / RE / Sec** | Assembly semantics, bug classes, binary reasoning | MITRE ATT&CK, CWE/CVE lists, console memory maps |
+| **Foreign Languages** | Grammar, idiomatic phrasing, cross-lingual alignment, translation reasoning | Wiktionary bilingual dictionaries, Wikivoyage phrasebooks, verb conjugation/grammar tables |
 
 ### 3-Question Decision Test
 1. **Does this teach *how* to think/write or *what* a specific fact is?** → How = weights; What = RAG.
@@ -198,3 +199,16 @@ At Shale's 1.5B T158 scale (~350 MB), offloading memorization to fast BM25 RAG f
    - Run a 2-step `--profile` at `--seq-len 2048 --batch 2 --grad-accum 32 --sac-full 2` to verify VRAM and `tok/s` for native `S=2048` annealing (`NIAH-2048`, RAG, math/code).
    - Keep `--ckpt-keep 5` for end-of-Stage-3 WSD-SWA (`--avg-sil`) before final T158 quantization.
 6. **Baseline evals & mandatory pre-launch canary gate:** Run Generalist fast few-shot + Tier-2 fast (`ARC-Challenge`, `MMLU`, `MATH-500`, `HumanEval+`, `MBPP+`, `NIAH-2048`) + `shale_self_review.py` on `s2_wsm5_t158.sil`. Before launching Stage 3, always run `preflight_sanity.py` + a 5-step GPU canary (`val_loss` + decoded token check).
+
+---
+
+## Wave 15+ Roadmap: Foreign Languages & Translation (32-Expert Milestone)
+
+- **Why wait for 32 experts (~3B total / ~300–400M active):** At 16 experts, English prose, 6 coding languages, math, and STEM already compete for slots (Stage 2 rebalancing for JS/DIY alone caused drift in SQL/Zig/Rust). Expanding to 32 routed experts lets dedicated multilingual experts specialize without crowding out English, code, or math—while keeping active parameters and CPU tok/s nearly unchanged.
+- **Two-phase tokenizer plan:**
+  - **Phase A (Latin-script first, no tokenizer change):** Spanish, French, German, Portuguese, and Italian (~1.5–2× English fertility on `shale_32k_v7.silbpe`) can be trained directly onto a warm-grown 16→32 expert checkpoint without touching the vocabulary.
+  - **Phase B (Non-Latin scripts via vocab expansion):** Japanese, Chinese, Korean, Arabic, and Cyrillic fall back to 1–3 byte tokens (~4–8× fertility on 32K), burning context window and generation speed. Expand vocabulary (`32K → 48K–64K`, v8 tokenizer), initializing each new token embedding from the mean of its constituent byte/subword embeddings to preserve learned weights.
+- **Human-only data & RAG split:**
+  - **Weights:** Clean human parallel corpora (`OPUS`, `Europarl`, `Tatoeba`, `WMT` train — strictly disjoint from `FLORES-200`) + native Wikipedia/OER prose in target languages + a multilingual/translation SFT slice.
+  - **RAG (`.silrag`, zero weight bloat — usable anytime):** Wiktionary bilingual dictionaries, Wikivoyage phrasebooks, idiom/false-friend glossaries, and verb conjugation/declension reference tables.
+- **Evaluation:** Add **FLORES-200** (`chrF++` / BLEU) alongside English, code, and math regression evals to verify zero generalist degradation.
