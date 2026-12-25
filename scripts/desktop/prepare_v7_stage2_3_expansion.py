@@ -936,6 +936,30 @@ def sample_domain_chunks(path: Path, start_frac: float, want_bytes: int, chunk_b
     return chunks
 
 
+def build_hf_to_silbpe_lut(tokenizer_json_path: Path, silbpe_path: Path) -> List[int]:
+    """Build exact bijection LUT mapping raw HF tokenizer.json IDs -> shale_32k_v7.silbpe IDs.
+
+    HF ByteLevel BPE assigns single-byte tokens (1..256) in alphabet order whereas
+    export_silbpe_v2() orders them strictly as 1..256 by raw byte value 0..255.
+    """
+    from tokenizers import Tokenizer  # type: ignore
+
+    tok = Tokenizer.from_file(str(tokenizer_json_path))
+    hf_vocab = tok.get_vocab()
+    with silbpe_path.open("rb") as f:
+        hdr = struct.unpack("<Iiiiiiiii", f.read(36))
+        vocab_size = int(hdr[2])
+        f.read(vocab_size + 4 * vocab_size)
+        lens = struct.unpack(f"<{vocab_size}i", f.read(4 * vocab_size))
+        sil_toks = [f.read(l).decode("utf-8") for l in lens]
+    lut = [0] * vocab_size
+    for sil_id, s in enumerate(sil_toks):
+        lut[int(hf_vocab[s])] = sil_id
+    assert len(set(lut)) == vocab_size, "HF->silbpe LUT is not a bijection!"
+    assert lut[0] == 0, f"Expected lut[0]==0, got {lut[0]}"
+    return lut
+
+
 def encode_siltok_interleaved(
     out_path: Path,
     mix_gb: Dict[str, float],
@@ -950,9 +974,8 @@ def encode_siltok_interleaved(
     tok = Tokenizer.from_file(str(TOKENIZER_JSON))
     vocab_size = read_silbpe_vocab_size(SILBPE_PATH)
     assert vocab_size <= 65535, f"u16 .siltok requires vocab <= 65535, got {vocab_size}"
-    eos_id = tok.token_to_id("<|endoftext|>")
-    if eos_id is None:
-        eos_id = 0
+    hf_to_sil = build_hf_to_silbpe_lut(TOKENIZER_JSON, SILBPE_PATH)
+    eos_id = 0
 
     rng = random.Random(seed)
     pool: List[Tuple[str, bytes]] = []
@@ -995,7 +1018,7 @@ def encode_siltok_interleaved(
                 encs = tok.encode_batch(batch_texts)
                 arr = array.array("H")
                 for e in encs:
-                    arr.extend(e.ids)
+                    arr.extend(hf_to_sil[tid] for tid in e.ids)
                     arr.append(eos_id)
                 out.write(arr.tobytes())
                 n_tok += len(arr)
