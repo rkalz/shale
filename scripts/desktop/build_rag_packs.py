@@ -505,18 +505,113 @@ def build_silrag_index(shale_bin: str, in_paths: List[Path], out_path: Path) -> 
     }
 
 
+def _chunk_repo_file(path: Path, rel_path: str, tag: str, max_chars: int = 900, overlap_lines: int = 3) -> List[str]:
+    """Split a repo text file into overlapping line-range-tagged passages with single-newline separators."""
+    try:
+        raw = path.read_text(encoding="utf-8", errors="ignore").replace("\r", "")
+    except Exception:
+        return []
+    lines = raw.split("\n")
+    if not any(ln.strip() for ln in lines):
+        return []
+    passages: List[str] = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        cur: List[str] = []
+        chars = 0
+        j = i
+        while j < n:
+            ln = lines[j].replace("\t", "    ")
+            # Collapse blank lines inside a passage so '\n\n' stays strictly the inter-passage delimiter
+            if not ln.strip():
+                j += 1
+                continue
+            if len(ln) > max_chars:
+                ln = ln[:max_chars]
+            if cur and chars + len(ln) + 1 > max_chars:
+                break
+            cur.append(ln)
+            chars += len(ln) + 1
+            j += 1
+        if cur:
+            body = "\n".join(cur)
+            hdr = f"[{tag} | {rel_path}:L{i + 1}-L{j}]"
+            passages.append(f"{hdr}\n{body}")
+        if j >= n:
+            break
+        nxt = max(i + 1, j - overlap_lines)
+        i = nxt
+    return passages
+
+
+def build_rag_shale_repo(repo_dir: Path) -> Tuple[Dict[str, object], Dict[str, object]]:
+    """Index ALL git-tracked Shale Markdown docs and source/build/CI code into two RAG packs."""
+    import subprocess
+    res = subprocess.run(
+        ["git", "-C", str(repo_dir), "ls-files"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=True,
+    )
+    tracked = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+    code_exts = {
+        ".c", ".h", ".cpp", ".hpp", ".hlsl", ".comp", ".cl", ".wgsl",
+        ".py", ".ps1", ".sh", ".ts", ".js", ".html", ".css", ".yml", ".yaml",
+    }
+    code_names = {"Makefile", "package.json", "tsconfig.json"}
+
+    doc_passages: List[str] = []
+    code_passages: List[str] = []
+    n_md = 0
+    n_code = 0
+    for rel in tracked:
+        p = repo_dir / rel
+        if not p.is_file():
+            continue
+        ext = p.suffix.lower()
+        name = p.name
+        if ext == ".md":
+            n_md += 1
+            doc_passages.extend(_chunk_repo_file(p, rel, "Shale Docs", max_chars=950, overlap_lines=3))
+        elif ext in code_exts or name in code_names:
+            n_code += 1
+            code_passages.extend(_chunk_repo_file(p, rel, "Shale Code", max_chars=900, overlap_lines=3))
+
+    def _write_raw_pack(out_p: Path, items: List[str], label: str) -> Dict[str, object]:
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        body = "\n\n".join(items) + ("\n\n" if items else "")
+        tmp = out_p.with_suffix(".txt.tmp")
+        tmp.write_text(body, encoding="utf-8")
+        tmp.replace(out_p)
+        info = {
+            "file": out_p.name,
+            "passages": len(items),
+            "bytes": out_p.stat().st_size,
+            "sha256": sha256_file(out_p),
+        }
+        log(f"[PACK] {out_p.name} ({label}): {len(items):,} passages | {info['bytes']/MB:.2f} MB")
+        return info
+
+    d_info = _write_raw_pack(DATA_DIR / "rag_shale_docs.txt", doc_passages, f"{n_md} md files")
+    c_info = _write_raw_pack(DATA_DIR / "rag_shale_codebase.txt", code_passages, f"{n_code} code files")
+    return d_info, c_info
+
+
 def main() -> int:
     import argparse
     ap = argparse.ArgumentParser()
     ap.add_argument("--wiki-mb", type=float, default=12.0, help="Target size in MB for rag_wiki_2026.txt")
     ap.add_argument("--wiki-only", action="store_true", help="Only rebuild rag_wiki_2026.txt (keep other packs intact)")
+    ap.add_argument("--shale-repo-only", action="store_true", help="Only rebuild rag_shale_docs.txt + rag_shale_codebase.txt from git ls-files")
+    ap.add_argument("--repo-dir", default="/mnt/c/Users/aleez/.gemini/antigravity/scratch/shale", help="Shale git repo path")
+    ap.add_argument("--index-only", action="store_true", help="Only refresh manifest & rebuild .silrag indices without regenerating text packs")
     ap.add_argument("--build-silrag", action="store_true", help="Build rag_wiki_2026.silrag and rag_all_v7.silrag")
     ap.add_argument("--shale-bin", default="", help="Path to shale binary with --build-rag-index")
     args = ap.parse_args()
 
     t0 = time.time()
     packs: Dict[str, Dict[str, object]] = {}
-    if MANIFEST_PATH.exists() and args.wiki_only:
+    partial = args.wiki_only or args.index_only or args.shale_repo_only
+    if MANIFEST_PATH.exists() and partial:
         try:
             old = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
             if isinstance(old.get("packs"), dict):
@@ -524,17 +619,23 @@ def main() -> int:
         except Exception:
             pass
 
-    if not args.wiki_only:
+    if not partial:
         packs["rag_cli_dev.txt"] = build_rag_cli_dev()
         packs["rag_reference_almanac.txt"] = build_rag_reference_almanac()
         packs["rag_everyday_extended.txt"] = build_rag_everyday_extended()
-    packs["rag_wiki_2026.txt"] = build_rag_wiki_2026_v2(args.wiki_mb)
+    if not args.index_only and not args.shale_repo_only:
+        packs["rag_wiki_2026.txt"] = build_rag_wiki_2026_v2(args.wiki_mb)
+    if args.shale_repo_only or not partial:
+        d_info, c_info = build_rag_shale_repo(Path(args.repo_dir))
+        packs["rag_shale_docs.txt"] = d_info
+        packs["rag_shale_codebase.txt"] = c_info
 
-    # Include metadata for existing untouched packs too
-    for fn in ("rag_cli_dev.txt", "rag_reference_almanac.txt", "rag_everyday_extended.txt",
-               "rag_code_se.txt", "rag_stem_oer.txt", "rag_howto.txt", "rag_shale_docs.txt", "rag_local_custom.txt"):
+    # Include metadata for existing untouched packs too (including rag_llm_research.txt & rag_shale_codebase.txt)
+    for fn in ("rag_wiki_2026.txt", "rag_cli_dev.txt", "rag_reference_almanac.txt", "rag_everyday_extended.txt",
+               "rag_code_se.txt", "rag_stem_oer.txt", "rag_howto.txt", "rag_shale_docs.txt",
+               "rag_shale_codebase.txt", "rag_local_custom.txt", "rag_llm_research.txt"):
         p = DATA_DIR / fn
-        if p.exists() and (not args.wiki_only or fn not in packs or int(packs[fn].get("bytes", -1)) != p.stat().st_size):
+        if p.exists() and (not partial or fn not in packs or int(packs[fn].get("bytes", -1)) != p.stat().st_size):
             txt = p.read_text(encoding="utf-8", errors="ignore")
             n_docs = len([b for b in txt.split("\n\n") if b.strip()])
             packs[fn] = {

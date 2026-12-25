@@ -101,14 +101,15 @@ foreach ($fm in $faModes) {
 }
 Write-Host "  Compiled $(8 + $vkOps.Count + 9) SPIR-V shader objects -> build\spv\"
 
-# 3. Compile C/C++ objects (-O3 -march=raptorlake -Werror)
-$cflags = @(
-    "-O3", "-march=raptorlake", "-mavx2", "-mfma", "-mf16c", "-mavxvnni",
+# 3. Compile C/C++ objects (-O3 -march=<raptorlake|haswell> -Werror)
+$march = if ($env:SHALE_MARCH) { $env:SHALE_MARCH } else { "raptorlake" }
+$isaFlags = @("-march=$march", "-mavx2", "-mfma", "-mf16c")
+if ($march -eq "raptorlake") { $isaFlags += "-mavxvnni" }
+$cflags = @("-O3") + $isaFlags + @(
     "-Wall", "-Wextra", "-Werror", "-Isrc",
     "-DSIL_HAVE_X86_AVX2=1", "-DSIL_HAVE_D3D12_PC=1", "-DSIL_HAVE_VULKAN_WMMA=1", "-DSIL_NO_OPENCL"
 )
-$cxxflags = @(
-    "-O3", "-std=c++17", "-march=raptorlake", "-mavx2", "-mfma", "-mf16c", "-mavxvnni",
+$cxxflags = @("-O3", "-std=c++17") + $isaFlags + @(
     "-Wall", "-Wextra", "-Werror", "-Isrc", "-I$dxinc", "-I$vkinc",
     "-DSIL_HAVE_X86_AVX2=1", "-DSIL_HAVE_D3D12_PC=1", "-DSIL_HAVE_VULKAN_WMMA=1", "-DSIL_NO_OPENCL"
 )
@@ -153,7 +154,7 @@ Write-Host "[DONE] Built $outExe cleanly (0 warnings)."
 $monExe = Join-Path $outDir "shale_monitor.exe"
 $monObj = Join-Path $objDir "desktop_monitor.o"
 Write-Host "[5/5] Building $monExe..."
-& $clangxx -O3 -std=c++17 -march=raptorlake -Wall -Wextra -Werror -c "src/ui/desktop/desktop_monitor.cpp" -o $monObj
+& $clangxx -O3 -std=c++17 "-march=$march" -Wall -Wextra -Werror -c "src/ui/desktop/desktop_monitor.cpp" -o $monObj
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $clangxx -static $monObj -o $monExe -lws2_32
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -180,25 +180,69 @@ def analyze_eval_jsons(paths: List[Path]) -> List[Dict[str, Any]]:
     return rows
 
 
-def extract_rag_excerpts(path: Path, keywords: List[str], max_items: int = 5) -> List[str]:
-    if not path.exists():
-        return []
-    blocks = [b.strip() for b in path.read_text(encoding="utf-8", errors="ignore").split("\n\n") if len(b.strip()) >= 40]
-    scored: List[Tuple[int, str]] = []
-    for b in blocks:
-        bl = b.lower()
-        sc = sum(1 for k in keywords if k in bl)
-        if sc > 0:
-            scored.append((sc, b.replace("\n", " ")[:280]))
-    scored.sort(key=lambda x: x[0], reverse=True)
-    return [s for _, s in scored[:max_items]]
+CORE_SHALE_IDS = {
+    "2402.17764", "2408.15664", "2412.19437", "2505.16932", "2507.17634",
+    "2508.01483", "2405.18392", "2501.00656", "2503.14476", "2503.20783",
+    "2404.07965", "2411.09009", "2603.15031",
+}
+
+
+def extract_rag_excerpts(
+    paths: List[Path],
+    keywords: List[str],
+    max_items: int = 6,
+) -> Tuple[List[str], List[str]]:
+    """Split excerpts into (5A: Shale docs/codebase/implemented cards, 5B: fresh 2026 unimplemented papers)."""
+    base_scored: List[Tuple[int, str]] = []
+    fresh_scored: List[Tuple[int, str]] = []
+    for path in paths:
+        if not path.exists():
+            continue
+        blocks = [b.strip() for b in path.read_text(encoding="utf-8", errors="ignore").split("\n\n") if len(b.strip()) >= 40]
+        local_base: List[Tuple[int, str]] = []
+        local_fresh: List[Tuple[int, str]] = []
+        for b in blocks:
+            bl = b.lower()
+            sc = sum(1 for k in keywords if k in bl)
+            if sc <= 0:
+                continue
+            snippet = b.replace("\n", " ")[:320]
+            if b.startswith("[LLM-Research-2026"):
+                m = re.search(r"arXiv:([0-9]+\.[0-9]+)", b)
+                if m and m.group(1) in CORE_SHALE_IDS:
+                    continue
+                local_fresh.append((sc, snippet))
+            else:
+                local_base.append((sc, snippet))
+        local_base.sort(key=lambda x: x[0], reverse=True)
+        local_fresh.sort(key=lambda x: x[0], reverse=True)
+        per_src = max(2, max_items // max(1, len(paths)))
+        base_scored.extend(local_base[:per_src])
+        fresh_scored.extend(local_fresh[:max_items])
+    base_scored.sort(key=lambda x: x[0], reverse=True)
+    fresh_scored.sort(key=lambda x: x[0], reverse=True)
+    # Deduplicate by prefix
+    def _dedup(items: List[Tuple[int, str]], cap: int) -> List[str]:
+        out: List[str] = []
+        seen = set()
+        for _, txt in items:
+            key = txt[:80].lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(txt)
+            if len(out) >= cap:
+                break
+        return out
+    return _dedup(base_scored, max_items), _dedup(fresh_scored, max_items)
 
 
 def render_proposal_md(
     moe: Optional[Dict[str, Any]],
     tlog: Optional[Dict[str, Any]],
     eval_rows: List[Dict[str, Any]],
-    excerpts: List[str],
+    excerpts_base: List[str],
+    excerpts_2026: List[str],
     narrative: str = "",
 ) -> str:
     lines: List[str] = []
@@ -297,10 +341,17 @@ def render_proposal_md(
         lines.append(f"{i}. {r}")
     lines.append("")
 
-    # 5. Grounded Architecture Notes
-    if excerpts:
-        lines.append("## 5. Grounded Shale Docs Excerpts")
-        for ex in excerpts:
+    # 5A. Grounded Shale Docs & Codebase Context
+    if excerpts_base or excerpts_2026:
+        lines.append("## 5. Grounded Context & Fresh 2026 Research")
+    if excerpts_base:
+        lines.append("### 5A. Shale Docs, Codebase & Implemented Recipes")
+        for ex in excerpts_base:
+            lines.append(f"- {ex}")
+        lines.append("")
+    if excerpts_2026:
+        lines.append("### 5B. Fresh 2026 Research Candidates (Not Yet Implemented)")
+        for ex in excerpts_2026:
             lines.append(f"- {ex}")
         lines.append("")
 
@@ -350,7 +401,7 @@ def main() -> int:
     ap.add_argument("--moe-json", default="")
     ap.add_argument("--eval-json", action="append", default=[])
     ap.add_argument("--train-log", default="")
-    ap.add_argument("--rag-docs", default="")
+    ap.add_argument("--rag-docs", action="append", default=[], help="RAG .txt file(s); repeatable or comma-separated")
     ap.add_argument("--out", default="")
     ap.add_argument("--digest-only", action="store_true", default=True)
     ap.add_argument("--with-model", action="store_true", help="Invoke CPU Shale for narrative commentary")
@@ -367,13 +418,30 @@ def main() -> int:
     moe = analyze_moe_json(Path(args.moe_json)) if args.moe_json and Path(args.moe_json).exists() else None
     tlog = analyze_train_log(Path(args.train_log)) if args.train_log and Path(args.train_log).exists() else None
     eval_rows = analyze_eval_jsons([Path(p) for p in args.eval_json])
-    kws = ["moe", "reseed", "anneal", "sqrt_decay", "rho", "wsm", "swa", "bpb", "normuon", "grpo", "sac"]
-    excerpts = extract_rag_excerpts(Path(args.rag_docs), kws, max_items=5) if args.rag_docs else []
+    # Dynamically emphasize keywords matching observed bottlenecks
+    kws = ["moe", "reseed", "anneal", "sqrt_decay", "rho", "wsm", "swa", "normuon", "grpo", "sac", "ternary", "quantization"]
+    if moe and moe.get("dead"):
+        kws += ["expert pruning", "expert merging", "expert splitting", "dead expert", "routing", "skip expert"]
+    if moe and moe.get("neg_ko"):
+        kws += ["load balancing", "router", "specialization"]
+    if any(r["type"] == "mc" and r["raw_norm_gap"] >= 8.0 for r in eval_rows):
+        kws += ["length bias", "calibration", "token selection"]
+    if any(r["task"] in ("gsm8k", "math500", "mbpp", "mbpp_plus", "humaneval_plus") for r in eval_rows):
+        kws += ["rlvr", "reasoning", "verifiable", "tool"]
+    if tlog and tlog.get("median_tok_s", 0) < 12000:
+        kws += ["kernel", "memory bandwidth", "throughput", "flashattention"]
+    rag_paths: List[Path] = []
+    for spec in args.rag_docs:
+        for part in spec.split(","):
+            part = part.strip()
+            if part:
+                rag_paths.append(Path(part))
+    ex_base, ex_2026 = extract_rag_excerpts(rag_paths, kws, max_items=6) if rag_paths else ([], [])
 
-    md = render_proposal_md(moe, tlog, eval_rows, excerpts)
+    md = render_proposal_md(moe, tlog, eval_rows, ex_base, ex_2026)
     narrative = maybe_run_cpu_shale(args, md)
     if narrative:
-        md = render_proposal_md(moe, tlog, eval_rows, excerpts, narrative=narrative)
+        md = render_proposal_md(moe, tlog, eval_rows, ex_base, ex_2026, narrative=narrative)
 
     if args.out:
         out_p = Path(args.out)
