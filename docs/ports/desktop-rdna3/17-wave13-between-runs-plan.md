@@ -250,3 +250,14 @@ At Shale's 1.5B T158 scale (~350 MB), offloading memorization to fast BM25 RAG f
   - **VQA, OCR & diagrams:** `VQAv2`, `OK-VQA` (pairs naturally with `.silrag`), `DocVQA`/`TextVQA`/`InfographicVQA`, `ChartQA` (human split), `AI2D`.
   - **Video (later):** `ActivityNet Captions`, `MSR-VTT`, `NExT-QA`, `Ego4D`.
   - **Disjoint evals:** `TextVQA`, `DocVQA`, `AI2D`, `POPE`, `MMStar`/`MMMU`, and `Video-MME`.
+
+---
+
+## North Star: Flagship Generalist + Specialist "Training Camp" Fold-Back
+
+- **Primary product:** One single flagship generalist `Shale` `.sil` model (paired with offline `.silrag` + sandboxed local Python REPL), warm-grown from `16 → 32` routed experts (`~3B` total / `~300–400M` active) so CPU inference stays fast while internal specialists coexist in one file.
+- **4 Specialist-to-Generalist Fold-Back Paths** (use short specialist WSD branches as temporary "training camps" and fold their gains back into the single generalist):
+  1. **Same-Trunk Weight Merging / Model Souping (`TIES` / `DARE` / task arithmetic):** Merge aligned weight deltas (`ΔW = W_specialist - W_base`) from same-plateau specialist forks back into the generalist on CPU via an extension of `--avg-sil`, followed by a short (~100–300 step) generalist healing pass.
+  2. **MoE Expert Transplantation (`Branch-Train-MiX` / `BTX`):** Use `--inspect-moe --knockout` (`ko_dloss`) to cherry-pick top specialist experts and transplant them into slots `16..31` during `16 → 32` expansion, followed by a brief router-calibration cooldown.
+  3. **Verifier-Filtered Self-Distillation (Anti-Collapse Safe):** Sample hard `GSM8K`/`MATH`/`APPS`/`MBPP` solutions from math/code specialist branches, retain *only* outputs passing exact math or Python unit-test verifiers, and fold those verified reasoning traces into the main generalist's SFT/RFT mix.
+  4. **Cheap Lab-Bench Recipe Discovery:** Test GRPO clip ratios, `<think>` reward shaping, and domain mixes on fast specialist forks before applying winning recipes to full generalist runs.
