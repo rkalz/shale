@@ -1308,7 +1308,7 @@ int main(int argc, char** argv) {
         opts.seq_len      = seq_len;
         opts.steps        = steps;
         opts.lr           = (custom_lr > 0.0f) ? custom_lr : def_lr;
-        opts.min_lr       = (custom_min_lr > 0.0f) ? custom_min_lr : 1e-4f;
+        opts.min_lr       = (custom_min_lr > 0.0f) ? custom_min_lr : (opts.lr * 0.1f);
         opts.weight_decay = 0.01f;
         opts.grad_clip    = 1.0f;
         opts.qat_t158     = qat;
