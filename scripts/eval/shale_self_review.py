@@ -29,7 +29,7 @@ GPU_BACKENDS = {"rdna3", "rdna3_burst", "vulkan", "d3d12", "gpu", "gt740m", "meg
 
 
 def analyze_moe_json(path: Path) -> Dict[str, Any]:
-    data = json.loads(path.read_text(encoding="utf-8"))
+    data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
     cats = data.get("categories", [])
     layers = data.get("layers", [])
 
@@ -147,7 +147,7 @@ def analyze_eval_jsons(paths: List[Path]) -> List[Dict[str, Any]]:
     for p in paths:
         if not p.exists():
             continue
-        data = json.loads(p.read_text(encoding="utf-8"))
+        data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
         model = data.get("model", p.stem)
         few_shot = bool(data.get("few_shot", False))
         for tname, tr in data.get("tasks", {}).items():
