@@ -338,7 +338,7 @@ def parse_index_links(index_url: str, raw_html: str, path_regex: str, max_links:
 # Curated list of frontier labs, open research groups & elite ML-systems blogs
 SOURCES: List[Dict[str, Any]] = [
     {"name": "Thinking-Machines-Lab", "index": "https://thinkingmachines.ai/blog/", "path_re": r"^/blog/[^/]+/?$", "max_posts": 25, "filter_ml": False},
-    {"name": "HuggingFace-Blog", "feed": "https://huggingface.co/blog/feed.xml", "max_posts": 40, "filter_ml": True, "fetch_article": False},
+    {"name": "HuggingFace-Blog", "feed": "https://huggingface.co/blog/feed.xml", "max_posts": 30, "filter_ml": True, "fetch_article": True},
     {"name": "Qwen-Blog", "feed": "https://qwenlm.github.io/blog/index.xml", "index": "https://qwenlm.github.io/blog/", "path_re": r"^/blog/[^/]+/?$", "max_posts": 30, "filter_ml": False},
     {"name": "EleutherAI-Blog", "feed": "https://blog.eleuther.ai/index.xml", "max_posts": 30, "filter_ml": False},
     {"name": "Stanford-Hazy-Research", "feed": "https://hazyresearch.stanford.edu/blog/feed.xml", "index": "https://hazyresearch.stanford.edu/blog/", "path_re": r"^/blog/20\d{2}-", "max_posts": 30, "filter_ml": False},
@@ -351,8 +351,23 @@ SOURCES: List[Dict[str, Any]] = [
     # Politely probe major frontier labs; skip immediately on 403/429/challenge
     {"name": "AI2-AllenAI", "feed": "https://allenai.org/blog/rss.xml", "index": "https://allenai.org/blog", "path_re": r"^/blog/[^/]+", "max_posts": 20, "filter_ml": True},
     {"name": "Anthropic-Research", "index": "https://www.anthropic.com/research", "path_re": r"^/research/[^/]+", "max_posts": 20, "filter_ml": False},
-    {"name": "DeepMind-Blog", "feed": "https://deepmind.google/blog/rss.xml", "max_posts": 20, "filter_ml": True, "fetch_article": False},
+    {"name": "Google-Research", "feed": "https://research.google/blog/rss/", "max_posts": 30, "filter_ml": True, "fetch_article": True},
+    {"name": "DeepMind-Blog", "feed": "https://deepmind.google/blog/rss.xml", "max_posts": 30, "filter_ml": True, "fetch_article": True},
+    {"name": "Mistral-AI", "index": "https://mistral.ai/news/", "path_re": r"^/news/[^/]+/?$", "max_posts": 25, "filter_ml": False},
+    {"name": "Meta-Engineering-ML", "feed": "https://engineering.fb.com/category/ml-applications/feed/", "max_posts": 30, "filter_ml": True, "fetch_article": True},
+    {"name": "Meta-AI-Blog", "index": "https://ai.meta.com/blog/", "path_re": r"^/blog/[^/]+/?$", "max_posts": 25, "filter_ml": False},
     {"name": "OpenAI-News", "feed": "https://openai.com/news/rss.xml", "max_posts": 20, "filter_ml": True, "fetch_article": False},
+    # Prominent individual researchers from frontier & open ecosystems
+    {"name": "Horace-He", "feed": "https://horace.io/feed.xml", "index": "https://horace.io/", "path_re": r"^/brrr|^/[^/]+/$", "max_posts": 20, "filter_ml": False},
+    {"name": "Chris-Olah", "feed": "https://colah.github.io/rss.xml", "index": "https://colah.github.io/", "path_re": r"^/posts/", "max_posts": 20, "filter_ml": False},
+    {"name": "Tim-Dettmers", "feed": "https://timdettmers.com/feed/", "max_posts": 25, "filter_ml": False, "fetch_article": True},
+    {"name": "Nathan-Lambert-Interconnects", "feed": "https://www.interconnects.ai/feed", "max_posts": 30, "filter_ml": True, "fetch_article": False},
+    {"name": "Sebastian-Raschka", "feed": "https://magazine.sebastianraschka.com/feed", "max_posts": 30, "filter_ml": True, "fetch_article": False},
+    {"name": "Sander-Dieleman", "feed": "https://sander.ai/feed.xml", "max_posts": 20, "filter_ml": False, "fetch_article": True},
+    {"name": "Edward-Yang-PyTorch", "feed": "https://blog.ezyang.com/feed/", "max_posts": 20, "filter_ml": True, "fetch_article": True},
+    {"name": "Chip-Huyen", "feed": "https://huyenchip.com/feed.xml", "max_posts": 20, "filter_ml": True, "fetch_article": True},
+    {"name": "Jay-Alammar", "feed": "https://jalammar.github.io/feed.xml", "max_posts": 20, "filter_ml": False, "fetch_article": True},
+    {"name": "Maxime-Labonne", "feed": "https://mlabonne.github.io/blog/index.xml", "max_posts": 25, "filter_ml": True, "fetch_article": True},
 ]
 
 

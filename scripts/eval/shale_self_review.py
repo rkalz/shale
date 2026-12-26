@@ -191,16 +191,18 @@ def extract_rag_excerpts(
     paths: List[Path],
     keywords: List[str],
     max_items: int = 6,
-) -> Tuple[List[str], List[str]]:
-    """Split excerpts into (5A: Shale docs/codebase/implemented cards, 5B: fresh 2026 unimplemented papers)."""
+) -> Tuple[List[str], List[str], List[str]]:
+    """Split excerpts into (5A: Shale docs/codebase, 5B: fresh 2026 arXiv papers, 5C: frontier lab blogs)."""
     base_scored: List[Tuple[int, str]] = []
     fresh_scored: List[Tuple[int, str]] = []
+    blog_scored: List[Tuple[int, str]] = []
     for path in paths:
         if not path.exists():
             continue
         blocks = [b.strip() for b in path.read_text(encoding="utf-8", errors="ignore").split("\n\n") if len(b.strip()) >= 40]
         local_base: List[Tuple[int, str]] = []
         local_fresh: List[Tuple[int, str]] = []
+        local_blog: List[Tuple[int, str]] = []
         for b in blocks:
             bl = b.lower()
             sc = sum(1 for k in keywords if k in bl)
@@ -213,16 +215,19 @@ def extract_rag_excerpts(
                     continue
                 local_fresh.append((sc, snippet))
             elif b.startswith("[Frontier-Blog "):
-                local_fresh.append((sc, snippet))
+                local_blog.append((sc, snippet))
             else:
                 local_base.append((sc, snippet))
         local_base.sort(key=lambda x: x[0], reverse=True)
         local_fresh.sort(key=lambda x: x[0], reverse=True)
+        local_blog.sort(key=lambda x: x[0], reverse=True)
         per_src = max(2, max_items // max(1, len(paths)))
         base_scored.extend(local_base[:per_src])
         fresh_scored.extend(local_fresh[:max_items])
+        blog_scored.extend(local_blog[:max_items])
     base_scored.sort(key=lambda x: x[0], reverse=True)
     fresh_scored.sort(key=lambda x: x[0], reverse=True)
+    blog_scored.sort(key=lambda x: x[0], reverse=True)
     # Deduplicate by prefix
     def _dedup(items: List[Tuple[int, str]], cap: int) -> List[str]:
         out: List[str] = []
@@ -236,7 +241,7 @@ def extract_rag_excerpts(
             if len(out) >= cap:
                 break
         return out
-    return _dedup(base_scored, max_items), _dedup(fresh_scored, max_items)
+    return _dedup(base_scored, max_items), _dedup(fresh_scored, max_items), _dedup(blog_scored, max_items)
 
 
 def render_proposal_md(
@@ -245,6 +250,7 @@ def render_proposal_md(
     eval_rows: List[Dict[str, Any]],
     excerpts_base: List[str],
     excerpts_2026: List[str],
+    excerpts_blogs: Optional[List[str]] = None,
     narrative: str = "",
 ) -> str:
     lines: List[str] = []
@@ -344,7 +350,7 @@ def render_proposal_md(
     lines.append("")
 
     # 5A. Grounded Shale Docs & Codebase Context
-    if excerpts_base or excerpts_2026:
+    if excerpts_base or excerpts_2026 or excerpts_blogs:
         lines.append("## 5. Grounded Context & Fresh 2026 Research")
     if excerpts_base:
         lines.append("### 5A. Shale Docs, Codebase & Implemented Recipes")
@@ -352,8 +358,13 @@ def render_proposal_md(
             lines.append(f"- {ex}")
         lines.append("")
     if excerpts_2026:
-        lines.append("### 5B. Fresh 2026 Research & Frontier Lab Blog Candidates")
+        lines.append("### 5B. Fresh 2026 Research Candidates (Not Yet Implemented)")
         for ex in excerpts_2026:
+            lines.append(f"- {ex}")
+        lines.append("")
+    if excerpts_blogs:
+        lines.append("### 5C. Frontier Lab & ML-Systems Blog Excerpts")
+        for ex in excerpts_blogs:
             lines.append(f"- {ex}")
         lines.append("")
 
@@ -438,12 +449,12 @@ def main() -> int:
             part = part.strip()
             if part:
                 rag_paths.append(Path(part))
-    ex_base, ex_2026 = extract_rag_excerpts(rag_paths, kws, max_items=6) if rag_paths else ([], [])
+    ex_base, ex_2026, ex_blogs = extract_rag_excerpts(rag_paths, kws, max_items=6) if rag_paths else ([], [], [])
 
-    md = render_proposal_md(moe, tlog, eval_rows, ex_base, ex_2026)
+    md = render_proposal_md(moe, tlog, eval_rows, ex_base, ex_2026, ex_blogs)
     narrative = maybe_run_cpu_shale(args, md)
     if narrative:
-        md = render_proposal_md(moe, tlog, eval_rows, ex_base, ex_2026, narrative=narrative)
+        md = render_proposal_md(moe, tlog, eval_rows, ex_base, ex_2026, ex_blogs, narrative=narrative)
 
     if args.out:
         out_p = Path(args.out)
