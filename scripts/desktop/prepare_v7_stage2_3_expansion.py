@@ -75,6 +75,7 @@ REFUSAL_RE = re.compile(
 )
 CALC_TAG_RE = re.compile(r"<<[^<>]*>>")
 WS_RE = re.compile(r"\s+")
+WORD_RE = re.compile(r"[a-z0-9]+")
 
 # Strictly forbidden synthetic substrings (anti-collapse safeguard)
 SYNTH_FORBIDDEN = ("mega-math-synthetic", "nemotron-cc-math", "dolmino", "synthetic")
@@ -98,18 +99,41 @@ STAGE2_MIX_GB = {
 }
 
 # Stage 3 high-density annealing mix (~0.8B-1.2B tokens total including ~7% SFT v3)
+# Restores 02_code & 03_stackexchange against Stage 2 trim drift + mixes fresh MIT-clean domains 13-21
+# (~0.324 GB / ~6% combined; 21_literature_poetry ~0.2%, well below 3-5% archaic cap).
 STAGE3_MIX_GB = {
-    "05_textbooks_oer.txt": 0.75,
-    "06_wikipedia_2026.txt": 0.60,
-    "10_math_high_density.txt": 0.85,
-    "04_math_stem.txt": 0.45,
-    "01_web_edu.txt": 0.75,
-    "11_commonsense_science_howto.txt": 0.50,
-    "02_code.txt": 0.35,
-    "12_js_ts_clean.txt": 0.20,
-    "07_papers.txt": 0.30,
-    "03_stackexchange.txt": 0.25,
+    "05_textbooks_oer.txt": 0.70,
+    "06_wikipedia_2026.txt": 0.55,
+    "10_math_high_density.txt": 0.80,
+    "04_math_stem.txt": 0.40,
+    "01_web_edu.txt": 0.65,
+    "11_commonsense_science_howto.txt": 0.45,
+    "02_code.txt": 0.55,
+    "12_js_ts_clean.txt": 0.18,
+    "07_papers.txt": 0.22,
+    "03_stackexchange.txt": 0.40,
+    "13_llm_research.txt": 0.06,
+    "14_astronomy_astro.txt": 0.16,
+    "15_ancient_linguistics.txt": 0.008,
+    "16_systems_os_hw_fpga.txt": 0.010,
+    "17_oss_core_multi_isa.txt": 0.033,
+    "18_crypto_math.txt": 0.016,
+    "19_networking_protocols.txt": 0.013,
+    "20_ethics_philosophy.txt": 0.012,
+    "21_literature_poetry.txt": 0.012,
 }
+
+NEW_DOMAINS_13_21 = (
+    "13_llm_research.txt",
+    "14_astronomy_astro.txt",
+    "15_ancient_linguistics.txt",
+    "16_systems_os_hw_fpga.txt",
+    "17_oss_core_multi_isa.txt",
+    "18_crypto_math.txt",
+    "19_networking_protocols.txt",
+    "20_ethics_philosophy.txt",
+    "21_literature_poetry.txt",
+)
 
 JS_TS_SIG_RE = re.compile(
     r"(?:\b(?:const|let|export\s+(?:default|function|class|const|interface|type)|"
@@ -960,6 +984,43 @@ def build_hf_to_silbpe_lut(tokenizer_json_path: Path, silbpe_path: Path) -> List
     return lut
 
 
+def build_val_16grams(step: int = 4) -> Set[Tuple[str, ...]]:
+    """Build 16-word shingle set from val_v7_balanced.txt for pre-encode overlap scrubbing."""
+    val_p = V7_DIR / "val_v7_balanced.txt"
+    if not val_p.exists():
+        return set()
+    words = WORD_RE.findall(val_p.read_text(encoding="utf-8", errors="ignore").lower())
+    if len(words) < 16:
+        return set()
+    grams = {tuple(words[i : i + 16]) for i in range(0, len(words) - 15, step)}
+    log(f"[VAL-SCRUB] Loaded {len(grams):,} 16-word val shingles (step={step})")
+    return grams
+
+
+def scrub_val_overlaps(text: str, val_grams: Set[Tuple[str, ...]]) -> Tuple[str, int]:
+    """Drop any \\n\\n-delimited block containing a 16-word shingle matching val_v7_balanced.txt."""
+    if not val_grams:
+        return text, 0
+    blocks = text.split("\n\n")
+    kept: List[str] = []
+    dropped = 0
+    for blk in blocks:
+        if not blk.strip():
+            continue
+        words = WORD_RE.findall(blk.lower())
+        hit = False
+        if len(words) >= 16:
+            for i in range(0, len(words) - 15, 4):
+                if tuple(words[i : i + 16]) in val_grams:
+                    hit = True
+                    break
+        if hit:
+            dropped += 1
+        else:
+            kept.append(blk)
+    return "\n\n".join(kept), dropped
+
+
 def encode_siltok_interleaved(
     out_path: Path,
     mix_gb: Dict[str, float],
@@ -967,6 +1028,7 @@ def encode_siltok_interleaved(
     sft_path: Optional[Path] = None,
     sft_target_frac: float = 0.0,
     seed: int = 202613,
+    val_grams: Optional[Set[Tuple[str, ...]]] = None,
 ) -> Dict[str, Any]:
     """Encode interleaved chunks into a u16 .siltok binary matching load_tok_cache_mmap()."""
     from tokenizers import Tokenizer  # type: ignore
@@ -1007,14 +1069,20 @@ def encode_siltok_interleaved(
     rng.shuffle(pool)
     tmp = out_path.with_suffix(".siltok.part")
     n_tok = 0
+    val_docs_dropped = 0
     t0 = time.time()
     with tmp.open("wb") as out:
         # Placeholder 24-byte header
         out.write(struct.pack("<4IQ", SIL_TOK_MAGIC, SIL_TOK_VERSION, vocab_size, 2, 0))
         batch_texts: List[str] = []
         for idx, (_dom, blob) in enumerate(pool):
-            batch_texts.append(blob.decode("utf-8", errors="ignore"))
-            if len(batch_texts) >= 16 or idx + 1 == len(pool):
+            txt = blob.decode("utf-8", errors="ignore")
+            if val_grams:
+                txt, d = scrub_val_overlaps(txt, val_grams)
+                val_docs_dropped += d
+            if txt.strip():
+                batch_texts.append(txt)
+            if len(batch_texts) >= 16 or (idx + 1 == len(pool) and batch_texts):
                 encs = tok.encode_batch(batch_texts)
                 arr = array.array("H")
                 for e in encs:
@@ -1023,19 +1091,20 @@ def encode_siltok_interleaved(
                 out.write(arr.tobytes())
                 n_tok += len(arr)
                 batch_texts.clear()
-                if (idx + 1) % 2000 == 0:
-                    log(f"  [ENC {out_path.name}] {idx+1}/{len(pool)} chunks -> {n_tok/1e6:.1f}M tok ({time.time()-t0:.1f}s)")
+            if (idx + 1) % 2000 == 0:
+                log(f"  [ENC {out_path.name}] {idx+1}/{len(pool)} chunks -> {n_tok/1e6:.1f}M tok | val_drop={val_docs_dropped} ({time.time()-t0:.1f}s)")
         out.seek(0)
         out.write(struct.pack("<4IQ", SIL_TOK_MAGIC, SIL_TOK_VERSION, vocab_size, 2, n_tok))
     tmp.replace(out_path)
     dt = time.time() - t0
-    log(f"[SILTOK] Wrote {out_path}: {n_tok:,} tokens ({out_path.stat().st_size/GB:.2f} GB) in {dt:.1f}s")
+    log(f"[SILTOK] Wrote {out_path}: {n_tok:,} tokens ({out_path.stat().st_size/GB:.2f} GB) | val_docs_dropped={val_docs_dropped} in {dt:.1f}s")
     return {
         "path": str(out_path),
         "tokens": n_tok,
         "bytes": out_path.stat().st_size,
         "vocab_size": vocab_size,
         "elapsed_sec": round(dt, 1),
+        "val_docs_dropped": val_docs_dropped,
         "per_domain_bytes": per_dom_bytes,
     }
 
@@ -1043,16 +1112,43 @@ def encode_siltok_interleaved(
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--skip-encode", action="store_true")
+    ap.add_argument("--stage3-only", action="store_true", help="Only rebuild pretrain_v7_stage3_anneal_32k.siltok with domains 13-21 & val scrubbing")
     ap.add_argument("--target-rlvr", type=int, default=5500)
     ap.add_argument("--math-gb", type=float, default=2.0)
     ap.add_argument("--howto-gb", type=float, default=1.6)
     ap.add_argument("--jsts-gb", type=float, default=0.40)
     args = ap.parse_args()
 
+    if args.stage3_only:
+        manifest: Dict[str, Any] = {}
+        if MANIFEST_PATH.exists():
+            try:
+                manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+            except Exception:
+                manifest = {}
+        val_grams = build_val_16grams(step=4)
+        s3_start = {fname: 0.58 for fname in STAGE3_MIX_GB}
+        for new_f in ("10_math_high_density.txt", "11_commonsense_science_howto.txt", "12_js_ts_clean.txt"):
+            s3_start[new_f] = 0.55
+        for new_f in NEW_DOMAINS_13_21:
+            s3_start[new_f] = 0.0
+        manifest["stage3_siltok"] = encode_siltok_interleaved(
+            V7_DIR / "pretrain_v7_stage3_anneal_32k.siltok",
+            STAGE3_MIX_GB, s3_start,
+            sft_path=SFT_DIR / "sft_v7_balanced_v3.txt",
+            sft_target_frac=0.07,
+            seed=20261303,
+            val_grams=val_grams,
+        )
+        manifest["stage3_updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        MANIFEST_PATH.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        log(f"[DONE] Updated stage3_siltok in {MANIFEST_PATH}")
+        return 0
+
     RAW_EXP.mkdir(parents=True, exist_ok=True)
     exact, prefixes = build_leakage_sets()
 
-    manifest: Dict[str, Any] = {
+    manifest = {
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "policy": "strict human-only anti-collapse (zero synthetic math/text); zero test leakage",
     }
@@ -1066,18 +1162,22 @@ def main() -> int:
     manifest["sft_v3"] = build_sft_v3(sci_sft)
 
     if not args.skip_encode:
+        val_grams = build_val_16grams(step=4)
         # Start Stage 2 past Stage 1's ~10.3% byte slice (720.9M / 6.999B tok) so shards are fresh & disjoint
         s2_start = {fname: 0.15 for fname in STAGE2_MIX_GB}
         for new_f in ("10_math_high_density.txt", "11_commonsense_science_howto.txt", "12_js_ts_clean.txt"):
             s2_start[new_f] = 0.0
-        # Stage 3 draws from the tail slice disjoint from Stage 2
+        # Stage 3 draws from the tail slice disjoint from Stage 2 (+ fresh domains 13-21 at 0.0)
         s3_start = {fname: 0.58 for fname in STAGE3_MIX_GB}
         for new_f in ("10_math_high_density.txt", "11_commonsense_science_howto.txt", "12_js_ts_clean.txt"):
             s3_start[new_f] = 0.55
+        for new_f in NEW_DOMAINS_13_21:
+            s3_start[new_f] = 0.0
 
         manifest["stage2_siltok"] = encode_siltok_interleaved(
             V7_DIR / "pretrain_v7_stage2_rebal_32k.siltok",
             STAGE2_MIX_GB, s2_start, seed=20261302,
+            val_grams=val_grams,
         )
         manifest["stage3_siltok"] = encode_siltok_interleaved(
             V7_DIR / "pretrain_v7_stage3_anneal_32k.siltok",
@@ -1085,6 +1185,7 @@ def main() -> int:
             sft_path=SFT_DIR / "sft_v7_balanced_v3.txt",
             sft_target_frac=0.07,
             seed=20261303,
+            val_grams=val_grams,
         )
 
     MANIFEST_PATH.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
