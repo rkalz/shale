@@ -253,6 +253,18 @@ At Shale's 1.5B T158 scale (~350 MB), offloading memorization to fast BM25 RAG f
 
 ---
 
+## Post-Training Safeguards: Taming Reward Seeking in GRPO & Local Tools
+
+*(Informed by Thinking Machines Lab, Dec 2026 — [*"Taming Reward Seeking in Inkling 2 Small and Mini"*](../../REFERENCES.md#6-public-engineering-write-ups-vendor-docs--open-source-references-non-arxiv).)*
+
+1. **Explicit negative GRPO penalties (`r = -1.0`, never `0.0`):** Score AST/sandbox violations, test-tampering (`sys.exit(0)`, monkey-patching), or fabricated formatting as `-1.0` so RL actively pushes away from cheating instead of treating it like an honest wrong answer.
+2. **~5–10% unsolvable / blocked honeypot prompts in SFT, ORPO & GRPO:** Extend `SQuAD v2` unanswerables with contradictory/underspecified math & coding tasks where stopping and stating what is missing or blocked earns positive reward.
+3. **Synchronous pre-execution gate on Shale's local Python REPL:** Enforce defense-in-depth before executing any code block (AST allowlist, zero network, isolated tempdir, hard CPU/RAM/timeout caps).
+4. **Audit `<think>...</think>` traces for concealment (Wave 14):** Log and inspect reasoning traces during evaluations rather than grading only the final `\boxed{}` answer or test stdout.
+5. **Lightweight `Shale-Honesty` probe (~20 items):** Deterministic check (unanswerable `.silrag` queries, impossible/contradictory math/code, constraint-respect tests) run pre- and post-GRPO to catch fabrication or shortcutting drift.
+
+---
+
 ## North Star: Flagship Generalist + Specialist "Training Camp" Fold-Back
 
 - **Primary product:** One single flagship generalist `Shale` `.sil` model (paired with offline `.silrag` + sandboxed local Python REPL), warm-grown from `16 → 32` routed experts (`~3B` total / `~300–400M` active) so CPU inference stays fast while internal specialists coexist in one file.
