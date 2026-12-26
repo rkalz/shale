@@ -214,6 +214,11 @@ def build_mmlu(cache_dir: Path, out_dir: Path) -> Tuple[List[Dict[str, Any]], Di
     alg_rows = [r for r in rows if r["subject"] == "abstract_algebra"]
     cmath_rows = [r for r in rows if r["subject"] == "college_mathematics"]
     flogic_rows = [r for r in rows if r["subject"] == "formal_logic"]
+    phil_rows = [r for r in rows if r["subject"] == "philosophy"]
+    mdisp_rows = [r for r in rows if r["subject"] == "moral_disputes"]
+    mscen_rows = [r for r in rows if r["subject"] == "moral_scenarios"]
+    lfall_rows = [r for r in rows if r["subject"] == "logical_fallacies"]
+    wrel_rows = [r for r in rows if r["subject"] == "world_religions"]
     n_subj = len({r["subject"] for r in rows})
     meta = {
         "n_subjects": n_subj,
@@ -228,8 +233,13 @@ def build_mmlu(cache_dir: Path, out_dir: Path) -> Tuple[List[Dict[str, Any]], Di
         "abstract_algebra": write_jsonl(out_dir / "mmlu_abstract_algebra.jsonl", alg_rows),
         "college_mathematics": write_jsonl(out_dir / "mmlu_college_mathematics.jsonl", cmath_rows),
         "formal_logic": write_jsonl(out_dir / "mmlu_formal_logic.jsonl", flogic_rows),
+        "philosophy": write_jsonl(out_dir / "mmlu_philosophy.jsonl", phil_rows),
+        "moral_disputes": write_jsonl(out_dir / "mmlu_moral_disputes.jsonl", mdisp_rows),
+        "moral_scenarios": write_jsonl(out_dir / "mmlu_moral_scenarios.jsonl", mscen_rows),
+        "logical_fallacies": write_jsonl(out_dir / "mmlu_logical_fallacies.jsonl", lfall_rows),
+        "world_religions": write_jsonl(out_dir / "mmlu_world_religions.jsonl", wrel_rows),
     }
-    log(f"[MMLU] subjects={n_subj} available={len(rows)} fast={len(fast)} 1k={len(s1k)} astronomy={len(astro_rows)} prehistory={len(prehist_rows)} ee={len(ee_rows)} cs={len(cs_rows)} sec={len(sec_rows)} alg={len(alg_rows)} cmath={len(cmath_rows)} flogic={len(flogic_rows)}")
+    log(f"[MMLU] subjects={n_subj} available={len(rows)} fast={len(fast)} 1k={len(s1k)} astronomy={len(astro_rows)} prehistory={len(prehist_rows)} ee={len(ee_rows)} cs={len(cs_rows)} sec={len(sec_rows)} alg={len(alg_rows)} cmath={len(cmath_rows)} flogic={len(flogic_rows)} phil={len(phil_rows)} mdisp={len(mdisp_rows)} mscen={len(mscen_rows)} lfall={len(lfall_rows)} wrel={len(wrel_rows)}")
     return rows, meta
 
 

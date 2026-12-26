@@ -3,7 +3,8 @@
 
 Tasks:
   MC:  arc_challenge, mmlu, astronomy, prehistory, electrical_engineering, college_cs,
-       computer_security, abstract_algebra, college_mathematics, formal_logic
+       computer_security, abstract_algebra, college_mathematics, formal_logic,
+       philosophy, moral_disputes, moral_scenarios, logical_fallacies, world_religions
   Gen: ifeval, humaneval_plus, mbpp_plus, math500, niah2048
 
 Supports --dry-run to validate dataset loading, prompt formatting, TSV round-trip,
@@ -38,6 +39,11 @@ MC_TASKS = {
     "abstract_algebra": ("mmlu_abstract_algebra.jsonl", "mmlu_abstract_algebra.jsonl"),
     "college_mathematics": ("mmlu_college_mathematics.jsonl", "mmlu_college_mathematics.jsonl"),
     "formal_logic": ("mmlu_formal_logic.jsonl", "mmlu_formal_logic.jsonl"),
+    "philosophy": ("mmlu_philosophy.jsonl", "mmlu_philosophy.jsonl"),
+    "moral_disputes": ("mmlu_moral_disputes.jsonl", "mmlu_moral_disputes.jsonl"),
+    "moral_scenarios": ("mmlu_moral_scenarios.jsonl", "mmlu_moral_scenarios.jsonl"),
+    "logical_fallacies": ("mmlu_logical_fallacies.jsonl", "mmlu_logical_fallacies.jsonl"),
+    "world_religions": ("mmlu_world_religions.jsonl", "mmlu_world_religions.jsonl"),
 }
 GEN_TASKS = {
     "ifeval": ("ifeval_fast_150.jsonl", "ifeval_prompts.jsonl"),
@@ -336,7 +342,7 @@ def main() -> int:
     ap.add_argument("--bpe", default="")
     ap.add_argument("--tier2-dir", default=r"F:\shale-data\evals\tier2")
     ap.add_argument("--suite", choices=["fast", "full"], default="fast")
-    ap.add_argument("--tasks", default="arc_challenge,mmlu,astronomy,prehistory,electrical_engineering,college_cs,computer_security,abstract_algebra,college_mathematics,formal_logic,ifeval,humaneval_plus,mbpp_plus,math500,niah2048")
+    ap.add_argument("--tasks", default="arc_challenge,mmlu,astronomy,prehistory,electrical_engineering,college_cs,computer_security,abstract_algebra,college_mathematics,formal_logic,philosophy,moral_disputes,moral_scenarios,logical_fallacies,world_religions,ifeval,humaneval_plus,mbpp_plus,math500,niah2048")
     ap.add_argument("--backend", default="avx2_vnni")
     ap.add_argument("--allow-gpu", action="store_true", help="Required to use any GPU backend")
     ap.add_argument("--threads", type=int, default=8)
