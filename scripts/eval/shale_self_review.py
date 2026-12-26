@@ -212,6 +212,8 @@ def extract_rag_excerpts(
                 if m and m.group(1) in CORE_SHALE_IDS:
                     continue
                 local_fresh.append((sc, snippet))
+            elif b.startswith("[Frontier-Blog "):
+                local_fresh.append((sc, snippet))
             else:
                 local_base.append((sc, snippet))
         local_base.sort(key=lambda x: x[0], reverse=True)
@@ -350,7 +352,7 @@ def render_proposal_md(
             lines.append(f"- {ex}")
         lines.append("")
     if excerpts_2026:
-        lines.append("### 5B. Fresh 2026 Research Candidates (Not Yet Implemented)")
+        lines.append("### 5B. Fresh 2026 Research & Frontier Lab Blog Candidates")
         for ex in excerpts_2026:
             lines.append(f"- {ex}")
         lines.append("")
