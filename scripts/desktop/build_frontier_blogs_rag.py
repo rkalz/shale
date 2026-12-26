@@ -167,7 +167,7 @@ def fetch_url(url: str) -> Tuple[Optional[str], str]:
             if any(bad in ctype for bad in ("image/", "video/", "audio/", "application/pdf", "application/octet-stream")):
                 return None, f"non_text_ctype:{ctype}"
             raw = resp.read(2 * 1024 * 1024)
-            body = raw.decode("utf-8", errors="replace")
+            body = raw.decode("utf-8", errors="replace").replace("\x00", "")
             if not body.strip():
                 return None, "empty"
             if _GATE_RE.search(body[:4000]):
@@ -368,6 +368,33 @@ SOURCES: List[Dict[str, Any]] = [
     {"name": "Chip-Huyen", "feed": "https://huyenchip.com/feed.xml", "max_posts": 20, "filter_ml": True, "fetch_article": True},
     {"name": "Jay-Alammar", "feed": "https://jalammar.github.io/feed.xml", "max_posts": 20, "filter_ml": False, "fetch_article": True},
     {"name": "Maxime-Labonne", "feed": "https://mlabonne.github.io/blog/index.xml", "max_posts": 25, "filter_ml": True, "fetch_article": True},
+    # xAI & researchers
+    {"name": "xAI-News", "index": "https://x.ai/news", "path_re": r"^/news/[^/]+/?$", "max_posts": 25, "filter_ml": False},
+    {"name": "xAI-Blog", "index": "https://x.ai/blog", "path_re": r"^/blog/[^/]+/?$", "max_posts": 25, "filter_ml": False},
+    {"name": "Greg-Yang", "feed": "https://thegregyang.com/feed.xml", "index": "https://thegregyang.com/", "path_re": r"^/(?:blog|posts|post)/[^/]+", "max_posts": 20, "filter_ml": False},
+    {"name": "Jason-Wei", "index": "https://www.jasonwei.net/blog", "path_re": r"^/blog/[^/]+/?$", "max_posts": 25, "filter_ml": False},
+    {"name": "Yi-Tay", "index": "https://www.yitay.net/blog", "path_re": r"^/blog/[^/]+/?$", "max_posts": 25, "filter_ml": False},
+    # Chinese frontier labs (English portals; Qwen-Blog already included above)
+    {"name": "DeepSeek-News", "index": "https://api-docs.deepseek.com/news", "path_re": r"^/news/news", "max_posts": 25, "filter_ml": False},
+    {"name": "Z-ai-GLM-Blog", "index": "https://z.ai/blog", "path_re": r"^/blog/[^/]+/?$", "max_posts": 25, "filter_ml": False},
+    {"name": "Moonshot-Kimi", "index": "https://moonshotai.github.io/", "path_re": r"^/[^/]+/", "max_posts": 20, "filter_ml": False},
+    {"name": "ByteDance-Seed", "index": "https://seed.bytedance.com/en/blog", "path_re": r"^/en/blog/[^/]+/?$", "max_posts": 25, "filter_ml": False},
+    {"name": "MiniMax-News", "index": "https://www.minimax.io/news", "path_re": r"^/news/[^/]+/?$", "max_posts": 25, "filter_ml": False},
+    # Big tech & GPU vendor research/engineering blogs
+    {"name": "Amazon-Science", "feed": "https://www.amazon.science/index.rss", "max_posts": 25, "filter_ml": True, "fetch_article": True},
+    {"name": "Microsoft-Research", "feed": "https://www.microsoft.com/en-us/research/feed/", "max_posts": 30, "filter_ml": True, "fetch_article": True},
+    {"name": "NVIDIA-Dev-Blog", "feed": "https://developer.nvidia.com/blog/feed", "max_posts": 30, "filter_ml": True, "fetch_article": True},
+    {"name": "AMD-ROCm-Blog", "feed": "https://rocm.blogs.amd.com/blog/atom.xml", "index": "https://rocm.blogs.amd.com/", "path_re": r"^/[^/]+/[^/]+/", "max_posts": 30, "filter_ml": True, "fetch_article": True},
+    {"name": "AMD-GPUOpen", "feed": "https://gpuopen.com/feed/", "max_posts": 20, "filter_ml": False, "fetch_article": True},
+    # Prominent current/former lab researchers & independent forensic/systems research
+    {"name": "Will-DePue", "feed": "https://willdepue.substack.com/feed", "index": "https://willdepue.com/", "path_re": r"^/(?:blog|posts|writing)/[^/]+", "max_posts": 25, "filter_ml": False},
+    {"name": "Unemployment-Labs", "index": "https://unemploymentlabs.com/", "path_re": r"^/[^/]+/?$", "max_posts": 20, "filter_ml": False},
+    {"name": "Neel-Nanda", "feed": "https://www.neelnanda.io/blog?format=rss", "max_posts": 25, "filter_ml": False, "fetch_article": True},
+    {"name": "Lucas-Beyer", "index": "https://lucasb.eyer.be/", "path_re": r"^/articles/[^/]+", "max_posts": 25, "filter_ml": False},
+    {"name": "Jeremy-Bernstein", "index": "https://jeremybernste.in/", "path_re": r"^/writing/[^/]+", "max_posts": 20, "filter_ml": False},
+    {"name": "Alex-Irpan", "feed": "https://www.alexirpan.com/feed.xml", "index": "https://www.alexirpan.com/", "path_re": r"^/20\d{2}/", "max_posts": 20, "filter_ml": True},
+    {"name": "Eric-Jang", "feed": "https://blog.evjang.com/feeds/posts/default", "max_posts": 20, "filter_ml": True, "fetch_article": False},
+    {"name": "Hamel-Husain", "feed": "https://hamel.dev/index.xml", "max_posts": 20, "filter_ml": True, "fetch_article": True},
 ]
 
 
@@ -474,7 +501,8 @@ def main() -> int:
         ps, st = harvest_source(cfg)
         dedup_n = 0
         for p in ps:
-            p_clean = re.sub(r"\n{2,}", "\n", p.replace("\r", "")).strip()
+            p_clean = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", p.replace("\r", ""))
+            p_clean = re.sub(r"\n{2,}", "\n", p_clean).strip()
             if len(p_clean) < MIN_CHUNK_CHARS:
                 continue
             h = hashlib.sha1(p_clean[:240].lower().encode("utf-8", errors="ignore")).hexdigest()

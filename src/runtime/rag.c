@@ -253,7 +253,7 @@ SilRagIndex* sil_rag_load_buffer(const char* buf, size_t len) {
     const char* eot = "<|endoftext|>";
     const size_t eot_len = 13u;
     for (size_t i = 0; i < len; i++) {
-        if (buf[i] == '\r') continue;
+        if (buf[i] == '\r' || buf[i] == '\0') continue;
         if (buf[i] == '<' && i + eot_len <= len && memcmp(buf + i, eot, eot_len) == 0) {
             /* Replace <|endoftext|> marker with \n\n document delimiter */
             if (clen + 2u > len + 1u) break;
