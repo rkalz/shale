@@ -40,6 +40,7 @@ EVALS_DIR = DATA_DIR / "evals"
 OUT_DOM = DOM_DIR / "22_us_law.txt"
 OUT_RAG = DATA_DIR / "rag_us_law.txt"
 OUT_MANIFEST = V7_DIR / "us_case_law_manifest.json"
+OUT_FED_MANIFEST = V7_DIR / "us_federal_circuits_manifest.json"
 
 PYDEPS = DATA_DIR / ".pydeps"
 if PYDEPS.is_dir() and str(PYDEPS) not in sys.path:
@@ -173,6 +174,28 @@ def has_overlap(text: str, grams: Set[Tuple[str, ...]]) -> bool:
         if tuple(words[i : i + 16]) in grams:
             return True
     return False
+
+
+FED_CIRCUIT_RE = re.compile(
+    r"(?:united states court of appeals|u\.s\. court of appeals|"
+    r"court of appeals for the (?:first|second|third|fourth|fifth|sixth|seventh|"
+    r"eighth|ninth|tenth|eleventh|district of columbia|federal) circuit|"
+    r"circuit court of appeals)",
+    re.IGNORECASE,
+)
+FED_EXCLUDE_RE = re.compile(
+    r"(?:district court|bankruptcy|magistrate|municipal|probate|family court|"
+    r"tax court|superior court|chancery|county court|justice court|traffic|housing)",
+    re.IGNORECASE,
+)
+
+
+def is_federal_circuit(court_name: str) -> bool:
+    if not court_name:
+        return False
+    if FED_EXCLUDE_RE.search(court_name):
+        return False
+    return bool(FED_CIRCUIT_RE.search(court_name))
 
 
 def is_high_court(court_name: str, court_code: str = "") -> bool:
@@ -380,6 +403,8 @@ def main() -> int:
     ap.add_argument("--max-opinions", type=int, default=4500, help="Max opinions to add (default: 4500)")
     ap.add_argument("--per-court-cap", type=int, default=550, help="Max opinions per court for diversity (default: 550)")
     ap.add_argument("--max-shards", type=int, default=3, help="Max shards to download per HF repo (default: 3)")
+    ap.add_argument("--include-federal-circuits", action="store_true", help="Include the 13 U.S. Courts of Appeals alongside high courts")
+    ap.add_argument("--federal-circuits-only", action="store_true", help="Mine only the 13 U.S. Courts of Appeals (reuses cached shards)")
     args = ap.parse_args()
 
     t0 = time.time()
@@ -396,6 +421,7 @@ def main() -> int:
     total_b = 0
     source_used = "none"
 
+    cached_cold = sorted(RAW_DIR.glob("harvard-lil_cold-cases_*.parquet"))
     hf_candidates = [
         "harvard-lil/cold-cases",
         "free-law/courtlistener",
@@ -404,7 +430,11 @@ def main() -> int:
     for repo in hf_candidates:
         if len(dom_new) >= 200 and total_b >= target_b:
             break
-        _repo, shards = iter_hf_repo_parquet(repo, max_shards=args.max_shards)
+        if repo == "harvard-lil/cold-cases" and cached_cold:
+            shards = cached_cold[: args.max_shards]
+            log(f"[CACHE] Reusing {len(shards)} cached harvard-lil/cold-cases shard(s) (zero download)")
+        else:
+            _repo, shards = iter_hf_repo_parquet(repo, max_shards=args.max_shards)
         if not shards:
             continue
         source_used = repo
@@ -424,10 +454,20 @@ def main() -> int:
                     name, court, year, text = extract_opinion_text(row)
                     if not name or not court or len(text) < 600:
                         continue
-                    if not is_high_court(court):
-                        continue
-                    # Cap individual state courts (allow higher cap for SCOTUS)
-                    c_cap = max(args.per_court_cap, 1200) if "united states" in court.lower() or "scotus" in court.lower() else args.per_court_cap
+                    if args.federal_circuits_only:
+                        if not is_federal_circuit(court):
+                            continue
+                    elif args.include_federal_circuits:
+                        if not (is_high_court(court) or is_federal_circuit(court)):
+                            continue
+                    else:
+                        if not is_high_court(court):
+                            continue
+                    # Cap individual courts for diversity (allow higher cap for SCOTUS)
+                    if args.federal_circuits_only:
+                        c_cap = args.per_court_cap
+                    else:
+                        c_cap = max(args.per_court_cap, 1200) if "united states" in court.lower() or "scotus" in court.lower() else args.per_court_cap
                     if court_counts[court] >= c_cap:
                         continue
                     tkey = norm_key(f"{court}|{name}|{year}")[:160]
@@ -523,7 +563,8 @@ def main() -> int:
         "rag_sha256": sha256_file(OUT_RAG),
         "elapsed_sec": round(time.time() - t0, 2),
     }
-    OUT_MANIFEST.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    manifest_out = OUT_FED_MANIFEST if args.federal_circuits_only else OUT_MANIFEST
+    manifest_out.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     log(
         f"[CASE-LAW DONE] source={source_used} added_dom={added_dom:,} added_rag={added_rag:,} "
         f"drop_ov={dropped_ov} courts={len(court_counts)} | "
