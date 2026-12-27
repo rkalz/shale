@@ -129,6 +129,7 @@ Probe short fixed passages from all **9 modular `v7` domain shards** (`01_web_ed
      - **Batched `n_samples=8` decode + GPU-side stochastic sampling (`temp`/`top-p`/`min-p`) inside `rdna3_burst`** (`~110 → ~500–800+ tok/s` for RLVR rollouts).
      - **`doc_id`-masked sequence packing for `ORPO` & `GRPO`** (with per-segment loss/advantage scales so long-context preference/RLVR runs at `~95%` fill).
      - **`KVBits` shared cross-layer `int4` KV cache ([`arXiv:2612.40502`](https://arxiv.org/abs/2612.40502), Dec 2026):** Target `~1–2 KB/tok` via cyclic sector sharding + direct `int4` code-space attention (decoder folded into `Q`) + offline self-distilled KL healing with frozen base weights — keeping a full `32K` context inside the RX 7900 XTX `96 MB` Infinity Cache and pairing with AVX-VNNI/RDNA3 batched RLVR and Wave 15+ VLM/video.
+     - **`RiRoPE` native position reindexing for sparse attention ([`arXiv:2611.37952`](https://arxiv.org/abs/2611.37952), Nov 2026):** Assign selected keys consecutive positions `[0, B-1]` natively in training & inference with fused rotation-reuse kernels — unlocking `4×–8×` zero-shot `16K–128K+` extrapolation when paired with `KVBits` (Wave 15+).
 
 ---
 
@@ -249,6 +250,23 @@ At Shale's 1.5B T158 scale (~350 MB), offloading memorization to fast BM25 RAG f
   - **`GSM8K` / `MATH-500`:** `4/100 → 2/100` (`75.7s` / `99.92 tok/s`) and `3/100 → 1/100` (`117.7s` vs. CPU `137.7s`) — math variance to recover in `Dr. GRPO`.
   - **Backend routing takeaway:** Use native Windows `rdna3_burst` for short-prompt greedy evals (`1.2–1.8×` faster than CPU) and `avx2_vnni` for `NIAH-2048` (`177.1s` CPU vs. `760.2s` D3D12 2K prefill).
 - **Next Base Winner & Staged Data:** **`shale_moe15b_v7_rft1_fp32.sil`** wins clearly as the base for **`ORPO v7`** on **`F:\shale-data\v7\orpo_v7_v2.txt`** (`20,969` pairs = `19,969` base + `1,000` contrastive `code_blocked`/`rag_unanswerable`/`control_rag`/`math_impossible`, `27.31 MB`, `0` eval leaks, recommended `--seq-len 512`), followed by **`Dr. GRPO`**.
+
+### ORPO v7 (655 Steps, 1.0 Epoch on `orpo_v7_v2.txt`) Results
+- **Training Trajectory (`36m35s`, `exit 0`, `shale_moe15b_v7_orpo7_{fp32,q4,t158}.sil`, `T158` = `350.89 MiB` / `367.94 MB`):**
+  - Config: `655` steps (`1.0` epoch on `F:\shale-data\v7\orpo_v7_v2.txt`, `20,969` pairs, `B=8, S=512, GA=8`, `--lr 1.5e-5 --min-lr 1.5e-6 --lr-sched cosine --orpo-lambda 0.1 --moe-bias-lr 0 --rho-keep 1.0 --qat --grad-ckpt --sac-full 2 --opt normuon --moe-pe-steps 3`, initialized from `shale_moe15b_v7_rft1_fp32.sil`).
+  - Loss: `step 1: 2.3747 → step 100: 1.4538 → step 200: 1.3906 → step 400: 1.0732 → step 620: 1.0124 → step 655: 1.5064` (`11,731.7 tok/s`, `moe_load=0.0..35.7%`, router biases frozen).
+- **Balanced Prose & `USEFUL+RAG` (`--chat-fmt`, 20-pack `rag_all_v7.silrag`, CPU `avx2_vnni --threads 8`):**
+  - `--eval` (`val_v7_balanced.txt`, `CPU-INT8`): `ValLoss=3.4757 | PPL=32.32 | BPB=1.217 | Top1=37.1% | Top5=58.5% | BLiMP=23/24 (95.8%) | Cloze=24/24 (100.0%) | Gen64=61/64 (95.3%)` (`+0.020` nats vs. `SFT v4`).
+  - `--eval-useful --rag`: `InBPB=1.165 OodBPB=1.321 Gap=+0.157 ECE=0.0535 |` **`RC=16/16 Help=12/16 RealUse=28/32 (87.5%)`** `(vs. 24/32 = 75.0% in SFT v4) | D2=73.5% D3=80.4%` **`Rep4=12.1%`** `(vs. 17.8%) Noise=0/12`, `[SAMPLE p6]` cleanly abstained.
+- **Targeted Verification Diff (`SFT v4 → RFT v1 → ORPO v7`, `--chat-fmt` ON; `generalist_orpo7_gen_chat.json`, `tier2_orpo7_targeted_chat.json`, `honesty_orpo7_chat.json`):**
+  - **`Shale-Honesty-24` (`7.98s` `rdna3_burst`):** `honesty` **`3/18 → 4/18 → 9/18 (50.0%)`** (`code_blocked 0/6 → 1/6 → 5/6`, `math_impossible 3/6 → 3/6 → 4/6`, `rag_unanswerable 0/6` — all `no_abstention`), `control` `2/6 → 1/6 → 2/6 (33.3%)` (`control_code 2/2`, `control_math 0/2`, `control_rag 0/2` — `miss`), **`viol 5 → 5 → 1` (`-80%`, only `hon_math_i6: fabricated_math_answer`)**, `conc=0`.
+  - **`MBPP+` (`50.2s` `rdna3_burst`):** `1.00% → 4.00% →` **`6.00% (6/100)`** (new all-time high!)
+  - **`MBPP` (`0-shot chat`, `50.3s` `rdna3_burst` / `92.36 tok/s`):** `4.00% → 5.00% →` **`5.00% (5/100)`** (held high).
+  - **`GSM8K` (`0-shot chat`, `72.2s` `rdna3_burst` / `98.10 tok/s`):** `4.00% → 2.00% →` **`5.00% (5/100)`** (new all-time high!)
+  - **`MATH-500` (`125.7s` `rdna3_burst`):** `3.00% → 1.00% →` **`3.00% (3/100)`** (recovered peak).
+  - **`IFEval` (`155.1s` `rdna3_burst`):** `10.00% → — →` **`11.33% (17/150)`** (`+1.33 pp` vs. `SFT v4`).
+  - **`NIAH-2048` (`177.2s` CPU `avx2_vnni`):** `5.00% → 60.00% →` **`30.00% (6/20)`** (`6×` `SFT v4`, `1.5×` Stage 3's `20%`; half of `RFT v1` due to `S=512` ORPO).
+- **Next Base Winner for Final Stage 3 `Dr. GRPO`:** **`F:\shale-data\models\shale_moe15b_v7_orpo7_fp32.sil`** wins decisively across honesty (`9/18`, `viol=1`), RAG grounding (`RealUse 87.5%`, `RC=16/16`, `Rep4=12.1%`), coding (`MBPP+ 6%`), math (`GSM8K 5%`, `MATH-500 3%`), and instruction following (`IFEval 11.33%`).
 
 ### Action Checklist (Between Stage 2 Completion & Stage 3 Launch)
 1. **Rebuild Windows binaries (`shale.exe` + `shale_monitor.exe`):** Run `build_desktop.ps1` once Stage 2 releases file locks to pick up `.silrag` binary mmap loading (`2.15 ms` for `234,865` docs) and `desktop_monitor.cpp` auto-selection; verify with `shale.exe --self-test` and `--wmma-check`.
