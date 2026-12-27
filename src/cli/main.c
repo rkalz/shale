@@ -399,18 +399,9 @@ static int load_sft_dataset(const SilBpe* bpe, const char* path, int32_t S,
     return (count > 0) ? 0 : -1;
 }
 
-static void pack_masked_pair(const int32_t* ptoks, int32_t np, int32_t* rtoks, int32_t nr, int32_t S,
-                             int32_t* dst_i, int32_t* dst_t) {
-    if (np + nr > S) nr = S - np;
-    if (nr < 1) nr = 1;
-    rtoks[nr++] = BPE_EOS_ID;
-    for (int32_t k = 0; k < S; k++) { dst_i[k] = BPE_EOS_ID; dst_t[k] = -1; }
-    for (int32_t k = 0; k < np - 1; k++) { dst_i[k] = ptoks[k]; dst_t[k] = -1; }
-    dst_i[np - 1] = ptoks[np - 1];
-    dst_t[np - 1] = rtoks[0];
-    for (int32_t j = 0; j < nr - 1 && (np + j) < S; j++) {
-        dst_i[np + j] = rtoks[j];
-        dst_t[np + j] = rtoks[j + 1];
+static void sanitize_content_toks(int32_t* toks, int32_t n) {
+    for (int32_t i = 0; i < n; i++) {
+        if (toks[i] == BPE_EOS_ID) toks[i] = 1;
     }
 }
 
@@ -435,15 +426,17 @@ static int load_orpo_dataset(const SilBpe* bpe, const char* path, int32_t S,
     clean[clen] = '\0';
     free(raw);
 
-    size_t cap = 64, count = 0;
-    int32_t* w_in  = (int32_t*)malloc(cap * (size_t)S * sizeof(int32_t));
-    int32_t* w_tgt = (int32_t*)malloc(cap * (size_t)S * sizeof(int32_t));
-    int32_t* l_in  = (int32_t*)malloc(cap * (size_t)S * sizeof(int32_t));
-    int32_t* l_tgt = (int32_t*)malloc(cap * (size_t)S * sizeof(int32_t));
-    int32_t* ptoks = (int32_t*)malloc((size_t)(S + 64) * sizeof(int32_t));
-    int32_t* wtoks = (int32_t*)malloc((size_t)(S + 64) * sizeof(int32_t));
-    int32_t* ltoks = (int32_t*)malloc((size_t)(S + 64) * sizeof(int32_t));
+    typedef struct {
+        const char* p_start;
+        size_t      p_len;
+        const char* w_start;
+        size_t      w_len;
+        const char* l_start;
+        size_t      l_len;
+    } OrpoSpan;
 
+    size_t span_cap = 1024u, n_spans = 0u;
+    OrpoSpan* spans = (OrpoSpan*)malloc(span_cap * sizeof(OrpoSpan));
     char* cur = clean;
     while (*cur) {
         while (*cur == '\n' || *cur == ' ' || *cur == '\t') cur++;
@@ -456,39 +449,133 @@ static int load_orpo_dataset(const SilBpe* bpe, const char* path, int32_t S,
         char* rj = ch ? strstr(ch + 8, "\nRejected:") : NULL;
         if (ch && rj) {
             size_t raw_plen = (size_t)(ch - cur);
-            char* pbuf = (char*)malloc(raw_plen + 24u);
-            if (pbuf) {
-                memcpy(pbuf, cur, raw_plen);
-                memcpy(pbuf + raw_plen, "\nAssistant: ", 13u);
-                const char* wptr = ch + 8;
-                if (*wptr == ' ') wptr++;
-                size_t wlen = (size_t)(rj - wptr);
-                const char* lptr = rj + 10;
-                if (*lptr == ' ') lptr++;
-                size_t llen = strlen(lptr);
-
-                int32_t np = bpe_encode(bpe, pbuf, raw_plen + 12u, ptoks, S - 4);
-                int32_t nw = bpe_encode(bpe, wptr, wlen, wtoks, S);
-                int32_t nl = bpe_encode(bpe, lptr, llen, ltoks, S);
-                free(pbuf);
-                if (np >= 1 && nw >= 1 && nl >= 1 && (S - np) >= 2) {
-                    if (count >= cap) {
-                        cap *= 2u;
-                        w_in  = (int32_t*)realloc(w_in,  cap * (size_t)S * sizeof(int32_t));
-                        w_tgt = (int32_t*)realloc(w_tgt, cap * (size_t)S * sizeof(int32_t));
-                        l_in  = (int32_t*)realloc(l_in,  cap * (size_t)S * sizeof(int32_t));
-                        l_tgt = (int32_t*)realloc(l_tgt, cap * (size_t)S * sizeof(int32_t));
-                    }
-                    pack_masked_pair(ptoks, np, wtoks, nw, S, w_in + count * (size_t)S, w_tgt + count * (size_t)S);
-                    pack_masked_pair(ptoks, np, ltoks, nl, S, l_in + count * (size_t)S, l_tgt + count * (size_t)S);
-                    count++;
+            const char* wptr = ch + 8;
+            if (*wptr == ' ') wptr++;
+            size_t wlen = (size_t)(rj - wptr);
+            const char* lptr = rj + 10;
+            if (*lptr == ' ') lptr++;
+            size_t llen = strlen(lptr);
+            if (raw_plen > 0 && wlen > 0 && llen > 0) {
+                if (n_spans >= span_cap) {
+                    span_cap *= 2u;
+                    spans = (OrpoSpan*)realloc(spans, span_cap * sizeof(OrpoSpan));
                 }
+                spans[n_spans].p_start = cur;
+                spans[n_spans].p_len   = raw_plen;
+                spans[n_spans].w_start = wptr;
+                spans[n_spans].w_len   = wlen;
+                spans[n_spans].l_start = lptr;
+                spans[n_spans].l_len   = llen;
+                n_spans++;
             }
         }
         cur = (*end == '\0' && (size_t)(end - clean) < clen) ? (end + 2) : end;
     }
 
-    free(ptoks); free(wtoks); free(ltoks); free(clean);
+    /* Deterministic Fisher-Yates shuffle so packed rows mix domains evenly */
+    uint32_t rng = 20260402u;
+    for (size_t i = n_spans; i > 1; i--) {
+        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+        size_t j = (size_t)(rng % (uint32_t)i);
+        OrpoSpan tmp = spans[i - 1];
+        spans[i - 1] = spans[j];
+        spans[j] = tmp;
+    }
+
+    size_t cap = 64u, count = 0u, packed_pairs = 0u;
+    uint64_t real_w = 0ULL, real_l = 0ULL;
+    int32_t* w_in  = (int32_t*)malloc(cap * (size_t)S * sizeof(int32_t));
+    int32_t* w_tgt = (int32_t*)malloc(cap * (size_t)S * sizeof(int32_t));
+    int32_t* l_in  = (int32_t*)malloc(cap * (size_t)S * sizeof(int32_t));
+    int32_t* l_tgt = (int32_t*)malloc(cap * (size_t)S * sizeof(int32_t));
+    int32_t* ptoks = (int32_t*)malloc((size_t)(S + 64) * sizeof(int32_t));
+    int32_t* wtoks = (int32_t*)malloc((size_t)(S + 64) * sizeof(int32_t));
+    int32_t* ltoks = (int32_t*)malloc((size_t)(S + 64) * sizeof(int32_t));
+    size_t pb_cap = 4096u;
+    char* pbuf = (char*)malloc(pb_cap);
+    int have_row = 0;
+    int32_t cur_w = 0, cur_l = 0;
+
+    for (size_t si = 0; si < n_spans; si++) {
+        size_t need_pb = spans[si].p_len + 24u;
+        if (need_pb > pb_cap) {
+            pb_cap = need_pb * 2u;
+            pbuf = (char*)realloc(pbuf, pb_cap);
+        }
+        memcpy(pbuf, spans[si].p_start, spans[si].p_len);
+        memcpy(pbuf + spans[si].p_len, "\nAssistant: ", 13u);
+
+        int32_t np = bpe_encode(bpe, pbuf, spans[si].p_len + 12u, ptoks, S - 3);
+        int32_t nw = bpe_encode(bpe, spans[si].w_start, spans[si].w_len, wtoks, S);
+        int32_t nl = bpe_encode(bpe, spans[si].l_start, spans[si].l_len, ltoks, S);
+        if (np < 1 || nw < 1 || nl < 1) continue;
+        if (np + nw > S - 1) nw = (S - 1) - np;
+        if (np + nl > S - 1) nl = (S - 1) - np;
+        if (nw < 1 || nl < 1) continue;
+        sanitize_content_toks(ptoks, np);
+        sanitize_content_toks(wtoks, nw);
+        sanitize_content_toks(ltoks, nl);
+
+        int32_t need_w = np + nw + 1;
+        int32_t need_l = np + nl + 1;
+        if (have_row && (cur_w + need_w > S || cur_l + need_l > S)) {
+            count++;
+            have_row = 0;
+            cur_w = 0;
+            cur_l = 0;
+        }
+        if (!have_row) {
+            if (count >= cap) {
+                cap *= 2u;
+                w_in  = (int32_t*)realloc(w_in,  cap * (size_t)S * sizeof(int32_t));
+                w_tgt = (int32_t*)realloc(w_tgt, cap * (size_t)S * sizeof(int32_t));
+                l_in  = (int32_t*)realloc(l_in,  cap * (size_t)S * sizeof(int32_t));
+                l_tgt = (int32_t*)realloc(l_tgt, cap * (size_t)S * sizeof(int32_t));
+            }
+            int32_t* rw_i = w_in  + count * (size_t)S;
+            int32_t* rw_t = w_tgt + count * (size_t)S;
+            int32_t* rl_i = l_in  + count * (size_t)S;
+            int32_t* rl_t = l_tgt + count * (size_t)S;
+            for (int32_t k = 0; k < S; k++) {
+                rw_i[k] = BPE_EOS_ID; rw_t[k] = -1;
+                rl_i[k] = BPE_EOS_ID; rl_t[k] = -1;
+            }
+            have_row = 1;
+            cur_w = 0;
+            cur_l = 0;
+        }
+
+        int32_t* dw_i = w_in  + count * (size_t)S + cur_w;
+        int32_t* dw_t = w_tgt + count * (size_t)S + cur_w;
+        for (int32_t k = 0; k < np - 1; k++) { dw_i[k] = ptoks[k]; dw_t[k] = -1; }
+        dw_i[np - 1] = ptoks[np - 1]; dw_t[np - 1] = wtoks[0];
+        for (int32_t j = 0; j < nw - 1; j++) { dw_i[np + j] = wtoks[j]; dw_t[np + j] = wtoks[j + 1]; }
+        dw_i[np + nw - 1] = wtoks[nw - 1]; dw_t[np + nw - 1] = BPE_EOS_ID;
+        dw_i[np + nw]     = BPE_EOS_ID;    dw_t[np + nw]     = -1;
+
+        int32_t* dl_i = l_in  + count * (size_t)S + cur_l;
+        int32_t* dl_t = l_tgt + count * (size_t)S + cur_l;
+        for (int32_t k = 0; k < np - 1; k++) { dl_i[k] = ptoks[k]; dl_t[k] = -1; }
+        dl_i[np - 1] = ptoks[np - 1]; dl_t[np - 1] = ltoks[0];
+        for (int32_t j = 0; j < nl - 1; j++) { dl_i[np + j] = ltoks[j]; dl_t[np + j] = ltoks[j + 1]; }
+        dl_i[np + nl - 1] = ltoks[nl - 1]; dl_t[np + nl - 1] = BPE_EOS_ID;
+        dl_i[np + nl]     = BPE_EOS_ID;    dl_t[np + nl]     = -1;
+
+        cur_w += need_w;
+        cur_l += need_l;
+        real_w += (uint64_t)need_w;
+        real_l += (uint64_t)need_l;
+        packed_pairs++;
+    }
+    if (have_row && (cur_w > 0 || cur_l > 0)) count++;
+
+    printf("[ORPO] Packed %zu pairs -> %zu rows (S=%d, fill_w=%.1f%%, fill_l=%.1f%%, eot_sep=%d)\n",
+           packed_pairs, count, S,
+           count ? (100.0 * (double)real_w / ((double)count * (double)S)) : 0.0,
+           count ? (100.0 * (double)real_l / ((double)count * (double)S)) : 0.0,
+           BPE_EOS_ID);
+
+    free(pbuf); free(spans); free(ptoks); free(wtoks); free(ltoks); free(clean);
     *out_w_in = w_in; *out_w_tgt = w_tgt;
     *out_l_in = l_in; *out_l_tgt = l_tgt;
     *out_n    = count;
@@ -516,22 +603,26 @@ static size_t unescape_tsv_field(const char* src, size_t slen, char* dst, size_t
 /* Format per line: <advantage_float>\t<prompt_esc>\t<response_esc> */
 static int load_grpo_dataset(const SilBpe* bpe, const char* path, int32_t S,
                              int32_t** out_in, int32_t** out_tgt,
-                             float** out_adv, size_t* out_n) {
+                             float** out_adv, float** out_tok_adv, size_t* out_n) {
     FILE* f = fopen(path, "rb");
     if (!f) { fprintf(stderr, "[GRPO] Cannot open %s\n", path); return -1; }
-    size_t cap = 64u, count = 0u;
-    int32_t* in_arr  = (int32_t*)malloc(cap * (size_t)S * sizeof(int32_t));
-    int32_t* tgt_arr = (int32_t*)malloc(cap * (size_t)S * sizeof(int32_t));
-    float*   adv_arr = (float*)malloc(cap * sizeof(float));
-    int32_t* ptoks   = (int32_t*)malloc((size_t)(S + 64) * sizeof(int32_t));
-    int32_t* rtoks   = (int32_t*)malloc((size_t)(S + 64) * sizeof(int32_t));
+
+    typedef struct {
+        float  adv;
+        char*  prompt;
+        size_t plen;
+        char*  resp;
+        size_t rlen;
+    } GrpoRec;
+
+    size_t rcap = 128u, n_recs = 0u;
+    GrpoRec* recs = (GrpoRec*)malloc(rcap * sizeof(GrpoRec));
     size_t lcap = 16384u, tcap = 16384u;
     char* line = (char*)malloc(lcap);
     char* pbuf = (char*)malloc(tcap);
     char* rbuf = (char*)malloc(tcap);
-    if (!in_arr || !tgt_arr || !adv_arr || !ptoks || !rtoks || !line || !pbuf || !rbuf) {
-        free(in_arr); free(tgt_arr); free(adv_arr); free(ptoks); free(rtoks);
-        free(line); free(pbuf); free(rbuf);
+    if (!recs || !line || !pbuf || !rbuf) {
+        free(recs); free(line); free(pbuf); free(rbuf);
         fclose(f);
         return -1;
     }
@@ -579,30 +670,110 @@ static int load_grpo_dataset(const SilBpe* bpe, const char* path, int32_t S,
         size_t rlen = unescape_tsv_field(res, re_len, rbuf, tcap);
         if (plen == 0 || rlen == 0) continue;
 
-        int32_t np = bpe_encode(bpe, pbuf, plen, ptoks, S - 4);
-        int32_t nr = bpe_encode(bpe, rbuf, rlen, rtoks, S);
-        if (np >= 1 && nr >= 1 && (S - np) >= 2) {
-            if (count >= cap) {
-                cap *= 2u;
-                in_arr  = (int32_t*)realloc(in_arr,  cap * (size_t)S * sizeof(int32_t));
-                tgt_arr = (int32_t*)realloc(tgt_arr, cap * (size_t)S * sizeof(int32_t));
-                adv_arr = (float*)realloc(adv_arr,   cap * sizeof(float));
-            }
-            pack_masked_pair(ptoks, np, rtoks, nr, S,
-                             in_arr + count * (size_t)S,
-                             tgt_arr + count * (size_t)S);
-            adv_arr[count] = adv;
-            count++;
+        if (n_recs >= rcap) {
+            rcap *= 2u;
+            recs = (GrpoRec*)realloc(recs, rcap * sizeof(GrpoRec));
         }
+        char* pc = (char*)malloc(plen + 1u);
+        char* rc = (char*)malloc(rlen + 1u);
+        memcpy(pc, pbuf, plen + 1u);
+        memcpy(rc, rbuf, rlen + 1u);
+        recs[n_recs].adv    = adv;
+        recs[n_recs].prompt = pc;
+        recs[n_recs].plen   = plen;
+        recs[n_recs].resp   = rc;
+        recs[n_recs].rlen   = rlen;
+        n_recs++;
     }
-
     fclose(f);
     free(rbuf); free(pbuf); free(line);
+
+    /* Deterministic Fisher-Yates shuffle so packed rows mix prompts & advantages */
+    uint32_t rng = 20260403u;
+    for (size_t i = n_recs; i > 1; i--) {
+        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+        size_t j = (size_t)(rng % (uint32_t)i);
+        GrpoRec tmp = recs[i - 1];
+        recs[i - 1] = recs[j];
+        recs[j] = tmp;
+    }
+
+    size_t cap = 64u, count = 0u, packed_rollouts = 0u;
+    uint64_t total_real_toks = 0ULL;
+    int32_t* in_arr      = (int32_t*)malloc(cap * (size_t)S * sizeof(int32_t));
+    int32_t* tgt_arr     = (int32_t*)malloc(cap * (size_t)S * sizeof(int32_t));
+    float*   adv_arr     = (float*)malloc(cap * sizeof(float));
+    float*   tok_adv_arr = (float*)malloc(cap * (size_t)S * sizeof(float));
+    int32_t* ptoks       = (int32_t*)malloc((size_t)(S + 64) * sizeof(int32_t));
+    int32_t* rtoks       = (int32_t*)malloc((size_t)(S + 64) * sizeof(int32_t));
+    int have_row = 0;
+    int32_t cur_pos = 0;
+
+    for (size_t ri = 0; ri < n_recs; ri++) {
+        int32_t np = bpe_encode(bpe, recs[ri].prompt, recs[ri].plen, ptoks, S - 3);
+        int32_t nr = bpe_encode(bpe, recs[ri].resp,   recs[ri].rlen, rtoks, S);
+        if (np < 1 || nr < 1) continue;
+        if (np + nr > S - 1) nr = (S - 1) - np;
+        if (nr < 1) continue;
+        sanitize_content_toks(ptoks, np);
+        sanitize_content_toks(rtoks, nr);
+        int32_t need = np + nr + 1;
+
+        if (have_row && cur_pos + need > S) {
+            count++;
+            have_row = 0;
+            cur_pos = 0;
+        }
+        if (!have_row) {
+            if (count >= cap) {
+                cap *= 2u;
+                in_arr      = (int32_t*)realloc(in_arr,      cap * (size_t)S * sizeof(int32_t));
+                tgt_arr     = (int32_t*)realloc(tgt_arr,     cap * (size_t)S * sizeof(int32_t));
+                adv_arr     = (float*)realloc(adv_arr,       cap * sizeof(float));
+                tok_adv_arr = (float*)realloc(tok_adv_arr,   cap * (size_t)S * sizeof(float));
+            }
+            int32_t* r_i = in_arr      + count * (size_t)S;
+            int32_t* r_t = tgt_arr     + count * (size_t)S;
+            float*   r_a = tok_adv_arr + count * (size_t)S;
+            for (int32_t k = 0; k < S; k++) { r_i[k] = BPE_EOS_ID; r_t[k] = -1; r_a[k] = 0.0f; }
+            adv_arr[count] = 1.0f;
+            have_row = 1;
+            cur_pos = 0;
+        }
+
+        int32_t* di = in_arr      + count * (size_t)S + cur_pos;
+        int32_t* dt = tgt_arr     + count * (size_t)S + cur_pos;
+        float*   da = tok_adv_arr + count * (size_t)S + cur_pos;
+        float adv = recs[ri].adv;
+        for (int32_t k = 0; k < np - 1; k++) { di[k] = ptoks[k]; dt[k] = -1; da[k] = 0.0f; }
+        di[np - 1] = ptoks[np - 1]; dt[np - 1] = rtoks[0]; da[np - 1] = adv;
+        for (int32_t j = 0; j < nr - 1; j++) {
+            di[np + j] = rtoks[j];
+            dt[np + j] = rtoks[j + 1];
+            da[np + j] = adv;
+        }
+        di[np + nr - 1] = rtoks[nr - 1]; dt[np + nr - 1] = BPE_EOS_ID; da[np + nr - 1] = adv;
+        di[np + nr]     = BPE_EOS_ID;    dt[np + nr]     = -1;         da[np + nr]     = 0.0f;
+
+        cur_pos += need;
+        total_real_toks += (uint64_t)need;
+        packed_rollouts++;
+    }
+    if (have_row && cur_pos > 0) count++;
+
+    printf("[GRPO] Packed %zu rollouts -> %zu rows (S=%d, fill=%.1f%%, eot_sep=%d)\n",
+           packed_rollouts, count, S,
+           count ? (100.0 * (double)total_real_toks / ((double)count * (double)S)) : 0.0,
+           BPE_EOS_ID);
+
+    for (size_t ri = 0; ri < n_recs; ri++) { free(recs[ri].prompt); free(recs[ri].resp); }
+    free(recs);
     free(rtoks); free(ptoks);
-    *out_in  = in_arr;
-    *out_tgt = tgt_arr;
-    *out_adv = adv_arr;
-    *out_n   = count;
+    *out_in      = in_arr;
+    *out_tgt     = tgt_arr;
+    *out_adv     = adv_arr;
+    *out_tok_adv = tok_adv_arr;
+    *out_n       = count;
     return (count > 0) ? 0 : -1;
 }
 
@@ -1282,13 +1453,14 @@ int main(int argc, char** argv) {
         int32_t* grpo_in = NULL;
         int32_t* grpo_tgt = NULL;
         float*   grpo_adv = NULL;
+        float*   grpo_tok_adv = NULL;
         if (grpo_mode) {
-            if (load_grpo_dataset(bpe, corpus, seq_len, &grpo_in, &grpo_tgt, &grpo_adv, &grpo_n) != 0) {
+            if (load_grpo_dataset(bpe, corpus, seq_len, &grpo_in, &grpo_tgt, &grpo_adv, &grpo_tok_adv, &grpo_n) != 0) {
                 fprintf(stderr, "[GRPO] No valid adv\\tprompt\\tresponse rows in %s\n", corpus);
                 bpe_free(bpe);
                 return 1;
             }
-            printf("[GRPO] Loaded %zu advantage-weighted rollouts from %s (S=%d, clip=%.2f)\n", grpo_n, corpus, seq_len, grpo_clip);
+            printf("[GRPO] Loaded %zu packed GRPO rows from %s (S=%d, clip=%.2f)\n", grpo_n, corpus, seq_len, grpo_clip);
         } else if (orpo_mode) {
             if (load_orpo_dataset(bpe, corpus, seq_len, &orpo_w_in, &orpo_w_tgt, &orpo_l_in, &orpo_l_tgt, &orpo_n) != 0) {
                 fprintf(stderr, "[ORPO] No valid User/Chosen/Rejected pairs in %s\n", corpus);
@@ -1386,7 +1558,7 @@ int main(int argc, char** argv) {
         opts.ckpt_every   = ckpt_every;
         opts.eval_every   = eval_every;
         opts.profile_gpu  = profile_gpu;
-        opts.eot_id       = (orpo_mode || grpo_mode) ? -1 : (sft_mode ? BPE_EOS_ID : ((bpe->mode == BPE_MODE_SHALE) ? BPE_EOS_ID : ((bpe->eot_id >= 0) ? bpe->eot_id : bpe->eos_id)));
+        opts.eot_id       = (sft_mode || orpo_mode || grpo_mode) ? BPE_EOS_ID : ((bpe->mode == BPE_MODE_SHALE) ? BPE_EOS_ID : ((bpe->eot_id >= 0) ? bpe->eot_id : bpe->eos_id));
         opts.seed         = custom_seed ? custom_seed : def_seed;
         opts.out_prefix   = prefix;
         opts.resume_path  = resume_path;
@@ -1410,6 +1582,7 @@ int main(int argc, char** argv) {
         opts.grpo_in       = grpo_in;
         opts.grpo_tgt      = grpo_tgt;
         opts.grpo_adv      = grpo_adv;
+        opts.grpo_tok_adv  = grpo_tok_adv;
         opts.grpo_n_seqs   = grpo_n;
         opts.ckpt_keep     = ckpt_keep;
         opts.sac_full_layers = sac_full_layers;
@@ -1478,6 +1651,7 @@ int main(int argc, char** argv) {
         free(grpo_in);
         free(grpo_tgt);
         free(grpo_adv);
+        free(grpo_tok_adv);
         bpe_free(bpe);
         if (!fp32) return 1;
 

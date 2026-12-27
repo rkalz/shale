@@ -1762,7 +1762,7 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
     const bool use_rho_ref       = (use_rho && opts->rho_ref_u8 != nullptr && opts->rho_ref_n > 0ULL && !sft_ok);
     const float rho_ref_scale    = (opts->rho_ref_scale > 0.0f) ? opts->rho_ref_scale : 0.05f;
     const float rho_drop_top     = (opts->rho_drop_top >= 0.0f) ? opts->rho_drop_top : (use_rho_ref ? 0.0f : 0.02f);
-    const bool use_doc_mask      = (!orpo_ok && !grpo_ok && opts->eot_id >= 0);
+    const bool use_doc_mask      = (opts->eot_id >= 0);
     const bool use_mtp           = (opts->mtp_enable != 0 && !orpo_ok && !grpo_ok);
     const float mtp_weight       = (opts->mtp_weight > 0.0f) ? opts->mtp_weight : 0.3f;
     const uint32_t ar_s_blk      = (uint32_t)sil_attnres_block_size((int32_t)L);
@@ -2058,11 +2058,11 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
     ctx.alloc_buf(&gnorm_part_buf, (VkDeviceSize)(9u + L * 15u) * 256ULL * 4ULL);
     ctx.alloc_buf(&gnorm_sq, 256);
     if (orpo_ok) {
-        ctx.alloc_buf(&d_seq_scales, (VkDeviceSize)B * 4ULL);
+        ctx.alloc_buf(&d_seq_scales, (VkDeviceSize)BS * 4ULL);
     }
     if (grpo_ok) {
-        ctx.alloc_buf(&d_seq_scales_ring[0], (VkDeviceSize)B * 4ULL);
-        ctx.alloc_buf(&d_seq_scales_ring[1], (VkDeviceSize)B * 4ULL);
+        ctx.alloc_buf(&d_seq_scales_ring[0], (VkDeviceSize)BS * 4ULL);
+        ctx.alloc_buf(&d_seq_scales_ring[1], (VkDeviceSize)BS * 4ULL);
     }
     if (use_rho) {
         ctx.alloc_buf(&d_ref_losses, (VkDeviceSize)BS * 4ULL);
@@ -2126,7 +2126,7 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
 
     const VkDeviceSize moe_cnt_rb_off = (((VkDeviceSize)((uint64_t)ga * BS + 8ULL + (uint64_t)ga * 3ULL) * 4ULL) + 15ULL) & ~15ULL;
     const VkDeviceSize rb_total_bytes = moe_cnt_rb_off + (VkDeviceSize)n_moe_layers * E * 4ULL;
-    VkDeviceSize up_need = (VkDeviceSize)(9u * BS + 528u + B) * 4ULL;
+    VkDeviceSize up_need = (VkDeviceSize)(10u * BS + 528u) * 4ULL;
     if ((VkDeviceSize)n_moe_layers * E * 4ULL > up_need) up_need = (VkDeviceSize)n_moe_layers * E * 4ULL;
     ctx.ensure_up(up_need);
     ctx.ensure_rb(rb_total_bytes);
@@ -2496,7 +2496,10 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
     float last_mtp_loss = 0.0f;
     std::vector<uint32_t> mb_valid((size_t)ga, 0u);
     std::vector<uint32_t> mb_valid_t2((size_t)ga, 0u);
-    std::vector<float> h_seq_scales((size_t)B, 0.0f);
+    std::vector<float> h_seq_scales((size_t)BS, 0.0f);
+    std::vector<double> orpo_sw((size_t)S, 0.0), orpo_sl((size_t)S, 0.0);
+    std::vector<uint32_t> orpo_cw((size_t)S, 0u), orpo_cl((size_t)S, 0u);
+    std::vector<float> orpo_scw((size_t)S, 0.0f), orpo_scl((size_t)S, 0.0f);
 
     for (int step = start_step + 1; step <= opts->steps; step++) {
         float qat_alpha = 0.0f;
@@ -2519,6 +2522,8 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
         double orpo_step_loss = 0.0;
         float sq_sum = 0.0f;
         uint64_t total_valid_toks = 0;
+        uint64_t total_orpo_pairs = 0;
+        uint64_t total_grpo_segs = 0;
 
         for (int g = 0; g < ga; g++) {
             uint32_t valid_cnt = 0;
@@ -2544,23 +2549,30 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
                     }
                 }
             } else if (grpo_ok) {
+                double grpo_den = (opts->grpo_norm_len > 0) ? (double)opts->grpo_norm_len : (double)S;
                 for (uint32_t b = 0; b < B; b++) {
                     size_t si = (size_t)(vk_xorshift32(&rng) % (uint32_t)opts->grpo_n_seqs);
                     const int32_t* gi_row = opts->grpo_in + si * (size_t)S;
                     const int32_t* gt_row = opts->grpo_tgt + si * (size_t)S;
-                    uint32_t rv = 0u;
+                    const float*   ga_row = opts->grpo_tok_adv ? (opts->grpo_tok_adv + si * (size_t)S) : nullptr;
+                    float row_adv = opts->grpo_adv[si];
+                    if (row_adv > grpo_clip) row_adv = grpo_clip;
+                    else if (row_adv < -grpo_clip) row_adv = -grpo_clip;
                     for (uint32_t s = 0; s < S; s++) {
                         int32_t ti = gi_row[s], tt = gt_row[s];
                         h_in[b * S + s] = (ti >= 0 && (uint32_t)ti < V) ? ti : 0;
-                        if (tt >= 0 && (uint32_t)tt < V) { h_tgt[b * S + s] = tt; valid_cnt++; rv++; }
-                        else h_tgt[b * S + s] = -1;
+                        if (tt >= 0 && (uint32_t)tt < V) {
+                            h_tgt[b * S + s] = tt;
+                            valid_cnt++;
+                            float adv = ga_row ? ga_row[s] : row_adv;
+                            if (adv > grpo_clip) adv = grpo_clip;
+                            else if (adv < -grpo_clip) adv = -grpo_clip;
+                            h_seq_scales[b * S + s] = (float)((double)adv * (grpo_amp / grpo_den));
+                        } else {
+                            h_tgt[b * S + s] = -1;
+                            h_seq_scales[b * S + s] = 0.0f;
+                        }
                     }
-                    float adv = opts->grpo_adv[si];
-                    if (adv > grpo_clip) adv = grpo_clip;
-                    else if (adv < -grpo_clip) adv = -grpo_clip;
-                    /* Dr. GRPO (arXiv:2503.20783): constant denominator removes length bias */
-                    double grpo_den = (opts->grpo_norm_len > 0) ? (double)opts->grpo_norm_len : (double)S;
-                    h_seq_scales[b] = (rv > 0u) ? (float)((double)adv * (grpo_amp / grpo_den)) : 0.0f;
                 }
             } else if (sft_ok) {
                 for (uint32_t b = 0; b < B; b++) {
@@ -2601,6 +2613,23 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
                     for (uint32_t s = 0; s < S; s++) {
                         h_doc_id[b * S + s] = doc;
                         if (h_in[b * S + s] == opts->eot_id) doc++;
+                    }
+                }
+            }
+            if (grpo_ok) {
+                for (uint32_t b = 0; b < B; b++) {
+                    if (use_doc_mask) {
+                        uint32_t last_doc = 0xFFFFFFFFu;
+                        for (uint32_t s = 0; s < S; s++) {
+                            if (h_tgt[b * S + s] >= 0 && h_doc_id[b * S + s] != last_doc) {
+                                last_doc = h_doc_id[b * S + s];
+                                total_grpo_segs++;
+                            }
+                        }
+                    } else {
+                        for (uint32_t s = 0; s < S; s++) {
+                            if (h_tgt[b * S + s] >= 0) { total_grpo_segs++; break; }
+                        }
                     }
                 }
             }
@@ -2659,7 +2688,7 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
             const VkDeviceSize off_mtpi   = (VkDeviceSize)(6u * BS + 520u) * 4ULL;
             const VkDeviceSize off_tgt2   = (VkDeviceSize)(7u * BS + 520u) * 4ULL;
             const VkDeviceSize off_scales = (VkDeviceSize)(8u * BS + 520u) * 4ULL;
-            const VkDeviceSize off_doc    = (VkDeviceSize)(8u * BS + 524u + B) * 4ULL;
+            const VkDeviceSize off_doc    = (VkDeviceSize)(9u * BS + 524u) * 4ULL;
             uint8_t* up_b = (uint8_t*)ctx.stage_up_ring_ptr[slot];
             memcpy(up_b, h_in, (size_t)BS * 4u);
             memcpy(up_b + (size_t)BS * 4u, h_tgt, (size_t)BS * 4u);
@@ -2667,7 +2696,7 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
             memcpy(up_b + (size_t)(3u * BS + 256u) * 4u, h_csr_off, (size_t)(n_chunks + 1u) * 4u);
             memcpy(up_b + (size_t)(4u * BS + 516u) * 4u, h_csr_pos, (size_t)BS * 4u);
             if (use_rho_ref) memcpy(up_b + off_ref, h_ref_loss, (size_t)BS * 4u);
-            if (grpo_ok) memcpy(up_b + off_scales, h_seq_scales.data(), (size_t)B * 4u);
+            if (grpo_ok) memcpy(up_b + off_scales, h_seq_scales.data(), (size_t)BS * 4u);
             if (use_doc_mask) memcpy(up_b + off_doc, h_doc_id, (size_t)BS * 4u);
             if (use_mtp) {
                 memcpy(up_b + off_mtpi, h_mtp_in, (size_t)BS * 4u);
@@ -2740,7 +2769,7 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
             ctx.copy_buf(&ctx.stage_up_ring[slot], &emb_off, (VkDeviceSize)(n_chunks + 1u) * 4ULL, (VkDeviceSize)(3u * BS + 256u) * 4ULL, 0);
             ctx.copy_buf(&ctx.stage_up_ring[slot], &emb_pos, (VkDeviceSize)BS * 4ULL, (VkDeviceSize)(4u * BS + 516u) * 4ULL, 0);
             if (use_rho_ref) ctx.copy_buf(&ctx.stage_up_ring[slot], &d_ref_losses, (VkDeviceSize)BS * 4ULL, off_ref, 0);
-            if (grpo_ok) ctx.copy_buf(&ctx.stage_up_ring[slot], &d_seq_scales_ring[slot], (VkDeviceSize)B * 4ULL, off_scales, 0);
+            if (grpo_ok) ctx.copy_buf(&ctx.stage_up_ring[slot], &d_seq_scales_ring[slot], (VkDeviceSize)BS * 4ULL, off_scales, 0);
             if (use_doc_mask) ctx.copy_buf(&ctx.stage_up_ring[slot], &d_doc_id, (VkDeviceSize)BS * 4ULL, off_doc, 0);
             if (use_mtp) {
                 ctx.copy_buf(&ctx.stage_up_ring[slot], &ids_mtp_in, (VkDeviceSize)BS * 4ULL, off_mtpi, 0);
@@ -2768,50 +2797,80 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
                 ctx.copy_buf(&losses, &ctx.stage_rb, (VkDeviceSize)BS * 4ULL, 0, (VkDeviceSize)g * BS * 4ULL);
                 ctx.end_and_wait();
                 double mb_orpo = 0.0;
+                uint32_t mb_pairs = 0u;
                 uint32_t n_pairs = B / 2u;
+                std::fill(h_seq_scales.begin(), h_seq_scales.end(), 0.0f);
                 void* rp = nullptr;
                 if (ctx.vkMapMemory(ctx.dev, ctx.stage_rb.mem, (VkDeviceSize)g * BS * 4ULL, (VkDeviceSize)BS * 4ULL, 0, &rp) == VK_SUCCESS) {
                     const float* lf = (const float*)rp;
                     for (uint32_t p = 0; p < n_pairs; p++) {
                         uint32_t rw = 2u * p, rl = 2u * p + 1u;
-                        double sw = 0.0, sl = 0.0;
-                        uint32_t cw = 0u, cl = 0u;
+                        uint32_t max_d = 0u;
+                        std::fill(orpo_sw.begin(), orpo_sw.end(), 0.0);
+                        std::fill(orpo_sl.begin(), orpo_sl.end(), 0.0);
+                        std::fill(orpo_cw.begin(), orpo_cw.end(), 0u);
+                        std::fill(orpo_cl.begin(), orpo_cl.end(), 0u);
+                        std::fill(orpo_scw.begin(), orpo_scw.end(), 0.0f);
+                        std::fill(orpo_scl.begin(), orpo_scl.end(), 0.0f);
                         for (uint32_t s = 0; s < S; s++) {
-                            if (h_tgt[rw * S + s] >= 0) { sw += lf[rw * S + s]; cw++; }
-                            if (h_tgt[rl * S + s] >= 0) { sl += lf[rl * S + s]; cl++; }
+                            if (h_tgt[rw * S + s] >= 0) {
+                                uint32_t dw = use_doc_mask ? h_doc_id[rw * S + s] : 0u;
+                                if (dw < S) { orpo_sw[dw] += lf[rw * S + s]; orpo_cw[dw]++; if (dw > max_d) max_d = dw; }
+                            }
+                            if (h_tgt[rl * S + s] >= 0) {
+                                uint32_t dl = use_doc_mask ? h_doc_id[rl * S + s] : 0u;
+                                if (dl < S) { orpo_sl[dl] += lf[rl * S + s]; orpo_cl[dl]++; if (dl > max_d) max_d = dl; }
+                            }
                         }
-                        double avg_w = (cw > 0u) ? (sw / (double)cw) : 0.0;
-                        double avg_l = (cl > 0u) ? (sl / (double)cl) : 0.0;
-                        double pw = exp(-avg_w);
-                        double pl = exp(-avg_l);
-                        if (pw < 1e-7) pw = 1e-7; else if (pw > 1.0 - 1e-4) pw = 1.0 - 1e-4;
-                        if (pl < 1e-7) pl = 1e-7; else if (pl > 1.0 - 1e-4) pl = 1.0 - 1e-4;
-                        double delta = log(pw / (1.0 - pw)) - log(pl / (1.0 - pl));
-                        double l_or = (delta >= 0.0) ? log1p(exp(-delta)) : (-delta + log1p(exp(delta)));
-                        double sig_neg = 1.0 / (1.0 + exp(delta));
-                        double g_coef = (double)orpo_lam * sig_neg;
-                        h_seq_scales[rw] = (cw > 0u) ? (float)((1.0 + g_coef / (1.0 - pw)) * (orpo_amp / (double)cw)) : 0.0f;
-                        h_seq_scales[rl] = (cl > 0u) ? (float)((-g_coef / (1.0 - pl)) * (orpo_amp / (double)cl)) : 0.0f;
-                        mb_orpo += avg_w + (double)orpo_lam * l_or;
+                        for (uint32_t d_idx = 0; d_idx <= max_d; d_idx++) {
+                            uint32_t cw = orpo_cw[d_idx], cl = orpo_cl[d_idx];
+                            if (cw == 0u || cl == 0u) continue;
+                            double avg_w = orpo_sw[d_idx] / (double)cw;
+                            double avg_l = orpo_sl[d_idx] / (double)cl;
+                            double pw = exp(-avg_w);
+                            double pl = exp(-avg_l);
+                            if (pw < 1e-7) pw = 1e-7; else if (pw > 1.0 - 1e-4) pw = 1.0 - 1e-4;
+                            if (pl < 1e-7) pl = 1e-7; else if (pl > 1.0 - 1e-4) pl = 1.0 - 1e-4;
+                            double delta = log(pw / (1.0 - pw)) - log(pl / (1.0 - pl));
+                            double l_or = (delta >= 0.0) ? log1p(exp(-delta)) : (-delta + log1p(exp(delta)));
+                            double sig_neg = 1.0 / (1.0 + exp(delta));
+                            double g_coef = (double)orpo_lam * sig_neg;
+                            orpo_scw[d_idx] = (float)((1.0 + g_coef / (1.0 - pw)) * (orpo_amp / (double)cw));
+                            orpo_scl[d_idx] = (float)((-g_coef / (1.0 - pl)) * (orpo_amp / (double)cl));
+                            mb_orpo += avg_w + (double)orpo_lam * l_or;
+                            mb_pairs++;
+                            total_orpo_pairs++;
+                        }
+                        for (uint32_t s = 0; s < S; s++) {
+                            if (h_tgt[rw * S + s] >= 0) {
+                                uint32_t dw = use_doc_mask ? h_doc_id[rw * S + s] : 0u;
+                                if (dw < S) h_seq_scales[rw * S + s] = orpo_scw[dw];
+                            }
+                            if (h_tgt[rl * S + s] >= 0) {
+                                uint32_t dl = use_doc_mask ? h_doc_id[rl * S + s] : 0u;
+                                if (dl < S) h_seq_scales[rl * S + s] = orpo_scl[dl];
+                            }
+                        }
                     }
                     ctx.vkUnmapMemory(ctx.dev, ctx.stage_rb.mem);
                 }
-                orpo_step_loss += mb_orpo / (double)n_pairs;
-                ctx.upload(&d_seq_scales, h_seq_scales.data(), (VkDeviceSize)B * 4ULL);
+                orpo_step_loss += (mb_pairs > 0u) ? (mb_orpo / (double)mb_pairs) : 0.0;
+                ctx.upload(&d_seq_scales, h_seq_scales.data(), (VkDeviceSize)BS * 4ULL);
                 ctx.begin();
-                /* Pass 2: chunked ORPO LM fwd + CE bwd + scale + LM dW/dX */
+                /* Pass 2: chunked ORPO LM fwd + CE bwd + per-token packed scale + LM dW/dX */
                 for (uint32_t c0 = 0; c0 < BS; c0 += ce_chunk) {
                     VkTBuf h_sl   = ctx.f16_B.sub((VkDeviceSize)c0 * d * 2ULL, (VkDeviceSize)ce_chunk * d * 2ULL);
                     VkTBuf tgt_sl = ids_tgt.sub((VkDeviceSize)c0 * 4ULL, (VkDeviceSize)ce_chunk * 4ULL);
                     VkTBuf los_sl = losses.sub((VkDeviceSize)c0 * 4ULL, (VkDeviceSize)ce_chunk * 4ULL);
                     VkTBuf din_sl = d_in.sub((VkDeviceSize)c0 * d * 4ULL, (VkDeviceSize)ce_chunk * d * 4ULL);
+                    VkTBuf sc_sl  = d_seq_scales.sub((VkDeviceSize)c0 * 4ULL, (VkDeviceSize)ce_chunk * 4ULL);
                     ctx.dispatch_wmma(1u, &h_sl, &lm_ptr->w16, &logits, ce_chunk, V_pad, d, 0u);
                     float ce_scale = (valid_cnt > 0u) ? 1.0f : 0.0f;
                     uint32_t p_ce[16] = { ce_chunk, V, V_pad, vk_as_u32(ce_scale), 1u, use_softcap };
                     const VkTBuf* b_ce[8] = { &logits, &tgt_sl, &ctx.f16_A, &los_sl };
                     ctx.dispatch_op(ctx.p_ce, p_ce, b_ce, ce_chunk);
-                    uint32_t p_sc[16] = { ce_chunk, S, V_pad, 0u, c0 };
-                    const VkTBuf* b_sc[8] = { &ctx.f16_A, &d_seq_scales };
+                    uint32_t p_sc[16] = { ce_chunk, S, V_pad, 1u, 0u };
+                    const VkTBuf* b_sc[8] = { &ctx.f16_A, &sc_sl };
                     uint32_t tot_u = ce_chunk * (V_pad >> 1);
                     ctx.dispatch_op(ctx.p_scale_rows_f16, p_sc, b_sc, (tot_u + 255u) / 256u, 1u, 1u, true);
                     ctx.cur_wmma_bkt = 3;
@@ -2845,8 +2904,9 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
                         uint32_t tot_u = ce_chunk * (V_pad >> 1);
                         ctx.dispatch_op(ctx.p_scale_rows_f16, p_sc, b_sc, (tot_u + 255u) / 256u, 1u, 1u, true);
                     } else if (grpo_ok) {
-                        uint32_t p_sc[16] = { ce_chunk, S, V_pad, 0u, c0 };
-                        const VkTBuf* b_sc[8] = { &ctx.f16_A, &d_seq_scales_ring[slot] };
+                        VkTBuf sc_sl = d_seq_scales_ring[slot].sub((VkDeviceSize)c0 * 4ULL, (VkDeviceSize)ce_chunk * 4ULL);
+                        uint32_t p_sc[16] = { ce_chunk, S, V_pad, 1u, 0u };
+                        const VkTBuf* b_sc[8] = { &ctx.f16_A, &sc_sl };
                         uint32_t tot_u = ce_chunk * (V_pad >> 1);
                         ctx.dispatch_op(ctx.p_scale_rows_f16, p_sc, b_sc, (tot_u + 255u) / 256u, 1u, 1u, true);
                     }
@@ -3299,9 +3359,9 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
         last_mtp_loss = use_mtp ? (float)(step_mtp_loss / (double)ga) : 0.0f;
 
         float inv_tok = orpo_ok
-            ? (1.0f / (float)(orpo_amp * (double)(B / 2u) * (double)ga))
+            ? (1.0f / (float)(orpo_amp * (double)(total_orpo_pairs > 0u ? total_orpo_pairs : 1u)))
             : (grpo_ok
-               ? (1.0f / (float)(grpo_amp * (double)B * (double)ga))
+               ? (1.0f / (float)(grpo_amp * (double)(total_grpo_segs > 0u ? total_grpo_segs : 1u)))
                : ((total_valid_toks > 0u) ? (1.0f / (float)total_valid_toks) : 1.0f));
         float norm = sqrtf(sq_sum) * inv_tok;
         float clip = (opts->grad_clip > 0.0f) ? opts->grad_clip : 1.0f;

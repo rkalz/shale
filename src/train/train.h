@@ -79,6 +79,7 @@ typedef struct {
     const int32_t*  grpo_in;
     const int32_t*  grpo_tgt;
     const float*    grpo_adv;
+    const float*    grpo_tok_adv;
     size_t          grpo_n_seqs;
     /* Wave 13: rolling FP32 snapshots for WSM + Selective Activation Checkpointing */
     int             ckpt_keep;

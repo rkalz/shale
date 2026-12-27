@@ -1500,7 +1500,10 @@ int eval_gen_batch_tsv(const char* model_path, const char* bpe_path,
     int32_t max_seq = m->cfg.max_seq_len;
     int32_t tok_cap = max_seq + 512;
     int32_t bos = eval_bos_id(bpe);
-    int need_logits = (temp > 1e-5f || rep_pen > 1.0001f);
+    int use_gpu_burst_sample = (sil_engine_can_burst_sample(eng) &&
+                                fabsf(rep_pen - 1.0f) < 1e-6f &&
+                                (temp <= 1e-5f || min_p > 0.0f || top_p >= 0.999f));
+    int need_logits = (!use_gpu_burst_sample && (temp > 1e-5f || rep_pen > 1.0001f));
     float* logits = need_logits ? (float*)malloc((size_t)V * sizeof(float)) : NULL;
     float* first_logits = (logits && n_samples > 1) ? (float*)malloc((size_t)V * sizeof(float)) : NULL;
     int32_t* ptoks = (int32_t*)malloc((size_t)tok_cap * sizeof(int32_t));
@@ -1564,7 +1567,7 @@ int eval_gen_batch_tsv(const char* model_path, const char* bpe_path,
                                 : (1337u ^ ((uint32_t)(n_prompts * 2654435761u) + (uint32_t)(k * 40503u)));
             if (rng == 0u) rng = 1u;
 
-            if (n_samples > 1 && !use_first_cache) {
+            if (n_samples > 1 && !use_first_cache && !use_gpu_burst_sample) {
                 /* Greedy multi-sample fallback (uncommon): keep KV consistent */
                 sil_engine_reset_kv(eng);
                 if (n_pre > 0) sil_engine_prefill(eng, ptoks, n_pre, 0);
@@ -1577,7 +1580,7 @@ int eval_gen_batch_tsv(const char* model_path, const char* bpe_path,
             size_t out_len = 0;
             out_buf[0] = '\0';
             int gen = 0;
-            int can_burst = (!logits && sil_engine_can_burst(eng));
+            int can_burst = (!logits && (use_gpu_burst_sample || sil_engine_can_burst(eng)));
             for (int step = 0; step < max_new && pos < max_seq - 1; ) {
                 int stopped = 0;
                 if (can_burst) {
@@ -1585,7 +1588,16 @@ int eval_gen_batch_tsv(const char* model_path, const char* bpe_path,
                     if (chunk > 32) chunk = 32;
                     if (pos + chunk > max_seq - 1) chunk = max_seq - 1 - pos;
                     int32_t btoks[32];
-                    if (chunk > 0 && sil_engine_forward_burst(eng, tok, pos, chunk, btoks) == 0) {
+                    int brc = -1;
+                    if (chunk > 0) {
+                        if (use_gpu_burst_sample) {
+                            rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+                            brc = sil_engine_forward_burst_sample(eng, tok, pos, chunk, temp, min_p, rng, btoks);
+                        } else {
+                            brc = sil_engine_forward_burst(eng, tok, pos, chunk, btoks);
+                        }
+                    }
+                    if (brc == 0) {
                         for (int bi = 0; bi < chunk; bi++) {
                             int32_t next = btoks[bi];
                             if (hist_len < tok_cap) history[hist_len++] = next;

@@ -166,6 +166,14 @@ class TestVerifiers(unittest.TestCase):
                 kept += 1
         self.assertEqual(kept, 3)
 
+    def test_true_false_claim(self):
+        self.assertEqual(V.verify_true_false_claim("True. Water peaks near 4 C.", True)[0], True)
+        self.assertEqual(V.verify_true_false_claim("False, it is Au not Ag.", False)[0], True)
+        self.assertEqual(V.verify_true_false_claim("True, that is right.", False)[0], False)
+        self.assertEqual(V.verify_true_false_claim("The statement is incorrect.", False)[0], True)
+        self.assertEqual(V.verify_true_false_claim("It could be true or false.", True)[0], False)
+        self.assertEqual(V.verify_true_false_claim("I am not sure about that.", True)[0], False)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -412,7 +412,8 @@ struct SilD3d12PcState {
         sil_d3d12_pc_uav_barrier(cl);
     }
 
-    void record_forward_step(int32_t token, int32_t pos, int read_tok_from_gpu, uint32_t out_slot, int skip_lm) {
+    void record_forward_step(int32_t token, int32_t pos, int read_tok_from_gpu, uint32_t out_slot, int skip_lm,
+                             float temp = 0.0f, float min_p = 0.0f, uint32_t rng_seed = 0u) {
         uint32_t d = (uint32_t)cfg.d_model;
         uint32_t q_dim = (uint32_t)(cfg.n_heads * cfg.head_dim);
         uint32_t d_ff = (uint32_t)cfg.d_ff;
@@ -556,7 +557,13 @@ struct SilD3d12PcState {
         }
 
         cl->SetPipelineState(pso_argmax);
-        uint32_t pam[16] = { (uint32_t)cfg.vocab_size, out_slot };
+        uint32_t pam[16] = {
+            (uint32_t)cfg.vocab_size,
+            out_slot,
+            (temp > 0.0f) ? as_u32(temp) : 0u,
+            (min_p > 0.0f) ? as_u32(min_p) : 0u,
+            rng_seed
+        };
         set_consts(pam);
         set_srv(0, logits.va);
         set_uav(0, out_tok.va);
@@ -867,8 +874,9 @@ extern "C" int32_t d3d12_pc_forward_token(SilD3d12PcState* g, int32_t token, int
     return tok;
 }
 
-extern "C" int d3d12_pc_forward_burst(SilD3d12PcState* g, int32_t first_token, int32_t start_pos,
-                                      int n_steps, int32_t* out_toks) {
+extern "C" int d3d12_pc_forward_burst_sample(SilD3d12PcState* g, int32_t first_token, int32_t start_pos,
+                                             int n_steps, float temp, float min_p, uint32_t rng_seed,
+                                             int32_t* out_toks) {
     if (!g || n_steps <= 0) return -1;
     if (n_steps > 256) n_steps = 256;
     if (start_pos < 0 || start_pos + n_steps > g->cfg.max_seq_len) return -1;
@@ -876,7 +884,9 @@ extern "C" int d3d12_pc_forward_burst(SilD3d12PcState* g, int32_t first_token, i
     g->alloc->Reset();
     g->cl->Reset(g->alloc, nullptr);
     for (int i = 0; i < n_steps; i++) {
-        g->record_forward_step(first_token, start_pos + i, (i > 0) ? 1 : 0, (uint32_t)i, 0);
+        uint32_t step_seed = (temp > 0.0f) ? (rng_seed ^ ((uint32_t)i * 0x9e3779b9u)) : 0u;
+        g->record_forward_step(first_token, start_pos + i, (i > 0) ? 1 : 0, (uint32_t)i, 0,
+                               temp, min_p, step_seed);
     }
     g->cl->CopyBufferRegion(g->rb_tok, 0, g->out_tok.res, 0, (uint64_t)n_steps * 4ULL);
     g->cl->Close();
@@ -892,6 +902,11 @@ extern "C" int d3d12_pc_forward_burst(SilD3d12PcState* g, int32_t first_token, i
         g->rb_tok->Unmap(0, &wr);
     }
     return 0;
+}
+
+extern "C" int d3d12_pc_forward_burst(SilD3d12PcState* g, int32_t first_token, int32_t start_pos,
+                                      int n_steps, int32_t* out_toks) {
+    return d3d12_pc_forward_burst_sample(g, first_token, start_pos, n_steps, 0.0f, 0.0f, 0u, out_toks);
 }
 
 extern "C" int d3d12_pc_prefill_tokens(SilD3d12PcState* g, const int32_t* tokens, int n_tokens, int32_t start_pos) {

@@ -1267,6 +1267,9 @@ SIL_WAVESIZE_ATTR
 void argmax_rdna3(uint3 gtid : SV_GroupThreadID) {
     uint V = p0;
     uint out_slot = p1; /* index inside u0 uint array for burst output */
+    uint temp_u = p2;   /* 0u = bit-exact greedy argmax; else asuint(temp) */
+    uint min_p_u = p3;  /* asuint(min_p) */
+    uint rng_seed = p4;
     uint tid = gtid.x;
     float bv = -1e30f;
     uint  bi = 0u;
@@ -1276,6 +1279,52 @@ void argmax_rdna3(uint3 gtid : SV_GroupThreadID) {
     }
     g_am_val[tid] = bv;
     g_am_idx[tid] = bi;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint s = 128u; s > 0u; s >>= 1) {
+        if (tid < s) {
+            float rv = g_am_val[tid + s];
+            uint  ri = g_am_idx[tid + s];
+            if (rv > g_am_val[tid] || (rv == g_am_val[tid] && ri < g_am_idx[tid])) {
+                g_am_val[tid] = rv;
+                g_am_idx[tid] = ri;
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (temp_u == 0u) {
+        if (tid == 0u) u0.Store(out_slot << 2, g_am_idx[0]);
+        return;
+    }
+
+    float max_v = g_am_val[0];
+    uint  max_i = g_am_idx[0];
+    GroupMemoryBarrierWithGroupSync();
+
+    float temp = max(asfloat(temp_u), 1e-6f);
+    float min_p = asfloat(min_p_u);
+    float cut = (min_p > 0.0f) ? (max_v + temp * log(min_p)) : -1e30f;
+
+    float sbv = -1e30f;
+    uint  sbi = max_i;
+    for (uint i = tid; i < V; i += 256u) {
+        float v = asfloat(t0.Load(i << 2));
+        if (v >= cut) {
+            uint h = rng_seed ^ (out_slot * 2654435761u) ^ (i * 2246822519u);
+            h ^= h >> 16;
+            h *= 2246822507u;
+            h ^= h >> 13;
+            h *= 3266489909u;
+            h ^= h >> 16;
+            float u = ((float)(h >> 8) + 0.5f) * (1.0f / 16777216.0f);
+            float score = (v - max_v) / temp - log(-log(u));
+            if (score > sbv || (score == sbv && i < sbi)) {
+                sbv = score;
+                sbi = i;
+            }
+        }
+    }
+    g_am_val[tid] = sbv;
+    g_am_idx[tid] = sbi;
     GroupMemoryBarrierWithGroupSync();
     for (uint s = 128u; s > 0u; s >>= 1) {
         if (tid < s) {
