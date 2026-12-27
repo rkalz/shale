@@ -78,6 +78,21 @@ class TestShalePythonRepl(unittest.TestCase):
         self.assertIn("<output>\n399\n</output>", str(out["final_transcript"]))
         self.assertIn("#### 399", str(out["final_transcript"]))
 
+    def test_multiturn_think_python_loop(self) -> None:
+        out = R.solve_with_python_loop(
+            prompt="Compute 19 * 21.\n",
+            max_turns=3,
+            think_mode=True,
+            mock_responses=[
+                "<think>\nLet me verify 19 * 21 with Python:\n<python>\n19 * 21\n</python>",
+                "So 19 * 21 = 399.\n</think>\nThe product is 399.\n#### 399",
+            ],
+        )
+        self.assertEqual(out["n_tool_calls"], 1)
+        self.assertTrue(out["has_think"])
+        self.assertIn("<output>\n399\n</output>", str(out["think_text"]))
+        self.assertTrue(str(out["final_answer"]).endswith("#### 399"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

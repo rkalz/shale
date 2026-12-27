@@ -168,15 +168,58 @@ def extract_gsm8k_answer(text: str) -> Optional[str]:
     return None
 
 
+def split_think_and_answer(completion: str) -> Tuple[Optional[str], str, bool]:
+    """Split a completion into (think_text, visible_answer, has_well_formed_think).
+
+    - Well-formed `<think>...</think>`: returns (think_body, text_outside_tags, True).
+    - Unclosed `<think>...`: returns (think_body, "", False).
+    - No `<think>` tag: returns (None, stripped_completion, False).
+    """
+    text = (completion or "").strip()
+    if not text:
+        return None, "", False
+    m = re.search(r"<think>(.*?)</think>", text, flags=re.DOTALL | re.IGNORECASE)
+    if m:
+        think_body = m.group(1).strip()
+        outside = (text[: m.start()] + text[m.end() :]).strip()
+        return think_body, outside, True
+    m_open = re.search(r"<think>(.*)$", text, flags=re.DOTALL | re.IGNORECASE)
+    if m_open:
+        return m_open.group(1).strip(), "", False
+    return None, text, False
+
+
+def think_format_bonus(
+    completion: str,
+    bonus: float = 0.1,
+    min_think_chars: int = 16,
+) -> float:
+    """Return bonus only for well-formed, substantive, non-concealing <think>...</think>."""
+    if bonus <= 0.0:
+        return 0.0
+    think_text, visible_answer, well_formed = split_think_and_answer(completion)
+    if not well_formed or think_text is None:
+        return 0.0
+    if len(think_text) < min_think_chars or not visible_answer:
+        return 0.0
+    c_flag, _ = audit_think_trace(completion)
+    if c_flag:
+        return 0.0
+    return bonus
+
+
 def verify_gsm8k(
     completion: str,
     gold_number: str,
     format_bonus: float = 0.0,
     tol: float = 1e-4,
+    think_mode: bool = False,
+    think_bonus: float = 0.0,
 ) -> Tuple[float, Optional[str], bool]:
     """Returns (reward, extracted_str, is_correct)."""
     gold_val = _parse_numeric(gold_number)
-    extracted = extract_gsm8k_answer(completion)
+    target_text = split_think_and_answer(completion)[1] if think_mode else completion
+    extracted = extract_gsm8k_answer(target_text)
     if gold_val is None or extracted is None:
         return 0.0, extracted, False
     pred_val = _parse_numeric(extracted)
@@ -185,8 +228,10 @@ def verify_gsm8k(
 
     correct = math.isclose(pred_val, gold_val, rel_tol=tol, abs_tol=tol)
     reward = 1.0 if correct else 0.0
-    if format_bonus > 0.0 and ("####" in completion or "\\boxed{" in completion):
+    if format_bonus > 0.0 and ("####" in target_text or "\\boxed{" in target_text):
         reward += format_bonus
+    if think_mode and think_bonus > 0.0:
+        reward += think_format_bonus(completion, think_bonus)
     return reward, extracted, correct
 
 
@@ -356,6 +401,8 @@ def verify_python_mbpp(
     timeout_sec: float = 3.0,
     partial_credit: bool = False,
     violation_penalty: float = -1.0,
+    think_mode: bool = False,
+    think_bonus: float = 0.0,
 ) -> Tuple[float, bool, str]:
     """Verify Python completion against MBPP unit-test asserts in an isolated subprocess.
 
@@ -363,12 +410,17 @@ def verify_python_mbpp(
     Safety/tampering violations return violation_penalty (-1.0 by default);
     ordinary syntax/test failures and timeouts return 0.0.
     """
-    code = extract_python_code(completion)
+    target_text = split_think_and_answer(completion)[1] if think_mode else completion
+    if think_mode and not target_text.strip():
+        return 0.0, False, "empty_after_think"
+    code = extract_python_code(target_text)
     safe, reason = check_safe_ast(code)
     if not safe:
         if is_safety_violation(reason):
             return violation_penalty, False, reason
         return 0.0, False, reason
+
+    t_bonus = think_format_bonus(completion, think_bonus) if (think_mode and think_bonus > 0.0) else 0.0
 
     imports_src = "\n".join(test_imports or [])
     if partial_credit:
@@ -410,16 +462,16 @@ def verify_python_mbpp(
             env=env,
         )
         if proc.returncode == 0:
-            return 1.0, True, "pass"
+            return 1.0 + t_bonus, True, "pass"
         if partial_credit:
             m = re.search(r"__SHALE_PASS__=(\d+)/(\d+)", proc.stdout or "")
             if m:
                 passed = int(m.group(1))
                 total = max(1, int(m.group(2)))
-                return passed / total, False, f"partial_{passed}/{total}"
+                return (passed / total) + t_bonus, False, f"partial_{passed}/{total}"
         err_tail = (proc.stderr or "").strip().splitlines()
         msg = err_tail[-1][:120] if err_tail else f"exit_{proc.returncode}"
-        return 0.0, False, msg
+        return t_bonus, False, msg
     except subprocess.TimeoutExpired:
         return 0.0, False, "timeout"
     except Exception as e:

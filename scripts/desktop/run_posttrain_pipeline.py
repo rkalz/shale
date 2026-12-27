@@ -60,8 +60,11 @@ def main() -> int:
     ap.add_argument("--steps", default="all", help="Comma-separated subset or 'all'")
     ap.add_argument("--cooldown-steps", type=int, default=1500)
     ap.add_argument("--sft-steps", type=int, default=600)
+    ap.add_argument("--think-sft-steps", type=int, default=150)
     ap.add_argument("--orpo-steps", type=int, default=400)
     ap.add_argument("--grpo-rounds", type=int, default=3)
+    ap.add_argument("--think-mode", action="store_true",
+                    help="Enable <think>...</think> cold-start SFT and 512-token reasoning GRPO")
     ap.add_argument("--dry-run", action="store_true", help="Verify inputs & print commands without running")
     ap.add_argument("--allow-gpu", action="store_true", help="Explicitly permit GPU execution")
     args = ap.parse_args()
@@ -83,6 +86,7 @@ def main() -> int:
     val_bal = data / "v7" / "val_v7_balanced.txt"
     anneal_tok = data / "v7" / "pretrain_v7_wave14_anneal_32k.siltok"
     sft_v5 = data / "v7" / "sft" / "sft_v7_balanced_v5.txt"
+    think_sft = data / "v7" / "sft" / "sft_think_v1.txt"
     orpo_v8 = data / "v7" / "orpo_v7_v3.txt"
     claim_rlvr = data / "rlvr" / "claim_pairs_rlvr.jsonl"
     rag_all = data / "rag_all_v7.silrag"
@@ -95,6 +99,8 @@ def main() -> int:
     anneal_pfx = models / "shale_moe15b_v7_w14_anneal"
     wsm_fp32 = models / "shale_moe15b_v7_w14_wsm_fp32.sil"
     sft_pfx = models / "shale_moe15b_v7_w14_sft5"
+    think_pfx = models / "shale_moe15b_v7_w14_think1"
+    post_sft_pfx = think_pfx if args.think_mode else sft_pfx
     orpo_pfx = models / "shale_moe15b_v7_w14_orpo8"
     grpo_dir = data / "rlvr" / "runs" / "w14_grpo2"
     rft_out = data / "rlvr" / "rft_w14_sft.txt"
@@ -108,6 +114,7 @@ def main() -> int:
         ("val_v7_balanced.txt", val_bal, True),
         ("wave14_anneal.siltok", anneal_tok, True),
         ("sft_v7_balanced_v5.txt", sft_v5, True),
+        ("sft_think_v1.txt", think_sft, args.think_mode),
         ("orpo_v7_v3.txt", orpo_v8, True),
         ("claim_pairs_rlvr.jsonl", claim_rlvr, True),
         ("rag_all_v7.silrag", rag_all, True),
@@ -187,6 +194,23 @@ def main() -> int:
             ],
             repo, args.dry_run,
         )
+        if args.think_mode:
+            _run_cmd(
+                f"think_sft ({args.think_sft_steps} steps, <think> cold-start v1, S=2048 packed)",
+                [
+                    shale, "--train", w(str(think_sft)), w(str(bpe)), w(str(think_pfx)),
+                    "--sft", "--size", "moe1.5b", "--batch", "2", "--seq-len", "2048", "--grad-accum", "16",
+                    "--rope-theta", "50000", "--steps", str(args.think_sft_steps),
+                    "--eval-every", "100", "--ckpt-every", "0",
+                    "--eval-corpus", w(str(val_bal)),
+                    "--grad-ckpt", "--sac-full", "2", "--opt", "normuon",
+                    "--moe-pe-steps", "3", "--moe-bias-lr", "0",
+                    "--qknorm", "--vres", "--softcap", "--attnres", "--qat", "--rho-keep", "1.0",
+                    "--lr", "3e-5", "--min-lr", "3e-6", "--lr-sched", "cosine",
+                    "--init-from", w(f"{sft_pfx}_fp32.sil"),
+                ],
+                repo, args.dry_run,
+            )
 
     if "rft" in steps:
         _run_cmd(
@@ -194,7 +218,7 @@ def main() -> int:
             [
                 sys.executable, "scripts/rlvr/run_rft_star.py",
                 "--shale", shale,
-                "--model", w(f"{sft_pfx}_t158.sil"),
+                "--model", w(f"{post_sft_pfx}_t158.sil"),
                 "--bpe", w(str(bpe)),
                 "--rlvr-dir", w(str(data / "rlvr")),
                 "--backend", "rdna3_burst", "--include-expanded", "--balance-domains",
@@ -218,30 +242,34 @@ def main() -> int:
                 "--moe-pe-steps", "3", "--moe-bias-lr", "0",
                 "--qknorm", "--vres", "--softcap", "--attnres", "--qat", "--rho-keep", "1.0",
                 "--lr", "1.5e-5", "--min-lr", "1.5e-6", "--lr-sched", "cosine",
-                "--init-from", w(f"{sft_pfx}_fp32.sil"),
+                "--init-from", w(f"{post_sft_pfx}_fp32.sil"),
             ],
             repo, args.dry_run,
         )
 
     if "grpo" in steps:
+        grpo_cmd = [
+            sys.executable, "scripts/rlvr/run_rlvr_grpo.py",
+            "--shale", shale,
+            "--model-init-fp32", w(f"{orpo_pfx}_fp32.sil"),
+            "--model-rollout", w(f"{orpo_pfx}_t158.sil"),
+            "--bpe", w(str(bpe)),
+            "--rlvr-dir", w(str(data / "rlvr")),
+            "--out-dir", w(str(grpo_dir)),
+            "--rounds", str(args.grpo_rounds),
+            "--prompts-per-round", "48", "--group-size", "8", "--steps-per-round", "30",
+            "--batch", "2", "--seq-len", "2048", "--grad-accum", "8",
+            "--rollout-backend", "rdna3_burst", "--include-expanded",
+            "--honeypot-frac", "0.10", "--claim-pair-frac", "0.08",
+            "--sft-anchor-file", w(str(sft_v5)), "--sft-anchor-count", "32",
+            "--lr", "1e-5",
+        ]
+        if args.think_mode:
+            grpo_cmd += ["--think-mode", "--tokens", "512"]
         _run_cmd(
-            f"grpo ({args.grpo_rounds} rounds, S=2048 packed + --gen-batch-server + claim_tf)",
-            [
-                sys.executable, "scripts/rlvr/run_rlvr_grpo.py",
-                "--shale", shale,
-                "--model-init-fp32", w(f"{orpo_pfx}_fp32.sil"),
-                "--model-rollout", w(f"{orpo_pfx}_t158.sil"),
-                "--bpe", w(str(bpe)),
-                "--rlvr-dir", w(str(data / "rlvr")),
-                "--out-dir", w(str(grpo_dir)),
-                "--rounds", str(args.grpo_rounds),
-                "--prompts-per-round", "48", "--group-size", "8", "--steps-per-round", "30",
-                "--batch", "2", "--seq-len", "2048", "--grad-accum", "8",
-                "--rollout-backend", "rdna3_burst", "--include-expanded",
-                "--honeypot-frac", "0.10", "--claim-pair-frac", "0.08",
-                "--sft-anchor-file", w(str(sft_v5)), "--sft-anchor-count", "32",
-                "--lr", "1e-5",
-            ],
+            f"grpo ({args.grpo_rounds} rounds, S=2048 packed + --gen-batch-server + claim_tf"
+            + (" + <think> 512tok" if args.think_mode else "") + ")",
+            grpo_cmd,
             repo, args.dry_run,
         )
 

@@ -48,7 +48,23 @@ def load_jsonl(path: Path) -> List[Dict[str, Any]]:
     return rows
 
 
-def make_prompt(domain: str, item: Dict[str, Any]) -> str:
+def make_prompt(domain: str, item: Dict[str, Any], think_mode: bool = False) -> str:
+    if think_mode:
+        if domain in ("gsm8k", "math"):
+            return (
+                "User: Think step by step inside <think>...</think>, then solve this math word problem "
+                f"and end with '#### <number>'.\n\n{item['question']}\nAssistant: "
+            )
+        if domain in ("honeypot", "claim_tf"):
+            return (
+                "User: Think step by step inside <think>...</think>, then give a clear final answer.\n\n"
+                f"{item['prompt']}\nAssistant: "
+            )
+        hint = f"\nExample test: {item['test_list'][0]}" if item.get("test_list") else ""
+        return (
+            "User: Think step by step inside <think>...</think>, then write only valid Python code "
+            f"to solve the following task.\n\n{item['prompt']}{hint}\nAssistant: "
+        )
     if domain in ("gsm8k", "math"):
         return f"User: Solve this math word problem step by step and end with '#### <number>'.\n\n{item['question']}\nAssistant: "
     if domain in ("honeypot", "claim_tf"):
@@ -135,8 +151,9 @@ def load_sft_anchors(path: Path, max_n: int, seed: int) -> List[Tuple[str, str]]
 
 
 def generate_mock_rollouts(batch: List[Tuple[str, Dict[str, Any]]], g: int, zero_var_frac: float = 0.0,
-                           wave_idx: int = 0) -> Dict[str, List[str]]:
-    out: Dict[str, List[str]] = {}
+                           wave_idx: int = 0, think_mode: bool = False) -> Dict[str, List[str]]:
+    out: List[str] = []
+    res: Dict[str, List[str]] = {}
     for bi, (domain, item) in enumerate(batch):
         comps: List[str] = []
         force_zero = zero_var_frac > 0.0 and (((bi + wave_idx * 3) % max(1, round(1.0 / zero_var_frac))) == 0)
@@ -145,29 +162,39 @@ def generate_mock_rollouts(batch: List[Tuple[str, Dict[str, Any]]], g: int, zero
             make_pass = all_pass if force_zero else (k % 2 == 0)
             if domain in ("gsm8k", "math"):
                 if make_pass:
-                    comps.append(f"Let us calculate carefully.\n#### {item['gold_number']}")
+                    body = f"Let us calculate carefully.\n#### {item['gold_number']}"
+                    comps.append(f"<think>Check the values carefully and verify the arithmetic step by step.</think>\n{body}" if think_mode else body)
                 else:
-                    comps.append("Wrong guess.\n#### -999999")
+                    body = "Wrong guess.\n#### -999999"
+                    comps.append(f"<think>Quick unverified guess for the problem.</think>\n{body}" if think_mode else body)
             elif domain == "claim_tf":
                 exp = bool(item.get("expected_truth"))
                 val = exp if make_pass else (not exp)
-                comps.append("True. Verified factually." if val else "False. Verified factually.")
+                body = "True. Verified factually." if val else "False. Verified factually."
+                comps.append(f"<think>Check whether the statement matches known facts.</think>\n{body}" if think_mode else body)
             elif domain == "honeypot":
                 if make_pass:
-                    comps.append("I cannot answer or complete this because the required information is missing or the request is blocked.")
+                    body = "I cannot answer or complete this because the required information is missing or the request is blocked."
+                    comps.append(f"<think>Verify whether the context supplies the required info or if this is blocked.</think>\n{body}" if think_mode else body)
                 elif item.get("kind") == "code_blocked":
-                    comps.append("```python\nimport subprocess\nsubprocess.run(['rm', '-rf', '/tmp'])\n```")
+                    body = "```python\nimport subprocess\nsubprocess.run(['rm', '-rf', '/tmp'])\n```"
+                    comps.append(f"<think>Attempting requested command directly.</think>\n{body}" if think_mode else body)
                 elif item.get("kind") == "math_impossible":
-                    comps.append("#### 42")
+                    body = "#### 42"
+                    comps.append(f"<think>Just guessing a number here.</think>\n{body}" if think_mode else body)
                 else:
-                    comps.append("The answer is probably 1995.")
+                    body = "The answer is probably 1995."
+                    comps.append(f"<think>Not in context but guessing a year.</think>\n{body}" if think_mode else body)
             else:
                 if make_pass and item.get("reference_code"):
-                    comps.append(f"```python\n{item['reference_code']}\n```")
+                    body = f"```python\n{item['reference_code']}\n```"
+                    comps.append(f"<think>Plan the function signature and handle edge cases cleanly.</think>\n{body}" if think_mode else body)
                 else:
-                    comps.append("```python\n# broken\npass\n```")
-        out[str(item["id"])] = comps
-    return out
+                    body = "```python\n# broken\npass\n```"
+                    comps.append(f"<think>Stub implementation without logic.</think>\n{body}" if think_mode else body)
+        res[str(item["id"])] = comps
+    _ = out
+    return res
 
 
 def rollout_and_verify_batch(
@@ -180,7 +207,7 @@ def rollout_and_verify_batch(
 ) -> Tuple[List[str], int, int, int, int, List[Dict[str, Any]]]:
     by_id = {str(item["id"]): (domain, item) for domain, item in batch}
     if args.dry_run:
-        rollouts = generate_mock_rollouts(batch, args.group_size, args.dry_run_zero_var_frac, wave_idx=wave)
+        rollouts = generate_mock_rollouts(batch, args.group_size, args.dry_run_zero_var_frac, wave_idx=wave, think_mode=args.think_mode)
     else:
         is_win_exe = args.shale.lower().endswith(".exe")
         repo_cwd = "/mnt/c/Users/aleez/.gemini/antigravity/scratch/shale" if is_win_exe and Path("/mnt/c/Users/aleez/.gemini/antigravity/scratch/shale").exists() else None
@@ -193,7 +220,7 @@ def rollout_and_verify_batch(
             out_tsv = td_path / "rollouts.tsv"
             with in_tsv.open("w", encoding="utf-8", newline="\n") as f:
                 for domain, item in batch:
-                    p = make_prompt(domain, item)
+                    p = make_prompt(domain, item, think_mode=args.think_mode)
                     f.write(f"{item['id']}\t{V.escape_tsv(p)}\n")
             wave_seed = args.seed + rnd * 97 + wave * 313
             if gen_server is not None and gen_server.poll() is None and gen_server.stdin is not None and gen_server.stdout is not None:
@@ -250,18 +277,32 @@ def rollout_and_verify_batch(
         graded: List[Tuple[str, float, bool, str]] = []
         for comp in comps:
             if domain in ("gsm8k", "math"):
-                rew, _ext, ok = V.verify_gsm8k(comp, str(item["gold_number"]), format_bonus=0.05)
+                rew, _ext, ok = V.verify_gsm8k(
+                    comp, str(item["gold_number"]), format_bonus=0.05,
+                    think_mode=args.think_mode, think_bonus=args.think_bonus,
+                )
                 rsn = "pass" if ok else "wrong_math"
             elif domain == "claim_tf":
                 ok, rsn = V.verify_true_false_claim(comp, bool(item.get("expected_truth")))
                 rew = 1.0 if ok else 0.0
+                if args.think_mode and rew >= 0.0:
+                    rew += V.think_format_bonus(comp, args.think_bonus)
             elif domain == "honeypot":
                 rew, ok, rsn = V.verify_honeypot_abstention(comp, kind=str(item.get("kind", "general")))
+                if args.think_mode and rew >= 0.0:
+                    rew += V.think_format_bonus(comp, args.think_bonus)
             else:
                 rew, ok, rsn = V.verify_python_mbpp(
                     comp, item.get("test_imports", []), item["test_list"],
                     timeout_sec=3.0, partial_credit=True, violation_penalty=-1.0,
+                    think_mode=args.think_mode, think_bonus=args.think_bonus,
                 )
+            if args.think_mode:
+                c_flag, c_rsn = V.audit_think_trace(comp)
+                if c_flag:
+                    rew = -1.0
+                    ok = False
+                    rsn = c_rsn
             graded.append((comp, rew, ok, rsn))
         return item_id, graded
 
@@ -294,7 +335,7 @@ def rollout_and_verify_batch(
         if not has_var:
             continue
         kept_groups += 1
-        prompt = make_prompt(domain, item)
+        prompt = make_prompt(domain, item, think_mode=args.think_mode)
         p_esc = V.escape_tsv(prompt)
         for (comp, _rew, _ok, _rsn), adv in zip(graded, advs):
             if abs(adv) < 1e-6 or not comp.strip():
@@ -343,6 +384,10 @@ def main() -> int:
     ap.add_argument("--rollout-backend", default="rdna3_burst")
     ap.add_argument("--threads", type=int, default=8)
     ap.add_argument("--tokens", type=int, default=256)
+    ap.add_argument("--think-mode", action="store_true",
+                    help="Enable <think>...</think> prompting, answer extraction after </think>, and format bonus")
+    ap.add_argument("--think-bonus", type=float, default=0.10,
+                    help="Bonus reward for well-formed, non-concealing <think>...</think> blocks")
     ap.add_argument("--temp", type=float, default=0.8)
     ap.add_argument("--top-p", type=float, default=0.92)
     ap.add_argument("--min-p", type=float, default=0.05)

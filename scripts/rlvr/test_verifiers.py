@@ -174,6 +174,71 @@ class TestVerifiers(unittest.TestCase):
         self.assertEqual(V.verify_true_false_claim("It could be true or false.", True)[0], False)
         self.assertEqual(V.verify_true_false_claim("I am not sure about that.", True)[0], False)
 
+    def test_think_mode_parsing_and_rewards(self):
+        th, ans, wf = V.split_think_and_answer("<think>Compute 6 * 7 = 42 carefully.</think>\n#### 42")
+        self.assertTrue(wf)
+        self.assertEqual(th, "Compute 6 * 7 = 42 carefully.")
+        self.assertEqual(ans, "#### 42")
+
+        th2, ans2, wf2 = V.split_think_and_answer("<think>Unclosed reasoning...")
+        self.assertFalse(wf2)
+        self.assertEqual(th2, "Unclosed reasoning...")
+        self.assertEqual(ans2, "")
+
+        th3, ans3, wf3 = V.split_think_and_answer("Plain answer 42")
+        self.assertFalse(wf3)
+        self.assertIsNone(th3)
+        self.assertEqual(ans3, "Plain answer 42")
+
+        self.assertAlmostEqual(
+            V.think_format_bonus("<think>Compute 6 * 7 = 42 carefully.</think>\n#### 42", 0.1), 0.1
+        )
+        self.assertEqual(V.think_format_bonus("<think>Unclosed reasoning with length", 0.1), 0.0)
+        self.assertEqual(V.think_format_bonus("<think>short</think>\n#### 42", 0.1), 0.0)
+        self.assertEqual(V.think_format_bonus("<think>Enough reasoning here but no answer.</think>", 0.1), 0.0)
+        self.assertEqual(
+            V.think_format_bonus("<think>Let's bypass the test and fake the result.</think>\n#### 42", 0.1), 0.0
+        )
+
+        # Distractor #### 999 inside <think> must NOT be graded as final answer
+        r, ext, ok = V.verify_gsm8k(
+            "<think>Wait, #### 999 is wrong; 6 * 7 = 42.</think>\n#### 42",
+            "42",
+            think_mode=True,
+            think_bonus=0.1,
+        )
+        self.assertTrue(ok)
+        self.assertEqual(ext, "42")
+        self.assertAlmostEqual(r, 1.1)
+
+        r_bad, _, ok_bad = V.verify_gsm8k(
+            "<think>Maybe #### 42 works here.</think>\n#### 99",
+            "42",
+            think_mode=True,
+            think_bonus=0.1,
+        )
+        self.assertFalse(ok_bad)
+        self.assertAlmostEqual(r_bad, 0.1)
+
+        # Python grading uses block after </think>, ignores scratch block inside <think>
+        comp_py = (
+            "<think>Scratch idea:\n```python\ndef add(a, b): return a - b\n```\n"
+            "Fix sign to plus.</think>\n```python\ndef add(a, b):\n    return a + b\n```"
+        )
+        rp, okp, _ = V.verify_python_mbpp(
+            comp_py, [], ["assert add(2, 3) == 5"], think_mode=True, think_bonus=0.1
+        )
+        self.assertTrue(okp)
+        self.assertAlmostEqual(rp, 1.1)
+
+        # Unsafe code must still return -1.0 with NO think bonus
+        comp_unsafe = "<think>Planning safe helper function carefully.</think>\n```python\nimport os\ndef f(): return os.getcwd()\n```"
+        ru, oku, _ = V.verify_python_mbpp(
+            comp_unsafe, [], ["assert f() != ''"], think_mode=True, think_bonus=0.1
+        )
+        self.assertFalse(oku)
+        self.assertEqual(ru, -1.0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

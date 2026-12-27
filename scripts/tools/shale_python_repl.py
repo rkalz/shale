@@ -307,9 +307,17 @@ def solve_with_python_loop(
     allow_gpu: bool = False,
     timeout_sec: float = 3.0,
     mock_responses: Optional[List[str]] = None,
+    think_mode: bool = False,
 ) -> Dict[str, object]:
     """Run multi-turn <python>...</python> -> <output>...</output> delegation loop."""
-    transcript = prompt
+    effective_prompt = prompt
+    if think_mode and "<think>" not in prompt.lower():
+        effective_prompt = (
+            "Think step by step inside <think>...</think>. "
+            "You may run safe Python inside <python>...</python> to verify calculations.\n\n"
+            + prompt
+        )
+    transcript = effective_prompt
     turns: List[Dict[str, object]] = []
     for t in range(max_turns):
         if mock_responses is not None:
@@ -336,9 +344,15 @@ def solve_with_python_loop(
             "result": res,
             "output_block": out_block,
         })
+    generated = transcript[len(effective_prompt):]
+    think_text, final_answer, has_think = V.split_think_and_answer(generated)
     return {
         "prompt": prompt,
+        "effective_prompt": effective_prompt,
         "final_transcript": transcript,
+        "think_text": think_text,
+        "final_answer": final_answer,
+        "has_think": has_think,
         "turns": turns,
         "n_tool_calls": sum(1 for x in turns if x.get("executed")),
     }
@@ -365,6 +379,7 @@ def main() -> int:
     ap.add_argument("--ctx", type=int, default=1024)
     ap.add_argument("--temp", type=float, default=0.0)
     ap.add_argument("--chat-fmt", action="store_true")
+    ap.add_argument("--think", action="store_true", help="Enable <think>...</think> tool-integrated reasoning mode")
     ap.add_argument("--mock-responses", default="", help="JSON list of mock replies for deterministic testing")
     args = ap.parse_args()
 
@@ -413,6 +428,7 @@ def main() -> int:
             allow_gpu=args.allow_gpu,
             timeout_sec=args.timeout,
             mock_responses=mocks,
+            think_mode=args.think,
         )
         print(json.dumps(out, indent=2))
         return 0
