@@ -41,6 +41,17 @@ OUT_DOM = DOM_DIR / "22_us_law.txt"
 OUT_RAG = DATA_DIR / "rag_us_law.txt"
 OUT_MANIFEST = V7_DIR / "us_case_law_manifest.json"
 OUT_FED_MANIFEST = V7_DIR / "us_federal_circuits_manifest.json"
+OUT_SPEC_MANIFEST = V7_DIR / "us_scotus_specialty_manifest.json"
+
+SCOTUS_SPECIALTY_CAPS: Dict[str, int] = {
+    "Supreme Court of the United States": 2000,
+    "Supreme Court of Delaware": 350,
+    "Court of Chancery of Delaware": 100,
+    "United States Tax Court": 300,
+    "District of Columbia Court of Appeals": 200,
+    "United States Court of Federal Claims": 200,
+    "United States Court of International Trade": 200,
+}
 
 PYDEPS = DATA_DIR / ".pydeps"
 if PYDEPS.is_dir() and str(PYDEPS) not in sys.path:
@@ -405,6 +416,7 @@ def main() -> int:
     ap.add_argument("--max-shards", type=int, default=3, help="Max shards to download per HF repo (default: 3)")
     ap.add_argument("--include-federal-circuits", action="store_true", help="Include the 13 U.S. Courts of Appeals alongside high courts")
     ap.add_argument("--federal-circuits-only", action="store_true", help="Mine only the 13 U.S. Courts of Appeals (reuses cached shards)")
+    ap.add_argument("--scotus-and-specialty", action="store_true", help="Mine SCOTUS deep set + DE Supreme/Chancery + Tax/Fed Claims/CIT/DC Appeals (reuses cached shards)")
     args = ap.parse_args()
 
     t0 = time.time()
@@ -417,6 +429,13 @@ def main() -> int:
     rag_new: List[str] = []
     court_counts: Dict[str, int] = collections.Counter()
     seen_titles: Set[str] = set()
+    existing_hdr_keys: Set[str] = set()
+    if args.scotus_and_specialty and OUT_DOM.exists():
+        for b in OUT_DOM.read_text(encoding="utf-8", errors="ignore").split("\n\n"):
+            bs = b.strip()
+            if bs:
+                existing_hdr_keys.add(norm_key(bs.splitlines()[0])[:160])
+        log(f"[CASE-LAW] Pre-loaded {len(existing_hdr_keys):,} existing 22_us_law.txt headers for fresh-only caps")
     dropped_ov = 0
     total_b = 0
     source_used = "none"
@@ -454,24 +473,29 @@ def main() -> int:
                     name, court, year, text = extract_opinion_text(row)
                     if not name or not court or len(text) < 600:
                         continue
-                    if args.federal_circuits_only:
+                    if args.scotus_and_specialty:
+                        if court not in SCOTUS_SPECIALTY_CAPS:
+                            continue
+                        c_cap = SCOTUS_SPECIALTY_CAPS[court]
+                    elif args.federal_circuits_only:
                         if not is_federal_circuit(court):
                             continue
+                        c_cap = args.per_court_cap
                     elif args.include_federal_circuits:
                         if not (is_high_court(court) or is_federal_circuit(court)):
                             continue
+                        c_cap = max(args.per_court_cap, 1200) if "united states" in court.lower() or "scotus" in court.lower() else args.per_court_cap
                     else:
                         if not is_high_court(court):
                             continue
-                    # Cap individual courts for diversity (allow higher cap for SCOTUS)
-                    if args.federal_circuits_only:
-                        c_cap = args.per_court_cap
-                    else:
                         c_cap = max(args.per_court_cap, 1200) if "united states" in court.lower() or "scotus" in court.lower() else args.per_court_cap
                     if court_counts[court] >= c_cap:
                         continue
                     tkey = norm_key(f"{court}|{name}|{year}")[:160]
                     if tkey in seen_titles:
+                        continue
+                    hdr = f"{court} | {name} ({year})" if year else f"{court} | {name}"
+                    if args.scotus_and_specialty and norm_key(hdr)[:160] in existing_hdr_keys:
                         continue
                     # Keep focused opening/holding section (<=10,000 chars)
                     excerpt = text[:10000].strip()
@@ -563,7 +587,10 @@ def main() -> int:
         "rag_sha256": sha256_file(OUT_RAG),
         "elapsed_sec": round(time.time() - t0, 2),
     }
-    manifest_out = OUT_FED_MANIFEST if args.federal_circuits_only else OUT_MANIFEST
+    manifest_out = (
+        OUT_SPEC_MANIFEST if args.scotus_and_specialty
+        else (OUT_FED_MANIFEST if args.federal_circuits_only else OUT_MANIFEST)
+    )
     manifest_out.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     log(
         f"[CASE-LAW DONE] source={source_used} added_dom={added_dom:,} added_rag={added_rag:,} "
