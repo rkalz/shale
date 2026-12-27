@@ -381,6 +381,20 @@ At Shale's 1.5B T158 scale (~350 MB), offloading memorization to fast BM25 RAG f
 
 ---
 
+## Baby Shale Self-Distillation & Retro-Memory Targets (PS2 / OG Xbox + Streaming `.silrag`)
+
+- **Target Tiers (`T158` + `INT8` KV + Quantized Tied Embeddings):**
+  - **PS2 (`32 MB` RDRAM, `~22–26 MB` usable):** **`Shale-Nano`** (`50M–75M` dense, `8K–16K` tied `INT8` embeddings, `S=512`, GQA) → **`~16–23 MB`** total RAM.
+  - **Original Xbox (`64 MB` RAM, `~48–54 MB` usable):** **`Shale-Micro`** (`135M–180M` dense, `16K` tied `INT8` embeddings, `S=1024`, GQA) → **`~39–50 MB`** total RAM.
+  - **Xbox 360 / PS3 (`512 MB` / `256 MB`):** **`Shale-Mini`** (`~800M–1.5B` MoE, pruned from flagship via `--inspect-moe --knockout`, big-endian `.sil` compatible).
+- **Zero-External-Distillation Self-Distillation (`Big Shale → Baby Shale`):**
+  - Train Baby Shales from our own flagship `Shale-MoE` using **sparse Top-`K` (`K=32–64`) KL logit distillation** (`(1 - α) * CE + α * T² * KL(p_teacher || p_student)`) + QAT (`T158`), plus optional On-Policy Distillation (`OPD`) and MoE expert/layer pruning.
+  - Add compact `INT8`/`Q4` tied embeddings (`SIL_FLAG_I8_EMB`) so vocabulary tables do not dominate `20–50 MB` budgets.
+- **Out-of-Core Streaming `.silrag` for No-MMAP Retro Targets:**
+  - Extend `src/runtime/rag.c` with a seek-based `fseek`/`fread` `.silrag` reader (zero `mmap` required): keep only the compact term dictionary (`~100–300 KB`) in RAM, read only matched query term posting lists (`~10–50 KB`) and top-`k` passage bodies (`~1–2 KB`) directly from HDD/DVD/USB — letting a `20 MB` PS2 or `45 MB` OG Xbox Baby Shale query `50–500 MB` offline encyclopedias, manuals, or domain packs in **`< 512 KB` RAM**.
+
+---
+
 ## Wave 14 Pre-Post-Training Queue (Post-Leg-1 Engine Sprint)
 
 Once Wave 14 Option A Leg 1 frees the RX 7900 XTX (before starting SFT/RFT/ORPO/GRPO):
