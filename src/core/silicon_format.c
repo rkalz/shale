@@ -936,3 +936,137 @@ const char* sil_kv_name(SilKvType kv_type) {
         default: return "unknown";
     }
 }
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t n_layers;
+    uint32_t n_kv_heads;
+    uint32_t head_dim;
+    uint32_t kv_type;
+    uint32_t n_tokens;
+    uint32_t vocab_size;
+    uint32_t d_model;
+    uint32_t flags;
+    uint64_t prefix_hash;
+    uint8_t  reserved[16];
+} SilKvSnapshotHdr;
+
+uint64_t sil_hash_tokens_fnv1a(const int32_t* tokens, int32_t n_tokens) {
+    uint64_t h = 14695981039346656037ULL;
+    if (!tokens || n_tokens <= 0) return h;
+    for (int32_t i = 0; i < n_tokens; i++) {
+        uint32_t t = (uint32_t)tokens[i];
+        for (int b = 0; b < 4; b++) {
+            h ^= (uint64_t)((t >> (b * 8)) & 0xFFu);
+            h *= 1099511628211ULL;
+        }
+    }
+    return h;
+}
+
+static size_t kv_elem_bytes(SilKvType kv_type) {
+    if (kv_type == SIL_KV_FP16) return sizeof(uint16_t);
+    if (kv_type == SIL_KV_INT8) return sizeof(int8_t);
+    return sizeof(float);
+}
+
+int sil_kv_snapshot_write(const char* path, const SilConfig* cfg, SilKvType kv_type,
+                          int32_t n_tokens, uint64_t prefix_hash,
+                          const void* k_buf, const void* v_buf,
+                          const float* k_scales, const float* v_scales) {
+    if (!path || !cfg || !k_buf || !v_buf) return -1;
+    if (n_tokens < 0 || n_tokens > cfg->max_seq_len) return -1;
+    if (kv_type == SIL_KV_INT8 && (!k_scales || !v_scales)) return -1;
+
+    FILE* f = fopen(path, "wb");
+    if (!f) return -1;
+
+    SilKvSnapshotHdr hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic = SIL_KV_MAGIC;
+    hdr.version = SIL_KV_VERSION;
+    hdr.n_layers = (uint32_t)cfg->n_layers;
+    hdr.n_kv_heads = (uint32_t)cfg->n_kv_heads;
+    hdr.head_dim = (uint32_t)cfg->head_dim;
+    hdr.kv_type = (uint32_t)kv_type;
+    hdr.n_tokens = (uint32_t)n_tokens;
+    hdr.vocab_size = (uint32_t)cfg->vocab_size;
+    hdr.d_model = (uint32_t)cfg->d_model;
+    hdr.flags = (uint32_t)cfg->arch_flags;
+    hdr.prefix_hash = prefix_hash;
+    if (fwrite(&hdr, sizeof(hdr), 1, f) != 1) { fclose(f); return -1; }
+
+    size_t elem_sz = kv_elem_bytes(kv_type);
+    size_t kv_dim = (size_t)cfg->n_kv_heads * (size_t)cfg->head_dim;
+    size_t layer_kv_bytes = (size_t)cfg->max_seq_len * kv_dim * elem_sz;
+    size_t slice_kv_bytes = (size_t)n_tokens * kv_dim * elem_sz;
+    size_t layer_sc_n = (size_t)cfg->max_seq_len * (size_t)cfg->n_kv_heads;
+    size_t slice_sc_n = (size_t)n_tokens * (size_t)cfg->n_kv_heads;
+
+    const uint8_t* kp = (const uint8_t*)k_buf;
+    const uint8_t* vp = (const uint8_t*)v_buf;
+    for (int32_t l = 0; l < cfg->n_layers; l++) {
+        if (slice_kv_bytes > 0) {
+            if (fwrite(kp + (size_t)l * layer_kv_bytes, 1, slice_kv_bytes, f) != slice_kv_bytes) { fclose(f); return -1; }
+            if (fwrite(vp + (size_t)l * layer_kv_bytes, 1, slice_kv_bytes, f) != slice_kv_bytes) { fclose(f); return -1; }
+            if (kv_type == SIL_KV_INT8) {
+                if (fwrite(k_scales + (size_t)l * layer_sc_n, sizeof(float), slice_sc_n, f) != slice_sc_n) { fclose(f); return -1; }
+                if (fwrite(v_scales + (size_t)l * layer_sc_n, sizeof(float), slice_sc_n, f) != slice_sc_n) { fclose(f); return -1; }
+            }
+        }
+    }
+    if (fclose(f) != 0) return -1;
+    return 0;
+}
+
+int sil_kv_snapshot_read(const char* path, const SilConfig* cfg, SilKvType kv_type,
+                         int32_t* out_n_tokens, uint64_t* out_prefix_hash,
+                         void* k_buf, void* v_buf,
+                         float* k_scales, float* v_scales) {
+    if (!path || !cfg || !k_buf || !v_buf) return -1;
+    if (kv_type == SIL_KV_INT8 && (!k_scales || !v_scales)) return -1;
+
+    FILE* f = fopen(path, "rb");
+    if (!f) return -1;
+
+    SilKvSnapshotHdr hdr;
+    if (fread(&hdr, sizeof(hdr), 1, f) != 1) { fclose(f); return -1; }
+    if (hdr.magic != SIL_KV_MAGIC || hdr.version != SIL_KV_VERSION) { fclose(f); return -1; }
+    if (hdr.n_layers != (uint32_t)cfg->n_layers ||
+        hdr.n_kv_heads != (uint32_t)cfg->n_kv_heads ||
+        hdr.head_dim != (uint32_t)cfg->head_dim ||
+        hdr.kv_type != (uint32_t)kv_type ||
+        hdr.vocab_size != (uint32_t)cfg->vocab_size ||
+        hdr.d_model != (uint32_t)cfg->d_model ||
+        hdr.flags != (uint32_t)cfg->arch_flags ||
+        hdr.n_tokens > (uint32_t)cfg->max_seq_len) {
+        fclose(f);
+        return -1;
+    }
+
+    int32_t n_tokens = (int32_t)hdr.n_tokens;
+    size_t elem_sz = kv_elem_bytes(kv_type);
+    size_t kv_dim = (size_t)cfg->n_kv_heads * (size_t)cfg->head_dim;
+    size_t layer_kv_bytes = (size_t)cfg->max_seq_len * kv_dim * elem_sz;
+    size_t slice_kv_bytes = (size_t)n_tokens * kv_dim * elem_sz;
+    size_t layer_sc_n = (size_t)cfg->max_seq_len * (size_t)cfg->n_kv_heads;
+    size_t slice_sc_n = (size_t)n_tokens * (size_t)cfg->n_kv_heads;
+
+    uint8_t* kp = (uint8_t*)k_buf;
+    uint8_t* vp = (uint8_t*)v_buf;
+    for (int32_t l = 0; l < cfg->n_layers; l++) {
+        if (slice_kv_bytes > 0) {
+            if (fread(kp + (size_t)l * layer_kv_bytes, 1, slice_kv_bytes, f) != slice_kv_bytes) { fclose(f); return -1; }
+            if (fread(vp + (size_t)l * layer_kv_bytes, 1, slice_kv_bytes, f) != slice_kv_bytes) { fclose(f); return -1; }
+            if (kv_type == SIL_KV_INT8) {
+                if (fread(k_scales + (size_t)l * layer_sc_n, sizeof(float), slice_sc_n, f) != slice_sc_n) { fclose(f); return -1; }
+                if (fread(v_scales + (size_t)l * layer_sc_n, sizeof(float), slice_sc_n, f) != slice_sc_n) { fclose(f); return -1; }
+            }
+        }
+    }
+    fclose(f);
+    if (out_n_tokens) *out_n_tokens = n_tokens;
+    if (out_prefix_hash) *out_prefix_hash = hdr.prefix_hash;
+    return 0;
+}

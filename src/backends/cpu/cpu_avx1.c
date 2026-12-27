@@ -475,6 +475,27 @@ void cpu_state_reset_kv(SilCpuState* st) {
     st->ffn_total_count = 0;
 }
 
+int cpu_state_save_kv(const SilCpuState* st, const char* path, int32_t n_tokens, uint64_t prefix_hash) {
+    if (!st) return -1;
+    const void* kb = (st->kv_type == SIL_KV_FP16) ? (const void*)st->k_cache_f16
+                   : (st->kv_type == SIL_KV_INT8) ? (const void*)st->k_cache_i8 : (const void*)st->k_cache;
+    const void* vb = (st->kv_type == SIL_KV_FP16) ? (const void*)st->v_cache_f16
+                   : (st->kv_type == SIL_KV_INT8) ? (const void*)st->v_cache_i8 : (const void*)st->v_cache;
+    return sil_kv_snapshot_write(path, &st->m->cfg, st->kv_type, n_tokens, prefix_hash,
+                                 kb, vb, st->k_scales, st->v_scales);
+}
+
+int cpu_state_load_kv(SilCpuState* st, const char* path, int32_t* out_n_tokens, uint64_t* out_prefix_hash) {
+    if (!st) return -1;
+    cpu_state_reset_kv(st);
+    void* kb = (st->kv_type == SIL_KV_FP16) ? (void*)st->k_cache_f16
+             : (st->kv_type == SIL_KV_INT8) ? (void*)st->k_cache_i8 : (void*)st->k_cache;
+    void* vb = (st->kv_type == SIL_KV_FP16) ? (void*)st->v_cache_f16
+             : (st->kv_type == SIL_KV_INT8) ? (void*)st->v_cache_i8 : (void*)st->v_cache;
+    return sil_kv_snapshot_read(path, &st->m->cfg, st->kv_type, out_n_tokens, out_prefix_hash,
+                                kb, vb, st->k_scales, st->v_scales);
+}
+
 double cpu_get_ffn_sparsity(const SilCpuState* st) {
     if (!st || st->ffn_total_count == 0) return 0.0;
     return 100.0 * (double)st->ffn_zero_count / (double)st->ffn_total_count;
@@ -2291,6 +2312,12 @@ SilCpuState* cpu_state_create(const SilModel* m, int num_threads) {
 }
 void   cpu_state_free(SilCpuState* st) { cpu_scalar_free((SilScalarState*)st); }
 void   cpu_state_reset_kv(SilCpuState* st) { cpu_scalar_reset_kv((SilScalarState*)st); }
+int    cpu_state_save_kv(const SilCpuState* st, const char* path, int32_t n_tokens, uint64_t prefix_hash) {
+    return cpu_scalar_save_kv((const SilScalarState*)st, path, n_tokens, prefix_hash);
+}
+int    cpu_state_load_kv(SilCpuState* st, const char* path, int32_t* out_n_tokens, uint64_t* out_prefix_hash) {
+    return cpu_scalar_load_kv((SilScalarState*)st, path, out_n_tokens, out_prefix_hash);
+}
 int32_t cpu_forward_token(SilCpuState* st, int32_t token, int32_t pos, float* out_logits) {
     return cpu_scalar_forward_token((SilScalarState*)st, token, pos, out_logits);
 }

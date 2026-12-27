@@ -18,6 +18,8 @@ SilAvx2State* avx2_state_create(const SilModel* m, int num_threads);
 SilAvx2State* avx2_state_create_opts(const SilModel* m, int num_threads, int fast_vnni, SilKvType kv_type);
 void          avx2_state_free(SilAvx2State* st);
 void          avx2_state_reset_kv(SilAvx2State* st);
+int           avx2_state_save_kv(const SilAvx2State* st, const char* path, int32_t n_tokens, uint64_t prefix_hash);
+int           avx2_state_load_kv(SilAvx2State* st, const char* path, int32_t* out_n_tokens, uint64_t* out_prefix_hash);
 void          avx2_set_moe_observer(SilAvx2State* st, const SilMoeObserver* obs);
 
 int32_t       avx2_forward_token(SilAvx2State* st, int32_t token, int32_t pos, float* out_logits);

@@ -25,6 +25,12 @@ static int32_t wrap_scalar_fwd(void* ctx, int32_t tok, int32_t pos, float* out) 
 static int wrap_scalar_prefill(void* ctx, const int32_t* tokens, int n_tokens, int32_t start_pos) {
     return cpu_scalar_prefill_tokens((SilScalarState*)ctx, tokens, n_tokens, start_pos);
 }
+static int wrap_scalar_save_kv(const void* ctx, const char* path, int32_t n_tokens, uint64_t prefix_hash) {
+    return cpu_scalar_save_kv((const SilScalarState*)ctx, path, n_tokens, prefix_hash);
+}
+static int wrap_scalar_load_kv(void* ctx, const char* path, int32_t* out_n_tokens, uint64_t* out_prefix_hash) {
+    return cpu_scalar_load_kv((SilScalarState*)ctx, path, out_n_tokens, out_prefix_hash);
+}
 static double wrap_scalar_sparsity(const void* ctx) {
     return cpu_scalar_get_ffn_sparsity((const SilScalarState*)ctx);
 }
@@ -46,6 +52,12 @@ static int32_t wrap_cpu_fwd(void* ctx, int32_t tok, int32_t pos, float* out) {
 }
 static int wrap_cpu_prefill(void* ctx, const int32_t* tokens, int n_tokens, int32_t start_pos) {
     return cpu_prefill_tokens((SilCpuState*)ctx, tokens, n_tokens, start_pos);
+}
+static int wrap_cpu_save_kv(const void* ctx, const char* path, int32_t n_tokens, uint64_t prefix_hash) {
+    return cpu_state_save_kv((const SilCpuState*)ctx, path, n_tokens, prefix_hash);
+}
+static int wrap_cpu_load_kv(void* ctx, const char* path, int32_t* out_n_tokens, uint64_t* out_prefix_hash) {
+    return cpu_state_load_kv((SilCpuState*)ctx, path, out_n_tokens, out_prefix_hash);
 }
 static double wrap_cpu_sparsity(const void* ctx) {
     return cpu_get_ffn_sparsity((const SilCpuState*)ctx);
@@ -149,6 +161,12 @@ static int32_t wrap_avx2_fwd(void* ctx, int32_t tok, int32_t pos, float* out) {
 static int wrap_avx2_prefill(void* ctx, const int32_t* tokens, int n_tokens, int32_t start_pos) {
     return avx2_prefill_tokens((SilAvx2State*)ctx, tokens, n_tokens, start_pos);
 }
+static int wrap_avx2_save_kv(const void* ctx, const char* path, int32_t n_tokens, uint64_t prefix_hash) {
+    return avx2_state_save_kv((const SilAvx2State*)ctx, path, n_tokens, prefix_hash);
+}
+static int wrap_avx2_load_kv(void* ctx, const char* path, int32_t* out_n_tokens, uint64_t* out_prefix_hash) {
+    return avx2_state_load_kv((SilAvx2State*)ctx, path, out_n_tokens, out_prefix_hash);
+}
 static double wrap_avx2_sparsity(const void* ctx) {
     return avx2_get_ffn_sparsity((const SilAvx2State*)ctx);
 }
@@ -189,46 +207,46 @@ static double wrap_d3d12_pc_sparsity(const void* ctx) { (void)ctx; return 0.0; }
 
 static const SilBackendOps g_backends[] = {
     { "scalar", "Portable ISO C99 reference (zero SIMD/OS/GPU deps)", 0,
-      wrap_scalar_create, wrap_scalar_free, wrap_scalar_reset, wrap_scalar_fwd, wrap_scalar_prefill, NULL, NULL, wrap_scalar_sparsity },
+      wrap_scalar_create, wrap_scalar_free, wrap_scalar_reset, wrap_scalar_fwd, wrap_scalar_prefill, NULL, NULL, wrap_scalar_save_kv, wrap_scalar_load_kv, wrap_scalar_sparsity },
 #if SIL_HAVE_X86_AVX2
     { "avx2", "Raptor Lake i7-13700K AVX2 + FMA3 + F16C + sparse W2^T", 1,
-      wrap_avx2_create, wrap_avx2_free, wrap_avx2_reset, wrap_avx2_fwd, wrap_avx2_prefill, NULL, NULL, wrap_avx2_sparsity },
+      wrap_avx2_create, wrap_avx2_free, wrap_avx2_reset, wrap_avx2_fwd, wrap_avx2_prefill, NULL, NULL, wrap_avx2_save_kv, wrap_avx2_load_kv, wrap_avx2_sparsity },
     { "avx2_vnni", "Raptor Lake 256-bit vpshufb INT8 + AVX-VNNI vpdpbusd", 1,
-      wrap_avx2_vnni_create, wrap_avx2_free, wrap_avx2_reset, wrap_avx2_fwd, wrap_avx2_prefill, NULL, NULL, wrap_avx2_sparsity },
+      wrap_avx2_vnni_create, wrap_avx2_free, wrap_avx2_reset, wrap_avx2_fwd, wrap_avx2_prefill, NULL, NULL, wrap_avx2_save_kv, wrap_avx2_load_kv, wrap_avx2_sparsity },
 #endif
 #if SIL_HAVE_D3D12_PC
     { "rdna3", "AMD Radeon RX 7900 XTX (D3D12 SM 6.6 Wave32 DXIL, Win+WSL2)", 1,
-      wrap_rdna3_create, wrap_d3d12_pc_free, wrap_d3d12_pc_reset, wrap_d3d12_pc_fwd, wrap_d3d12_pc_prefill, NULL, NULL, wrap_d3d12_pc_sparsity },
+      wrap_rdna3_create, wrap_d3d12_pc_free, wrap_d3d12_pc_reset, wrap_d3d12_pc_fwd, wrap_d3d12_pc_prefill, NULL, NULL, NULL, NULL, wrap_d3d12_pc_sparsity },
     { "rdna3_burst", "AMD Radeon RX 7900 XTX (D3D12 SM 6.6 Wave32 Burst)", 1,
-      wrap_rdna3_burst_create, wrap_d3d12_pc_free, wrap_d3d12_pc_reset, wrap_d3d12_pc_fwd, wrap_d3d12_pc_prefill, wrap_d3d12_pc_burst, wrap_d3d12_pc_burst_sample, wrap_d3d12_pc_sparsity },
+      wrap_rdna3_burst_create, wrap_d3d12_pc_free, wrap_d3d12_pc_reset, wrap_d3d12_pc_fwd, wrap_d3d12_pc_prefill, wrap_d3d12_pc_burst, wrap_d3d12_pc_burst_sample, NULL, NULL, wrap_d3d12_pc_sparsity },
     { "xe", "Intel UHD Graphics 770 (D3D12 SM 6.6 Wave16 DXIL, Win+WSL2)", 1,
-      wrap_xe_create, wrap_d3d12_pc_free, wrap_d3d12_pc_reset, wrap_d3d12_pc_fwd, wrap_d3d12_pc_prefill, NULL, NULL, wrap_d3d12_pc_sparsity },
+      wrap_xe_create, wrap_d3d12_pc_free, wrap_d3d12_pc_reset, wrap_d3d12_pc_fwd, wrap_d3d12_pc_prefill, NULL, NULL, NULL, NULL, wrap_d3d12_pc_sparsity },
 #endif
 #if SIL_HAVE_JAGUAR
     { "jaguar", "Xbox One S AMD Jaguar 6C AVX1 + F16C + L2-Padded", 1,
-      wrap_jaguar_create, wrap_jaguar_free, wrap_jaguar_reset, wrap_jaguar_fwd, wrap_jaguar_prefill, NULL, NULL, wrap_jaguar_sparsity },
+      wrap_jaguar_create, wrap_jaguar_free, wrap_jaguar_reset, wrap_jaguar_fwd, wrap_jaguar_prefill, NULL, NULL, NULL, NULL, wrap_jaguar_sparsity },
     { "jaguar_int8", "Xbox One S AMD Jaguar 6C SSSE3 pshufb INT8 LUT", 1,
-      wrap_jaguar_int8_create, wrap_jaguar_free, wrap_jaguar_reset, wrap_jaguar_fwd, wrap_jaguar_prefill, NULL, NULL, wrap_jaguar_sparsity },
+      wrap_jaguar_int8_create, wrap_jaguar_free, wrap_jaguar_reset, wrap_jaguar_fwd, wrap_jaguar_prefill, NULL, NULL, NULL, NULL, wrap_jaguar_sparsity },
 #endif
 #if SIL_HAVE_D3D12
     { "d3d12", "Xbox One S AMD GCN 1.1 Direct3D 12 Compute (12 CU)", 1,
-      wrap_d3d12_create, wrap_d3d12_free, wrap_d3d12_reset, wrap_d3d12_fwd, wrap_d3d12_prefill, NULL, NULL, wrap_d3d12_sparsity },
+      wrap_d3d12_create, wrap_d3d12_free, wrap_d3d12_reset, wrap_d3d12_fwd, wrap_d3d12_prefill, NULL, NULL, NULL, NULL, wrap_d3d12_sparsity },
 #endif
 #if SIL_HAVE_X86_AVX1
     { "cpu", "x86-64 Ivy Bridge AVX1 + F16C + sparse W2^T", 1,
-      wrap_cpu_avx_create, wrap_cpu_free, wrap_cpu_reset, wrap_cpu_fwd, wrap_cpu_prefill, NULL, NULL, wrap_cpu_sparsity },
+      wrap_cpu_avx_create, wrap_cpu_free, wrap_cpu_reset, wrap_cpu_fwd, wrap_cpu_prefill, NULL, NULL, wrap_cpu_save_kv, wrap_cpu_load_kv, wrap_cpu_sparsity },
     { "cpu_int8", "x86-64 SSSE3 pshufb 16-way INT8 LUT", 1,
-      wrap_cpu_int8_create, wrap_cpu_free, wrap_cpu_reset, wrap_cpu_fwd, wrap_cpu_prefill, NULL, NULL, wrap_cpu_sparsity },
+      wrap_cpu_int8_create, wrap_cpu_free, wrap_cpu_reset, wrap_cpu_fwd, wrap_cpu_prefill, NULL, NULL, wrap_cpu_save_kv, wrap_cpu_load_kv, wrap_cpu_sparsity },
 #endif
 #if SIL_HAVE_OPENCL
     { "mega", "NVIDIA GT 740M (Kepler sm_35 2-SMX persistent megakernel)", 1,
-      wrap_mega_create, wrap_gpu_free, wrap_gpu_reset, wrap_gpu_fwd, wrap_gpu_prefill, NULL, NULL, wrap_gpu_sparsity },
+      wrap_mega_create, wrap_gpu_free, wrap_gpu_reset, wrap_gpu_fwd, wrap_gpu_prefill, NULL, NULL, NULL, NULL, wrap_gpu_sparsity },
     { "gt740m", "NVIDIA GT 740M (Kepler sm_35 fused PTX kernels)", 1,
-      wrap_gt740m_create, wrap_gpu_free, wrap_gpu_reset, wrap_gpu_fwd, wrap_gpu_prefill, NULL, NULL, wrap_gpu_sparsity },
+      wrap_gt740m_create, wrap_gpu_free, wrap_gpu_reset, wrap_gpu_fwd, wrap_gpu_prefill, NULL, NULL, NULL, NULL, wrap_gpu_sparsity },
     { "hd4000", "Intel HD Graphics 4000 (1-WG SLM megakernel / zero-copy OpenCL)", 1,
-      wrap_hd4000_create, wrap_gpu_free, wrap_gpu_reset, wrap_gpu_fwd, wrap_gpu_prefill, NULL, NULL, wrap_gpu_sparsity },
+      wrap_hd4000_create, wrap_gpu_free, wrap_gpu_reset, wrap_gpu_fwd, wrap_gpu_prefill, NULL, NULL, NULL, NULL, wrap_gpu_sparsity },
     { "hd4000_mega", "Intel HD Graphics 4000 (explicit Gen7 1-WG persistent megakernel)", 1,
-      wrap_hd4000_mega_create, wrap_gpu_free, wrap_gpu_reset, wrap_gpu_fwd, wrap_gpu_prefill, NULL, NULL, wrap_gpu_sparsity },
+      wrap_hd4000_mega_create, wrap_gpu_free, wrap_gpu_reset, wrap_gpu_fwd, wrap_gpu_prefill, NULL, NULL, NULL, NULL, wrap_gpu_sparsity },
 #endif
 };
 
@@ -314,6 +332,20 @@ int sil_engine_forward_burst_sample(SilEngine* e, int32_t first_token, int32_t s
                                     float temp, float min_p, uint32_t rng_seed, int32_t* out_toks) {
     if (!e || !e->ops || !e->ops->forward_burst_sample) return -1;
     return e->ops->forward_burst_sample(e->ctx, first_token, start_pos, n_steps, temp, min_p, rng_seed, out_toks);
+}
+
+int sil_engine_can_kv_snapshot(const SilEngine* e) {
+    return (e && e->ops && e->ops->save_kv != NULL && e->ops->load_kv != NULL) ? 1 : 0;
+}
+
+int sil_engine_save_kv(const SilEngine* e, const char* path, int32_t n_tokens, uint64_t prefix_hash) {
+    if (!e || !e->ops || !e->ops->save_kv) return -1;
+    return e->ops->save_kv(e->ctx, path, n_tokens, prefix_hash);
+}
+
+int sil_engine_load_kv(SilEngine* e, const char* path, int32_t* out_n_tokens, uint64_t* out_prefix_hash) {
+    if (!e || !e->ops || !e->ops->load_kv) return -1;
+    return e->ops->load_kv(e->ctx, path, out_n_tokens, out_prefix_hash);
 }
 
 const char* sil_engine_name(const SilEngine* e) {

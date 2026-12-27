@@ -150,6 +150,20 @@ size_t      sil_kv_cache_bytes(const SilConfig* c, SilKvType kv_type);
 const char* sil_quant_name(int32_t q);
 const char* sil_kv_name(SilKvType kv_type);
 
+/* Prompt-prefix KV snapshot (.silkv v1) for skipping repeated prefill on static prefixes. */
+#define SIL_KV_MAGIC   0x564B4C53u /* "SLKV" */
+#define SIL_KV_VERSION 1u
+
+uint64_t sil_hash_tokens_fnv1a(const int32_t* tokens, int32_t n_tokens);
+int      sil_kv_snapshot_write(const char* path, const SilConfig* cfg, SilKvType kv_type,
+                               int32_t n_tokens, uint64_t prefix_hash,
+                               const void* k_buf, const void* v_buf,
+                               const float* k_scales, const float* v_scales);
+int      sil_kv_snapshot_read(const char* path, const SilConfig* cfg, SilKvType kv_type,
+                              int32_t* out_n_tokens, uint64_t* out_prefix_hash,
+                              void* k_buf, void* v_buf,
+                              float* k_scales, float* v_scales);
+
 #ifdef __cplusplus
 }
 #endif

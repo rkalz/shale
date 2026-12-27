@@ -14,6 +14,8 @@ SilScalarState* cpu_scalar_create(const SilModel* m, int num_threads, int fast_i
 SilScalarState* cpu_scalar_create_kv(const SilModel* m, int num_threads, int fast_int8, SilKvType kv_type);
 void            cpu_scalar_free(SilScalarState* st);
 void            cpu_scalar_reset_kv(SilScalarState* st);
+int             cpu_scalar_save_kv(const SilScalarState* st, const char* path, int32_t n_tokens, uint64_t prefix_hash);
+int             cpu_scalar_load_kv(SilScalarState* st, const char* path, int32_t* out_n_tokens, uint64_t* out_prefix_hash);
 void            cpu_scalar_set_moe_observer(SilScalarState* st, const SilMoeObserver* obs);
 int32_t         cpu_scalar_forward_token(SilScalarState* st, int32_t token, int32_t pos, float* out_logits);
 int             cpu_scalar_prefill_tokens(SilScalarState* st, const int32_t* tokens, int n_tokens, int32_t start_pos);

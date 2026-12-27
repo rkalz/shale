@@ -238,6 +238,27 @@ void cpu_scalar_reset_kv(SilScalarState* st) {
     st->ffn_total_count = 0;
 }
 
+int cpu_scalar_save_kv(const SilScalarState* st, const char* path, int32_t n_tokens, uint64_t prefix_hash) {
+    if (!st) return -1;
+    const void* kb = (st->kv_type == SIL_KV_FP16) ? (const void*)st->k_cache_f16
+                   : (st->kv_type == SIL_KV_INT8) ? (const void*)st->k_cache_i8 : (const void*)st->k_cache;
+    const void* vb = (st->kv_type == SIL_KV_FP16) ? (const void*)st->v_cache_f16
+                   : (st->kv_type == SIL_KV_INT8) ? (const void*)st->v_cache_i8 : (const void*)st->v_cache;
+    return sil_kv_snapshot_write(path, &st->m->cfg, st->kv_type, n_tokens, prefix_hash,
+                                 kb, vb, st->k_scales, st->v_scales);
+}
+
+int cpu_scalar_load_kv(SilScalarState* st, const char* path, int32_t* out_n_tokens, uint64_t* out_prefix_hash) {
+    if (!st) return -1;
+    cpu_scalar_reset_kv(st);
+    void* kb = (st->kv_type == SIL_KV_FP16) ? (void*)st->k_cache_f16
+             : (st->kv_type == SIL_KV_INT8) ? (void*)st->k_cache_i8 : (void*)st->k_cache;
+    void* vb = (st->kv_type == SIL_KV_FP16) ? (void*)st->v_cache_f16
+             : (st->kv_type == SIL_KV_INT8) ? (void*)st->v_cache_i8 : (void*)st->v_cache;
+    return sil_kv_snapshot_read(path, &st->m->cfg, st->kv_type, out_n_tokens, out_prefix_hash,
+                                kb, vb, st->k_scales, st->v_scales);
+}
+
 void cpu_scalar_set_moe_observer(SilScalarState* st, const SilMoeObserver* obs) {
     if (st) st->moe_obs = obs;
 }

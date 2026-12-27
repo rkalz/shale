@@ -2,6 +2,7 @@
 #include "core/silicon_format.h"
 #include "core/platform.h"
 #include "core/bpe.h"
+#include "backends/backend.h"
 #include "backends/cpu/cpu_scalar.h"
 #include "backends/cpu/cpu_avx1.h"
 #include "backends/cpu/cpu_avx2.h"
@@ -2764,9 +2765,110 @@ int cmd_self_test(void) {
     sil_model_free(fp32);
 
     if (failures == 0) {
+        int kv_fail = cmd_self_test_kv();
+        if (kv_fail != 0) failures += kv_fail;
+    }
+
+    if (failures == 0) {
         printf("[SELF-TEST] ALL CHECKS PASSED\n");
         return 0;
     }
     printf("[SELF-TEST] FAILED (%d check(s))\n", failures);
     return 1;
+}
+
+static int kv_snap_check_pair(const SilModel* m, const char* save_be, const char* load_be,
+                              SilKvType kv_type, const char* label) {
+    const int32_t pre_toks[12] = { 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41, 45 };
+    const int32_t cont_toks[4] = { 7, 11, 15, 19 };
+    const char* snap_path = "shale_selftest_kv.silkv";
+    int32_t V = m->cfg.vocab_size;
+    float* ref_l = (float*)malloc((size_t)V * sizeof(float));
+    float* got_l = (float*)malloc((size_t)V * sizeof(float));
+    if (!ref_l || !got_l) { free(ref_l); free(got_l); return 1; }
+
+    SilEngine* es = sil_engine_create_ex(m, save_be, 2, 0, kv_type, "kernels");
+    SilEngine* el = (strcmp(save_be, load_be) == 0) ? es : sil_engine_create_ex(m, load_be, 2, 0, kv_type, "kernels");
+    if (!es || !el || !sil_engine_can_kv_snapshot(es) || !sil_engine_can_kv_snapshot(el)) {
+        printf("  [FAIL] %-36s | create/snapshot unsupported\n", label);
+        if (el && el != es) sil_engine_free(el);
+        if (es) sil_engine_free(es);
+        free(ref_l); free(got_l);
+        return 1;
+    }
+
+    uint64_t ph = sil_hash_tokens_fnv1a(pre_toks, 12);
+    sil_engine_reset_kv(es);
+    sil_engine_prefill(es, pre_toks, 12, 0);
+    int wrc = sil_engine_save_kv(es, snap_path, 12, ph);
+
+    int32_t ref_tok[4] = {0}, got_tok[4] = {0};
+    for (int i = 0; i < 4; i++) {
+        ref_tok[i] = sil_engine_forward_token(es, cont_toks[i], 12 + i, (i == 3) ? ref_l : NULL);
+    }
+
+    int32_t loaded_n = 0;
+    uint64_t loaded_ph = 0;
+    int rrc = sil_engine_load_kv(el, snap_path, &loaded_n, &loaded_ph);
+    float max_err = 0.0f;
+    int match = 0;
+    if (wrc == 0 && rrc == 0 && loaded_n == 12 && loaded_ph == ph) {
+        for (int i = 0; i < 4; i++) {
+            got_tok[i] = sil_engine_forward_token(el, cont_toks[i], 12 + i, (i == 3) ? got_l : NULL);
+            if (got_tok[i] == ref_tok[i]) match++;
+        }
+        for (int v = 0; v < V; v++) {
+            float e = fabsf(ref_l[v] - got_l[v]);
+            if (e > max_err) max_err = e;
+        }
+    }
+    remove(snap_path);
+
+    int ok = (wrc == 0 && rrc == 0 && loaded_n == 12 && loaded_ph == ph && match == 4 && max_err < 1e-5f);
+    printf("  [%s] %-36s | max_err=%.6f | match=%d/4\n", ok ? "PASS" : "FAIL", label, max_err, match);
+    if (el != es) sil_engine_free(el);
+    sil_engine_free(es);
+    free(ref_l); free(got_l);
+    return ok ? 0 : 1;
+}
+
+int cmd_self_test_kv(void) {
+    SilConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.magic = SIL_MAGIC;
+    cfg.version = SIL_VERSION;
+    cfg.vocab_size = 64;
+    cfg.d_model = 64;
+    cfg.d_ff = 128;
+    cfg.n_layers = 2;
+    cfg.n_heads = 4;
+    cfg.n_kv_heads = 2;
+    cfg.head_dim = 16;
+    cfg.max_seq_len = 64;
+    cfg.rope_theta = 10000.0f;
+    cfg.rms_eps = 1e-5f;
+    cfg.tied_embeddings = 1;
+    cfg.use_subln = 1;
+    cfg.quant_type = SIL_QUANT_FP32;
+
+    SilModel* fp32 = sil_model_create_synthetic(&cfg, 202614u);
+    SilModel* t158 = fp32 ? sil_model_quantize(fp32, SIL_QUANT_T158) : NULL;
+    if (!fp32 || !t158) {
+        if (t158) sil_model_free(t158);
+        if (fp32) sil_model_free(fp32);
+        return 1;
+    }
+
+    int failures = 0;
+    printf("[SELF-TEST-KV] Testing .silkv v1 prompt-prefix snapshots (CPU-only)...\n");
+    failures += kv_snap_check_pair(t158, "scalar", "scalar", SIL_KV_FP32, "silkv scalar FP32");
+    failures += kv_snap_check_pair(t158, "scalar", "scalar", SIL_KV_FP16, "silkv scalar FP16");
+    failures += kv_snap_check_pair(t158, "scalar", "scalar", SIL_KV_INT8, "silkv scalar INT8");
+#if SIL_HAVE_X86_AVX2
+    failures += kv_snap_check_pair(t158, "scalar", "avx2", SIL_KV_FP32, "silkv scalar->avx2 FP32");
+#endif
+    sil_model_free(t158);
+    sil_model_free(fp32);
+    if (failures == 0) printf("[SELF-TEST-KV] ALL CHECKS PASSED\n");
+    return failures;
 }

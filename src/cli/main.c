@@ -1167,6 +1167,7 @@ int main(int argc, char** argv) {
         printf("Shale CLI (2013 Ivy Bridge + Kepler GK208 + HD 4000 LLM Engine):\n"
                "  --backends\n"
                "  --self-test\n"
+               "  --self-test-kv                         (CPU-only .silkv prompt-prefix snapshot parity check)\n"
                "  --train-bpe <corpus> <out_bpe> [vocab=4096] [max_mb=4]\n"
                "  --build-rag-index <in.txt[,...]> <out.silrag>\n"
                "  --train-check\n"
@@ -1205,6 +1206,10 @@ int main(int argc, char** argv) {
 
     if (strcmp(argv[1], "--self-test") == 0) {
         return cmd_self_test();
+    }
+
+    if (strcmp(argv[1], "--self-test-kv") == 0) {
+        return cmd_self_test_kv();
     }
 
     if (strcmp(argv[1], "--train-bpe") == 0 && argc >= 4) {
