@@ -1181,14 +1181,14 @@ def encode_siltok_interleaved(
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--skip-encode", action="store_true")
-    ap.add_argument("--stage3-only", action="store_true", help="Only rebuild pretrain_v7_stage3_anneal_32k.siltok with domains 13-21 & val scrubbing")
+    ap.add_argument("--anneal-only", action="store_true", help="Only rebuild pretrain_v7_stage3_anneal_32k.siltok with domains 13-21 & val scrubbing")
     ap.add_argument("--target-rlvr", type=int, default=5500)
     ap.add_argument("--math-gb", type=float, default=2.0)
     ap.add_argument("--howto-gb", type=float, default=1.6)
     ap.add_argument("--jsts-gb", type=float, default=0.40)
     args = ap.parse_args()
 
-    if args.stage3_only:
+    if args.anneal_only:
         manifest: Dict[str, Any] = {}
         if MANIFEST_PATH.exists():
             try:

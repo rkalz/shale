@@ -47,6 +47,12 @@ MC_TASKS = {
     "world_religions": ("mmlu_world_religions.jsonl", "mmlu_world_religions.jsonl"),
     "professional_law": ("mmlu_professional_law_300.jsonl", "mmlu_professional_law.jsonl"),
     "jurisprudence": ("mmlu_jurisprudence.jsonl", "mmlu_jurisprudence.jsonl"),
+    "college_medicine": ("mmlu_college_medicine.jsonl", "mmlu_college_medicine.jsonl"),
+    "clinical_knowledge": ("mmlu_clinical_knowledge.jsonl", "mmlu_clinical_knowledge.jsonl"),
+    "anatomy": ("mmlu_anatomy.jsonl", "mmlu_anatomy.jsonl"),
+    "virology": ("mmlu_virology.jsonl", "mmlu_virology.jsonl"),
+    "econometrics": ("mmlu_econometrics.jsonl", "mmlu_econometrics.jsonl"),
+    "macroeconomics": ("mmlu_macroeconomics_200.jsonl", "mmlu_macroeconomics.jsonl"),
 }
 GEN_TASKS = {
     "ifeval": ("ifeval_fast_150.jsonl", "ifeval_prompts.jsonl"),

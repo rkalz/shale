@@ -291,6 +291,60 @@ def build_mmlu_law_only(cache_dir: Path, out_dir: Path) -> Dict[str, Any]:
     return meta
 
 
+def build_mmlu_med_econ_only(cache_dir: Path, out_dir: Path) -> Dict[str, Any]:
+    """Extract MMLU medicine/biomed & economics splits from cached parquet."""
+    import pyarrow.parquet as pq  # type: ignore
+
+    cached = sorted(cache_dir.glob("cais_mmlu_all_test_*.parquet"))
+    raw: List[Dict[str, Any]] = []
+    if cached:
+        for p in cached:
+            raw.extend(pq.read_table(p).to_pylist())
+        log(f"[MMLU-MED-ECON] Loaded {len(raw)} rows from {len(cached)} cached parquet file(s)")
+    else:
+        raw = load_hf_parquet_split("cais/mmlu", "all", "test", cache_dir)
+    want = {
+        "college_medicine", "clinical_knowledge", "anatomy", "virology",
+        "econometrics", "high_school_macroeconomics",
+    }
+    by_subj: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
+    for i, r in enumerate(raw):
+        subj = str(r.get("subject", "unknown")).strip()
+        if subj not in want:
+            continue
+        q = str(r.get("question", "")).strip()
+        choices = [str(c).strip() for c in r.get("choices", [])]
+        ans = int(r.get("answer", -1))
+        if not q or len(choices) != 4 or not (0 <= ans < 4):
+            continue
+        by_subj[subj].append({
+            "id": f"mmlu_{subj}_{i}",
+            "subject": subj,
+            "question": q,
+            "prompt": f"Subject: {subj.replace('_', ' ')}\nQuestion: {q}\nAnswer:",
+            "choices": choices,
+            "gold_idx": ans,
+        })
+    macro_rows = by_subj["high_school_macroeconomics"]
+    macro_fast = stratified_sample(macro_rows, lambda x: x["gold_idx"], per_group=50, seed=2029)
+    meta = {
+        "college_medicine": write_jsonl(out_dir / "mmlu_college_medicine.jsonl", by_subj["college_medicine"]),
+        "clinical_knowledge": write_jsonl(out_dir / "mmlu_clinical_knowledge.jsonl", by_subj["clinical_knowledge"]),
+        "anatomy": write_jsonl(out_dir / "mmlu_anatomy.jsonl", by_subj["anatomy"]),
+        "virology": write_jsonl(out_dir / "mmlu_virology.jsonl", by_subj["virology"]),
+        "econometrics": write_jsonl(out_dir / "mmlu_econometrics.jsonl", by_subj["econometrics"]),
+        "macroeconomics": write_jsonl(out_dir / "mmlu_macroeconomics.jsonl", macro_rows),
+        "macroeconomics_200": write_jsonl(out_dir / "mmlu_macroeconomics_200.jsonl", macro_fast),
+    }
+    log(
+        f"[MMLU-MED-ECON] college_med={len(by_subj['college_medicine'])} "
+        f"clinical={len(by_subj['clinical_knowledge'])} anatomy={len(by_subj['anatomy'])} "
+        f"virology={len(by_subj['virology'])} econometrics={len(by_subj['econometrics'])} "
+        f"macro={len(macro_rows)} macro_200={len(macro_fast)}"
+    )
+    return meta
+
+
 def build_ifeval(cache_dir: Path, out_dir: Path) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     raw = load_hf_raw_jsonl("google/IFEval", "ifeval_input_data.jsonl", cache_dir)
     rows: List[Dict[str, Any]] = []
@@ -546,6 +600,7 @@ def main() -> int:
     ap.add_argument("--val-corpus", default="/mnt/f/shale-data/v7/val_v7_balanced.txt")
     ap.add_argument("--sft-v3", default="/mnt/f/shale-data/v7/sft/sft_v7_balanced_v3.txt")
     ap.add_argument("--mmlu-law-only", action="store_true", help="Only extract MMLU professional_law & jurisprudence JSONLs")
+    ap.add_argument("--mmlu-med-econ-only", action="store_true", help="Only extract MMLU medicine/biomed & economics JSONLs")
     args = ap.parse_args()
 
     out_dir = Path(args.out_dir)
@@ -553,6 +608,18 @@ def main() -> int:
     rlvr_dir = Path(args.rlvr_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     cache_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.mmlu_med_econ_only:
+        me_meta = build_mmlu_med_econ_only(cache_dir, out_dir)
+        mpath = out_dir / "manifest_tier2.json"
+        if mpath.exists():
+            try:
+                manifest = json.loads(mpath.read_text(encoding="utf-8"))
+                manifest.setdefault("datasets", {}).setdefault("mmlu", {}).update(me_meta)
+                mpath.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+            except Exception:
+                pass
+        return 0
 
     if args.mmlu_law_only:
         law_meta = build_mmlu_law_only(cache_dir, out_dir)

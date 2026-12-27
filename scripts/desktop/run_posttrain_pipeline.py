@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Turnkey Wave 14 post-training & evaluation pipeline orchestrator for Shale-MoE-1.5B.
+"""Turnkey post-training & evaluation pipeline orchestrator for Shale-MoE-1.5B.
 
 Safety defaults:
   - `--dry-run` verifies every existing input dataset/eval asset on disk and prints
-    all stage commands without launching anything.
-  - Executing GPU stages REQUIRES `--allow-gpu` explicitly so it can never collide
+    all step commands without launching anything.
+  - Executing GPU steps REQUIRES `--allow-gpu` explicitly so it can never collide
     with an active training run.
 
-Stages (ordered):
+Steps (ordered):
   win_rebuild,cooldown,wsm,sft,rft,orpo,grpo,eval
 """
 
@@ -20,7 +20,7 @@ import sys
 from pathlib import Path
 from typing import Dict, List, Tuple
 
-ALL_STAGES = ["win_rebuild", "cooldown", "wsm", "sft", "rft", "orpo", "grpo", "eval"]
+ALL_STEPS = ["win_rebuild", "cooldown", "wsm", "sft", "rft", "orpo", "grpo", "eval"]
 
 
 def _fmt_win(p: str) -> str:
@@ -41,23 +41,23 @@ def _check_path(label: str, path: Path, required_now: bool) -> bool:
 
 
 def _run_cmd(title: str, cmd: List[str], cwd: Path, dry_run: bool) -> None:
-    print(f"\n[STAGE] {title}")
+    print(f"\n[STEP] {title}")
     print("  $ " + " ".join(cmd))
     if dry_run:
         return
     rc = subprocess.run(cmd, cwd=str(cwd), check=False).returncode
     if rc != 0:
-        raise RuntimeError(f"Stage '{title}' failed with rc={rc}")
+        raise RuntimeError(f"Step '{title}' failed with rc={rc}")
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Turnkey Wave 14 post-training pipeline orchestrator.")
+    ap = argparse.ArgumentParser(description="Turnkey post-training pipeline orchestrator.")
     ap.add_argument("--repo", default="/mnt/c/Users/aleez/.gemini/antigravity/scratch/shale")
     ap.add_argument("--data-dir", default="/mnt/f/shale-data")
     ap.add_argument("--models-dir", default="/mnt/f/shale-data/models")
     ap.add_argument("--logs-dir", default="/mnt/f/shale-data/logs")
     ap.add_argument("--shale-win", default=r"build\win\shale.exe")
-    ap.add_argument("--stages", default="all", help="Comma-separated subset or 'all'")
+    ap.add_argument("--steps", default="all", help="Comma-separated subset or 'all'")
     ap.add_argument("--cooldown-steps", type=int, default=1500)
     ap.add_argument("--sft-steps", type=int, default=600)
     ap.add_argument("--orpo-steps", type=int, default=400)
@@ -67,13 +67,13 @@ def main() -> int:
     args = ap.parse_args()
 
     if not args.dry_run and not args.allow_gpu:
-        print("Refusing to execute GPU stages without --allow-gpu (use --dry-run to inspect safely).")
+        print("Refusing to execute GPU steps without --allow-gpu (use --dry-run to inspect safely).")
         return 2
 
-    stages = ALL_STAGES if args.stages.strip().lower() == "all" else [s.strip() for s in args.stages.split(",") if s.strip()]
-    unknown = [s for s in stages if s not in ALL_STAGES]
+    steps = ALL_STEPS if args.steps.strip().lower() == "all" else [s.strip() for s in args.steps.split(",") if s.strip()]
+    unknown = [s for s in steps if s not in ALL_STEPS]
     if unknown:
-        raise SystemExit(f"Unknown stage(s): {unknown}; valid={ALL_STAGES}")
+        raise SystemExit(f"Unknown step(s): {unknown}; valid={ALL_STEPS}")
 
     repo = Path(args.repo)
     data = Path(args.data_dir)
@@ -101,8 +101,8 @@ def main() -> int:
     eval_res_dir = data / "evals" / "results"
     final_t158 = grpo_dir / f"round_{args.grpo_rounds}_t158.sil"
 
-    print(f"[WAVE14-PIPE] dry_run={args.dry_run} | stages={stages}")
-    print("[WAVE14-PIPE] Checking existing pre-built assets:")
+    print(f"[POSTTRAIN-PIPE] dry_run={args.dry_run} | steps={steps}")
+    print("[POSTTRAIN-PIPE] Checking existing pre-built assets:")
     checks: List[Tuple[str, Path, bool]] = [
         ("bpe (32k v7)", bpe, True),
         ("val_v7_balanced.txt", val_bal, True),
@@ -123,19 +123,19 @@ def main() -> int:
         if req and not ok:
             all_ok = False
     if not all_ok:
-        raise SystemExit("[WAVE14-PIPE] ERROR: one or more required pre-built assets are missing!")
+        raise SystemExit("[POSTTRAIN-PIPE] ERROR: one or more required pre-built assets are missing!")
 
     shale = args.shale_win
     w = _fmt_win
 
-    if "win_rebuild" in stages:
+    if "win_rebuild" in steps:
         _run_cmd(
             "win_rebuild (stop shale_monitor.exe first if running, restart after)",
             ["powershell", "-ExecutionPolicy", "Bypass", "-File", "scripts/desktop/build_desktop.ps1"],
             repo, args.dry_run,
         )
 
-    if "cooldown" in stages:
+    if "cooldown" in steps:
         _run_cmd(
             f"cooldown ({args.cooldown_steps} steps, sqrt_decay, S=2048, pe=5, mtp=0.15, bias_lr=0)",
             [
@@ -155,7 +155,7 @@ def main() -> int:
             repo, args.dry_run,
         )
 
-    if "wsm" in stages:
+    if "wsm" in steps:
         pattern = str(models / "shale_moe15b_v7_w14_anneal_ckpt_fp32_s*.sil")
         found = sorted(glob.glob(pattern))
         if args.dry_run:
@@ -170,7 +170,7 @@ def main() -> int:
             repo, args.dry_run,
         )
 
-    if "sft" in stages:
+    if "sft" in steps:
         _run_cmd(
             f"sft ({args.sft_steps} steps, SFT v5, S=2048 packed)",
             [
@@ -188,7 +188,7 @@ def main() -> int:
             repo, args.dry_run,
         )
 
-    if "rft" in stages:
+    if "rft" in steps:
         _run_cmd(
             "rft (rdna3_burst, 256 balanced prompts x 16 samples)",
             [
@@ -204,7 +204,7 @@ def main() -> int:
             repo, args.dry_run,
         )
 
-    if "orpo" in stages:
+    if "orpo" in steps:
         _run_cmd(
             f"orpo ({args.orpo_steps} steps, ORPO v8, S=2048 doc_id packed)",
             [
@@ -223,7 +223,7 @@ def main() -> int:
             repo, args.dry_run,
         )
 
-    if "grpo" in stages:
+    if "grpo" in steps:
         _run_cmd(
             f"grpo ({args.grpo_rounds} rounds, S=2048 packed + --gen-batch-server + claim_tf)",
             [
@@ -245,7 +245,7 @@ def main() -> int:
             repo, args.dry_run,
         )
 
-    if "eval" in stages:
+    if "eval" in steps:
         _run_cmd(
             "eval: base --eval",
             [shale, "--eval", w(str(final_t158)), w(str(bpe)), w(str(val_bal))],
@@ -290,7 +290,7 @@ def main() -> int:
             repo, args.dry_run,
         )
 
-    print("\n[WAVE14-PIPE] DONE.")
+    print("\n[POSTTRAIN-PIPE] DONE.")
     return 0
 
 
