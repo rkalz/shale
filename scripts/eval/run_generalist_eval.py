@@ -126,6 +126,91 @@ def run_mc_task(
     }
 
 
+def run_mc_tasks_batched(
+    shale: str,
+    model: str,
+    bpe: str,
+    task_specs: List[tuple[str, Path]],
+    backend: str,
+    threads: int,
+    ctx: int,
+    tmp_dir: Path,
+) -> Dict[str, Dict[str, Any]]:
+    """Score multiple MC tasks in a single `shale --score-mc` model load."""
+    if not task_specs:
+        return {}
+    if len(task_specs) == 1:
+        t, p = task_specs[0]
+        return {t: run_mc_task(shale, model, bpe, t, p, backend, threads, ctx, tmp_dir)}
+
+    in_tsv = tmp_dir / "all_mc_in.tsv"
+    out_tsv = tmp_dir / "all_mc_out.tsv"
+    with in_tsv.open("w", encoding="utf-8", newline="\n") as f:
+        for task, data_path in task_specs:
+            rows = load_jsonl(data_path)
+            for r in rows:
+                parts = [f"{task}::{r['id']}", str(r["gold_idx"]), V.escape_tsv(r["prompt"])]
+                for c in r["choices"]:
+                    parts.append(V.escape_tsv(c))
+                f.write("\t".join(parts) + "\n")
+
+    is_win_exe = shale.lower().endswith(".exe")
+    repo_cwd = "/mnt/c/Users/aleez/.gemini/antigravity/scratch/shale" if is_win_exe and Path("/mnt/c/Users/aleez/.gemini/antigravity/scratch/shale").exists() else None
+    cmd = [
+        shale, "--score-mc",
+        _to_bin_path(Path(model), is_win_exe),
+        _to_bin_path(Path(bpe), is_win_exe),
+        _to_bin_path(in_tsv, is_win_exe),
+        _to_bin_path(out_tsv, is_win_exe),
+        "--backend", backend, "--threads", str(threads),
+    ]
+    if ctx > 0:
+        cmd += ["--ctx", str(ctx)]
+    t0 = time.time()
+    proc = subprocess.run(cmd, cwd=repo_cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False)
+    dt = time.time() - t0
+    if proc.returncode != 0:
+        raise RuntimeError(f"Batched --score-mc failed (rc={proc.returncode}):\n{proc.stdout}")
+
+    grouped: Dict[str, List[Dict[str, Any]]] = {task: [] for task, _ in task_specs}
+    ok_raw_map: Dict[str, int] = {task: 0 for task, _ in task_specs}
+    ok_norm_map: Dict[str, int] = {task: 0 for task, _ in task_specs}
+    with out_tsv.open("r", encoding="utf-8") as f:
+        for line in f:
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) < 6 or "::" not in parts[0]:
+                continue
+            task, item_id = parts[0].split("::", 1)
+            if task not in grouped:
+                continue
+            gold, pr, pn = int(parts[1]), int(parts[2]), int(parts[3])
+            if pr == gold:
+                ok_raw_map[task] += 1
+            if pn == gold:
+                ok_norm_map[task] += 1
+            grouped[task].append({
+                "id": item_id, "gold": gold, "pred_raw": pr, "pred_norm": pn,
+                "raw": [float(x) for x in parts[4].split(",")],
+                "norm": [float(x) for x in parts[5].split(",")],
+            })
+
+    out: Dict[str, Dict[str, Any]] = {}
+    tot_items = max(1, sum(len(v) for v in grouped.values()))
+    for task, _ in task_specs:
+        preds = grouped[task]
+        n = len(preds)
+        ok_r = ok_raw_map[task]
+        ok_n = ok_norm_map[task]
+        print(f"  [{task}] N={n} raw={ok_r}/{n} norm={ok_n}/{n} (batched, {dt:.1f}s total)")
+        out[task] = {
+            "task": task, "type": "mc", "n": n,
+            "acc_raw": (ok_r / n) if n else 0.0, "acc_norm": (ok_n / n) if n else 0.0,
+            "ok_raw": ok_r, "ok_norm": ok_n,
+            "elapsed_sec": round(dt * (n / tot_items), 2), "preds": preds,
+        }
+    return out
+
+
 def strip_gsm8k_calc_tags(text: str) -> str:
     return re.sub(r"<<[^>]*>>", "", text).strip()
 
@@ -393,13 +478,14 @@ def main() -> int:
         td_base = Path(tempfile.mkdtemp(prefix="shale_geval_"))
     try:
         tmp_dir = td_base
+        mc_specs = [(t, eval_dir / MC_TASKS[t][idx_file]) for t in tasks if t in MC_TASKS]
+        mc_results = run_mc_tasks_batched(
+            args.shale, args.model, args.bpe, mc_specs,
+            args.backend, args.threads, args.ctx, tmp_dir,
+        )
         for t in tasks:
             if t in MC_TASKS:
-                p = eval_dir / MC_TASKS[t][idx_file]
-                results["tasks"][t] = run_mc_task(
-                    args.shale, args.model, args.bpe, t, p,
-                    args.backend, args.threads, args.ctx, tmp_dir,
-                )
+                results["tasks"][t] = mc_results[t]
             elif t in GEN_TASKS:
                 p = eval_dir / GEN_TASKS[t][idx_file]
                 results["tasks"][t] = run_gen_task(

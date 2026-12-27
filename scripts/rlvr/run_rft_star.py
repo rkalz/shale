@@ -111,7 +111,7 @@ def main() -> int:
     ap.add_argument("--rlvr-dir", default=r"F:\shale-data\rlvr")
     ap.add_argument("--out", default=r"F:\shale-data\rlvr\rft_star_sft.txt")
     ap.add_argument("--out-stats", default="")
-    ap.add_argument("--backend", default="rdna3")
+    ap.add_argument("--backend", default="rdna3_burst")
     ap.add_argument("--threads", type=int, default=8)
     ap.add_argument("--max-prompts", type=int, default=256)
     ap.add_argument("--n-samples", type=int, default=16)

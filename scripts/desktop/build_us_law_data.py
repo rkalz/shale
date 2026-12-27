@@ -19,8 +19,11 @@ Outputs:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
 import json
+import multiprocessing
+import os
 import re
 import time
 import urllib.parse
@@ -266,6 +269,90 @@ def has_overlap(text: str, grams: Set[Tuple[str, ...]]) -> bool:
     return False
 
 
+def _split_file_ranges(path: Path, n_chunks: int) -> List[Tuple[int, int]]:
+    """Split file into n_chunks byte ranges aligned strictly to \\n\\n boundaries."""
+    sz = path.stat().st_size
+    if sz <= 0:
+        return []
+    n_chunks = max(1, n_chunks)
+    if n_chunks == 1:
+        return [(0, sz)]
+    step = sz // n_chunks
+    cuts: List[int] = [0]
+    with path.open("rb") as f:
+        for i in range(1, n_chunks):
+            pos = i * step
+            if pos <= cuts[-1]:
+                continue
+            f.seek(pos)
+            # Advance to next blank-line separator (\n\n or \r\n\r\n)
+            tail = b""
+            found = -1
+            cur = pos
+            while cur < sz and (cur - pos) < 4 * MB:
+                buf = f.read(min(64 * 1024, sz - cur))
+                if not buf:
+                    break
+                blob = tail + buf
+                base = cur - len(tail)
+                idx_lf = blob.find(b"\n\n")
+                idx_crlf = blob.find(b"\r\n\r\n")
+                if idx_lf >= 0 and (idx_crlf < 0 or idx_lf < idx_crlf):
+                    found = base + idx_lf + 2
+                    break
+                if idx_crlf >= 0:
+                    found = base + idx_crlf + 4
+                    break
+                tail = blob[-4:]
+                cur += len(buf)
+            if found > cuts[-1] and found < sz:
+                cuts.append(found)
+    cuts.append(sz)
+    return [(cuts[i], cuts[i + 1]) for i in range(len(cuts) - 1) if cuts[i + 1] > cuts[i]]
+
+
+_MINE_LAW_GRAMS: Set[Tuple[str, ...]] = set()
+_MINE_LAW_PATH: Path = WIKI_PATH
+
+
+def _process_law_block(blk: str, grams: Set[Tuple[str, ...]]) -> Tuple[Optional[str], Optional[str], Optional[str], int]:
+    if len(blk) < 260 or EXCLUDE_RE.search(blk[:400]):
+        return None, None, None, 0
+    m_strong = LAW_STRONG_RE.findall(blk)
+    if not (m_strong and (len(m_strong) >= 2 or len(LAW_CTX_RE.findall(blk)) >= 3)):
+        return None, None, None, 0
+    if has_overlap(blk, grams):
+        return None, None, None, 1
+    sig = norm_key(blk[:160])
+    snip = WS_RE.sub(" ", blk.replace("\n", " ")).strip()
+    if len(snip) > 950:
+        cut = snip.rfind(". ", 0, 950)
+        snip = snip[: cut + 1] if cut >= 450 else snip[:950]
+    topic = m_strong[0][:48]
+    return sig, blk, f"[US Law | {topic}] {snip}", 0
+
+
+def _mine_law_range(rng_pair: Tuple[int, int]) -> Tuple[List[Tuple[str, str, str]], int]:
+    start, end = rng_pair
+    items: List[Tuple[str, str, str]] = []
+    dropped_ov = 0
+    seen_local: Set[str] = set()
+    with _MINE_LAW_PATH.open("rb") as f:
+        f.seek(start)
+        rem = end - start
+        raw = f.read(rem).decode("utf-8", errors="ignore")
+    for part in re.split(r"\r?\n\r?\n", raw):
+        blk = part.strip()
+        if not blk:
+            continue
+        sig, dom_b, rag_b, drop = _process_law_block(blk, _MINE_LAW_GRAMS)
+        dropped_ov += drop
+        if sig and dom_b and rag_b and sig not in seen_local:
+            seen_local.add(sig)
+            items.append((sig, dom_b, rag_b))
+    return items, dropped_ov
+
+
 def mine_wikipedia_law(grams: Set[Tuple[str, ...]], max_bytes: int = 38 * MB) -> Tuple[List[str], List[str], int]:
     """Mine high-signal US federal & state law blocks from local 06_wikipedia_2026.txt."""
     if not WIKI_PATH.exists():
@@ -276,6 +363,37 @@ def mine_wikipedia_law(grams: Set[Tuple[str, ...]], max_bytes: int = 38 * MB) ->
     total_b = 0
     dropped_ov = 0
 
+    fsize = WIKI_PATH.stat().st_size
+    n_workers = min(8, os.cpu_count() or 4)
+    use_fork = fsize >= 32 * MB and n_workers > 1 and ("fork" in multiprocessing.get_all_start_methods())
+    if use_fork:
+        ranges = _split_file_ranges(WIKI_PATH, n_workers * 2)
+        global _MINE_LAW_GRAMS, _MINE_LAW_PATH
+        _MINE_LAW_GRAMS = grams
+        _MINE_LAW_PATH = WIKI_PATH
+        try:
+            with concurrent.futures.ProcessPoolExecutor(
+                max_workers=n_workers,
+                mp_context=multiprocessing.get_context("fork"),
+            ) as ex:
+                results = list(ex.map(_mine_law_range, ranges))
+        finally:
+            _MINE_LAW_GRAMS = set()
+        for items, drop in results:
+            dropped_ov += drop
+            if total_b >= max_bytes:
+                continue
+            for sig, dom_b, rag_b in items:
+                if sig in seen:
+                    continue
+                seen.add(sig)
+                dom_blocks.append(dom_b)
+                rag_blocks.append(rag_b)
+                total_b += len(dom_b) + 2
+                if total_b >= max_bytes:
+                    break
+        return dom_blocks, rag_blocks, dropped_ov
+
     with WIKI_PATH.open("r", encoding="utf-8", errors="ignore") as f:
         buf: List[str] = []
         for line in f:
@@ -283,38 +401,24 @@ def mine_wikipedia_law(grams: Set[Tuple[str, ...]], max_bytes: int = 38 * MB) ->
                 if buf:
                     blk = "\n".join(buf).strip()
                     buf.clear()
-                    if len(blk) >= 260 and not EXCLUDE_RE.search(blk[:400]):
-                        m_strong = LAW_STRONG_RE.findall(blk)
-                        if m_strong and (len(m_strong) >= 2 or len(LAW_CTX_RE.findall(blk)) >= 3):
-                            sig = norm_key(blk[:160])
-                            if sig not in seen:
-                                if has_overlap(blk, grams):
-                                    dropped_ov += 1
-                                else:
-                                    seen.add(sig)
-                                    dom_blocks.append(blk)
-                                    total_b += len(blk) + 2
-                                    # Build crisp <=950 char RAG passage
-                                    snip = WS_RE.sub(" ", blk.replace("\n", " ")).strip()
-                                    if len(snip) > 950:
-                                        cut = snip.rfind(". ", 0, 950)
-                                        snip = snip[: cut + 1] if cut >= 450 else snip[:950]
-                                    topic = m_strong[0][:48]
-                                    rag_blocks.append(f"[US Law | {topic}] {snip}")
-                                    if total_b >= max_bytes:
-                                        break
+                    sig, dom_b, rag_b, drop = _process_law_block(blk, grams)
+                    dropped_ov += drop
+                    if sig and dom_b and rag_b and sig not in seen:
+                        seen.add(sig)
+                        dom_blocks.append(dom_b)
+                        rag_blocks.append(rag_b)
+                        total_b += len(dom_b) + 2
+                        if total_b >= max_bytes:
+                            break
             else:
                 buf.append(line.rstrip("\r\n"))
         if buf and total_b < max_bytes:
             blk = "\n".join(buf).strip()
-            if len(blk) >= 260 and not EXCLUDE_RE.search(blk[:400]):
-                m_strong = LAW_STRONG_RE.findall(blk)
-                if m_strong and (len(m_strong) >= 2 or len(LAW_CTX_RE.findall(blk)) >= 3):
-                    sig = norm_key(blk[:160])
-                    if sig not in seen and not has_overlap(blk, grams):
-                        dom_blocks.append(blk)
-                        snip = WS_RE.sub(" ", blk.replace("\n", " ")).strip()[:950]
-                        rag_blocks.append(f"[US Law | {m_strong[0][:48]}] {snip}")
+            sig, dom_b, rag_b, drop = _process_law_block(blk, grams)
+            dropped_ov += drop
+            if sig and dom_b and rag_b and sig not in seen:
+                dom_blocks.append(dom_b)
+                rag_blocks.append(rag_b)
     return dom_blocks, rag_blocks, dropped_ov
 
 

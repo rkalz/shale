@@ -1185,6 +1185,7 @@ int main(int argc, char** argv) {
                "  --eval-useful <model.sil> <bpe> <in_valid> <ood_valid> [--chat-fmt] [--rag file.txt]\n"
                "  --score-mc <model.sil> <bpe> <in.tsv> <out.tsv> [--backend B] [--threads N] [--max-items N] [--ctx N]\n"
                "  --gen-batch <model.sil> <bpe> <in.tsv> <out.tsv> [--backend B] [--threads N] [--tokens N] [--n-samples G] [--temp T] [--top-p P] [--min-p F] [--rep-pen R] [--seed U] [--chat-fmt] [--ctx N]\n"
+               "  --gen-batch-server <model.sil> <bpe> [same optional flags as --gen-batch; reads in.tsv\\tout.tsv[\\tseed] or QUIT on stdin]\n"
                "  --inspect-moe <model.sil> <bpe> <probes.tsv> <out.json> [--backend B] [--threads N] [--max-toks N] [--knockout] [--ko-toks N]\n"
                "  --clone-split-moe <in_fp32.sil> <out_fp32.sil> --layer L --src E0 --dst E1 [--noise F] [--seed U]\n"
                "  --bench <target.sil> [draft.sil]\n"
@@ -1747,7 +1748,10 @@ int main(int argc, char** argv) {
         return eval_score_mc_tsv(argv[2], argv[3], argv[4], argv[5], backend, threads, max_items, ctx_override);
     }
 
-    if (strcmp(argv[1], "--gen-batch") == 0 && argc >= 6) {
+    if ((strcmp(argv[1], "--gen-batch") == 0 && argc >= 6) ||
+        (strcmp(argv[1], "--gen-batch-server") == 0 && argc >= 4)) {
+        int is_server = (strcmp(argv[1], "--gen-batch-server") == 0);
+        int opt_start = is_server ? 4 : 6;
         const char* backend = "avx2_vnni";
         int threads = 8;
         int tokens = 192;
@@ -1762,7 +1766,7 @@ int main(int argc, char** argv) {
         const char* stops[8] = {0};
         char stop_bufs[8][128];
         int n_stops = 0;
-        for (int i = 6; i < argc; i++) {
+        for (int i = opt_start; i < argc; i++) {
             if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) backend = argv[++i];
             else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) threads = atoi(argv[++i]);
             else if (strcmp(argv[i], "--tokens") == 0 && i + 1 < argc) tokens = atoi(argv[++i]);
@@ -1787,6 +1791,11 @@ int main(int argc, char** argv) {
                 stops[n_stops] = stop_bufs[n_stops];
                 n_stops++;
             }
+        }
+        if (is_server) {
+            return eval_gen_batch_server(argv[2], argv[3], backend, threads,
+                                         tokens, n_samples, temp, top_p, min_p, rep_pen,
+                                         custom_seed, chat_fmt, ctx_override, stops, n_stops);
         }
         return eval_gen_batch_tsv(argv[2], argv[3], argv[4], argv[5], backend, threads,
                                   tokens, n_samples, temp, top_p, min_p, rep_pen,

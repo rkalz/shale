@@ -15,11 +15,13 @@ Outputs (never touches legacy `rag_wiki.txt`):
 
 from __future__ import annotations
 
+import concurrent.futures
 import gzip
 import hashlib
 import importlib
 import inspect
 import json
+import multiprocessing
 import os
 import re
 import time
@@ -399,6 +401,89 @@ def build_rag_reference_almanac() -> Dict[str, object]:
     return write_pack(out_p, passages)
 
 
+def _split_file_ranges(path: Path, n_chunks: int) -> List[Tuple[int, int]]:
+    """Split file into n_chunks byte ranges aligned strictly to \\n\\n boundaries."""
+    sz = path.stat().st_size
+    if sz <= 0:
+        return []
+    n_chunks = max(1, n_chunks)
+    if n_chunks == 1:
+        return [(0, sz)]
+    step = sz // n_chunks
+    cuts: List[int] = [0]
+    with path.open("rb") as f:
+        for i in range(1, n_chunks):
+            pos = i * step
+            if pos <= cuts[-1]:
+                continue
+            f.seek(pos)
+            tail = b""
+            found = -1
+            cur = pos
+            while cur < sz and (cur - pos) < 4 * MB:
+                buf = f.read(min(64 * 1024, sz - cur))
+                if not buf:
+                    break
+                blob = tail + buf
+                base = cur - len(tail)
+                idx_lf = blob.find(b"\n\n")
+                idx_crlf = blob.find(b"\r\n\r\n")
+                if idx_lf >= 0 and (idx_crlf < 0 or idx_lf < idx_crlf):
+                    found = base + idx_lf + 2
+                    break
+                if idx_crlf >= 0:
+                    found = base + idx_crlf + 4
+                    break
+                tail = blob[-4:]
+                cur += len(buf)
+            if found > cuts[-1] and found < sz:
+                cuts.append(found)
+    cuts.append(sz)
+    return [(cuts[i], cuts[i + 1]) for i in range(len(cuts) - 1) if cuts[i + 1] > cuts[i]]
+
+
+_MINE_CTX: Dict[str, object] = {}
+
+
+def _mine_domain_range(rng_pair: Tuple[int, int]) -> List[Tuple[int, str]]:
+    start, end = rng_pair
+    path = _MINE_CTX["path"]
+    tag = str(_MINE_CTX["tag"])
+    filter_re = _MINE_CTX["filter_re"]
+    skip_re = _MINE_CTX["skip_re"]
+    max_chars = int(_MINE_CTX["max_chars"])  # type: ignore[arg-type]
+    stride_skip = int(_MINE_CTX["stride_skip"])  # type: ignore[arg-type]
+    assert isinstance(path, Path)
+
+    with path.open("rb") as f:
+        f.seek(start)
+        raw = f.read(end - start).decode("utf-8", errors="ignore")
+
+    items: List[Tuple[int, str]] = []
+    seen_local: Set[int] = set()
+    idx = 0
+    for part in re.split(r"\r?\n\r?\n", raw):
+        blk = part.strip()
+        if not blk:
+            continue
+        idx += 1
+        if stride_skip and (idx % (stride_skip + 1)) != 0:
+            continue
+        if len(blk) < 120:
+            continue
+        if skip_re and skip_re.search(blk[:400]):  # type: ignore[union-attr]
+            continue
+        if filter_re and not filter_re.search(blk[:600]):  # type: ignore[union-attr]
+            continue
+        lead = clean_passage(blk, max_chars=max_chars)
+        h = hash(lead[:120].lower())
+        if h in seen_local:
+            continue
+        seen_local.add(h)
+        items.append((h, f"[{tag}] {lead}"))
+    return items
+
+
 def mine_text_domain(path: Path, tag: str, target_bytes: int, filter_re: Optional[re.Pattern[str]] = None,
                      skip_re: Optional[re.Pattern[str]] = None, max_chars: int = 700,
                      stride_skip: int = 0) -> List[str]:
@@ -407,6 +492,42 @@ def mine_text_domain(path: Path, tag: str, target_bytes: int, filter_re: Optiona
     out: List[str] = []
     got = 0
     seen: Set[int] = set()
+
+    fsize = path.stat().st_size
+    n_workers = min(8, os.cpu_count() or 4)
+    use_fork = fsize >= 32 * MB and n_workers > 1 and ("fork" in multiprocessing.get_all_start_methods())
+    if use_fork:
+        ranges = _split_file_ranges(path, n_workers * 2)
+        global _MINE_CTX
+        _MINE_CTX = {
+            "path": path,
+            "tag": tag,
+            "filter_re": filter_re,
+            "skip_re": skip_re,
+            "max_chars": max_chars,
+            "stride_skip": stride_skip,
+        }
+        try:
+            with concurrent.futures.ProcessPoolExecutor(
+                max_workers=n_workers,
+                mp_context=multiprocessing.get_context("fork"),
+            ) as ex:
+                results = list(ex.map(_mine_domain_range, ranges))
+        finally:
+            _MINE_CTX = {}
+        for chunk_items in results:
+            if got >= target_bytes:
+                break
+            for h, rec in chunk_items:
+                if h in seen:
+                    continue
+                seen.add(h)
+                out.append(rec)
+                got += len(rec.encode("utf-8", errors="ignore")) + 2
+                if got >= target_bytes:
+                    break
+        return out
+
     cur: List[str] = []
     idx = 0
     with path.open("r", encoding="utf-8", errors="ignore") as f:

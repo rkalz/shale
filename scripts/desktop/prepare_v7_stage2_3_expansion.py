@@ -29,9 +29,11 @@ from __future__ import annotations
 import argparse
 import array
 import ast
+import concurrent.futures
 import gzip
 import hashlib
 import json
+import multiprocessing
 import os
 import random
 import re
@@ -1021,6 +1023,17 @@ def scrub_val_overlaps(text: str, val_grams: Set[Tuple[str, ...]]) -> Tuple[str,
     return "\n\n".join(kept), dropped
 
 
+_SCRUB_VAL_GRAMS: Set[Tuple[str, ...]] = set()
+
+
+def _scrub_chunk_bytes(blob: bytes) -> Tuple[str, int]:
+    """Worker helper for copy-on-write forked val-overlap scrubbing."""
+    txt = blob.decode("utf-8", errors="ignore")
+    if not _SCRUB_VAL_GRAMS:
+        return txt, 0
+    return scrub_val_overlaps(txt, _SCRUB_VAL_GRAMS)
+
+
 def encode_siltok_interleaved(
     out_path: Path,
     mix_gb: Dict[str, float],
@@ -1033,10 +1046,19 @@ def encode_siltok_interleaved(
     """Encode interleaved chunks into a u16 .siltok binary matching load_tok_cache_mmap()."""
     from tokenizers import Tokenizer  # type: ignore
 
+    try:
+        import numpy as np  # type: ignore
+        lut_np = None
+    except ImportError:
+        np = None  # type: ignore
+        lut_np = None
+
     tok = Tokenizer.from_file(str(TOKENIZER_JSON))
     vocab_size = read_silbpe_vocab_size(SILBPE_PATH)
     assert vocab_size <= 65535, f"u16 .siltok requires vocab <= 65535, got {vocab_size}"
     hf_to_sil = build_hf_to_silbpe_lut(TOKENIZER_JSON, SILBPE_PATH)
+    if np is not None:
+        lut_np = np.asarray(hf_to_sil, dtype=np.uint16)
     eos_id = 0
 
     rng = random.Random(seed)
@@ -1071,30 +1093,77 @@ def encode_siltok_interleaved(
     n_tok = 0
     val_docs_dropped = 0
     t0 = time.time()
-    with tmp.open("wb") as out:
-        # Placeholder 24-byte header
-        out.write(struct.pack("<4IQ", SIL_TOK_MAGIC, SIL_TOK_VERSION, vocab_size, 2, 0))
-        batch_texts: List[str] = []
-        for idx, (_dom, blob) in enumerate(pool):
-            txt = blob.decode("utf-8", errors="ignore")
-            if val_grams:
-                txt, d = scrub_val_overlaps(txt, val_grams)
-                val_docs_dropped += d
-            if txt.strip():
-                batch_texts.append(txt)
-            if len(batch_texts) >= 16 or (idx + 1 == len(pool) and batch_texts):
-                encs = tok.encode_batch(batch_texts)
-                arr = array.array("H")
-                for e in encs:
-                    arr.extend(hf_to_sil[tid] for tid in e.ids)
-                    arr.append(eos_id)
-                out.write(arr.tobytes())
-                n_tok += len(arr)
-                batch_texts.clear()
-            if (idx + 1) % 2000 == 0:
-                log(f"  [ENC {out_path.name}] {idx+1}/{len(pool)} chunks -> {n_tok/1e6:.1f}M tok | val_drop={val_docs_dropped} ({time.time()-t0:.1f}s)")
-        out.seek(0)
-        out.write(struct.pack("<4IQ", SIL_TOK_MAGIC, SIL_TOK_VERSION, vocab_size, 2, n_tok))
+
+    use_fork = bool(val_grams) and len(pool) >= 64 and ("fork" in multiprocessing.get_all_start_methods())
+    global _SCRUB_VAL_GRAMS
+    _SCRUB_VAL_GRAMS = val_grams if val_grams else set()
+    n_workers = min(8, os.cpu_count() or 4)
+    macro_batch = 64
+    next_log = 2000
+
+    def _encode_and_write(out_fh: Any, batch_texts: List[str]) -> int:
+        if not batch_texts:
+            return 0
+        encs = tok.encode_batch(batch_texts)
+        if np is not None and lut_np is not None:
+            parts = []
+            eos_arr = np.array([eos_id], dtype=np.int64)
+            for e in encs:
+                if e.ids:
+                    parts.append(np.asarray(e.ids, dtype=np.int64))
+                parts.append(eos_arr)
+            if not parts:
+                return 0
+            all_ids = np.concatenate(parts)
+            mapped = lut_np[all_ids]
+            out_fh.write(mapped.tobytes())
+            return int(mapped.size)
+        arr = array.array("H")
+        for e in encs:
+            arr.extend(hf_to_sil[tid] for tid in e.ids)
+            arr.append(eos_id)
+        out_fh.write(arr.tobytes())
+        return len(arr)
+
+    executor = (
+        concurrent.futures.ProcessPoolExecutor(
+            max_workers=n_workers,
+            mp_context=multiprocessing.get_context("fork"),
+        )
+        if use_fork
+        else None
+    )
+    try:
+        with tmp.open("wb") as out:
+            # Placeholder 24-byte header
+            out.write(struct.pack("<4IQ", SIL_TOK_MAGIC, SIL_TOK_VERSION, vocab_size, 2, 0))
+            for start in range(0, len(pool), macro_batch):
+                blobs = [blob for _dom, blob in pool[start : start + macro_batch]]
+                if executor is not None:
+                    scrubbed = list(executor.map(_scrub_chunk_bytes, blobs))
+                elif val_grams:
+                    scrubbed = [scrub_val_overlaps(b.decode("utf-8", errors="ignore"), val_grams) for b in blobs]
+                else:
+                    scrubbed = [(b.decode("utf-8", errors="ignore"), 0) for b in blobs]
+
+                batch_texts: List[str] = []
+                for txt, d in scrubbed:
+                    val_docs_dropped += d
+                    if txt.strip():
+                        batch_texts.append(txt)
+                n_tok += _encode_and_write(out, batch_texts)
+
+                done = min(len(pool), start + macro_batch)
+                if done >= next_log:
+                    log(f"  [ENC {out_path.name}] {done}/{len(pool)} chunks -> {n_tok/1e6:.1f}M tok | val_drop={val_docs_dropped} ({time.time()-t0:.1f}s)")
+                    next_log += 2000
+            out.seek(0)
+            out.write(struct.pack("<4IQ", SIL_TOK_MAGIC, SIL_TOK_VERSION, vocab_size, 2, n_tok))
+    finally:
+        if executor is not None:
+            executor.shutdown(wait=True)
+        _SCRUB_VAL_GRAMS = set()
+
     tmp.replace(out_path)
     dt = time.time() - t0
     log(f"[SILTOK] Wrote {out_path}: {n_tok:,} tokens ({out_path.stat().st_size/GB:.2f} GB) | val_docs_dropped={val_docs_dropped} in {dt:.1f}s")

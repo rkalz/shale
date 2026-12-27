@@ -378,3 +378,12 @@ At Shale's 1.5B T158 scale (~350 MB), offloading memorization to fast BM25 RAG f
 - **Stage 3 / Next Corpus Addition — Systems, OS Dev, Permissive OSS Code & Hardware/FPGA Design (`16_systems_os_hw_fpga.txt` + `rag_systems_hw_fpga.txt`):** Rides directly on existing 16-expert Systems/Code/Hardware slots (`code_c_cpp`, `code_rust`, `se_sysadmin_unix`, `L19 E10`). Built via `scripts/desktop/build_systems_hw_fpga_data.py` (`xv6-riscv`, `PicoRV32`, `SERV`, `lowRISC/ibex`, `verilog-axi`, `stb`, OSDev/RTL/FPGA/AXI4/CDC/BitNet-`T158`-FPGA cards, Wikipedia CC-BY-SA, `arXiv cs.AR`/`cs.OS`, and Common Pile full-text papers). Paired disjoint benchmarks: **`MMLU-Electrical-Engineering`** & **`MMLU-College-CS`**.
 
 > **Research Citations & Writeups:** See [Section 7 of `docs/REFERENCES.md`](../../REFERENCES.md#7-wave-15-roadmap-model-growth-specialist-fold-back-multilingual-speech--visionvideo) for the verified papers and engineering guides covering `BTX`, `Sparse Upcycling`, `G_stack`, `TIES`/`DARE`, `STaR`/`ReST^EM`, `WECHSEL`/`FOCUS`/`FLORES-200`, `Moonshine v1/v2`, `Qwen2-Audio`/`Qwen2.5-Omni`, `SmolVLM`, `Qwen2-VL`, `DeepSeek-VL2`, `MoE-LLaVA`, `SigLIP`/`SigLIP 2`, and `DINOv2`.
+
+---
+
+## Wave 14 Pre-Post-Training Queue (Post-Leg-1 Engine Sprint)
+
+Once Wave 14 Option A Leg 1 frees the RX 7900 XTX (before starting SFT/RFT/ORPO/GRPO):
+
+1. **Rebuild Windows `build\win\shale.exe`** via `scripts/desktop/build_desktop.ps1` to pick up persistent `--gen-batch-server` (Engine Win #2, already implemented & WSL-verified alongside GRPO intermediate checkpoint cleanup Win #3).
+2. **Engine Win #1 — Batched `B=4..8` GPU Decode in `--gen-batch`:** Extend `kernels/rdna3_infer.hlsl`, `src/backends/d3d12_pc/d3d12_pc_engine.{h,cpp}`, and `src/eval/eval.c` so `G=8`/`16` samples of the same prompt share one ternary weight read per decode step (targeting `~600–1,000+ tok/s` vs. `169.85 tok/s` burst single-stream, ~`4–6×` faster RFT & GRPO rollouts). Verify with `--verify` across all 8 backends before launching Wave 14 post-training.

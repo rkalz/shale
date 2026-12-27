@@ -1454,45 +1454,18 @@ int eval_score_mc_tsv(const char* model_path, const char* bpe_path,
     return 0;
 }
 
-int eval_gen_batch_tsv(const char* model_path, const char* bpe_path,
-                       const char* in_tsv_path, const char* out_tsv_path,
-                       const char* backend_name, int num_threads,
-                       int max_new, int n_samples, float temp, float top_p,
-                       float min_p, float rep_pen, uint32_t seed,
-                       int chat_fmt, int ctx_override,
-                       const char* const* stops, int n_stops) {
-    double t0 = sil_now_sec();
-    SilModel* m = sil_model_load(model_path);
-    SilBpe* bpe = bpe_load(bpe_path);
-    if (!m || !bpe) {
-        fprintf(stderr, "[GEN-BATCH] Failed to load model or BPE!\n");
-        if (bpe) bpe_free(bpe);
-        if (m) sil_model_free(m);
-        return 1;
-    }
-    if (ctx_override >= 64 && ctx_override <= 4096) {
-        m->cfg.max_seq_len = ctx_override;
-    }
-    if (max_new < 1) max_new = 128;
-    if (n_samples < 1) n_samples = 1;
-    const char* be = (backend_name && backend_name[0]) ? backend_name : "avx2_vnni";
-    int nt = (num_threads > 0) ? num_threads : 8;
-    SilEngine* eng = sil_engine_create_ex(m, be, nt, 0, SIL_KV_FP32, "kernels");
-    if (!eng) {
-        fprintf(stderr, "[GEN-BATCH] Failed to create backend '%s'\n", be);
-        bpe_free(bpe);
-        sil_model_free(m);
-        return 1;
-    }
+static int eval_gen_batch_run_file(const SilModel* m, const SilBpe* bpe, SilEngine* eng,
+                                   const char* in_tsv_path, const char* out_tsv_path,
+                                   int max_new, int n_samples, float temp, float top_p,
+                                   float min_p, float rep_pen, uint32_t seed,
+                                   int chat_fmt, const char* const* stops, int n_stops,
+                                   int* out_n_prompts, unsigned long long* out_gen_toks) {
     FILE* fin = fopen(in_tsv_path, "rb");
     FILE* fout = fopen(out_tsv_path, "wb");
     if (!fin || !fout) {
         fprintf(stderr, "[GEN-BATCH] Cannot open input/output TSV: %s -> %s\n", in_tsv_path, out_tsv_path);
         if (fin) fclose(fin);
         if (fout) fclose(fout);
-        sil_engine_free(eng);
-        bpe_free(bpe);
-        sil_model_free(m);
         return 1;
     }
 
@@ -1695,16 +1668,135 @@ int eval_gen_batch_tsv(const char* model_path, const char* bpe_path,
         n_prompts++;
     }
 
-    double dt = sil_now_sec() - t0;
-    printf("[GEN-BATCH] prompts=%d | samples=%d | gen_toks=%llu | %.2f tok/s | backend=%s | threads=%d | elapsed=%.2fs\n",
-           n_prompts, n_samples, total_gen_toks,
-           (double)total_gen_toks / (dt > 1e-6 ? dt : 1e-6),
-           sil_engine_name(eng), nt, dt);
-    fflush(stdout);
-
     free(out_buf); free(prompt_buf); free(line);
     free(history); free(ptoks); free(first_logits); free(logits);
     fclose(fout); fclose(fin);
+    if (out_n_prompts) *out_n_prompts = n_prompts;
+    if (out_gen_toks) *out_gen_toks = total_gen_toks;
+    return 0;
+}
+
+int eval_gen_batch_tsv(const char* model_path, const char* bpe_path,
+                       const char* in_tsv_path, const char* out_tsv_path,
+                       const char* backend_name, int num_threads,
+                       int max_new, int n_samples, float temp, float top_p,
+                       float min_p, float rep_pen, uint32_t seed,
+                       int chat_fmt, int ctx_override,
+                       const char* const* stops, int n_stops) {
+    double t0 = sil_now_sec();
+    SilModel* m = sil_model_load(model_path);
+    SilBpe* bpe = bpe_load(bpe_path);
+    if (!m || !bpe) {
+        fprintf(stderr, "[GEN-BATCH] Failed to load model or BPE!\n");
+        if (bpe) bpe_free(bpe);
+        if (m) sil_model_free(m);
+        return 1;
+    }
+    if (ctx_override >= 64 && ctx_override <= 4096) {
+        m->cfg.max_seq_len = ctx_override;
+    }
+    if (max_new < 1) max_new = 128;
+    if (n_samples < 1) n_samples = 1;
+    const char* be = (backend_name && backend_name[0]) ? backend_name : "avx2_vnni";
+    int nt = (num_threads > 0) ? num_threads : 8;
+    SilEngine* eng = sil_engine_create_ex(m, be, nt, 0, SIL_KV_FP32, "kernels");
+    if (!eng) {
+        fprintf(stderr, "[GEN-BATCH] Failed to create backend '%s'\n", be);
+        bpe_free(bpe);
+        sil_model_free(m);
+        return 1;
+    }
+
+    int n_prompts = 0;
+    unsigned long long total_gen_toks = 0ULL;
+    int rc = eval_gen_batch_run_file(m, bpe, eng, in_tsv_path, out_tsv_path,
+                                     max_new, n_samples, temp, top_p, min_p, rep_pen,
+                                     seed, chat_fmt, stops, n_stops,
+                                     &n_prompts, &total_gen_toks);
+    double dt = sil_now_sec() - t0;
+    if (rc == 0) {
+        printf("[GEN-BATCH] prompts=%d | samples=%d | gen_toks=%llu | %.2f tok/s | backend=%s | threads=%d | elapsed=%.2fs\n",
+               n_prompts, n_samples, total_gen_toks,
+               (double)total_gen_toks / (dt > 1e-6 ? dt : 1e-6),
+               sil_engine_name(eng), nt, dt);
+        fflush(stdout);
+    }
+
+    sil_engine_free(eng);
+    bpe_free(bpe);
+    sil_model_free(m);
+    return rc;
+}
+
+int eval_gen_batch_server(const char* model_path, const char* bpe_path,
+                          const char* backend_name, int num_threads,
+                          int max_new, int n_samples, float temp, float top_p,
+                          float min_p, float rep_pen, uint32_t seed,
+                          int chat_fmt, int ctx_override,
+                          const char* const* stops, int n_stops) {
+    SilModel* m = sil_model_load(model_path);
+    SilBpe* bpe = bpe_load(bpe_path);
+    if (!m || !bpe) {
+        fprintf(stderr, "[GEN-SERVER] Failed to load model or BPE!\n");
+        if (bpe) bpe_free(bpe);
+        if (m) sil_model_free(m);
+        return 1;
+    }
+    if (ctx_override >= 64 && ctx_override <= 4096) {
+        m->cfg.max_seq_len = ctx_override;
+    }
+    if (max_new < 1) max_new = 128;
+    if (n_samples < 1) n_samples = 1;
+    const char* be = (backend_name && backend_name[0]) ? backend_name : "avx2_vnni";
+    int nt = (num_threads > 0) ? num_threads : 8;
+    SilEngine* eng = sil_engine_create_ex(m, be, nt, 0, SIL_KV_FP32, "kernels");
+    if (!eng) {
+        fprintf(stderr, "[GEN-SERVER] Failed to create backend '%s'\n", be);
+        bpe_free(bpe);
+        sil_model_free(m);
+        return 1;
+    }
+
+    printf("READY\n");
+    fflush(stdout);
+
+    char line[4096];
+    while (fgets(line, sizeof(line), stdin)) {
+        size_t len = strlen(line);
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
+        if (len == 0) continue;
+        if (strcmp(line, "QUIT") == 0) break;
+
+        char* tab1 = strchr(line, '\t');
+        if (!tab1) {
+            printf("ERR\n");
+            fflush(stdout);
+            continue;
+        }
+        *tab1 = '\0';
+        const char* in_tsv = line;
+        char* out_tsv = tab1 + 1;
+        uint32_t req_seed = seed;
+        char* tab2 = strchr(out_tsv, '\t');
+        if (tab2) {
+            *tab2 = '\0';
+            req_seed = (uint32_t)strtoul(tab2 + 1, NULL, 10);
+        }
+
+        int n_prompts = 0;
+        unsigned long long total_gen_toks = 0ULL;
+        int rc = eval_gen_batch_run_file(m, bpe, eng, in_tsv, out_tsv,
+                                         max_new, n_samples, temp, top_p, min_p, rep_pen,
+                                         req_seed, chat_fmt, stops, n_stops,
+                                         &n_prompts, &total_gen_toks);
+        if (rc == 0) {
+            printf("OK %d %llu\n", n_prompts, total_gen_toks);
+        } else {
+            printf("ERR\n");
+        }
+        fflush(stdout);
+    }
+
     sil_engine_free(eng);
     bpe_free(bpe);
     sil_model_free(m);

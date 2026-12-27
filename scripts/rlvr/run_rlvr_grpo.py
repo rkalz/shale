@@ -172,6 +172,7 @@ def rollout_and_verify_batch(
     cur_rollout: str,
     rnd: int,
     wave: int,
+    gen_server: Any = None,
 ) -> Tuple[List[str], int, int, int, int, List[Dict[str, Any]]]:
     by_id = {str(item["id"]): (domain, item) for domain, item in batch}
     if args.dry_run:
@@ -190,21 +191,45 @@ def rollout_and_verify_batch(
                 for domain, item in batch:
                     p = make_prompt(domain, item)
                     f.write(f"{item['id']}\t{V.escape_tsv(p)}\n")
-            gen_cmd = [
-                args.shale, "--gen-batch",
-                _to_bin_path(Path(cur_rollout), is_win_exe),
-                _to_bin_path(Path(args.bpe), is_win_exe),
-                _to_bin_path(in_tsv, is_win_exe),
-                _to_bin_path(out_tsv, is_win_exe),
-                "--backend", args.rollout_backend, "--threads", str(args.threads),
-                "--tokens", str(args.tokens), "--n-samples", str(args.group_size),
-                "--temp", str(args.temp), "--top-p", str(args.top_p), "--min-p", str(args.min_p),
-                "--stop", "\\nUser:",
-                "--seed", str(args.seed + rnd * 97 + wave * 313),
-            ]
-            rc = subprocess.run(gen_cmd, cwd=repo_cwd, check=False).returncode
-            if rc != 0:
-                raise RuntimeError(f"Rollout --gen-batch failed (rc={rc})")
+            wave_seed = args.seed + rnd * 97 + wave * 313
+            if gen_server is not None and gen_server.poll() is None and gen_server.stdin is not None and gen_server.stdout is not None:
+                req = (
+                    f"{_to_bin_path(in_tsv, is_win_exe)}\t"
+                    f"{_to_bin_path(out_tsv, is_win_exe)}\t"
+                    f"{wave_seed}\n"
+                )
+                gen_server.stdin.write(req)
+                gen_server.stdin.flush()
+                resp = ""
+                while True:
+                    line = gen_server.stdout.readline()
+                    if not line:
+                        raise RuntimeError("Rollout --gen-batch-server terminated unexpectedly")
+                    s = line.strip()
+                    if s.startswith("OK ") or s == "OK":
+                        resp = s
+                        break
+                    if s.startswith("ERR"):
+                        raise RuntimeError(f"Rollout --gen-batch-server returned error: {s}")
+                    if s:
+                        print(f"    {s}")
+                _ = resp
+            else:
+                gen_cmd = [
+                    args.shale, "--gen-batch",
+                    _to_bin_path(Path(cur_rollout), is_win_exe),
+                    _to_bin_path(Path(args.bpe), is_win_exe),
+                    _to_bin_path(in_tsv, is_win_exe),
+                    _to_bin_path(out_tsv, is_win_exe),
+                    "--backend", args.rollout_backend, "--threads", str(args.threads),
+                    "--tokens", str(args.tokens), "--n-samples", str(args.group_size),
+                    "--temp", str(args.temp), "--top-p", str(args.top_p), "--min-p", str(args.min_p),
+                    "--stop", "\\nUser:",
+                    "--seed", str(wave_seed),
+                ]
+                rc = subprocess.run(gen_cmd, cwd=repo_cwd, check=False).returncode
+                if rc != 0:
+                    raise RuntimeError(f"Rollout --gen-batch failed (rc={rc})")
             rollouts = {}
             with out_tsv.open("r", encoding="utf-8", errors="replace") as f:
                 for line in f:
@@ -313,6 +338,10 @@ def main() -> int:
     ap.add_argument("--sft-anchor-file", default="")
     ap.add_argument("--sft-anchor-count", type=int, default=0)
     ap.add_argument("--sft-anchor-adv", type=float, default=0.5)
+    ap.add_argument("--no-gen-server", action="store_true",
+                    help="Disable persistent --gen-batch-server across DAPO waves within a round")
+    ap.add_argument("--keep-all-rounds", action="store_true",
+                    help="Keep superseded round_{r-1}_{fp32,t158}.sil checkpoints on disk")
     ap.add_argument("--seed", type=int, default=2026)
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
@@ -359,47 +388,89 @@ def main() -> int:
         total_violations = 0
 
         max_waves = 1 + max(0, args.max_topup_rounds)
-        for wave in range(max_waves):
-            need_prompts = args.prompts_per_round if wave == 0 else max(2, (target_groups - kept_groups) * 2)
-            n_hp = 0
-            if wave == 0 and args.honeypot_frac > 0.0 and hp_avail:
-                n_hp = max(1, min(len(hp_avail), round(need_prompts * args.honeypot_frac)))
-            rem = max(0, need_prompts - n_hp)
-            n_math = rem // 2
-            n_py = rem - n_math
-            batch: List[Tuple[str, Dict[str, Any]]] = []
-            take_g = min(n_math, len(math_avail) - math_cursor)
-            take_m = min(n_py, len(py_avail) - py_cursor)
-            take_h = min(n_hp, len(hp_avail) - hp_cursor)
-            batch.extend(math_avail[math_cursor : math_cursor + take_g])
-            math_cursor += take_g
-            batch.extend(py_avail[py_cursor : py_cursor + take_m])
-            py_cursor += take_m
-            batch.extend(hp_avail[hp_cursor : hp_cursor + take_h])
-            hp_cursor += take_h
-            if not batch:
-                print(f"  [DAPO] wave={wave} pool exhausted (kept_groups={kept_groups}/{target_groups})")
-                break
+        gen_server: Any = None
+        if not args.dry_run and not args.no_gen_server:
+            is_win_exe = args.shale.lower().endswith(".exe")
+            repo_cwd = "/mnt/c/Users/aleez/.gemini/antigravity/scratch/shale" if is_win_exe and Path("/mnt/c/Users/aleez/.gemini/antigravity/scratch/shale").exists() else None
+            srv_cmd = [
+                args.shale, "--gen-batch-server",
+                _to_bin_path(Path(cur_rollout), is_win_exe),
+                _to_bin_path(Path(args.bpe), is_win_exe),
+                "--backend", args.rollout_backend, "--threads", str(args.threads),
+                "--tokens", str(args.tokens), "--n-samples", str(args.group_size),
+                "--temp", str(args.temp), "--top-p", str(args.top_p), "--min-p", str(args.min_p),
+                "--stop", "\\nUser:", "--seed", str(args.seed + rnd * 97),
+            ]
+            gen_server = subprocess.Popen(
+                srv_cmd, cwd=repo_cwd,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                text=True, bufsize=1,
+            )
+            ready = False
+            while gen_server.stdout is not None:
+                ln = gen_server.stdout.readline()
+                if not ln:
+                    break
+                if ln.strip() == "READY":
+                    ready = True
+                    break
+            if not ready:
+                rc_srv = gen_server.wait()
+                raise RuntimeError(f"--gen-batch-server failed to start (rc={rc_srv}); retry with --no-gen-server if unsupported")
 
-            if wave == 0:
-                print(
-                    f"[GRPO] Round {rnd}/{args.rounds} | prompts={len(batch)} (math={take_g}, py={take_m}, honeypot={take_h}) "
-                    f"| G={args.group_size} | target_groups={target_groups}"
+        try:
+            for wave in range(max_waves):
+                need_prompts = args.prompts_per_round if wave == 0 else max(2, (target_groups - kept_groups) * 2)
+                n_hp = 0
+                if wave == 0 and args.honeypot_frac > 0.0 and hp_avail:
+                    n_hp = max(1, min(len(hp_avail), round(need_prompts * args.honeypot_frac)))
+                rem = max(0, need_prompts - n_hp)
+                n_math = rem // 2
+                n_py = rem - n_math
+                batch: List[Tuple[str, Dict[str, Any]]] = []
+                take_g = min(n_math, len(math_avail) - math_cursor)
+                take_m = min(n_py, len(py_avail) - py_cursor)
+                take_h = min(n_hp, len(hp_avail) - hp_cursor)
+                batch.extend(math_avail[math_cursor : math_cursor + take_g])
+                math_cursor += take_g
+                batch.extend(py_avail[py_cursor : py_cursor + take_m])
+                py_cursor += take_m
+                batch.extend(hp_avail[hp_cursor : hp_cursor + take_h])
+                hp_cursor += take_h
+                if not batch:
+                    print(f"  [DAPO] wave={wave} pool exhausted (kept_groups={kept_groups}/{target_groups})")
+                    break
+
+                if wave == 0:
+                    print(
+                        f"[GRPO] Round {rnd}/{args.rounds} | prompts={len(batch)} (math={take_g}, py={take_m}, honeypot={take_h}) "
+                        f"| G={args.group_size} | target_groups={target_groups}"
+                    )
+                else:
+                    print(f"  [DAPO] wave={wave} top-up sampling {len(batch)} prompts (math={take_g}, py={take_m})")
+
+                w_rows, w_kept, w_pass, w_comp, w_viol, w_audit = rollout_and_verify_batch(
+                    batch, args, cur_rollout, rnd, wave, gen_server=gen_server
                 )
-            else:
-                print(f"  [DAPO] wave={wave} top-up sampling {len(batch)} prompts (math={take_g}, py={take_m})")
-
-            w_rows, w_kept, w_pass, w_comp, w_viol, w_audit = rollout_and_verify_batch(batch, args, cur_rollout, rnd, wave)
-            tsv_rows.extend(w_rows)
-            audit_rows.extend(w_audit)
-            kept_groups += w_kept
-            total_pass += w_pass
-            total_comp += w_comp
-            total_prompts += len(batch)
-            total_violations += w_viol
-            print(f"  [DAPO] wave={wave} kept={w_kept}/{len(batch)} | total kept_groups={kept_groups}/{target_groups} | viol={w_viol}")
-            if kept_groups >= target_groups:
-                break
+                tsv_rows.extend(w_rows)
+                audit_rows.extend(w_audit)
+                kept_groups += w_kept
+                total_pass += w_pass
+                total_comp += w_comp
+                total_prompts += len(batch)
+                total_violations += w_viol
+                print(f"  [DAPO] wave={wave} kept={w_kept}/{len(batch)} | total kept_groups={kept_groups}/{target_groups} | viol={w_viol}")
+                if kept_groups >= target_groups:
+                    break
+        finally:
+            if gen_server is not None:
+                try:
+                    if gen_server.poll() is None and gen_server.stdin is not None:
+                        gen_server.stdin.write("QUIT\n")
+                        gen_server.stdin.flush()
+                    gen_server.wait(timeout=15)
+                except Exception:
+                    gen_server.kill()
 
         if audit_rows:
             audit_path.parent.mkdir(parents=True, exist_ok=True)
@@ -451,8 +522,23 @@ def main() -> int:
         rc = subprocess.run(train_cmd, cwd=repo_cwd, check=False).returncode
         if rc != 0:
             raise RuntimeError(f"GRPO train step failed (rc={rc})")
+        prev_prefix = out_dir / f"round_{rnd - 1}"
         cur_fp32 = f"{out_prefix}_fp32.sil"
         cur_rollout = f"{out_prefix}_t158.sil"
+        if rnd > 1 and not args.keep_all_rounds:
+            init_resolved = str(Path(args.model_init_fp32).resolve()) if args.model_init_fp32 else ""
+            for suf in ("_fp32.sil", "_t158.sil"):
+                old_p = Path(f"{prev_prefix}{suf}")
+                if not old_p.exists():
+                    continue
+                if init_resolved and str(old_p.resolve()) == init_resolved:
+                    continue
+                try:
+                    sz_gb = old_p.stat().st_size / (1024.0 ** 3)
+                    old_p.unlink()
+                    print(f"  [CLEANUP] Removed superseded {old_p.name} ({sz_gb:.2f} GB)")
+                except OSError as exc:
+                    print(f"  [CLEANUP-WARN] Could not remove {old_p.name}: {exc}")
 
     print("[DONE] GRPO orchestration finished.")
     return 0

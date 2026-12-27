@@ -14,10 +14,13 @@ Outputs:
 
 from __future__ import annotations
 
+import argparse
+import concurrent.futures
 import hashlib
 import html
 import json
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -152,8 +155,27 @@ class _LinkExtractor(HTMLParser):
             self._txt = []
 
 
+_HOST_LOCK = threading.Lock()
+_HOST_NEXT_AT: Dict[str, float] = {}
+
+
+def _wait_host_slot(url: str, delay: float = REQUEST_DELAY_SEC) -> None:
+    """Thread-safe per-host rate limiter so unrelated domains fetch concurrently."""
+    host = urllib.parse.urlparse(url).netloc.lower()
+    if not host or delay <= 0.0:
+        return
+    with _HOST_LOCK:
+        now = time.monotonic()
+        next_t = _HOST_NEXT_AT.get(host, now)
+        wait = max(0.0, next_t - now)
+        _HOST_NEXT_AT[host] = max(now, next_t) + delay
+    if wait > 0.0:
+        time.sleep(wait)
+
+
 def fetch_url(url: str) -> Tuple[Optional[str], str]:
     """Fetch URL politely. Returns (body_text, status_reason)."""
+    _wait_host_slot(url, REQUEST_DELAY_SEC)
     req = urllib.request.Request(
         url,
         headers={
@@ -422,7 +444,6 @@ def harvest_source(cfg: Dict[str, Any]) -> Tuple[List[str], Dict[str, Any]]:
             log(f"  [SKIP-FEED] {name}: {cfg['feed']} ({status})")
 
     if not entries and cfg.get("index"):
-        time.sleep(REQUEST_DELAY_SEC)
         body, status = fetch_url(cfg["index"])
         last_status = status
         if body:
@@ -456,7 +477,6 @@ def harvest_source(cfg: Dict[str, Any]) -> Tuple[List[str], Dict[str, Any]]:
         total_len = sum(len(x) for x in paras)
 
         if (total_len < 300 and fetch_article) or (mode == "index"):
-            time.sleep(REQUEST_DELAY_SEC)
             art_html, status = fetch_url(url)
             if art_html:
                 atitle, aparas = html_to_paragraphs(art_html)
@@ -491,14 +511,20 @@ def harvest_source(cfg: Dict[str, Any]) -> Tuple[List[str], Dict[str, Any]]:
 
 
 def main() -> int:
+    ap = argparse.ArgumentParser(description="Build local-only frontier-lab & ML-systems research blog RAG pack.")
+    ap.add_argument("--workers", type=int, default=6, help="Concurrent worker threads across distinct hosts (default: 6)")
+    args = ap.parse_args()
+
     t0 = time.time()
     all_passages: List[str] = []
     seen_hashes: Set[str] = set()
     source_stats: List[Dict[str, Any]] = []
 
-    log(f"[START] Harvesting {len(SOURCES)} frontier-lab & ML-systems research blogs (local RAG only)...")
-    for cfg in SOURCES:
-        ps, st = harvest_source(cfg)
+    workers = max(1, min(args.workers, len(SOURCES)))
+    log(f"[START] Harvesting {len(SOURCES)} frontier-lab & ML-systems research blogs (workers={workers}, local RAG only)...")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        results = list(ex.map(harvest_source, SOURCES))
+    for ps, st in results:
         dedup_n = 0
         for p in ps:
             p_clean = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", p.replace("\r", ""))
