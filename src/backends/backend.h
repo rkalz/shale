@@ -22,6 +22,9 @@ typedef struct {
     int       (*forward_burst)(void* ctx, int32_t first_token, int32_t start_pos, int n_steps, int32_t* out_toks);
     int       (*forward_burst_sample)(void* ctx, int32_t first_token, int32_t start_pos, int n_steps,
                                       float temp, float min_p, uint32_t rng_seed, int32_t* out_toks);
+    int       (*forward_burst_batch)(void* ctx, const int32_t* first_tokens, int32_t start_pos,
+                                     int batch_b, int n_steps, int copy_prefix_kv,
+                                     float temp, float min_p, uint32_t rng_seed, int32_t* out_toks);
     int       (*save_kv)(const void* ctx, const char* path, int32_t n_tokens, uint64_t prefix_hash);
     int       (*load_kv)(void* ctx, const char* path, int32_t* out_n_tokens, uint64_t* out_prefix_hash);
     double    (*get_ffn_sparsity)(const void* ctx);
@@ -40,6 +43,10 @@ int         sil_engine_forward_burst(SilEngine* e, int32_t first_token, int32_t 
 int         sil_engine_can_burst_sample(const SilEngine* e);
 int         sil_engine_forward_burst_sample(SilEngine* e, int32_t first_token, int32_t start_pos, int n_steps,
                                             float temp, float min_p, uint32_t rng_seed, int32_t* out_toks);
+int         sil_engine_can_burst_batch(const SilEngine* e);
+int         sil_engine_forward_burst_batch(SilEngine* e, const int32_t* first_tokens, int32_t start_pos,
+                                           int batch_b, int n_steps, int copy_prefix_kv,
+                                           float temp, float min_p, uint32_t rng_seed, int32_t* out_toks);
 int         sil_engine_can_kv_snapshot(const SilEngine* e);
 int         sil_engine_save_kv(const SilEngine* e, const char* path, int32_t n_tokens, uint64_t prefix_hash);
 int         sil_engine_load_kv(SilEngine* e, const char* path, int32_t* out_n_tokens, uint64_t* out_prefix_hash);

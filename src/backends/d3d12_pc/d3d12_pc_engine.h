@@ -28,6 +28,10 @@ int              d3d12_pc_forward_burst(SilD3d12PcState* g, int32_t first_token,
 int              d3d12_pc_forward_burst_sample(SilD3d12PcState* g, int32_t first_token, int32_t start_pos,
                                                int n_steps, float temp, float min_p, uint32_t rng_seed,
                                                int32_t* out_toks);
+int              d3d12_pc_forward_burst_batch(SilD3d12PcState* g, const int32_t* first_tokens,
+                                              int32_t start_pos, int batch_b, int n_steps,
+                                              int copy_prefix_kv, float temp, float min_p,
+                                              uint32_t rng_seed, int32_t* out_toks);
 const char*      d3d12_pc_device_name(const SilD3d12PcState* g);
 int              d3d12_pc_is_available(SilD3d12PcTarget target);
 

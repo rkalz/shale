@@ -2528,6 +2528,42 @@ int cmd_self_test(void) {
             printf("  [%s] %-34s | match=%d/8\n", ok ? "PASS" : "FAIL", "RDNA3 Burst Decode (8 steps)", match);
             if (!ok) failures++;
             cpu_scalar_free(sc);
+
+            /* Batched B=4 decode parity (3-tok prefill + 4 distinct first tokens x 8 greedy steps = 32/32) */
+            {
+                const int B = 4, NSTEPS = 8;
+                int32_t pfx[3] = { 1, 2, 3 };
+                int32_t ftoks[4] = { 4, 5, 6, 7 };
+                int32_t ref32[NSTEPS * B];
+                int32_t got32[NSTEPS * B];
+                for (int b = 0; b < B; b++) {
+                    SilScalarState* scb = cpu_scalar_create_kv(t158, 1, 0, SIL_KV_FP32);
+                    for (int p = 0; p < 3; p++) cpu_scalar_forward_token(scb, pfx[p], p, NULL);
+                    int32_t cur = ftoks[b];
+                    for (int s = 0; s < NSTEPS; s++) {
+                        cur = cpu_scalar_forward_token(scb, cur, 3 + s, NULL);
+                        ref32[s * B + b] = cur;
+                    }
+                    cpu_scalar_free(scb);
+                }
+                d3d12_pc_prefill_tokens(db, pfx, 3, 0);
+                int brc = d3d12_pc_forward_burst_batch(db, ftoks, 3, B, NSTEPS, 1, 0.0f, 0.0f, 0u, got32);
+                int bm = 0;
+                if (brc == 0) {
+                    for (int i = 0; i < NSTEPS * B; i++) if (got32[i] == ref32[i]) bm++;
+                }
+                int bok = (brc == 0 && bm == NSTEPS * B);
+                printf("  [%s] %-34s | match=%d/32\n", bok ? "PASS" : "FAIL", "RDNA3 Dense T158 Batch B=4", bm);
+                if (!bok) failures++;
+                int32_t smok[NSTEPS * B];
+                int src = d3d12_pc_forward_burst_batch(db, ftoks, 3, B, NSTEPS, 1, 0.8f, 0.05f, 42u, smok);
+                int sok = (src == 0);
+                for (int i = 0; i < NSTEPS * B && sok; i++) {
+                    if (smok[i] < 0 || smok[i] >= t158->cfg.vocab_size) sok = 0;
+                }
+                printf("  [%s] %-34s | rc=%d\n", sok ? "PASS" : "FAIL", "RDNA3 Dense Batch B=4 Sample Smoke", src);
+                if (!sok) failures++;
+            }
             d3d12_pc_state_free(db);
         }
     }
@@ -2644,6 +2680,42 @@ int cmd_self_test(void) {
                         printf("  [%s] %-34s | match=%d/8\n",
                                (bmatch == 8) ? "PASS" : "FAIL", "RDNA3 MoE Burst Decode (8 steps)", bmatch);
                         if (bmatch != 8) failures++;
+
+                        /* Batched MoE B=4 parity (3-tok prefill + 4 distinct first tokens x 8 greedy steps = 32/32) */
+                        {
+                            const int B = 4, NSTEPS = 8;
+                            int32_t pfx[3] = { 1, 9, 25 };
+                            int32_t ftoks[4] = { 61, 102, 144, 211 };
+                            int32_t ref32[NSTEPS * B];
+                            int32_t got32[NSTEPS * B];
+                            for (int b = 0; b < B; b++) {
+                                SilScalarState* scb = cpu_scalar_create_kv(m_ld, 1, 0, SIL_KV_FP32);
+                                for (int p = 0; p < 3; p++) cpu_scalar_forward_token(scb, pfx[p], p, NULL);
+                                int32_t cur = ftoks[b];
+                                for (int s = 0; s < NSTEPS; s++) {
+                                    cur = cpu_scalar_forward_token(scb, cur, 3 + s, NULL);
+                                    ref32[s * B + b] = cur;
+                                }
+                                cpu_scalar_free(scb);
+                            }
+                            d3d12_pc_prefill_tokens(dg, pfx, 3, 0);
+                            int brc = d3d12_pc_forward_burst_batch(dg, ftoks, 3, B, NSTEPS, 1, 0.0f, 0.0f, 0u, got32);
+                            int bm = 0;
+                            if (brc == 0) {
+                                for (int i = 0; i < NSTEPS * B; i++) if (got32[i] == ref32[i]) bm++;
+                            }
+                            int bok = (brc == 0 && bm == NSTEPS * B);
+                            printf("  [%s] %-34s | match=%d/32\n", bok ? "PASS" : "FAIL", "RDNA3 MoE T158 Batch B=4", bm);
+                            if (!bok) failures++;
+                            int32_t smok[NSTEPS * B];
+                            int src = d3d12_pc_forward_burst_batch(dg, ftoks, 3, B, NSTEPS, 1, 0.8f, 0.05f, 99u, smok);
+                            int sok = (src == 0);
+                            for (int i = 0; i < NSTEPS * B && sok; i++) {
+                                if (smok[i] < 0 || smok[i] >= m_ld->cfg.vocab_size) sok = 0;
+                            }
+                            printf("  [%s] %-34s | rc=%d\n", sok ? "PASS" : "FAIL", "RDNA3 MoE Batch B=4 Sample Smoke", src);
+                            if (!sok) failures++;
+                        }
                     }
                     d3d12_pc_state_free(dg);
                 }

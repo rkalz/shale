@@ -1476,6 +1476,7 @@ static int eval_gen_batch_run_file(const SilModel* m, const SilBpe* bpe, SilEngi
     int use_gpu_burst_sample = (sil_engine_can_burst_sample(eng) &&
                                 fabsf(rep_pen - 1.0f) < 1e-6f &&
                                 (temp <= 1e-5f || min_p > 0.0f || top_p >= 0.999f));
+    int use_gpu_burst_batch = (use_gpu_burst_sample && sil_engine_can_burst_batch(eng));
     int need_logits = (!use_gpu_burst_sample && (temp > 1e-5f || rep_pen > 1.0001f));
     float* logits = need_logits ? (float*)malloc((size_t)V * sizeof(float)) : NULL;
     float* first_logits = (logits && n_samples > 1) ? (float*)malloc((size_t)V * sizeof(float)) : NULL;
@@ -1487,6 +1488,18 @@ static int eval_gen_batch_run_file(const SilModel* m, const SilBpe* bpe, SilEngi
     size_t out_cap = 32768u;
     char* prompt_buf = (char*)malloc(txt_cap);
     char* out_buf = (char*)malloc(out_cap);
+    char* b_out_bufs[8] = {0};
+    if (use_gpu_burst_batch && n_samples > 1) {
+        int alloc_ok = 1;
+        for (int s = 0; s < 8; s++) {
+            b_out_bufs[s] = (char*)malloc(out_cap);
+            if (!b_out_bufs[s]) alloc_ok = 0;
+        }
+        if (!alloc_ok) {
+            for (int s = 0; s < 8; s++) { free(b_out_bufs[s]); b_out_bufs[s] = NULL; }
+            use_gpu_burst_batch = 0;
+        }
+    }
 
     int n_prompts = 0;
     unsigned long long total_gen_toks = 0ULL;
@@ -1535,7 +1548,103 @@ static int eval_gen_batch_run_file(const SilModel* m, const SilBpe* bpe, SilEngi
             sil_engine_forward_token(eng, ptoks[n_pre], n_pre, first_logits);
         }
 
-        for (int k = 0; k < n_samples; k++) {
+        int k_done = 0;
+        if (n_samples > 1 && use_gpu_burst_batch) {
+            for (int k0 = 0; k0 < n_samples; ) {
+                int B = n_samples - k0;
+                if (B > 8) B = 8;
+                int32_t b_tok[8];
+                size_t b_out_len[8];
+                int b_gen[8];
+                int b_stopped[8];
+                for (int s = 0; s < B; s++) {
+                    b_tok[s] = ptoks[n_pre];
+                    b_out_len[s] = 0;
+                    b_out_bufs[s][0] = '\0';
+                    b_gen[s] = 0;
+                    b_stopped[s] = 0;
+                }
+                uint32_t grp_rng = seed
+                    ? (seed ^ ((uint32_t)(n_prompts * 2654435761u) + (uint32_t)(k0 * 40503u)))
+                    : (1337u ^ ((uint32_t)(n_prompts * 2654435761u) + (uint32_t)(k0 * 40503u)));
+                if (grp_rng == 0u) grp_rng = 1u;
+                int32_t pos = n_pre;
+                int batch_ok = 1;
+                for (int step = 0; step < max_new && pos < max_seq - 1; ) {
+                    int any_active = 0;
+                    for (int s = 0; s < B; s++) if (!b_stopped[s]) { any_active = 1; break; }
+                    if (!any_active) break;
+                    int chunk = max_new - step;
+                    if (chunk > 32) chunk = 32;
+                    if (pos + chunk > max_seq - 1) chunk = max_seq - 1 - pos;
+                    if (chunk <= 0) break;
+                    grp_rng ^= grp_rng << 13; grp_rng ^= grp_rng >> 17; grp_rng ^= grp_rng << 5;
+                    int32_t btoks[32 * 8];
+                    int brc = sil_engine_forward_burst_batch(eng, b_tok, pos, B, chunk,
+                                                             (step == 0) ? 1 : 0,
+                                                             temp, min_p, grp_rng, btoks);
+                    if (brc != 0) {
+                        use_gpu_burst_batch = 0;
+                        batch_ok = 0;
+                        break;
+                    }
+                    for (int bi = 0; bi < chunk; bi++) {
+                        for (int s = 0; s < B; s++) {
+                            if (b_stopped[s]) continue;
+                            int32_t next = btoks[bi * B + s];
+                            b_gen[s]++;
+                            if (bpe_is_stop(bpe, next)) { b_stopped[s] = 1; continue; }
+                            int32_t piece_len = 0;
+                            const char* piece = bpe_decode_token(bpe, next, &piece_len);
+                            if (piece && piece_len > 0) {
+                                size_t avail = out_cap - 1u - b_out_len[s];
+                                size_t cp = ((size_t)piece_len < avail) ? (size_t)piece_len : avail;
+                                if (cp > 0) {
+                                    memcpy(b_out_bufs[s] + b_out_len[s], piece, cp);
+                                    b_out_len[s] += cp;
+                                    b_out_bufs[s][b_out_len[s]] = '\0';
+                                }
+                                const char* hit = NULL;
+                                if (chat_fmt) {
+                                    for (int st = 0; st < 4; st++) {
+                                        const char* h = strstr(b_out_bufs[s], chat_stops[st]);
+                                        if (h && (!hit || h < hit)) hit = h;
+                                    }
+                                }
+                                if (stops && n_stops > 0) {
+                                    for (int st = 0; st < n_stops; st++) {
+                                        if (!stops[st] || !stops[st][0]) continue;
+                                        const char* h = strstr(b_out_bufs[s], stops[st]);
+                                        if (h && (!hit || h < hit)) hit = h;
+                                    }
+                                }
+                                if (hit) {
+                                    b_out_len[s] = (size_t)(hit - b_out_bufs[s]);
+                                    b_out_bufs[s][b_out_len[s]] = '\0';
+                                    b_stopped[s] = 1;
+                                    continue;
+                                }
+                            }
+                            b_tok[s] = next;
+                        }
+                    }
+                    pos += chunk;
+                    step += chunk;
+                }
+                if (!batch_ok) break;
+                for (int s = 0; s < B; s++) {
+                    total_gen_toks += (unsigned long long)b_gen[s];
+                    fprintf(fout, "%s\t%d\t%d\t", item_id, k0 + s, b_gen[s]);
+                    eval_write_escaped_tsv(fout, b_out_bufs[s], b_out_len[s]);
+                    fputc('\n', fout);
+                }
+                fflush(fout);
+                k0 += B;
+                k_done = k0;
+            }
+        }
+
+        for (int k = k_done; k < n_samples; k++) {
             uint32_t rng = seed ? (seed ^ ((uint32_t)(n_prompts * 2654435761u) + (uint32_t)(k * 40503u)))
                                 : (1337u ^ ((uint32_t)(n_prompts * 2654435761u) + (uint32_t)(k * 40503u)));
             if (rng == 0u) rng = 1u;
@@ -1668,6 +1777,7 @@ static int eval_gen_batch_run_file(const SilModel* m, const SilBpe* bpe, SilEngi
         n_prompts++;
     }
 
+    for (int s = 0; s < 8; s++) free(b_out_bufs[s]);
     free(out_buf); free(prompt_buf); free(line);
     free(history); free(ptoks); free(first_logits); free(logits);
     fclose(fout); fclose(fin);
