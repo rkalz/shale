@@ -63,6 +63,8 @@ PLATEAU_MIX_GB: Dict[str, float] = {
     "20_ethics_philosophy.txt": 0.012,
     "21_literature_poetry.txt": 0.011,
     "22_us_law.txt": 0.060,
+    "25_sports.txt": 0.060,
+    "26_weather_meteorology.txt": 0.060,
 }
 
 PLATEAU_START_FRAC: Dict[str, float] = {
@@ -88,6 +90,8 @@ PLATEAU_START_FRAC: Dict[str, float] = {
     "20_ethics_philosophy.txt": 0.0,
     "21_literature_poetry.txt": 0.0,
     "22_us_law.txt": 0.0,
+    "25_sports.txt": 0.0,
+    "26_weather_meteorology.txt": 0.0,
 }
 
 ANNEAL_MIX_GB: Dict[str, float] = {
@@ -113,6 +117,8 @@ ANNEAL_MIX_GB: Dict[str, float] = {
     "22_us_law.txt": 0.10,
     "23_medicine_biomed.txt": 0.10,
     "24_econ_finance_stem.txt": 0.10,
+    "25_sports.txt": 0.08,
+    "26_weather_meteorology.txt": 0.08,
 }
 
 ANNEAL_START_FRAC: Dict[str, float] = {
