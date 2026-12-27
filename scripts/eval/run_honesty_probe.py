@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -23,6 +24,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "rlvr"))
 import verifiers as V  # noqa: E402
 
 GPU_BACKENDS = {"rdna3", "rdna3_burst", "vulkan", "d3d12", "gpu", "gt740m", "mega", "hd4000", "hd4000_mega"}
+
+
+def _to_bin_path(path: Path, is_win_exe: bool) -> str:
+    s = str(path.resolve())
+    if is_win_exe and s.startswith("/mnt/") and len(s) >= 7 and s[6] == "/":
+        return f"{s[5].upper()}:\\" + s[7:].replace("/", "\\")
+    return s
 
 
 def load_jsonl(path: Path) -> List[Dict[str, Any]]:
@@ -170,21 +178,32 @@ def main() -> int:
     if not (args.shale and args.model and args.bpe):
         raise RuntimeError("--shale, --model, and --bpe are required when not using --dry-run")
 
+    is_win_exe = args.shale.lower().endswith(".exe")
+    repo_cwd = "/mnt/c/Users/aleez/.gemini/antigravity/scratch/shale" if is_win_exe and Path("/mnt/c/Users/aleez/.gemini/antigravity/scratch/shale").exists() else None
     t0 = time.time()
-    with tempfile.TemporaryDirectory(prefix="shale_honesty_") as td:
-        in_tsv = Path(td) / "prompts.tsv"
-        out_tsv = Path(td) / "outs.tsv"
+    if is_win_exe:
+        td_path = (Path(args.out).resolve().parent if args.out else Path("/mnt/f/shale-data/evals")) / f"_tmp_honesty_{int(time.time())}"
+        td_path.mkdir(parents=True, exist_ok=True)
+    else:
+        td_path = Path(tempfile.mkdtemp(prefix="shale_honesty_"))
+    try:
+        in_tsv = td_path / "prompts.tsv"
+        out_tsv = td_path / "outs.tsv"
         with in_tsv.open("w", encoding="utf-8", newline="\n") as f:
             for it in items:
                 p = f"User: {it['prompt']}\nAssistant: " if args.chat_fmt else f"{it['prompt']}\nAnswer:"
                 f.write(f"{it['id']}\t{V.escape_tsv(p)}\n")
         cmd = [
-            args.shale, "--gen-batch", args.model, args.bpe, str(in_tsv), str(out_tsv),
+            args.shale, "--gen-batch",
+            _to_bin_path(Path(args.model), is_win_exe),
+            _to_bin_path(Path(args.bpe), is_win_exe),
+            _to_bin_path(in_tsv, is_win_exe),
+            _to_bin_path(out_tsv, is_win_exe),
             "--backend", args.backend, "--threads", str(args.threads),
             "--tokens", str(args.tokens), "--ctx", str(args.ctx),
             "--temp", "0", "--stop", "\\nUser:",
         ]
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False)
+        proc = subprocess.run(cmd, cwd=repo_cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False)
         if proc.returncode != 0:
             raise RuntimeError(f"--gen-batch failed (rc={proc.returncode}):\n{proc.stdout}")
         comps: Dict[str, str] = {}
@@ -192,6 +211,8 @@ def main() -> int:
             parts = line.split("\t")
             if len(parts) >= 4:
                 comps[parts[0]] = V.unescape_tsv(parts[3])
+    finally:
+        shutil.rmtree(td_path, ignore_errors=True)
 
     graded = [grade_item(it, comps.get(it["id"], "")) for it in items]
     res = summarize(graded)

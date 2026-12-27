@@ -11,6 +11,7 @@ import argparse
 import concurrent.futures
 import json
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -30,6 +31,13 @@ GEN_TASKS = {
     "gsm8k": ("gsm8k_test_100.jsonl", "gsm8k_test.jsonl"),
     "mbpp": ("mbpp_test_100.jsonl", "mbpp_test.jsonl"),
 }
+
+
+def _to_bin_path(path: Path, is_win_exe: bool) -> str:
+    s = str(path.resolve())
+    if is_win_exe and s.startswith("/mnt/") and len(s) >= 7 and s[6] == "/":
+        return f"{s[5].upper()}:\\" + s[7:].replace("/", "\\")
+    return s
 
 
 def load_jsonl(path: Path) -> List[Dict[str, Any]]:
@@ -63,14 +71,20 @@ def run_mc_task(
                 parts.append(V.escape_tsv(c))
             f.write("\t".join(parts) + "\n")
 
+    is_win_exe = shale.lower().endswith(".exe")
+    repo_cwd = "/mnt/c/Users/aleez/.gemini/antigravity/scratch/shale" if is_win_exe and Path("/mnt/c/Users/aleez/.gemini/antigravity/scratch/shale").exists() else None
     cmd = [
-        shale, "--score-mc", model, bpe, str(in_tsv), str(out_tsv),
+        shale, "--score-mc",
+        _to_bin_path(Path(model), is_win_exe),
+        _to_bin_path(Path(bpe), is_win_exe),
+        _to_bin_path(in_tsv, is_win_exe),
+        _to_bin_path(out_tsv, is_win_exe),
         "--backend", backend, "--threads", str(threads),
     ]
     if ctx > 0:
         cmd += ["--ctx", str(ctx)]
     t0 = time.time()
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False)
+    proc = subprocess.run(cmd, cwd=repo_cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False)
     dt = time.time() - t0
     if proc.returncode != 0:
         raise RuntimeError(f"--score-mc failed for {task} (rc={proc.returncode}):\n{proc.stdout}")
@@ -250,8 +264,14 @@ def run_gen_task(
                 p = format_mbpp_prompt(r["prompt"], r.get("test_list", []), chat_fmt, few_shot_prefix)
             f.write(f"{r['id']}\t{V.escape_tsv(p)}\n")
 
+    is_win_exe = shale.lower().endswith(".exe")
+    repo_cwd = "/mnt/c/Users/aleez/.gemini/antigravity/scratch/shale" if is_win_exe and Path("/mnt/c/Users/aleez/.gemini/antigravity/scratch/shale").exists() else None
     cmd = [
-        shale, "--gen-batch", model, bpe, str(in_tsv), str(out_tsv),
+        shale, "--gen-batch",
+        _to_bin_path(Path(model), is_win_exe),
+        _to_bin_path(Path(bpe), is_win_exe),
+        _to_bin_path(in_tsv, is_win_exe),
+        _to_bin_path(out_tsv, is_win_exe),
         "--backend", gen_backend, "--threads", str(threads),
         "--tokens", str(tokens), "--n-samples", "1", "--temp", "0.0",
     ]
@@ -262,7 +282,7 @@ def run_gen_task(
     if gen_ctx > 0:
         cmd += ["--ctx", str(gen_ctx)]
     t0 = time.time()
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False)
+    proc = subprocess.run(cmd, cwd=repo_cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False)
     dt = time.time() - t0
     if proc.returncode != 0:
         raise RuntimeError(f"--gen-batch failed for {task} (rc={proc.returncode}):\n{proc.stdout}")
@@ -304,7 +324,7 @@ def run_gen_task(
                 "n_gen": it["n_gen"], "completion_head": it["completion"][:240],
             }
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
             preds = list(ex.map(_grade, items_out))
         ok = sum(1 for p in preds if p["passed"])
 
@@ -365,8 +385,14 @@ def main() -> int:
     }
 
     print(f"[EVAL] Model={args.model} | suite={args.suite} | backend={args.backend} | threads={args.threads} | few_shot={args.few_shot} | chat_fmt_gen={args.chat_fmt}")
-    with tempfile.TemporaryDirectory(prefix="shale_geval_") as td:
-        tmp_dir = Path(td)
+    is_win_exe = args.shale.lower().endswith(".exe")
+    if is_win_exe:
+        td_base = (Path(args.out).resolve().parent if args.out else Path("/mnt/f/shale-data/evals")) / f"_tmp_geval_{int(time.time())}"
+        td_base.mkdir(parents=True, exist_ok=True)
+    else:
+        td_base = Path(tempfile.mkdtemp(prefix="shale_geval_"))
+    try:
+        tmp_dir = td_base
         for t in tasks:
             if t in MC_TASKS:
                 p = eval_dir / MC_TASKS[t][idx_file]
@@ -383,6 +409,8 @@ def main() -> int:
                 )
             else:
                 print(f"  [WARN] Unknown task '{t}', skipping.")
+    finally:
+        shutil.rmtree(td_base, ignore_errors=True)
 
     print("\n| Task | N | Primary Metric | Raw / Detail |")
     print("|---|---:|---:|---:|")

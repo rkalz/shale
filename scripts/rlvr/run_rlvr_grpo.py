@@ -20,6 +20,7 @@ import argparse
 import concurrent.futures
 import json
 import random
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -28,6 +29,13 @@ from typing import Any, Dict, List, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import verifiers as V  # noqa: E402
+
+
+def _to_bin_path(path: Path, is_win_exe: bool) -> str:
+    s = str(path.resolve())
+    if is_win_exe and s.startswith("/mnt/") and len(s) >= 7 and s[6] == "/":
+        return f"{s[5].upper()}:\\" + s[7:].replace("/", "\\")
+    return s
 
 
 def load_jsonl(path: Path) -> List[Dict[str, Any]]:
@@ -150,30 +158,42 @@ def rollout_and_verify_batch(
     if args.dry_run:
         rollouts = generate_mock_rollouts(batch, args.group_size, args.dry_run_zero_var_frac, wave_idx=wave)
     else:
-        with tempfile.TemporaryDirectory(prefix="shale_grpo_") as td:
-            in_tsv = Path(td) / "prompts.tsv"
-            out_tsv = Path(td) / "rollouts.tsv"
+        is_win_exe = args.shale.lower().endswith(".exe")
+        repo_cwd = "/mnt/c/Users/aleez/.gemini/antigravity/scratch/shale" if is_win_exe and Path("/mnt/c/Users/aleez/.gemini/antigravity/scratch/shale").exists() else None
+        out_root = Path(args.out_dir).resolve()
+        out_root.mkdir(parents=True, exist_ok=True)
+        td_path = (out_root / f"_tmp_grpo_r{rnd}_w{wave}") if is_win_exe else Path(tempfile.mkdtemp(prefix="shale_grpo_"))
+        td_path.mkdir(parents=True, exist_ok=True)
+        try:
+            in_tsv = td_path / "prompts.tsv"
+            out_tsv = td_path / "rollouts.tsv"
             with in_tsv.open("w", encoding="utf-8", newline="\n") as f:
                 for domain, item in batch:
                     p = make_prompt(domain, item)
                     f.write(f"{item['id']}\t{V.escape_tsv(p)}\n")
             gen_cmd = [
-                args.shale, "--gen-batch", cur_rollout, args.bpe, str(in_tsv), str(out_tsv),
+                args.shale, "--gen-batch",
+                _to_bin_path(Path(cur_rollout), is_win_exe),
+                _to_bin_path(Path(args.bpe), is_win_exe),
+                _to_bin_path(in_tsv, is_win_exe),
+                _to_bin_path(out_tsv, is_win_exe),
                 "--backend", args.rollout_backend, "--threads", str(args.threads),
                 "--tokens", str(args.tokens), "--n-samples", str(args.group_size),
                 "--temp", str(args.temp), "--top-p", str(args.top_p), "--min-p", str(args.min_p),
                 "--seed", str(args.seed + rnd * 97 + wave * 313),
             ]
-            rc = subprocess.run(gen_cmd, check=False).returncode
+            rc = subprocess.run(gen_cmd, cwd=repo_cwd, check=False).returncode
             if rc != 0:
                 raise RuntimeError(f"Rollout --gen-batch failed (rc={rc})")
             rollouts = {}
-            with out_tsv.open("r", encoding="utf-8") as f:
+            with out_tsv.open("r", encoding="utf-8", errors="replace") as f:
                 for line in f:
                     parts = line.rstrip("\n").split("\t")
                     if len(parts) < 4:
                         continue
                     rollouts.setdefault(parts[0], []).append(V.unescape_tsv(parts[3]))
+        finally:
+            shutil.rmtree(td_path, ignore_errors=True)
 
     def _verify_group(item_id: str) -> Tuple[str, List[Tuple[str, float, bool, str]]]:
         domain, item = by_id[item_id]
@@ -193,7 +213,7 @@ def rollout_and_verify_batch(
             graded.append((comp, rew, ok, rsn))
         return item_id, graded
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
         verified = list(ex.map(_verify_group, list(by_id.keys())))
 
     tsv_rows: List[str] = []
@@ -384,8 +404,13 @@ def main() -> int:
 
         out_prefix = out_dir / f"round_{rnd}"
         min_lr = max(1e-6, float(args.lr) * 0.1)
+        is_win_exe = args.shale.lower().endswith(".exe")
+        repo_cwd = "/mnt/c/Users/aleez/.gemini/antigravity/scratch/shale" if is_win_exe and Path("/mnt/c/Users/aleez/.gemini/antigravity/scratch/shale").exists() else None
         train_cmd = [
-            args.shale, "--train", str(grpo_tsv), args.bpe, str(out_prefix),
+            args.shale, "--train",
+            _to_bin_path(grpo_tsv, is_win_exe),
+            _to_bin_path(Path(args.bpe), is_win_exe),
+            _to_bin_path(out_prefix, is_win_exe),
             "--grpo", "--grpo-clip", str(args.grpo_clip),
             "--grpo-norm-len", str(args.grpo_norm_len),
             "--moe-bias-lr", "0", "--rho-keep", "1.0",
@@ -397,13 +422,13 @@ def main() -> int:
             "--seed", str(args.seed + rnd * 1009),
         ]
         if cur_fp32:
-            train_cmd += ["--init-from", cur_fp32]
+            train_cmd += ["--init-from", _to_bin_path(Path(cur_fp32), is_win_exe)]
 
         if args.dry_run:
             print("  [DRY-RUN TRAIN CMD] " + " ".join(train_cmd))
             break
 
-        rc = subprocess.run(train_cmd, check=False).returncode
+        rc = subprocess.run(train_cmd, cwd=repo_cwd, check=False).returncode
         if rc != 0:
             raise RuntimeError(f"GRPO train step failed (rc={rc})")
         cur_fp32 = f"{out_prefix}_fp32.sil"

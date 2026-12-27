@@ -1502,6 +1502,7 @@ int eval_gen_batch_tsv(const char* model_path, const char* bpe_path,
     int32_t bos = eval_bos_id(bpe);
     int need_logits = (temp > 1e-5f || rep_pen > 1.0001f);
     float* logits = need_logits ? (float*)malloc((size_t)V * sizeof(float)) : NULL;
+    float* first_logits = (logits && n_samples > 1) ? (float*)malloc((size_t)V * sizeof(float)) : NULL;
     int32_t* ptoks = (int32_t*)malloc((size_t)tok_cap * sizeof(int32_t));
     int32_t* history = (int32_t*)malloc((size_t)tok_cap * sizeof(int32_t));
     char* line = NULL;
@@ -1549,16 +1550,27 @@ int eval_gen_batch_tsv(const char* model_path, const char* bpe_path,
         }
         if (fmt) free(fmt);
 
+        /* Shared-prefix KV prefill + cached first-token logits (prefills prompt once for all n_samples!) */
+        int32_t n_pre = plen - 1;
+        sil_engine_reset_kv(eng);
+        if (n_pre > 0) sil_engine_prefill(eng, ptoks, n_pre, 0);
+        int use_first_cache = (first_logits != NULL && n_samples > 1);
+        if (use_first_cache) {
+            sil_engine_forward_token(eng, ptoks[n_pre], n_pre, first_logits);
+        }
+
         for (int k = 0; k < n_samples; k++) {
             uint32_t rng = seed ? (seed ^ ((uint32_t)(n_prompts * 2654435761u) + (uint32_t)(k * 40503u)))
                                 : (1337u ^ ((uint32_t)(n_prompts * 2654435761u) + (uint32_t)(k * 40503u)));
             if (rng == 0u) rng = 1u;
 
-            sil_engine_reset_kv(eng);
+            if (n_samples > 1 && !use_first_cache) {
+                /* Greedy multi-sample fallback (uncommon): keep KV consistent */
+                sil_engine_reset_kv(eng);
+                if (n_pre > 0) sil_engine_prefill(eng, ptoks, n_pre, 0);
+            }
             int hist_len = 0;
             for (int32_t i = 0; i < plen && hist_len < tok_cap; i++) history[hist_len++] = ptoks[i];
-            int32_t n_pre = plen - 1;
-            if (n_pre > 0) sil_engine_prefill(eng, ptoks, n_pre, 0);
             int32_t pos = n_pre;
             int32_t tok = ptoks[n_pre];
 
@@ -1617,9 +1629,15 @@ int eval_gen_batch_tsv(const char* model_path, const char* bpe_path,
                     }
                     can_burst = 0;
                 }
-                int32_t next = sil_engine_forward_token(eng, tok, pos, logits);
-                if (logits) {
+                int32_t next;
+                if (step == 0 && use_first_cache) {
+                    memcpy(logits, first_logits, (size_t)V * sizeof(float));
                     next = eval_sample_logits(logits, V, temp, top_p, min_p, rep_pen, history, hist_len, &rng);
+                } else {
+                    next = sil_engine_forward_token(eng, tok, pos, logits);
+                    if (logits) {
+                        next = eval_sample_logits(logits, V, temp, top_p, min_p, rep_pen, history, hist_len, &rng);
+                    }
                 }
                 if (hist_len < tok_cap) history[hist_len++] = next;
                 pos++; step++; gen++;
@@ -1673,7 +1691,7 @@ int eval_gen_batch_tsv(const char* model_path, const char* bpe_path,
     fflush(stdout);
 
     free(out_buf); free(prompt_buf); free(line);
-    free(history); free(ptoks); free(logits);
+    free(history); free(ptoks); free(first_logits); free(logits);
     fclose(fout); fclose(fin);
     sil_engine_free(eng);
     bpe_free(bpe);

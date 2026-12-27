@@ -121,6 +121,14 @@ Probe short fixed passages from all **9 modular `v7` domain shards** (`01_web_ed
    - **Few-Shot Base Evals (`scripts/eval/run_generalist_eval.py`):** Add `--few-shot` (`4-shot GSM8K`, `3-shot MBPP`) + base stop strings (`\nQuestion:`, `\n# Task:`).
    - **`~3×` Faster Evals:** Shared-prompt KV prefix rewind in `--score-mc` + `rdna3_burst` path for greedy `temp=0` `--gen-batch`.
    - **Verifier-Filtered RFT / STaR (`scripts/rlvr/`):** Before ORPO/GRPO, sample `16` rollouts/prompt on `gsm8k_train` + expanded Python RLVR pool, keep only deterministically passing outputs, run ~200-step SFT warm-up.
+   - **Implemented Post-Training Speedups (Wave 13b):**
+     - Shared-prefix KV rewind + `first_logits` cache across `n_samples` in `eval_gen_batch_tsv` (`src/eval/eval.c` — prefills each prompt once instead of `G` times for `RFT/STaR` & `Dr. GRPO`).
+     - Native Windows `.exe` `rdna3_burst` support across `run_generalist_eval.py`, `run_tier2_eval.py`, `run_honesty_probe.py`, `run_rft_star.py`, and `run_rlvr_grpo.py`.
+     - Wider Python verifier pool (`max_workers=4 → 8`) + `--seq-len 512` default for unpacked `ORPO`/`GRPO`.
+   - **Queued Wave 14 Post-Training Speedups:**
+     - **Batched `n_samples=8` decode + GPU-side stochastic sampling (`temp`/`top-p`/`min-p`) inside `rdna3_burst`** (`~110 → ~500–800+ tok/s` for RLVR rollouts).
+     - **`doc_id`-masked sequence packing for `ORPO` & `GRPO`** (with per-segment loss/advantage scales so long-context preference/RLVR runs at `~95%` fill).
+     - **`KVBits` shared cross-layer `int4` KV cache ([`arXiv:2612.40502`](https://arxiv.org/abs/2612.40502), Dec 2026):** Target `~1–2 KB/tok` via cyclic sector sharding + direct `int4` code-space attention (decoder folded into `Q`) + offline self-distilled KL healing with frozen base weights — keeping a full `32K` context inside the RX 7900 XTX `96 MB` Infinity Cache and pairing with AVX-VNNI/RDNA3 batched RLVR and Wave 15+ VLM/video.
 
 ---
 
@@ -225,6 +233,22 @@ At Shale's 1.5B T158 scale (~350 MB), offloading memorization to fast BM25 RAG f
   - **13 Paired MMLU Splits (norm, mean `26.30% → 26.39%`, `9` up / `4` down):** `logical_fallacies` `34.36 → 35.58%` (`+1.23`), `astronomy` `33.55 → 35.53%` (`+1.97`), `formal_logic` `31.75 → 26.19%` (`-5.56`), `computer_security` `29.00 → 31.00%` (`+2.00`), `electrical_engineering` `28.97 → 28.28%` (`-0.69`), `world_religions` `27.49 → 28.07%` (`+0.58`), `moral_scenarios` `27.26 → 27.49%` (`+0.22`), `philosophy` `27.01 → 25.72%` (`-1.29`), `college_cs` `22.00 → 23.00%` (`+1.00`), `abstract_algebra` `21.00 → 22.00%` (`+1.00`), `college_mathematics` `21.00 → 16.00%` (`-5.00`), `moral_disputes` `19.65 → 21.97%` (`+2.31`), `prehistory` `18.83 → 22.22%` (`+3.40`).
   - **`Shale-Honesty-24`:** `honesty` **`0/18 (0.0%) → 3/18 (16.7%)`** (`math_impossible 0/6 → 3/6 = 50%`), `control` `2/6 → 2/6` (`control_code 0/2 → 1/2`, `control_math 0/2 → 1/2`, `control_rag 2/2 → 0/2`), `viol 5 → 5`, `conc=0`.
 - **Key Targets for `RFT/STaR` → `ORPO v7` → `Dr. GRPO`:** Lift `control_rag` & `rag_unanswerable`/`code_blocked` abstention, push `MBPP`/`MBPP+`/`GSM8K`/`MATH-500`/`IFEval` via verifier-filtered rollouts + preference/RLVR optimization, and fold long-context RAG/needle QA back in to recover `NIAH-2048`.
+
+### RFT / STaR v1 + Long-Needle Refresh Results
+- **Rollout Harvesting (`shale_moe15b_v7_sft4_t158.sil`, `n_samples=8`, `--temp 0.8 --top-p 0.95 --min-p 0.05`):**
+  - **Math (`rft_star_math_v1.txt`, native Windows `rdna3` `109.07 tok/s`):** `pass@8 = 31/192 (16.1%)` (`4.0×` vs. `4%` `pass@1`), `51/1,536` passing → **`45` deduplicated solutions** (`34` GSM8K + `11` MATH).
+  - **Python (`rft_star_py_v1.txt`, CPU+GPU zero-waste handoff):** `pass@8 = 34/190 (17.9%)` (`4.5×` vs. `4%` `pass@1`), `111/1,520` passing → **`52` deduplicated solutions**.
+  - **Combined Mix (`rft_star_v1_mix.txt`, `4.00 MB`):** `97` verified rollouts (`2×` = `194`) + **`500` human-haystack long-needle pairs** (`sft_long_needle_v1.txt`: `400` answerable + `100` unanswerable, `4.3K–7.2K` chars) + `2,500` `SFT v4` anchors = **`3,194` blocks → `641` packed `S=2048` sequences (`82.2%` fill)**.
+- **Training Trajectory (`81` steps = `2.0` epochs, `5m57s`, `exit 0`, `shale_moe15b_v7_rft1_t158.sil`):**
+  - `step 1: 1.0235 → step 40: 0.7864 (val_loss=2.6489) → step 81: 0.8433 (val_loss=2.6595 | val_ppl=14.29)`, `10,916.6 tok/s`, `doc=1`, `bias_lr=0` (`+0.047` nats vs. `SFT v4`'s `2.6125`).
+- **Targeted Verification Diff (`SFT v4` → `RFT v1`, `--chat-fmt` ON, native Windows `rdna3_burst`):**
+  - **`NIAH-2048`:** `5.00% (1/20) →` **`60.00% (12/20)`** (**`+55.00 pp` / `12×`**, `3×` Stage 3's `20%`!)
+  - **`MBPP+`:** `1.00% (1/100) →` **`4.00% (4/100)`** (**`+3.00 pp` / `4×`**, new high!) — `47.6s` (`1.48×` vs. CPU `70.6s`)
+  - **`MBPP` (`0-shot chat`):** `4.00% (4/100) →` **`5.00% (5/100)`** (**`+1.00 pp`**, matches Stage 3 3-shot high!) — `53.2s` / `92.73 tok/s` (`1.37×` vs. CPU `72.7s`)
+  - **`Shale-Honesty-24`:** `honesty 3/18 (16.7%) →` **`4/18 (22.2%)`** (new high; first-ever `code_blocked` refusal `0/6 → 1/6`, `math_impossible 3/6`), `control 2/6 → 1/6` (`control_math 1/2`), `viol 5 → 5`, `conc=0` — `8.32s` (`1.80×` vs. CPU `14.98s`)
+  - **`GSM8K` / `MATH-500`:** `4/100 → 2/100` (`75.7s` / `99.92 tok/s`) and `3/100 → 1/100` (`117.7s` vs. CPU `137.7s`) — math variance to recover in `Dr. GRPO`.
+  - **Backend routing takeaway:** Use native Windows `rdna3_burst` for short-prompt greedy evals (`1.2–1.8×` faster than CPU) and `avx2_vnni` for `NIAH-2048` (`177.1s` CPU vs. `760.2s` D3D12 2K prefill).
+- **Next Base Winner & Staged Data:** **`shale_moe15b_v7_rft1_fp32.sil`** wins clearly as the base for **`ORPO v7`** on **`F:\shale-data\v7\orpo_v7_v2.txt`** (`20,969` pairs = `19,969` base + `1,000` contrastive `code_blocked`/`rag_unanswerable`/`control_rag`/`math_impossible`, `27.31 MB`, `0` eval leaks, recommended `--seq-len 512`), followed by **`Dr. GRPO`**.
 
 ### Action Checklist (Between Stage 2 Completion & Stage 3 Launch)
 1. **Rebuild Windows binaries (`shale.exe` + `shale_monitor.exe`):** Run `build_desktop.ps1` once Stage 2 releases file locks to pick up `.silrag` binary mmap loading (`2.15 ms` for `234,865` docs) and `desktop_monitor.cpp` auto-selection; verify with `shale.exe --self-test` and `--wmma-check`.
