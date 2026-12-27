@@ -65,10 +65,12 @@ PACK_LICENSES: Dict[str, Tuple[str, str]] = {
     "rag_literature_poetry.txt": ("Public Domain / MIT / CC-BY-SA 4.0", "Literary device/meter cards & Wikipedia"),
     "rag_us_law.txt": ("Public Domain", "U.S. Government works (Constitution, federal statutes, SCOTUS & circuit opinions)"),
     "rag_medicine_biomed.txt": ("Public Domain / CC-BY 4.0 / CC-BY-SA 4.0", "NIH/MedlinePlus/PubMed OA/OpenStax (informational only)"),
-    "rag_econ_finance.txt": ("Public Domain / CC-BY 4.0 / CC-BY-SA 4.0", "OpenStax Economics, FRED/Fed/SEC educational refs, Wikipedia"),
+    "rag_econ_finance.txt": ("Public Domain / CC0 1.0 / CC-BY 4.0 / CC-BY-SA 4.0", "OpenStax Economics, Fed/CBO fiscal & monetary policy refs, FRED/SEC educational refs, arXiv abstracts (CC0) & Wikipedia"),
     "rag_sports.txt": ("Public Domain / CC-BY-SA 4.0", "Curated rules/history cards & Wikipedia"),
     "rag_weather_meteorology.txt": ("Public Domain / CC-BY-SA 4.0", "NOAA/NWS meteorology refs, curated cards & Wikipedia"),
     "rag_world_religions.txt": ("Public Domain / CC-BY-SA 4.0", "Neutral comparative theology cards & Wikipedia"),
+    "rag_zoning_construction.txt": ("Public Domain / CC0 1.0 / CC-BY-SA 4.0", "U.S. zoning & construction cards (all 39 cities >500K), Strong Towns (CC-BY-SA 4.0), HUD PD&R (PD), arXiv abstracts (CC0) & Wikipedia"),
+    "rag_urban_crime_homelessness.txt": ("Public Domain / CC0 1.0 / CC-BY-SA 4.0", "Federal/state/city crime, homelessness, judicial policy & recidivism cards, BJS/USSC/HUD PD refs, arXiv abstracts (CC0) & Wikipedia"),
 }
 
 MB = 1024 * 1024
@@ -716,7 +718,8 @@ def write_open_rag_attribution(
         "- **OpenStax / OER (`rag_stem_oer.txt`, `rag_astronomy.txt`, `rag_medicine_biomed.txt`, `rag_econ_finance.txt`):** Licensed under **Creative Commons Attribution 4.0 (CC-BY 4.0)** — <https://openstax.org/>.",
         "- **arXiv API Metadata & Abstracts:** Thank you to arXiv for use of its open access interoperability. arXiv descriptive metadata and abstracts are dedicated to the public domain under **CC0 1.0 Universal**.",
         "- **IETF RFCs (`rag_ietf_rfcs.txt`):** Verbatim unmodified RFC text reproduced under the **IETF Trust Legal Provisions** (<https://trustee.ietf.org/license-info/>).",
-        "- **U.S. Government Works (`rag_us_law.txt`, NASA, NIST, NOAA/NWS, NIH/MedlinePlus):** Public domain works of the United States Government (17 U.S.C. § 105).",
+        "- **U.S. Government Works (`rag_us_law.txt`, NASA, NIST, NOAA/NWS, NIH/MedlinePlus, HUD PD&R, BJS, FBI, USSC, Federal Reserve, CBO):** Public domain works of the United States Government (17 U.S.C. § 105).",
+        "- **Strong Towns (`rag_zoning_construction.txt`):** Journal essays licensed under **CC-BY-SA 4.0** (<https://creativecommons.org/licenses/by-sa/4.0/>).",
         "- **Shale Docs & Code (`rag_shale_docs.txt`, `rag_shale_codebase.txt`):** MIT License.",
         "",
         "## Informational-Only Disclaimer",
@@ -866,7 +869,7 @@ def main() -> int:
                "rag_frontier_blogs_local.txt", "rag_us_law.txt",
                "rag_medicine_biomed.txt", "rag_econ_finance.txt",
                "rag_sports.txt", "rag_weather_meteorology.txt",
-               "rag_world_religions.txt"):
+               "rag_world_religions.txt", "rag_zoning_construction.txt", "rag_urban_crime_homelessness.txt"):
         p = DATA_DIR / fn
         if p.exists() and (not partial or fn not in packs or int(packs[fn].get("bytes", -1)) != p.stat().st_size):
             txt = p.read_text(encoding="utf-8", errors="ignore")

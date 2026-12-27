@@ -428,6 +428,8 @@ SOURCES: List[Dict[str, Any]] = [
     {"name": "METR-Blog", "feed": "https://metr.org/blog/rss.xml", "index": "https://metr.org/blog/", "path_re": r"^/blog/\d{4}-", "max_posts": 25, "filter_ml": False},
     {"name": "Epoch-AI", "feed": "https://epochai.substack.com/feed", "index": "https://epoch.ai/blog", "path_re": r"^/(?:blog|data-insights)/[^/]+/?$", "max_posts": 25, "filter_ml": False},
     {"name": "Stanford-RegLab", "feed": "https://reglab.stanford.edu/feed/", "index": "https://reglab.stanford.edu/publications/", "path_re": r"^/publications/[^/]+/?$", "max_posts": 20, "filter_ml": False},
+    {"name": "Brian-Potter-ConstructionPhysics", "feed": "https://www.construction-physics.com/feed", "index": "https://www.construction-physics.com/", "path_re": r"^/p/[^/]+/?$", "max_posts": 25, "filter_ml": False},
+    {"name": "Jeff-Asher-Jeffalytics", "feed": "https://jasher.substack.com/feed", "index": "https://jasher.substack.com/", "path_re": r"^/p/[^/]+/?$", "max_posts": 25, "filter_ml": False},
 ]
 
 
