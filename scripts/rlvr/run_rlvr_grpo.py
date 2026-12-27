@@ -373,6 +373,14 @@ def main() -> int:
     ap.add_argument("--grpo-clip", type=float, default=2.0)
     ap.add_argument("--grpo-norm-len", type=int, default=256,
                     help="Dr. GRPO constant length denominator (arXiv:2503.20783)")
+    ap.add_argument("--crema", action="store_true",
+                    help="Enable CREMA score-centred KL-to-EMA RLVR (arXiv:2612.40955, opt-in)")
+    ap.add_argument("--crema-beta", type=float, default=0.05,
+                    help="KL penalty weight toward EMA reference policy when --crema is enabled")
+    ap.add_argument("--crema-ema-alpha", type=float, default=0.15,
+                    help="EMA update factor theta_ema <- (1-a)*theta_ema + a*theta per round")
+    ap.add_argument("--crema-kl-clip", type=float, default=10.0,
+                    help="Per-token log-ratio clamp [-clip, +clip] for CREMA")
     ap.add_argument("--include-expanded", action="store_true",
                     help="Also load & deduplicate math_rlvr_expanded.jsonl and python_rlvr_expanded.jsonl")
     ap.add_argument("--honeypot-frac", type=float, default=0.05,
@@ -431,6 +439,7 @@ def main() -> int:
 
     cur_fp32 = args.model_init_fp32
     cur_rollout = args.model_rollout or cur_fp32
+    cur_ema_fp32 = args.model_init_fp32 if args.crema else ""
     target_groups = args.target_groups if args.target_groups > 0 else max(1, args.prompts_per_round // 2)
     audit_path = Path(args.trace_audit_out) if args.trace_audit_out else (out_dir / "trace_audit.jsonl")
 
@@ -596,9 +605,25 @@ def main() -> int:
         ]
         if cur_fp32:
             train_cmd += ["--init-from", _to_bin_path(Path(cur_fp32), is_win_exe)]
+        if args.crema:
+            train_cmd += ["--crema-beta", f"{args.crema_beta:g}", "--crema-kl-clip", f"{args.crema_kl_clip:g}"]
+            if cur_ema_fp32:
+                train_cmd += ["--crema-ref", _to_bin_path(Path(cur_ema_fp32), is_win_exe)]
 
         if args.dry_run:
             print("  [DRY-RUN TRAIN CMD] " + " ".join(train_cmd))
+            if args.crema:
+                ema_path = out_dir / "ema_fp32.sil"
+                a = max(0.0, min(1.0, float(args.crema_ema_alpha)))
+                ref_in = cur_ema_fp32 or f"{out_prefix}_fp32.sil"
+                ema_cmd = [
+                    args.shale, "--avg-sil",
+                    _to_bin_path(ema_path, is_win_exe),
+                    _to_bin_path(Path(ref_in), is_win_exe),
+                    _to_bin_path(Path(f"{out_prefix}_fp32.sil"), is_win_exe),
+                    "--weights", f"{1.0 - a:.6g},{a:.6g}",
+                ]
+                print("  [DRY-RUN EMA CMD] " + " ".join(ema_cmd))
             break
 
         rc = subprocess.run(train_cmd, cwd=repo_cwd, check=False).returncode
@@ -607,6 +632,28 @@ def main() -> int:
         prev_prefix = out_dir / f"round_{rnd - 1}"
         cur_fp32 = f"{out_prefix}_fp32.sil"
         cur_rollout = f"{out_prefix}_t158.sil"
+        if args.crema:
+            ema_path = out_dir / "ema_fp32.sil"
+            ema_tmp = out_dir / "ema_fp32_tmp.sil"
+            if cur_ema_fp32 and Path(cur_ema_fp32).exists():
+                a = max(0.0, min(1.0, float(args.crema_ema_alpha)))
+                ema_cmd = [
+                    args.shale, "--avg-sil",
+                    _to_bin_path(ema_tmp, is_win_exe),
+                    _to_bin_path(Path(cur_ema_fp32), is_win_exe),
+                    _to_bin_path(Path(cur_fp32), is_win_exe),
+                    "--weights", f"{1.0 - a:.6g},{a:.6g}",
+                ]
+                erc = subprocess.run(ema_cmd, cwd=repo_cwd, check=False).returncode
+                if erc != 0:
+                    raise RuntimeError(f"CREMA EMA --avg-sil update failed (rc={erc})")
+                ema_tmp.replace(ema_path)
+                cur_ema_fp32 = str(ema_path)
+                print(f"  [CREMA-EMA] Updated {ema_path.name} (alpha={a:.3f})")
+            else:
+                shutil.copy2(cur_fp32, ema_path)
+                cur_ema_fp32 = str(ema_path)
+                print(f"  [CREMA-EMA] Initialized {ema_path.name} from {Path(cur_fp32).name}")
         if rnd > 1 and not args.keep_all_rounds:
             init_resolved = str(Path(args.model_init_fp32).resolve()) if args.model_init_fp32 else ""
             for suf in ("_fp32.sil", "_t158.sil"):

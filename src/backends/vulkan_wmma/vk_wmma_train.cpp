@@ -2,6 +2,7 @@
 #include "backends/cpu/cpu_scalar.h"
 #include "core/platform.h"
 #include "layers/rope.h"
+#include "train/crema.h"
 
 #if SIL_HAVE_VULKAN_WMMA && defined(_WIN32)
 
@@ -1701,6 +1702,10 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
     const double orpo_amp = 128.0;
     const float grpo_clip = (opts->grpo_adv_clip > 0.0f) ? opts->grpo_adv_clip : 2.0f;
     const double grpo_amp = 128.0;
+    const bool crema_ok = (grpo_ok && opts->crema_kl_beta > 0.0f);
+    const float crema_beta = crema_ok ? opts->crema_kl_beta : 0.0f;
+    const float crema_kl_clip = (opts->crema_kl_clip > 0.0f) ? opts->crema_kl_clip : 10.0f;
+    const int crema_center = opts->crema_score_center;
     const uint32_t BS = B * S;
     const uint32_t d = (uint32_t)cfg->d_model;
     const uint32_t V = (uint32_t)cfg->vocab_size;
@@ -1809,7 +1814,8 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
                persist_exp_w16 ? " | persist_w16+m_bf16" : "");
     }
     if (grpo_ok) {
-        printf("[VK-TRAIN] GRPO RLVR mode: seqs=%zu | adv_clip=%.2f\n", opts->grpo_n_seqs, grpo_clip);
+        printf("[VK-TRAIN] GRPO RLVR mode: seqs=%zu | adv_clip=%.2f%s\n",
+               opts->grpo_n_seqs, grpo_clip, crema_ok ? " | CREMA=ON" : "");
     }
     if (!sft_ok && !orpo_ok && !grpo_ok && (win_off > 0ULL || opts->data_len > 0ULL)) {
         printf("[VK-TRAIN] Data window: offset=%llu len=%llu / total=%llu tokens (%s)\n",
@@ -2057,7 +2063,7 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
     ctx.alloc_buf(&emb_pos, (VkDeviceSize)BS * 4);
     ctx.alloc_buf(&gnorm_part_buf, (VkDeviceSize)(9u + L * 15u) * 256ULL * 4ULL);
     ctx.alloc_buf(&gnorm_sq, 256);
-    if (orpo_ok) {
+    if (orpo_ok || crema_ok) {
         ctx.alloc_buf(&d_seq_scales, (VkDeviceSize)BS * 4ULL);
     }
     if (grpo_ok) {
@@ -2348,7 +2354,7 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
                        &p_rms_f.w, &inv_f, &ctx.f16_B, 1u);
         }
         /* Chunked LM head fwd + Cross-Entropy (when evaluating or single-chunk) */
-        if (!with_loss_grad || (ce_chunk == BS && !orpo_ok)) {
+        if (!with_loss_grad || (ce_chunk == BS && !orpo_ok && !crema_ok)) {
             for (uint32_t c0 = 0; c0 < BS; c0 += ce_chunk) {
                 VkTBuf h_sl   = ctx.f16_B.sub((VkDeviceSize)c0 * d * 2ULL, (VkDeviceSize)ce_chunk * d * 2ULL);
                 VkTBuf tgt_sl = ids_tgt.sub((VkDeviceSize)c0 * 4ULL, (VkDeviceSize)ce_chunk * 4ULL);
@@ -2494,12 +2500,172 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
     double t_start = sil_now_sec();
     float last_loss = 0.0f;
     float last_mtp_loss = 0.0f;
+    float last_crema_kl = 0.0f;
     std::vector<uint32_t> mb_valid((size_t)ga, 0u);
     std::vector<uint32_t> mb_valid_t2((size_t)ga, 0u);
     std::vector<float> h_seq_scales((size_t)BS, 0.0f);
+    std::vector<float> h_raw_adv(crema_ok ? (size_t)BS : 0u, 0.0f);
+    std::vector<float> h_ref_nll(crema_ok ? (size_t)BS : 0u, 0.0f);
+    std::vector<float> grpo_ref_nll;
     std::vector<double> orpo_sw((size_t)S, 0.0), orpo_sl((size_t)S, 0.0);
     std::vector<uint32_t> orpo_cw((size_t)S, 0u), orpo_cl((size_t)S, 0u);
     std::vector<float> orpo_scw((size_t)S, 0.0f), orpo_scl((size_t)S, 0.0f);
+
+    if (crema_ok) {
+        auto upload_fp32_weights = [&](const SilModel* m) {
+            ctx.upload(&p_emb.w, m->token_emb, (VkDeviceSize)V * d * 4ULL);
+            ctx.upload(&p_rms_f.w, m->rms_final, (VkDeviceSize)d * 4ULL);
+            if (use_attnres) ctx.upload(&p_ar_final.w, m->attnres_final, (VkDeviceSize)d * 4ULL);
+            if (!tied) ctx.upload(&p_lm.w, m->lm_head.f32, (VkDeviceSize)V * d * 4ULL);
+            for (uint32_t l = 0; l < L; l++) {
+                VkLayer& ly = layers[l];
+                const SilLayer* il = &m->layers[l];
+                uint32_t l_dff = ly.is_moe ? d_ff_s : dff;
+                ctx.upload(&ly.rms_att.w, il->rms_att, (VkDeviceSize)d * 4ULL);
+                ctx.upload(&ly.rms_ffn.w, il->rms_ffn, (VkDeviceSize)d * 4ULL);
+                if (use_attnres) {
+                    ctx.upload(&ly.ar_att.w, il->attnres_att, (VkDeviceSize)d * 4ULL);
+                    ctx.upload(&ly.ar_ffn.w, il->attnres_ffn, (VkDeviceSize)d * 4ULL);
+                }
+                ctx.upload(&ly.wq.w, il->wq.f32, (VkDeviceSize)qdim * d * 4ULL);
+                ctx.upload(&ly.wk.w, il->wk.f32, (VkDeviceSize)kvdim * d * 4ULL);
+                ctx.upload(&ly.wv.w, il->wv.f32, (VkDeviceSize)kvdim * d * 4ULL);
+                ctx.upload(&ly.wo.w, il->wo.f32, (VkDeviceSize)d * qdim * 4ULL);
+                if (l_dff > 0u) {
+                    ctx.upload(&ly.w1.w, il->w1.f32, (VkDeviceSize)l_dff * d * 4ULL);
+                    ctx.upload(&ly.w3.w, il->w3.f32, (VkDeviceSize)l_dff * d * 4ULL);
+                    ctx.upload(&ly.w2.w, il->w2.f32, (VkDeviceSize)d * l_dff * 4ULL);
+                }
+                if (ly.is_moe) {
+                    ctx.upload(&ly.w_gate.w, il->router_w, (VkDeviceSize)E * d * 4ULL);
+                    ctx.upload(&ly.b_gate, il->router_bias, (VkDeviceSize)E * 4ULL);
+                    memcpy(&h_b_gate[(size_t)moe_layer_idx[l] * E], il->router_bias, (size_t)E * 4u);
+                    size_t en = (size_t)d_ff_e * d;
+                    float* t1 = (float*)malloc((size_t)E * en * 4u);
+                    float* t3 = (float*)malloc((size_t)E * en * 4u);
+                    float* t2 = (float*)malloc((size_t)E * en * 4u);
+                    for (uint32_t e = 0; e < E; e++) {
+                        memcpy(t1 + (size_t)e * en, il->exp_w1[e].f32, en * 4u);
+                        memcpy(t3 + (size_t)e * en, il->exp_w3[e].f32, en * 4u);
+                        memcpy(t2 + (size_t)e * en, il->exp_w2[e].f32, en * 4u);
+                    }
+                    ctx.upload(&ly.ew1_all.w, t1, (VkDeviceSize)E * en * 4ULL);
+                    ctx.upload(&ly.ew3_all.w, t3, (VkDeviceSize)E * en * 4ULL);
+                    ctx.upload(&ly.ew2_all.w, t2, (VkDeviceSize)E * en * 4ULL);
+                    free(t1); free(t3); free(t2);
+                }
+            }
+        };
+
+        bool swapped_ref = false;
+        if (opts->crema_ref_path && opts->crema_ref_path[0] &&
+            (!opts->init_path || strcmp(opts->crema_ref_path, opts->init_path) != 0)) {
+            if (!opts->init_path || !opts->init_path[0]) {
+                fprintf(stderr, "[VK-TRAIN] --crema-ref requires --init-from so trainer weights can be restored\n");
+                return nullptr;
+            }
+            SilModel* ref_m = sil_model_load(opts->crema_ref_path);
+            if (!ref_m || ref_m->cfg.quant_type != SIL_QUANT_FP32 ||
+                ref_m->cfg.vocab_size != cfg->vocab_size || ref_m->cfg.d_model != cfg->d_model ||
+                ref_m->cfg.n_layers != cfg->n_layers || ref_m->cfg.n_heads != cfg->n_heads ||
+                ref_m->cfg.n_kv_heads != cfg->n_kv_heads || ref_m->cfg.head_dim != cfg->head_dim ||
+                ref_m->cfg.d_ff != cfg->d_ff ||
+                (use_moe && ((ref_m->cfg.arch_flags & SIL_FLAG_MOE) == 0u ||
+                             memcmp(&ref_m->moe, &moe_cfg, sizeof(SilMoeConfig)) != 0))) {
+                fprintf(stderr, "[VK-TRAIN] --crema-ref mismatch or failed to load: %s\n", opts->crema_ref_path);
+                if (ref_m) sil_model_free(ref_m);
+                return nullptr;
+            }
+            upload_fp32_weights(ref_m);
+            sil_model_free(ref_m);
+            swapped_ref = true;
+        }
+
+        float ref_qat_a = (opts->qat_t158 && opts->qat_after == 0 && opts->qat_warmup == 0) ? 1.0f : 0.0f;
+        ctx.begin();
+        ctx.cast_f16(&lm_ptr->w, &lm_ptr->w16, V, d, V_pad, d, false);
+        for (uint32_t l = 0; l < L; l++) {
+            VkLayer& ly = layers[l];
+            ctx.ste_f16(&ly.wq.w, &ly.wq.w16, qdim, d, qdim, d, ref_qat_a, false);
+            ctx.ste_f16(&ly.wk.w, &ly.wk.w16, kvdim, d, kvdim, d, ref_qat_a, false);
+            ctx.ste_f16(&ly.wv.w, &ly.wv.w16, kvdim, d, kvdim, d, ref_qat_a, false);
+            ctx.ste_f16(&ly.wo.w, &ly.wo.w16, d, qdim, d, qdim, ref_qat_a, false);
+            if (!ly.is_moe || d_ff_s > 0u) {
+                uint32_t l_dff = ly.is_moe ? d_ff_s : dff;
+                ctx.ste_f16(&ly.w1.w, &ly.w1.w16, l_dff, d, l_dff, d, ref_qat_a, false);
+                ctx.ste_f16(&ly.w3.w, &ly.w3.w16, l_dff, d, l_dff, d, ref_qat_a, false);
+                ctx.ste_f16(&ly.w2.w, &ly.w2.w16, d, l_dff, d, l_dff, ref_qat_a, false);
+            }
+            if (ly.is_moe && persist_exp_w16) {
+                ctx.ste_f16(&ly.ew1_all.w, &ly.ew1_all.w16, E * d_ff_e, d, E * d_ff_e, d, ref_qat_a, false);
+                ctx.ste_f16(&ly.ew3_all.w, &ly.ew3_all.w16, E * d_ff_e, d, E * d_ff_e, d, ref_qat_a, false);
+                ctx.ste_f16(&ly.ew2_all.w, &ly.ew2_all.w16, E * d, d_ff_e, E * d, d_ff_e, ref_qat_a, false);
+            }
+        }
+        ctx.bar();
+        ctx.end_and_wait();
+
+        grpo_ref_nll.assign(opts->grpo_n_seqs * (size_t)S, 0.0f);
+        const VkDeviceSize off_doc_pre = (VkDeviceSize)(9u * BS + 524u) * 4ULL;
+        for (size_t si0 = 0; si0 < opts->grpo_n_seqs; si0 += (size_t)B) {
+            uint32_t vcnt = 0u;
+            for (uint32_t b = 0; b < B; b++) {
+                size_t si = (si0 + (size_t)b < opts->grpo_n_seqs) ? (si0 + (size_t)b) : (opts->grpo_n_seqs - 1u);
+                const int32_t* gi_row = opts->grpo_in + si * (size_t)S;
+                const int32_t* gt_row = opts->grpo_tgt + si * (size_t)S;
+                for (uint32_t s = 0; s < S; s++) {
+                    int32_t ti = gi_row[s], tt = gt_row[s];
+                    h_in[b * S + s] = (ti >= 0 && (uint32_t)ti < V) ? ti : 0;
+                    if (tt >= 0 && (uint32_t)tt < V) { h_tgt[b * S + s] = tt; vcnt++; }
+                    else h_tgt[b * S + s] = -1;
+                }
+                if (use_doc_mask) {
+                    uint32_t doc = 0u;
+                    for (uint32_t s = 0; s < S; s++) {
+                        h_doc_id[b * S + s] = doc;
+                        if (h_in[b * S + s] == opts->eot_id) doc++;
+                    }
+                }
+            }
+            uint8_t* up_b = (uint8_t*)ctx.stage_up_ring_ptr[0];
+            memcpy(up_b, h_in, (size_t)BS * 4u);
+            memcpy(up_b + (size_t)BS * 4u, h_tgt, (size_t)BS * 4u);
+            if (use_doc_mask) memcpy(up_b + off_doc_pre, h_doc_id, (size_t)BS * 4u);
+            ctx.select_slot(0);
+            ctx.begin();
+            ctx.copy_buf(&ctx.stage_up_ring[0], &ids_in, (VkDeviceSize)BS * 4ULL, 0, 0);
+            ctx.copy_buf(&ctx.stage_up_ring[0], &ids_tgt, (VkDeviceSize)BS * 4ULL, (VkDeviceSize)BS * 4ULL, 0);
+            if (use_doc_mask) ctx.copy_buf(&ctx.stage_up_ring[0], &d_doc_id, (VkDeviceSize)BS * 4ULL, off_doc_pre, 0);
+            ctx.bar_t2c();
+            run_fwd_graph(vcnt, false, use_doc_mask);
+            ctx.bar_c2t();
+            ctx.copy_buf(&losses, &ctx.stage_rb, (VkDeviceSize)BS * 4ULL, 0, 0);
+            ctx.end_and_wait();
+            void* rp = nullptr;
+            if (ctx.vkMapMemory(ctx.dev, ctx.stage_rb.mem, 0, (VkDeviceSize)BS * 4ULL, 0, &rp) == VK_SUCCESS) {
+                const float* lf = (const float*)rp;
+                for (uint32_t b = 0; b < B; b++) {
+                    size_t si = si0 + (size_t)b;
+                    if (si < opts->grpo_n_seqs) {
+                        memcpy(&grpo_ref_nll[si * (size_t)S], lf + (size_t)b * S, (size_t)S * 4u);
+                    }
+                }
+                ctx.vkUnmapMemory(ctx.dev, ctx.stage_rb.mem);
+            }
+        }
+        if (swapped_ref) {
+            SilModel* cur_m = sil_model_load(opts->init_path);
+            if (!cur_m) {
+                fprintf(stderr, "[VK-TRAIN] Failed to restore trainer weights from %s\n", opts->init_path);
+                return nullptr;
+            }
+            upload_fp32_weights(cur_m);
+            sil_model_free(cur_m);
+        }
+        printf("[VK-TRAIN] CREMA ref NLL precomputed on %zu seqs (beta=%.4g, center=%d, kl_clip=%.1f)\n",
+               opts->grpo_n_seqs, crema_beta, crema_center, crema_kl_clip);
+        fflush(stdout);
+    }
 
     for (int step = start_step + 1; step <= opts->steps; step++) {
         float qat_alpha = 0.0f;
@@ -2520,6 +2686,7 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
         double step_loss = 0.0;
         double step_mtp_loss = 0.0;
         double orpo_step_loss = 0.0;
+        double crema_step_kl = 0.0;
         float sq_sum = 0.0f;
         uint64_t total_valid_toks = 0;
         uint64_t total_orpo_pairs = 0;
@@ -2567,9 +2734,16 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
                             float adv = ga_row ? ga_row[s] : row_adv;
                             if (adv > grpo_clip) adv = grpo_clip;
                             else if (adv < -grpo_clip) adv = -grpo_clip;
-                            h_seq_scales[b * S + s] = (float)((double)adv * (grpo_amp / grpo_den));
+                            if (crema_ok) {
+                                h_raw_adv[b * S + s] = adv;
+                                h_ref_nll[b * S + s] = grpo_ref_nll[si * (size_t)S + s];
+                                h_seq_scales[b * S + s] = 0.0f;
+                            } else {
+                                h_seq_scales[b * S + s] = (float)((double)adv * (grpo_amp / grpo_den));
+                            }
                         } else {
                             h_tgt[b * S + s] = -1;
+                            if (crema_ok) { h_raw_adv[b * S + s] = 0.0f; h_ref_nll[b * S + s] = 0.0f; }
                             h_seq_scales[b * S + s] = 0.0f;
                         }
                     }
@@ -2858,6 +3032,55 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
                 ctx.upload(&d_seq_scales, h_seq_scales.data(), (VkDeviceSize)BS * 4ULL);
                 ctx.begin();
                 /* Pass 2: chunked ORPO LM fwd + CE bwd + per-token packed scale + LM dW/dX */
+                for (uint32_t c0 = 0; c0 < BS; c0 += ce_chunk) {
+                    VkTBuf h_sl   = ctx.f16_B.sub((VkDeviceSize)c0 * d * 2ULL, (VkDeviceSize)ce_chunk * d * 2ULL);
+                    VkTBuf tgt_sl = ids_tgt.sub((VkDeviceSize)c0 * 4ULL, (VkDeviceSize)ce_chunk * 4ULL);
+                    VkTBuf los_sl = losses.sub((VkDeviceSize)c0 * 4ULL, (VkDeviceSize)ce_chunk * 4ULL);
+                    VkTBuf din_sl = d_in.sub((VkDeviceSize)c0 * d * 4ULL, (VkDeviceSize)ce_chunk * d * 4ULL);
+                    VkTBuf sc_sl  = d_seq_scales.sub((VkDeviceSize)c0 * 4ULL, (VkDeviceSize)ce_chunk * 4ULL);
+                    ctx.dispatch_wmma(1u, &h_sl, &lm_ptr->w16, &logits, ce_chunk, V_pad, d, 0u);
+                    float ce_scale = (valid_cnt > 0u) ? 1.0f : 0.0f;
+                    uint32_t p_ce[16] = { ce_chunk, V, V_pad, vk_as_u32(ce_scale), 1u, use_softcap };
+                    const VkTBuf* b_ce[8] = { &logits, &tgt_sl, &ctx.f16_A, &los_sl };
+                    ctx.dispatch_op(ctx.p_ce, p_ce, b_ce, ce_chunk);
+                    uint32_t p_sc[16] = { ce_chunk, S, V_pad, 1u, 0u };
+                    const VkTBuf* b_sc[8] = { &ctx.f16_A, &sc_sl };
+                    uint32_t tot_u = ce_chunk * (V_pad >> 1);
+                    ctx.dispatch_op(ctx.p_scale_rows_f16, p_sc, b_sc, (tot_u + 255u) / 256u, 1u, 1u, true);
+                    ctx.cur_wmma_bkt = 3;
+                    ctx.dispatch_wmma(2u, &ctx.f16_A, &h_sl, &lm_ptr->g, V_pad, d, ce_chunk, 1u, false);
+                    ctx.cur_wmma_bkt = 4;
+                    ctx.dispatch_wmma(0u, &ctx.f16_A, &lm_ptr->w16, &din_sl, ce_chunk, d, V_pad, 0u, false);
+                    ctx.bar();
+                }
+            } else if (crema_ok) {
+                /* Pass 1: chunked forward CE loss (write_g=0) -> host computes CREMA score-centred KL weights */
+                for (uint32_t c0 = 0; c0 < BS; c0 += ce_chunk) {
+                    VkTBuf h_sl   = ctx.f16_B.sub((VkDeviceSize)c0 * d * 2ULL, (VkDeviceSize)ce_chunk * d * 2ULL);
+                    VkTBuf tgt_sl = ids_tgt.sub((VkDeviceSize)c0 * 4ULL, (VkDeviceSize)ce_chunk * 4ULL);
+                    VkTBuf los_sl = losses.sub((VkDeviceSize)c0 * 4ULL, (VkDeviceSize)ce_chunk * 4ULL);
+                    ctx.dispatch_wmma(1u, &h_sl, &lm_ptr->w16, &logits, ce_chunk, V_pad, d, 0u);
+                    uint32_t p_ce[16] = { ce_chunk, V, V_pad, 0u, 0u, use_softcap };
+                    const VkTBuf* b_ce[8] = { &logits, &tgt_sl, &ctx.f16_A, &los_sl };
+                    ctx.dispatch_op(ctx.p_ce, p_ce, b_ce, ce_chunk);
+                }
+                ctx.bar_c2t();
+                ctx.copy_buf(&losses, &ctx.stage_rb, (VkDeviceSize)BS * 4ULL, 0, (VkDeviceSize)g * BS * 4ULL);
+                ctx.end_and_wait();
+                double grpo_den = (opts->grpo_norm_len > 0) ? (double)opts->grpo_norm_len : (double)S;
+                void* rp = nullptr;
+                if (ctx.vkMapMemory(ctx.dev, ctx.stage_rb.mem, (VkDeviceSize)g * BS * 4ULL, (VkDeviceSize)BS * 4ULL, 0, &rp) == VK_SUCCESS) {
+                    const float* lf = (const float*)rp;
+                    double mb_kl = 0.0;
+                    sil_crema_compute_scales(h_tgt, h_raw_adv.data(), lf, h_ref_nll.data(), BS,
+                                             crema_beta, crema_kl_clip, crema_center,
+                                             grpo_amp / grpo_den, h_seq_scales.data(), &mb_kl, nullptr);
+                    crema_step_kl += mb_kl;
+                    ctx.vkUnmapMemory(ctx.dev, ctx.stage_rb.mem);
+                }
+                ctx.upload(&d_seq_scales, h_seq_scales.data(), (VkDeviceSize)BS * 4ULL);
+                ctx.begin();
+                /* Pass 2: chunked CREMA LM fwd + CE bwd + per-token score-centred KL scale + LM dW/dX */
                 for (uint32_t c0 = 0; c0 < BS; c0 += ce_chunk) {
                     VkTBuf h_sl   = ctx.f16_B.sub((VkDeviceSize)c0 * d * 2ULL, (VkDeviceSize)ce_chunk * d * 2ULL);
                     VkTBuf tgt_sl = ids_tgt.sub((VkDeviceSize)c0 * 4ULL, (VkDeviceSize)ce_chunk * 4ULL);
@@ -3529,9 +3752,16 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
         if (step == start_step + 1 || step == opts->steps || (step % log_every == 0)) {
             double dt = sil_now_sec() - t_start;
             double tok_s = ((double)(step - start_step) * BS * ga) / (dt > 1e-6 ? dt : 1e-6);
+            if (crema_ok) last_crema_kl = (float)(crema_step_kl / (double)ga);
             if (use_mtp && use_moe) {
                 printf("  [VK-TRAIN] step %4d/%4d | loss=%.4f | mtp=%.4f | moe_load=%.1f..%.1f%% | lr=%.5f | %.1f tok/s | qat_a=%.2f\n",
                        step, opts->steps, last_loss, last_mtp_loss, moe_min_pct, moe_max_pct, lr, tok_s, qat_alpha);
+            } else if (crema_ok && use_moe) {
+                printf("  [VK-TRAIN] step %4d/%4d | loss=%.4f | kl=%.4f | moe_load=%.1f..%.1f%% | lr=%.5f | %.1f tok/s | qat_a=%.2f\n",
+                       step, opts->steps, last_loss, last_crema_kl, moe_min_pct, moe_max_pct, lr, tok_s, qat_alpha);
+            } else if (crema_ok) {
+                printf("  [VK-TRAIN] step %4d/%4d | loss=%.4f | kl=%.4f | lr=%.5f | %.1f tok/s | qat_a=%.2f\n",
+                       step, opts->steps, last_loss, last_crema_kl, lr, tok_s, qat_alpha);
             } else if (use_moe) {
                 printf("  [VK-TRAIN] step %4d/%4d | loss=%.4f | moe_load=%.1f..%.1f%% | lr=%.5f | %.1f tok/s | qat_a=%.2f\n",
                        step, opts->steps, last_loss, moe_min_pct, moe_max_pct, lr, tok_s, qat_alpha);

@@ -7,6 +7,7 @@
 #include "runtime/speculative.h"
 #include "runtime/rag.h"
 #include "train/train.h"
+#include "train/crema.h"
 #include "eval/eval.h"
 #include "backends/d3d12_pc/d3d12_pc_engine.h"
 #include "backends/vulkan_wmma/vk_wmma_engine.h"
@@ -1168,12 +1169,13 @@ int main(int argc, char** argv) {
                "  --backends\n"
                "  --self-test\n"
                "  --self-test-kv                         (CPU-only .silkv prompt-prefix snapshot parity check)\n"
+               "  --self-test-crema                      (CPU-only CREMA 4-way off-policy ablation + EMA check)\n"
                "  --train-bpe <corpus> <out_bpe> [vocab=4096] [max_mb=4]\n"
                "  --build-rag-index <in.txt[,...]> <out.silrag>\n"
                "  --train-check\n"
                "  --train-check-dual\n"
                "  --train <corpus> <bpe> <out_prefix> [--size 2m|13m|25m|50m|85m|125m|300m|moe1.3b|moe1.5b] [--steps N] [--batch N] [--seq-len N] [--max-seq N]\n"
-               "          [--grad-accum K] [--dual-gpu] [--hd4000-ga M] [--dual-fp16] [--grad-ckpt] [--qat] [--qat-after N] [--sft] [--orpo] [--orpo-lambda F] [--grpo] [--grpo-clip F]\n"
+               "          [--grad-accum K] [--dual-gpu] [--hd4000-ga M] [--dual-fp16] [--grad-ckpt] [--qat] [--qat-after N] [--sft] [--orpo] [--orpo-lambda F] [--grpo] [--grpo-clip F] [--crema-beta F] [--crema-ref fp32.sil] [--crema-kl-clip F] [--crema-no-center]\n"
                "          [--subln] [--opt adamw|muon|normuon] [--qknorm] [--vres] [--softcap] [--attnres] [--seed U] [--lr-sched wsd|cosine|decay|constant] [--lr F] [--min-lr F]\n"
                "          [--data-offset U64] [--data-len U64] [--rho-keep F] [--rho-after N] [--rho-ref-loss file.silloss] [--mtp] [--mtp-weight F] [--mtp-warmup N]\n"
                "          [--moe-experts N] [--moe-top-k N] [--moe-dff N] [--moe-shared-dff N] [--moe-first-layer N] [--moe-bias-lr F]\n"
@@ -1210,6 +1212,47 @@ int main(int argc, char** argv) {
 
     if (strcmp(argv[1], "--self-test-kv") == 0) {
         return cmd_self_test_kv();
+    }
+
+    if (strcmp(argv[1], "--self-test-crema") == 0) {
+        printf("[SELF-TEST-CREMA] Running CREMA (arXiv:2612.40955) off-policy ablation & EMA blend check...\n");
+        int fail = sil_crema_run_ablation_test(1);
+        /* Verify CPU --avg-sil EMA weight blend on two tiny synthetic FP32 models */
+        SilConfig cc = {0};
+        cc.vocab_size = 64; cc.d_model = 32; cc.n_layers = 1; cc.n_heads = 2; cc.n_kv_heads = 1;
+        cc.head_dim = 16; cc.d_ff = 64; cc.max_seq_len = 32; cc.rope_theta = 10000.0f;
+        cc.rms_eps = 1e-5f; cc.quant_type = SIL_QUANT_FP32; cc.tied_embeddings = 1;
+        SilModel* ma = sil_model_create_synthetic(&cc, 101u);
+        SilModel* mb = sil_model_create_synthetic(&cc, 202u);
+        const char* pa = "shale_crema_ema_a.sil";
+        const char* pb = "shale_crema_ema_b.sil";
+        const char* po = "shale_crema_ema_out.sil";
+        int ema_ok = 0;
+        if (ma && mb && sil_model_save(ma, pa) == 0 && sil_model_save(mb, pb) == 0) {
+            const char* ins[2] = { pa, pb };
+            double wts[2] = { 0.85, 0.15 };
+            if (eval_avg_sil(po, ins, wts, 2) == 0) {
+                SilModel* mo = sil_model_load(po);
+                if (mo) {
+                    float max_e = 0.0f;
+                    for (int i = 0; i < cc.vocab_size * cc.d_model; i++) {
+                        float exp_v = 0.85f * ma->token_emb[i] + 0.15f * mb->token_emb[i];
+                        float d = fabsf(mo->token_emb[i] - exp_v);
+                        if (d > max_e) max_e = d;
+                    }
+                    ema_ok = (max_e < 1e-6f);
+                    printf("  [%s] CREMA --avg-sil EMA blend (0.85/0.15) | max_err=%.8f\n",
+                           ema_ok ? "PASS" : "FAIL", max_e);
+                    sil_model_free(mo);
+                }
+            }
+        }
+        remove(pa); remove(pb); remove(po);
+        if (ma) sil_model_free(ma);
+        if (mb) sil_model_free(mb);
+        if (!ema_ok) fail = 1;
+        printf("[SELF-TEST-CREMA] %s\n", fail == 0 ? "ALL CHECKS PASSED" : "FAILED");
+        return fail;
     }
 
     if (strcmp(argv[1], "--train-bpe") == 0 && argc >= 4) {
@@ -1299,6 +1342,10 @@ int main(int argc, char** argv) {
         int grpo_mode = 0;
         float grpo_clip = 2.0f;
         int grpo_norm_len = 0;
+        float crema_kl_beta = 0.0f;
+        float crema_kl_clip = 10.0f;
+        int crema_no_center = 0;
+        const char* crema_ref_path = NULL;
         int use_muon = 0;
         int use_subln = 0;
         uint32_t arch_flags = 0;
@@ -1379,6 +1426,10 @@ int main(int argc, char** argv) {
             else if (strcmp(argv[i], "--grpo") == 0) { grpo_mode = 1; }
             else if (strcmp(argv[i], "--grpo-clip") == 0 && i + 1 < argc) { grpo_mode = 1; grpo_clip = (float)atof(argv[++i]); }
             else if (strcmp(argv[i], "--grpo-norm-len") == 0 && i + 1 < argc) { grpo_mode = 1; grpo_norm_len = atoi(argv[++i]); }
+            else if (strcmp(argv[i], "--crema-beta") == 0 && i + 1 < argc) { grpo_mode = 1; crema_kl_beta = (float)atof(argv[++i]); }
+            else if (strcmp(argv[i], "--crema-ref") == 0 && i + 1 < argc) { crema_ref_path = argv[++i]; }
+            else if (strcmp(argv[i], "--crema-kl-clip") == 0 && i + 1 < argc) { crema_kl_clip = (float)atof(argv[++i]); }
+            else if (strcmp(argv[i], "--crema-no-center") == 0) { crema_no_center = 1; }
             else if (strcmp(argv[i], "--sac-full") == 0 && i + 1 < argc) { sac_full_layers = atoi(argv[++i]); }
             else if (strcmp(argv[i], "--rope-theta") == 0 && i + 1 < argc) { custom_rope_theta = (float)atof(argv[++i]); }
             else if (strcmp(argv[i], "--subln") == 0) { use_subln = 1; }
@@ -1590,6 +1641,10 @@ int main(int argc, char** argv) {
         opts.grpo_adv      = grpo_adv;
         opts.grpo_tok_adv  = grpo_tok_adv;
         opts.grpo_n_seqs   = grpo_n;
+        opts.crema_kl_beta      = crema_kl_beta;
+        opts.crema_score_center = crema_no_center ? 0 : 1;
+        opts.crema_kl_clip      = (crema_kl_clip > 0.0f) ? crema_kl_clip : 10.0f;
+        opts.crema_ref_path     = crema_ref_path;
         opts.ckpt_keep     = ckpt_keep;
         opts.sac_full_layers = sac_full_layers;
         opts.tokens_u16    = tok_map.u16;

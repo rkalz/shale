@@ -14,6 +14,7 @@
 #include "runtime/speculative.h"
 #include "runtime/rag.h"
 #include "eval/eval.h"
+#include "train/crema.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -2835,6 +2836,12 @@ int cmd_self_test(void) {
     sil_model_free(t158);
     sil_model_free(q4);
     sil_model_free(fp32);
+
+    if (failures == 0) {
+        int cfail = sil_crema_run_ablation_test(0);
+        printf("  [%s] %-34s\n", cfail == 0 ? "PASS" : "FAIL", "CREMA Score-Centred KL-to-EMA");
+        if (cfail != 0) failures++;
+    }
 
     if (failures == 0) {
         int kv_fail = cmd_self_test_kv();

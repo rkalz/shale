@@ -81,6 +81,11 @@ typedef struct {
     const float*    grpo_adv;
     const float*    grpo_tok_adv;
     size_t          grpo_n_seqs;
+    /* CREMA: Score-Centred REINFORCE with KL-to-EMA (arXiv:2612.40955, opt-in) */
+    float           crema_kl_beta;
+    int             crema_score_center;
+    float           crema_kl_clip;
+    const char*     crema_ref_path;
     /* Wave 13: rolling FP32 snapshots for WSM + Selective Activation Checkpointing */
     int             ckpt_keep;
     int             sac_full_layers;
