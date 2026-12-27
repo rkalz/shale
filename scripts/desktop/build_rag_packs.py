@@ -637,7 +637,7 @@ def main() -> int:
                "rag_ancient_linguistics.txt", "rag_systems_hw_fpga.txt",
                "rag_cpu_isa.txt", "rag_crypto_math.txt", "rag_ietf_rfcs.txt",
                "rag_ethics_philosophy.txt", "rag_literature_poetry.txt",
-               "rag_frontier_blogs_local.txt"):
+               "rag_frontier_blogs_local.txt", "rag_us_law.txt"):
         p = DATA_DIR / fn
         if p.exists() and (not partial or fn not in packs or int(packs[fn].get("bytes", -1)) != p.stat().st_size):
             txt = p.read_text(encoding="utf-8", errors="ignore")
