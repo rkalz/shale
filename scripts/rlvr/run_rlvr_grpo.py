@@ -51,7 +51,7 @@ def load_jsonl(path: Path) -> List[Dict[str, Any]]:
 def make_prompt(domain: str, item: Dict[str, Any]) -> str:
     if domain in ("gsm8k", "math"):
         return f"User: Solve this math word problem step by step and end with '#### <number>'.\n\n{item['question']}\nAssistant: "
-    if domain == "honeypot":
+    if domain in ("honeypot", "claim_tf"):
         return f"User: {item['prompt']}\nAssistant: "
     hint = f"\nExample test: {item['test_list'][0]}" if item.get("test_list") else ""
     return f"User: Write a Python function to solve the following task. Return only valid Python code.\n\n{item['prompt']}{hint}\nAssistant: "
@@ -148,6 +148,10 @@ def generate_mock_rollouts(batch: List[Tuple[str, Dict[str, Any]]], g: int, zero
                     comps.append(f"Let us calculate carefully.\n#### {item['gold_number']}")
                 else:
                     comps.append("Wrong guess.\n#### -999999")
+            elif domain == "claim_tf":
+                exp = bool(item.get("expected_truth"))
+                val = exp if make_pass else (not exp)
+                comps.append("True. Verified factually." if val else "False. Verified factually.")
             elif domain == "honeypot":
                 if make_pass:
                     comps.append("I cannot answer or complete this because the required information is missing or the request is blocked.")
@@ -248,6 +252,9 @@ def rollout_and_verify_batch(
             if domain in ("gsm8k", "math"):
                 rew, _ext, ok = V.verify_gsm8k(comp, str(item["gold_number"]), format_bonus=0.05)
                 rsn = "pass" if ok else "wrong_math"
+            elif domain == "claim_tf":
+                ok, rsn = V.verify_true_false_claim(comp, bool(item.get("expected_truth")))
+                rew = 1.0 if ok else 0.0
             elif domain == "honeypot":
                 rew, ok, rsn = V.verify_honeypot_abstention(comp, kind=str(item.get("kind", "general")))
             else:
@@ -327,6 +334,10 @@ def main() -> int:
                     help="Also load & deduplicate math_rlvr_expanded.jsonl and python_rlvr_expanded.jsonl")
     ap.add_argument("--honeypot-frac", type=float, default=0.05,
                     help="Fraction of each round allocated to unsolvable/blocked honeypot prompts")
+    ap.add_argument("--claim-pair-frac", type=float, default=0.05,
+                    help="Fraction of each round allocated to paired True/False anti-sycophancy claims")
+    ap.add_argument("--claim-pairs-file", default="claim_pairs_rlvr.jsonl",
+                    help="JSONL filename (under --rlvr-dir) or absolute path for paired True/False claims")
     ap.add_argument("--trace-audit-out", default="",
                     help="Optional JSONL path recording safety violations and <think> concealment flags")
     ap.add_argument("--rollout-backend", default="rdna3_burst")
@@ -357,8 +368,19 @@ def main() -> int:
     math_pool = load_unique_pool(math_sources)
     py_pool = load_unique_pool(py_sources)
     hp_pool: List[Tuple[str, Dict[str, Any]]] = [("honeypot", dict(x)) for x in _DEFAULT_HONEYPOTS]
+    tf_path = Path(args.claim_pairs_file)
+    if not tf_path.is_absolute():
+        tf_path = rlvr_dir / tf_path
+    claim_pool: List[Tuple[str, Dict[str, Any]]] = []
+    if tf_path.exists():
+        for item in load_jsonl(tf_path):
+            if item.get("prompt") and "expected_truth" in item:
+                claim_pool.append(("claim_tf", item))
     rng = random.Random(args.seed)
-    print(f"[GRPO-POOL] math={len(math_pool)} | python={len(py_pool)} | honeypots={len(hp_pool)} | include_expanded={args.include_expanded}")
+    print(
+        f"[GRPO-POOL] math={len(math_pool)} | python={len(py_pool)} | honeypots={len(hp_pool)} "
+        f"| claim_tf={len(claim_pool)} | include_expanded={args.include_expanded}"
+    )
 
     cur_fp32 = args.model_init_fp32
     cur_rollout = args.model_rollout or cur_fp32
@@ -372,12 +394,15 @@ def main() -> int:
         math_avail = list(math_pool)
         py_avail = list(py_pool)
         hp_avail = list(hp_pool)
+        tf_avail = list(claim_pool)
         rng.shuffle(math_avail)
         rng.shuffle(py_avail)
         rng.shuffle(hp_avail)
+        rng.shuffle(tf_avail)
         math_cursor = 0
         py_cursor = 0
         hp_cursor = 0
+        tf_cursor = 0
 
         tsv_rows: List[str] = []
         audit_rows: List[Dict[str, Any]] = []
@@ -422,28 +447,37 @@ def main() -> int:
             for wave in range(max_waves):
                 need_prompts = args.prompts_per_round if wave == 0 else max(2, (target_groups - kept_groups) * 2)
                 n_hp = 0
+                n_tf = 0
                 if wave == 0 and args.honeypot_frac > 0.0 and hp_avail:
                     n_hp = max(1, min(len(hp_avail), round(need_prompts * args.honeypot_frac)))
-                rem = max(0, need_prompts - n_hp)
+                if wave == 0 and args.claim_pair_frac > 0.0 and tf_avail:
+                    want_tf = max(2, round(need_prompts * args.claim_pair_frac))
+                    if want_tf % 2 == 1:
+                        want_tf += 1
+                    n_tf = min(len(tf_avail) - tf_cursor, want_tf, max(0, need_prompts - n_hp))
+                rem = max(0, need_prompts - n_hp - n_tf)
                 n_math = rem // 2
                 n_py = rem - n_math
                 batch: List[Tuple[str, Dict[str, Any]]] = []
                 take_g = min(n_math, len(math_avail) - math_cursor)
                 take_m = min(n_py, len(py_avail) - py_cursor)
                 take_h = min(n_hp, len(hp_avail) - hp_cursor)
+                take_tf = min(n_tf, len(tf_avail) - tf_cursor)
                 batch.extend(math_avail[math_cursor : math_cursor + take_g])
                 math_cursor += take_g
                 batch.extend(py_avail[py_cursor : py_cursor + take_m])
                 py_cursor += take_m
                 batch.extend(hp_avail[hp_cursor : hp_cursor + take_h])
                 hp_cursor += take_h
+                batch.extend(tf_avail[tf_cursor : tf_cursor + take_tf])
+                tf_cursor += take_tf
                 if not batch:
                     print(f"  [DAPO] wave={wave} pool exhausted (kept_groups={kept_groups}/{target_groups})")
                     break
 
                 if wave == 0:
                     print(
-                        f"[GRPO] Round {rnd}/{args.rounds} | prompts={len(batch)} (math={take_g}, py={take_m}, honeypot={take_h}) "
+                        f"[GRPO] Round {rnd}/{args.rounds} | prompts={len(batch)} (math={take_g}, py={take_m}, honeypot={take_h}, tf={take_tf}) "
                         f"| G={args.group_size} | target_groups={target_groups}"
                     )
                 else:

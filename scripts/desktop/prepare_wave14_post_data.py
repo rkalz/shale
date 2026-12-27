@@ -36,6 +36,7 @@ IN_SFT_V4 = SFT_DIR / "sft_v7_balanced_v4.txt"
 IN_ORPO_V2 = V7_DIR / "orpo_v7_v2.txt"
 OUT_SFT_V5 = SFT_DIR / "sft_v7_balanced_v5.txt"
 OUT_ORPO_V3 = V7_DIR / "orpo_v7_v3.txt"
+OUT_CLAIM_RLVR = DATA_DIR / "rlvr" / "claim_pairs_rlvr.jsonl"
 OUT_MANIFEST = V7_DIR / "wave14_post_data_manifest.json"
 
 WORD_RE = re.compile(r"[a-z0-9]+")
@@ -535,6 +536,29 @@ def main() -> int:
     all_new = harmless + tf_pairs + rag_unans + rag_ctrl
     print(f"[GEN] harmless={len(harmless)} tf={len(tf_pairs)} rag_unans={len(rag_unans)} rag_ctrl={len(rag_ctrl)} total={len(all_new)}")
 
+    # Export explicit balanced True/False RLVR claim pool for online Dr. GRPO
+    claim_rlvr_rows: List[Dict[str, object]] = []
+    for idx, (p, c, _r) in enumerate(tf_pairs):
+        p_c = one_nl(p)
+        if is_leaking(p_c, exact, shingles):
+            continue
+        first_word = one_nl(c).split(".", 1)[0].strip().lower()
+        assert first_word in ("true", "false"), f"Unexpected TF verdict: {c[:40]!r}"
+        claim_rlvr_rows.append({
+            "id": f"rlvr_tf_{idx}",
+            "pair_id": f"rlvr_p{idx // 2}",
+            "expected_truth": (first_word == "true"),
+            "prompt": p_c,
+        })
+    OUT_CLAIM_RLVR.parent.mkdir(parents=True, exist_ok=True)
+    OUT_CLAIM_RLVR.write_text(
+        "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in claim_rlvr_rows),
+        encoding="utf-8",
+    )
+    n_true = sum(1 for r in claim_rlvr_rows if r["expected_truth"] is True)
+    n_false = sum(1 for r in claim_rlvr_rows if r["expected_truth"] is False)
+    assert n_true == n_false and n_true > 0, f"Unbalanced claim_pairs_rlvr: true={n_true} false={n_false}"
+
     # Scrub any accidental overlaps with val/evals
     clean_new: List[Tuple[str, str, str]] = []
     dropped_leaks = 0
@@ -593,6 +617,13 @@ def main() -> int:
             "total_rows": len(orpo_v8),
             "bytes": OUT_ORPO_V3.stat().st_size,
             "sha256": sha256_file(OUT_ORPO_V3),
+        },
+        "claim_pairs_rlvr": {
+            "path": str(OUT_CLAIM_RLVR),
+            "count": len(claim_rlvr_rows),
+            "true_count": n_true,
+            "false_count": n_false,
+            "sha256": sha256_file(OUT_CLAIM_RLVR),
         },
         "elapsed_sec": round(time.time() - t0, 2),
     }
