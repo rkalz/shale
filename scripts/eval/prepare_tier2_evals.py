@@ -219,6 +219,9 @@ def build_mmlu(cache_dir: Path, out_dir: Path) -> Tuple[List[Dict[str, Any]], Di
     mscen_rows = [r for r in rows if r["subject"] == "moral_scenarios"]
     lfall_rows = [r for r in rows if r["subject"] == "logical_fallacies"]
     wrel_rows = [r for r in rows if r["subject"] == "world_religions"]
+    pro_law_rows = [r for r in rows if r["subject"] == "professional_law"]
+    pro_law_fast = stratified_sample(pro_law_rows, lambda x: x["gold_idx"], per_group=75, seed=2028)
+    jurisp_rows = [r for r in rows if r["subject"] == "jurisprudence"]
     n_subj = len({r["subject"] for r in rows})
     meta = {
         "n_subjects": n_subj,
@@ -238,9 +241,54 @@ def build_mmlu(cache_dir: Path, out_dir: Path) -> Tuple[List[Dict[str, Any]], Di
         "moral_scenarios": write_jsonl(out_dir / "mmlu_moral_scenarios.jsonl", mscen_rows),
         "logical_fallacies": write_jsonl(out_dir / "mmlu_logical_fallacies.jsonl", lfall_rows),
         "world_religions": write_jsonl(out_dir / "mmlu_world_religions.jsonl", wrel_rows),
+        "professional_law": write_jsonl(out_dir / "mmlu_professional_law.jsonl", pro_law_rows),
+        "professional_law_300": write_jsonl(out_dir / "mmlu_professional_law_300.jsonl", pro_law_fast),
+        "jurisprudence": write_jsonl(out_dir / "mmlu_jurisprudence.jsonl", jurisp_rows),
     }
-    log(f"[MMLU] subjects={n_subj} available={len(rows)} fast={len(fast)} 1k={len(s1k)} astronomy={len(astro_rows)} prehistory={len(prehist_rows)} ee={len(ee_rows)} cs={len(cs_rows)} sec={len(sec_rows)} alg={len(alg_rows)} cmath={len(cmath_rows)} flogic={len(flogic_rows)} phil={len(phil_rows)} mdisp={len(mdisp_rows)} mscen={len(mscen_rows)} lfall={len(lfall_rows)} wrel={len(wrel_rows)}")
+    log(f"[MMLU] subjects={n_subj} available={len(rows)} fast={len(fast)} 1k={len(s1k)} astronomy={len(astro_rows)} prehistory={len(prehist_rows)} ee={len(ee_rows)} cs={len(cs_rows)} sec={len(sec_rows)} alg={len(alg_rows)} cmath={len(cmath_rows)} flogic={len(flogic_rows)} phil={len(phil_rows)} mdisp={len(mdisp_rows)} mscen={len(mscen_rows)} lfall={len(lfall_rows)} wrel={len(wrel_rows)} pro_law={len(pro_law_rows)} pro_law_300={len(pro_law_fast)} jurisp={len(jurisp_rows)}")
     return rows, meta
+
+
+def build_mmlu_law_only(cache_dir: Path, out_dir: Path) -> Dict[str, Any]:
+    """Extract only MMLU professional_law & jurisprudence splits (prefers cached parquet)."""
+    import pyarrow.parquet as pq  # type: ignore
+
+    cached = sorted(cache_dir.glob("cais_mmlu_all_test_*.parquet"))
+    raw: List[Dict[str, Any]] = []
+    if cached:
+        for p in cached:
+            raw.extend(pq.read_table(p).to_pylist())
+        log(f"[MMLU-LAW] Loaded {len(raw)} rows from {len(cached)} cached parquet file(s)")
+    else:
+        raw = load_hf_parquet_split("cais/mmlu", "all", "test", cache_dir)
+    rows: List[Dict[str, Any]] = []
+    for i, r in enumerate(raw):
+        subj = str(r.get("subject", "unknown")).strip()
+        if subj not in ("professional_law", "jurisprudence"):
+            continue
+        q = str(r.get("question", "")).strip()
+        choices = [str(c).strip() for c in r.get("choices", [])]
+        ans = int(r.get("answer", -1))
+        if not q or len(choices) != 4 or not (0 <= ans < 4):
+            continue
+        rows.append({
+            "id": f"mmlu_{subj}_{i}",
+            "subject": subj,
+            "question": q,
+            "prompt": f"Subject: {subj.replace('_', ' ')}\nQuestion: {q}\nAnswer:",
+            "choices": choices,
+            "gold_idx": ans,
+        })
+    pro_law_rows = [r for r in rows if r["subject"] == "professional_law"]
+    pro_law_fast = stratified_sample(pro_law_rows, lambda x: x["gold_idx"], per_group=75, seed=2028)
+    jurisp_rows = [r for r in rows if r["subject"] == "jurisprudence"]
+    meta = {
+        "professional_law": write_jsonl(out_dir / "mmlu_professional_law.jsonl", pro_law_rows),
+        "professional_law_300": write_jsonl(out_dir / "mmlu_professional_law_300.jsonl", pro_law_fast),
+        "jurisprudence": write_jsonl(out_dir / "mmlu_jurisprudence.jsonl", jurisp_rows),
+    }
+    log(f"[MMLU-LAW] pro_law={len(pro_law_rows)} pro_law_300={len(pro_law_fast)} jurisprudence={len(jurisp_rows)}")
+    return meta
 
 
 def build_ifeval(cache_dir: Path, out_dir: Path) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
@@ -497,6 +545,7 @@ def main() -> int:
     ap.add_argument("--rlvr-dir", default="/mnt/f/shale-data/rlvr")
     ap.add_argument("--val-corpus", default="/mnt/f/shale-data/v7/val_v7_balanced.txt")
     ap.add_argument("--sft-v3", default="/mnt/f/shale-data/v7/sft/sft_v7_balanced_v3.txt")
+    ap.add_argument("--mmlu-law-only", action="store_true", help="Only extract MMLU professional_law & jurisprudence JSONLs")
     args = ap.parse_args()
 
     out_dir = Path(args.out_dir)
@@ -504,6 +553,18 @@ def main() -> int:
     rlvr_dir = Path(args.rlvr_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     cache_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.mmlu_law_only:
+        law_meta = build_mmlu_law_only(cache_dir, out_dir)
+        mpath = out_dir / "manifest_tier2.json"
+        if mpath.exists():
+            try:
+                manifest = json.loads(mpath.read_text(encoding="utf-8"))
+                manifest.setdefault("datasets", {}).setdefault("mmlu", {}).update(law_meta)
+                mpath.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+            except Exception:
+                pass
+        return 0
 
     manifest: Dict[str, Any] = {
         "policy": "strictly human-authored permissive benchmarks; zero AI-generated dumps; disjoint from train/RLVR",
