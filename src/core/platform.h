@@ -79,8 +79,6 @@
     #include <unistd.h>
     #include <sys/mman.h>
     #include <sys/stat.h>
-  #endif
-  #if defined(__linux__) && defined(_GNU_SOURCE)
     #include <sched.h>
   #endif
 #elif SIL_HAVE_OPENCL
@@ -278,6 +276,16 @@ static inline void sil_cpu_pause(void) {
   #if defined(__GNUC__) || defined(__clang__)
     __asm__ __volatile__("yield" ::: "memory");
   #endif
+#endif
+}
+
+static inline void sil_thread_yield(void) {
+#if defined(_WIN32) && !defined(SIL_XBOX_UWP) && !defined(SIL_SINGLE_THREAD)
+    SwitchToThread();
+#elif !defined(_WIN32) && !defined(SIL_SINGLE_THREAD) && (defined(__linux__) || defined(__APPLE__) || defined(__unix__))
+    sched_yield();
+#else
+    sil_cpu_pause();
 #endif
 }
 

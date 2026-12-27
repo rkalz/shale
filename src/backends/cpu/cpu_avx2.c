@@ -1125,8 +1125,10 @@ static SilThreadRet SIL_THREAD_CALL avx2_worker_entry(void* arg) {
     int32_t my_gen = 0;
     for (;;) {
         int32_t g;
+        uint32_t spins = 0;
         while ((g = sil_atomic_load(&st->task_gen)) == my_gen) {
             sil_cpu_pause();
+            if (++spins >= 65536u && (spins & 1023u) == 0u) sil_thread_yield();
         }
         my_gen = g;
         if (st->task_kind == TASK_STOP) break;
@@ -1148,8 +1150,10 @@ static void dispatch_parallel(SilAvx2State* st, Avx2TaskKind kind) {
     sil_atomic_inc(&st->task_gen);
     run_task_slice(st, 0);
     int32_t need = st->num_threads - 1;
+    uint32_t spins = 0;
     while (sil_atomic_load(&st->task_done) < need) {
         sil_cpu_pause();
+        if (++spins >= 65536u && (spins & 1023u) == 0u) sil_thread_yield();
     }
 }
 
@@ -1211,7 +1215,7 @@ SilAvx2State* avx2_state_create_opts(const SilModel* m, int num_threads, int fas
     st->m = m;
     st->fast_vnni = fast_vnni ? 1 : 0;
     st->kv_type = kv_type;
-    sil_cpu_build_pin_order(st->pin_cpus, AVX2_MAX_THREADS, &st->n_pcores);
+    int n_avail = sil_cpu_build_pin_order(st->pin_cpus, AVX2_MAX_THREADS, &st->n_pcores);
     if (num_threads <= 0) {
         size_t act = sil_model_active_bytes(m);
         if (act < 4u * 1024u * 1024u) num_threads = 2;
@@ -1219,6 +1223,7 @@ SilAvx2State* avx2_state_create_opts(const SilModel* m, int num_threads, int fas
         else num_threads = (st->n_pcores > 0) ? st->n_pcores : 8;
     }
     if (num_threads > AVX2_MAX_THREADS) num_threads = AVX2_MAX_THREADS;
+    if (n_avail > 0 && num_threads > n_avail) num_threads = n_avail;
 #ifdef SIL_SINGLE_THREAD
     num_threads = 1;
 #endif
@@ -1363,7 +1368,7 @@ SilAvx2State* avx2_state_create_opts(const SilModel* m, int num_threads, int fas
     }
     for (int i = 1; i < st->num_threads; i++) {
         st->workers[i].handle = sil_thread_create(avx2_worker_entry, &st->workers[i]);
-        sil_thread_pin_and_boost(st->workers[i].handle, st->pin_cpus[i]);
+        if (i < n_avail) sil_thread_pin_and_boost(st->workers[i].handle, st->pin_cpus[i]);
     }
     return st;
 }
