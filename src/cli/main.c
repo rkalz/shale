@@ -279,11 +279,15 @@ static int load_sft_dataset(const SilBpe* bpe, const char* path, int32_t S,
     clean[clen] = '\0';
     free(raw);
 
-    size_t cap = 64, count = 0;
-    int32_t* in_arr  = (int32_t*)malloc(cap * (size_t)S * sizeof(int32_t));
-    int32_t* tgt_arr = (int32_t*)malloc(cap * (size_t)S * sizeof(int32_t));
-    int32_t* ptoks = (int32_t*)malloc((size_t)(S + 64) * sizeof(int32_t));
-    int32_t* rtoks = (int32_t*)malloc((size_t)(S + 64) * sizeof(int32_t));
+    typedef struct {
+        const char* start;
+        size_t      plen_b;
+        const char* split;
+        size_t      rlen_b;
+    } SftSpan;
+
+    size_t span_cap = 1024, n_spans = 0;
+    SftSpan* spans = (SftSpan*)malloc(span_cap * sizeof(SftSpan));
 
     char* cur = clean;
     while (*cur) {
@@ -302,35 +306,93 @@ static int load_sft_dataset(const SilBpe* bpe, const char* path, int32_t S,
             if (*split == ' ') split++;    /* and trailing space */
             size_t plen_b = (size_t)(split - cur);
             size_t rlen_b = strlen(split);
-            int32_t np = bpe_encode(bpe, cur, plen_b, ptoks, S - 2);
-            int32_t nr = bpe_encode(bpe, split, rlen_b, rtoks, S);
-            if (np >= 1 && nr >= 1) {
-                if (np + nr > S) nr = S - np;
-                if (nr >= 1) {
-                    rtoks[nr++] = BPE_EOS_ID;
-                    if (count >= cap) {
-                        cap *= 2u;
-                        in_arr  = (int32_t*)realloc(in_arr,  cap * (size_t)S * sizeof(int32_t));
-                        tgt_arr = (int32_t*)realloc(tgt_arr, cap * (size_t)S * sizeof(int32_t));
-                    }
-                    int32_t* dst_i = in_arr  + count * (size_t)S;
-                    int32_t* dst_t = tgt_arr + count * (size_t)S;
-                    for (int32_t k = 0; k < S; k++) { dst_i[k] = BPE_EOS_ID; dst_t[k] = -1; }
-                    for (int32_t k = 0; k < np - 1; k++) { dst_i[k] = ptoks[k]; dst_t[k] = -1; }
-                    dst_i[np - 1] = ptoks[np - 1];
-                    dst_t[np - 1] = rtoks[0];
-                    for (int32_t j = 0; j < nr - 1 && (np + j) < S; j++) {
-                        dst_i[np + j] = rtoks[j];
-                        dst_t[np + j] = rtoks[j + 1];
-                    }
-                    count++;
+            if (plen_b > 0 && rlen_b > 0) {
+                if (n_spans >= span_cap) {
+                    span_cap *= 2u;
+                    spans = (SftSpan*)realloc(spans, span_cap * sizeof(SftSpan));
                 }
+                spans[n_spans].start  = cur;
+                spans[n_spans].plen_b = plen_b;
+                spans[n_spans].split  = split;
+                spans[n_spans].rlen_b = rlen_b;
+                n_spans++;
             }
         }
         cur = (*end == '\0' && (size_t)(end - clean) < clen) ? (end + 2) : end;
     }
 
-    free(ptoks); free(rtoks); free(clean);
+    /* Deterministic Fisher-Yates shuffle so packed rows mix domains evenly */
+    uint32_t rng = 20260401u;
+    for (size_t i = n_spans; i > 1; i--) {
+        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+        size_t j = (size_t)(rng % (uint32_t)i);
+        SftSpan tmp = spans[i - 1];
+        spans[i - 1] = spans[j];
+        spans[j] = tmp;
+    }
+
+    size_t cap = 64, count = 0, packed_pairs = 0;
+    uint64_t total_real_toks = 0;
+    int32_t* in_arr  = (int32_t*)malloc(cap * (size_t)S * sizeof(int32_t));
+    int32_t* tgt_arr = (int32_t*)malloc(cap * (size_t)S * sizeof(int32_t));
+    int32_t* ptoks = (int32_t*)malloc((size_t)(S + 64) * sizeof(int32_t));
+    int32_t* rtoks = (int32_t*)malloc((size_t)(S + 64) * sizeof(int32_t));
+    int have_row = 0;
+    int32_t cur_pos = 0;
+
+    for (size_t si = 0; si < n_spans; si++) {
+        int32_t np = bpe_encode(bpe, spans[si].start, spans[si].plen_b, ptoks, S - 2);
+        int32_t nr = bpe_encode(bpe, spans[si].split, spans[si].rlen_b, rtoks, S);
+        if (np < 1 || nr < 1) continue;
+        if (np + nr > S - 1) nr = (S - 1) - np;
+        if (nr < 1) continue;
+        int32_t need = np + nr + 1; /* +1 trailing BPE_EOS_ID separator for doc_id mask */
+
+        if (have_row && cur_pos + need > S) {
+            count++;
+            have_row = 0;
+            cur_pos = 0;
+        }
+        if (!have_row) {
+            if (count >= cap) {
+                cap *= 2u;
+                in_arr  = (int32_t*)realloc(in_arr,  cap * (size_t)S * sizeof(int32_t));
+                tgt_arr = (int32_t*)realloc(tgt_arr, cap * (size_t)S * sizeof(int32_t));
+            }
+            int32_t* r_i = in_arr  + count * (size_t)S;
+            int32_t* r_t = tgt_arr + count * (size_t)S;
+            for (int32_t k = 0; k < S; k++) { r_i[k] = BPE_EOS_ID; r_t[k] = -1; }
+            have_row = 1;
+            cur_pos = 0;
+        }
+
+        int32_t* dst_i = in_arr  + count * (size_t)S;
+        int32_t* dst_t = tgt_arr + count * (size_t)S;
+        int32_t off = cur_pos;
+        for (int32_t k = 0; k < np - 1; k++) { dst_i[off + k] = ptoks[k]; dst_t[off + k] = -1; }
+        dst_i[off + np - 1] = ptoks[np - 1];
+        dst_t[off + np - 1] = rtoks[0];
+        for (int32_t j = 0; j < nr - 1; j++) {
+            dst_i[off + np + j] = rtoks[j];
+            dst_t[off + np + j] = rtoks[j + 1];
+        }
+        dst_i[off + np + nr - 1] = rtoks[nr - 1];
+        dst_t[off + np + nr - 1] = BPE_EOS_ID;
+        dst_i[off + np + nr]     = BPE_EOS_ID;
+        dst_t[off + np + nr]     = -1;
+
+        cur_pos += need;
+        total_real_toks += (uint64_t)need;
+        packed_pairs++;
+    }
+    if (have_row && cur_pos > 0) count++;
+
+    printf("[SFT] Packed %zu pairs -> %zu sequences (S=%d, fill=%.1f%%, eot_sep=%d)\n",
+           packed_pairs, count, S,
+           count ? (100.0 * (double)total_real_toks / ((double)count * (double)S)) : 0.0,
+           BPE_EOS_ID);
+
+    free(spans); free(ptoks); free(rtoks); free(clean);
     *out_in  = in_arr;
     *out_tgt = tgt_arr;
     *out_n   = count;
@@ -1324,7 +1386,7 @@ int main(int argc, char** argv) {
         opts.ckpt_every   = ckpt_every;
         opts.eval_every   = eval_every;
         opts.profile_gpu  = profile_gpu;
-        opts.eot_id       = (sft_mode || orpo_mode || grpo_mode) ? -1 : ((bpe->mode == BPE_MODE_SHALE) ? BPE_EOS_ID : ((bpe->eot_id >= 0) ? bpe->eot_id : bpe->eos_id));
+        opts.eot_id       = (orpo_mode || grpo_mode) ? -1 : (sft_mode ? BPE_EOS_ID : ((bpe->mode == BPE_MODE_SHALE) ? BPE_EOS_ID : ((bpe->eot_id >= 0) ? bpe->eot_id : bpe->eos_id)));
         opts.seed         = custom_seed ? custom_seed : def_seed;
         opts.out_prefix   = prefix;
         opts.resume_path  = resume_path;

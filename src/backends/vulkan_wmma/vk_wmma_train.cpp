@@ -1736,7 +1736,7 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
     const uint32_t d_ff_e = use_moe ? (uint32_t)moe_cfg.d_ff_expert : 0u;
     const uint32_t d_ff_s = use_moe ? (uint32_t)moe_cfg.d_ff_shared : 0u;
     const uint32_t first_moe = use_moe ? (uint32_t)moe_cfg.first_moe_layer : L;
-    const float moe_bias_lr = (opts->moe_bias_lr > 0.0f) ? opts->moe_bias_lr : 1e-3f;
+    const float moe_bias_lr = (opts->moe_bias_lr >= 0.0f) ? opts->moe_bias_lr : 1e-3f;
     const uint32_t moe_pe_steps = (opts->moe_pe_steps >= 3 && opts->moe_pe_steps <= 5) ? (uint32_t)opts->moe_pe_steps : 5u;
     uint32_t n_moe_layers = 0u;
     std::vector<int32_t> moe_layer_idx((size_t)L, -1);
@@ -1762,7 +1762,7 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
     const bool use_rho_ref       = (use_rho && opts->rho_ref_u8 != nullptr && opts->rho_ref_n > 0ULL && !sft_ok);
     const float rho_ref_scale    = (opts->rho_ref_scale > 0.0f) ? opts->rho_ref_scale : 0.05f;
     const float rho_drop_top     = (opts->rho_drop_top >= 0.0f) ? opts->rho_drop_top : (use_rho_ref ? 0.0f : 0.02f);
-    const bool use_doc_mask      = (!sft_ok && !orpo_ok && !grpo_ok && opts->eot_id >= 0);
+    const bool use_doc_mask      = (!orpo_ok && !grpo_ok && opts->eot_id >= 0);
     const bool use_mtp           = (opts->mtp_enable != 0 && !orpo_ok && !grpo_ok);
     const float mtp_weight       = (opts->mtp_weight > 0.0f) ? opts->mtp_weight : 0.3f;
     const uint32_t ar_s_blk      = (uint32_t)sil_attnres_block_size((int32_t)L);
@@ -2159,7 +2159,7 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
 
     int32_t* eval_toks = nullptr;
     size_t eval_n = 0;
-    if (opts->eval_every > 0 && opts->corpus_path && opts->bpe && !sft_ok && !orpo_ok && !grpo_ok) {
+    if (opts->eval_every > 0 && opts->corpus_path && opts->bpe && !orpo_ok && !grpo_ok) {
         eval_toks = vk_load_eval_tail(opts->bpe, opts->corpus_path, (size_t)S + 1u, &eval_n);
         if (eval_toks) printf("[EVAL] Loaded %zu held-out validation tokens from %s\n", eval_n, opts->corpus_path);
     }
@@ -3275,7 +3275,7 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
                 ctx.vkUnmapMemory(ctx.dev, ctx.stage_rb.mem);
             }
         }
-        bool update_moe_bias = (use_moe && n_moe_layers > 0u && opts->lr_sched != 2 && opts->lr_sched != 4);
+        bool update_moe_bias = (use_moe && n_moe_layers > 0u && moe_bias_lr > 0.0f && opts->lr_sched != 2 && opts->lr_sched != 4);
         if (use_moe && n_moe_layers > 0u) {
             double total_assign = (double)BS * (double)K_moe * (double)ga;
             double avg_load = total_assign / (double)E;
