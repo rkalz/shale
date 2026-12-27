@@ -417,6 +417,17 @@ SOURCES: List[Dict[str, Any]] = [
     {"name": "Alex-Irpan", "feed": "https://www.alexirpan.com/feed.xml", "index": "https://www.alexirpan.com/", "path_re": r"^/20\d{2}/", "max_posts": 20, "filter_ml": True},
     {"name": "Eric-Jang", "feed": "https://blog.evjang.com/feeds/posts/default", "max_posts": 20, "filter_ml": True, "fetch_article": False},
     {"name": "Hamel-Husain", "feed": "https://hamel.dev/index.xml", "max_posts": 20, "filter_ml": True, "fetch_article": True},
+    # Second-order frontier experts (empirical observers of AI performance in Economics, Medicine, Math, SWE, Security, Law & Evals)
+    {"name": "Alex-Imas", "feed": "https://aleximas.substack.com/feed", "index": "https://aleximas.substack.com/", "path_re": r"^/p/[^/]+/?$", "max_posts": 25, "filter_ml": False},
+    {"name": "Ethan-Mollick", "feed": "https://www.oneusefulthing.org/feed", "index": "https://www.oneusefulthing.org/", "path_re": r"^/p/[^/]+/?$", "max_posts": 25, "filter_ml": False},
+    {"name": "Eric-Topol-GroundTruths", "feed": "https://erictopol.substack.com/feed", "index": "https://erictopol.substack.com/", "path_re": r"^/p/[^/]+/?$", "max_posts": 25, "filter_ml": False},
+    {"name": "Terence-Tao", "feed": "https://terrytao.wordpress.com/feed/", "max_posts": 20, "filter_ml": False},
+    {"name": "Simon-Willison", "feed": "https://simonwillison.net/atom/entries/", "max_posts": 30, "filter_ml": True, "fetch_article": False},
+    {"name": "Eugene-Yan", "feed": "https://eugeneyan.com/rss/", "max_posts": 25, "filter_ml": True, "fetch_article": True},
+    {"name": "Embrace-The-Red", "feed": "https://embracethered.com/blog/rss.xml", "index": "https://embracethered.com/blog/", "path_re": r"^/blog/posts/\d{4}/", "max_posts": 25, "filter_ml": False},
+    {"name": "METR-Blog", "feed": "https://metr.org/blog/rss.xml", "index": "https://metr.org/blog/", "path_re": r"^/blog/\d{4}-", "max_posts": 25, "filter_ml": False},
+    {"name": "Epoch-AI", "feed": "https://epochai.substack.com/feed", "index": "https://epoch.ai/blog", "path_re": r"^/(?:blog|data-insights)/[^/]+/?$", "max_posts": 25, "filter_ml": False},
+    {"name": "Stanford-RegLab", "feed": "https://reglab.stanford.edu/feed/", "index": "https://reglab.stanford.edu/publications/", "path_re": r"^/publications/[^/]+/?$", "max_posts": 20, "filter_ml": False},
 ]
 
 

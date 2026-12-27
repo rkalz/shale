@@ -57,9 +57,11 @@
 
 ---
 
-## 2. Offline BM25 `.silrag` Packs (`F:\shale-data\rag_all_v7.silrag`)
+## 2. Offline BM25 `.silrag` Packs (`F:\shale-data\rag_all_v7.silrag` & `rag_open_v7.silrag`)
 
-All **20** modular packs compiled via [`scripts/desktop/build_rag_packs.py`](../scripts/desktop/build_rag_packs.py) into zero-copy binary `SILRAG` v1 (`~3 ms` mmap load):
+All **26** local packs are compiled via [`scripts/desktop/build_rag_packs.py`](../scripts/desktop/build_rag_packs.py) into zero-copy binary `SILRAG` v1 (`~3 ms` mmap load):
+- **`rag_all_v7.silrag` (local use, `26` packs):** Full library including local-only `rag_frontier_blogs_local.txt` and `rag_local_custom.txt`.
+- **`rag_open_v7.silrag` (100% redistributable, `24` packs):** Built automatically alongside `rag_all_v7.silrag` with a strict guardrail excluding `rag_frontier_blogs_local.txt` and `rag_local_custom.txt` (plus `[Frontier-Blog |` leak check), accompanied by generated `F:\shale-data\rag_open_v7_ATTRIBUTION.md`.
 
 | Pack | Role |
 | :--- | :--- |
@@ -82,7 +84,7 @@ All **20** modular packs compiled via [`scripts/desktop/build_rag_packs.py`](../
 | `rag_ietf_rfcs.txt` | `37` fundamental verbatim IETF RFCs fetched directly from `rfc-editor.org` (`1,365` RFC passages across IP/TCP/QUIC/BGP/OSPF/DNS/HTTP/TLS 1.3/SSH/OAuth/CoAP/6LoWPAN/eBPF), wired/wireless conceptual cards, `arXiv cs.NI`/`eess.SP` & Wikipedia (`2,131` passages) |
 | `rag_ethics_philosophy.txt` | Ethics, logic, epistemology, metaphysics & global philosophy cards (Virtue, Deontology, Utilitarianism, Rawls, Care, Stoicism, Confucianism/Daoism, Nyāya/Buddhist, Ubuntu), `arXiv math.LO`/`cs.CY` & Wikipedia (`693` passages) |
 | `rag_literature_poetry.txt` | Poetic forms (sonnet, villanelle, sestina, haiku, ghazal, terza rima), meter/scansion, figurative/rhetorical devices, narrative POV/irony, literary movement timelines & Wikipedia (`276` passages) |
-| `rag_frontier_blogs_local.txt` | **Local offline RAG only** *(never mixed into public MIT pretraining weights)*: frontier labs (Thinking Machines, Anthropic, Google Research/DeepMind, Mistral, Meta, xAI, OpenAI, Qwen, AI2, EleutherAI, BAIR, Hugging Face, MiniMax), GPU/cloud vendors (Amazon Science, NVIDIA, AMD ROCm/GPUOpen, PyTorch), and current/former lab researchers (`scripts/desktop/build_frontier_blogs_rag.py`) |
+| `rag_frontier_blogs_local.txt` | **Local offline RAG only** *(never mixed into public MIT pretraining weights)*: frontier labs (Thinking Machines, Anthropic, Google Research/DeepMind, Mistral, Meta, xAI, OpenAI, Qwen, AI2, EleutherAI, BAIR, Hugging Face, MiniMax), GPU/cloud vendors (Amazon Science, NVIDIA, AMD ROCm/GPUOpen, PyTorch), current/former lab researchers, and second-order domain experts & empirical evaluators (Economics/Labor, Medicine, Math, SWE, Security, Law & Frontier Benchmarks — e.g., Alex Imas, Ethan Mollick, Eric Topol, Terence Tao, Simon Willison, Eugene Yan, Embrace The Red, METR, Epoch AI, Stanford RegLab) (`scripts/desktop/build_frontier_blogs_rag.py`) |
 
 ---
 

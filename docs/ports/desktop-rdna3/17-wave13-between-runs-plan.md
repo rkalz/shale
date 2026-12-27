@@ -410,3 +410,15 @@ Once Wave 14 Option A Leg 1 frees the RX 7900 XTX (before starting SFT/RFT/ORPO/
 - **CREMA — *Stable RL in LLMs without importance ratios or router replay* ([`arXiv:2612.40955`](https://arxiv.org/abs/2612.40955), Laurence Aitchison, Bristol):** **Prototyped (opt-in, default OFF).** Pure-C math + 4-way off-policy ablation + EMA stability test in `src/train/crema.h`, wired through `SilTrainOpts` (`src/train/train.h`), `--crema-beta`/`--crema-ref`/`--crema-kl-clip`/`--crema-no-center` + `--self-test-crema` (`src/cli/main.c`), `src/bench/bench.c`, `src/backends/vulkan_wmma/vk_wmma_train.cpp` (zero-extra-VRAM precomputed ref NLL + 2-pass score-centred KL scaling), and `scripts/rlvr/run_rlvr_grpo.py --crema` (CPU `--avg-sil` EMA reference tracking). Ready for Windows rebuild & live RX 7900 XTX validation after Wave 14 post-training completes.
 - **SIEVE — *Estimate-Aware Clustering in the Query-Induced Space for Sparse Attention* ([`arXiv:2612.40324`](https://arxiv.org/abs/2612.40324), ICLR 2027) & `KVBits` ([`arXiv:2612.40502`](https://arxiv.org/abs/2612.40502)):** **Deferred to Wave 15+ (`8K–32K` long-context tier).** Training-free, zero-decode-overhead query-induced KV cluster index composes orthogonally with `RiRoPE` and `KVBits` once context grows beyond `S=2048`.
 - **LiveDraft — *Speculative Revision for Streaming Vision-Language Inference* ([`arXiv:2612.40183`](https://arxiv.org/abs/2612.40183)):** **Skipped until offline VLM / live desktop-assist track** (text-only Shale today).
+
+---
+
+## Granite 4.2 Post-Training Takeaways (Wave 15 Queue)
+
+*(Informed by IBM's [Granite 4.2 LLMs: How They're Built](https://huggingface.co/blog/ibm-granite/granite-4-2) — MIT-clean, zero teacher distillation.)*
+
+1. **Reasoning-Length Penalty in GRPO:** Add a soft reasoning-length penalty / shortest-verified-trace bonus in `scripts/rlvr/run_rlvr_grpo.py` to prevent verbose `<think>` loops inside our `512`-tok rollout budget.
+2. **3-Tier Thinking Effort (`off` / `low` / `full`):** Extend `<think>` control beyond binary on/off by self-curating direct (`off`), brief verified (`low`, e.g., `< 64` tokens), and multi-step verified (`full`) traces from Shale's own RFT/GRPO rollouts.
+3. **Deterministic Structured-IF & Tool/RAG Verifiers in RLVR:** Expand `scripts/rlvr/` with pure-Python deterministic verifiers (JSON schema validity, exact word/bullet/format constraints, `[RAG]` citation & abstention checks) requiring zero external judges or teacher models.
+4. **RLVR → Preference Ordering & Core SFT Replay:** Test front-loading objective RLVR (`GRPO` + opt-in `CREMA`) *before* `ORPO` (style/conciseness/honesty) + short targeted skill boosters in Wave 15, and ensure specialized SFT stages (like `think_sft`) always blend core non-thinking SFT replay data to prevent general chat regression.
+- **Skip Verdict:** Keep `T158` MoE instead of IBM's dense pivot (our custom RDNA3/Vulkan/CPU runtime makes ternary MoE our core advantage); skip synthetic teacher CoT distillation and 512K/OpenHands-scale RL (keep only the annealing → long-context extension pattern for Wave 15+ `4K–8K` context).

@@ -35,6 +35,41 @@ DOM_DIR = V7_DIR / "domains"
 RAW_ADDON = V7_DIR / "raw_addon"
 RAW_S23 = V7_DIR / "raw_stage2_3"
 MANIFEST_PATH = DATA_DIR / "rag_manifest.json"
+OPEN_RAG_NAME = "rag_open_v7.silrag"
+OPEN_RAG_ATTRIBUTION = DATA_DIR / "rag_open_v7_ATTRIBUTION.md"
+
+# Strictly local-only packs (never included in redistributable rag_open_v7.silrag)
+LOCAL_ONLY_PACKS: Set[str] = {
+    "rag_frontier_blogs_local.txt",
+    "rag_local_custom.txt",
+}
+
+PACK_LICENSES: Dict[str, Tuple[str, str]] = {
+    "rag_wiki_2026.txt": ("CC-BY-SA 4.0", "Wikipedia 2026 encyclopedia excerpts"),
+    "rag_cli_dev.txt": ("Permissive OSS / PSF / Linux man-pages", "CLI cheatsheets, Python stdlib/PEPs, Linux man pages"),
+    "rag_reference_almanac.txt": ("Public Domain / CC0 1.0 / MIT", "NIST constants, SI units, periodic table, math/electronics/almanac cards"),
+    "rag_everyday_extended.txt": ("CC-BY-SA 4.0 / CC-BY 3.0 / Public Domain", "Foodista, StackExchange practical Q&A, OER health/home"),
+    "rag_code_se.txt": ("CC-BY-SA 4.0", "StackExchange programming Q&A digests"),
+    "rag_stem_oer.txt": ("CC-BY 4.0", "OpenStax / OER STEM reference summaries"),
+    "rag_howto.txt": ("CC-BY-SA 4.0 / Public Domain", "Procedural step-by-step how-to reference"),
+    "rag_shale_docs.txt": ("MIT", "Shale project Markdown documentation"),
+    "rag_shale_codebase.txt": ("MIT", "Shale project source code"),
+    "rag_llm_research.txt": ("MIT / CC0 1.0", "Shale architecture cards + arXiv API metadata/abstracts"),
+    "rag_astronomy.txt": ("Public Domain / CC0 1.0 / CC-BY 4.0", "NASA NSSDC/Exoplanet Archive, OpenStax Astronomy, arXiv astro-ph abstracts"),
+    "rag_ancient_linguistics.txt": ("Public Domain / CC0 1.0 / CC-BY-SA 4.0", "Curated dossiers, Project Gutenberg, Wikipedia, arXiv abstracts"),
+    "rag_systems_hw_fpga.txt": ("MIT / BSD / Apache-2.0 / CC0 1.0 / CC-BY-SA 4.0", "Permissive OSS/RTL cards, Wikipedia, arXiv cs.AR/cs.OS abstracts"),
+    "rag_cpu_isa.txt": ("MIT / CC0 1.0 / CC-BY-SA 4.0", "ABI/ISA cards, Wikipedia, arXiv cs.PL/cs.AR/cs.OS abstracts"),
+    "rag_crypto_math.txt": ("Public Domain / CC0 1.0 / CC-BY-SA 4.0", "NIST FIPS/curve cards, Wikipedia, arXiv cs.CR/math.NT abstracts"),
+    "rag_ietf_rfcs.txt": ("IETF Trust Legal Provisions / CC0 1.0 / CC-BY-SA 4.0", "Verbatim unmodified IETF RFCs + networking cards, Wikipedia, arXiv abstracts"),
+    "rag_ethics_philosophy.txt": ("MIT / CC0 1.0 / CC-BY-SA 4.0", "Philosophy/logic cards, Wikipedia, arXiv math.LO/cs.CY abstracts"),
+    "rag_literature_poetry.txt": ("Public Domain / MIT / CC-BY-SA 4.0", "Literary device/meter cards & Wikipedia"),
+    "rag_us_law.txt": ("Public Domain", "U.S. Government works (Constitution, federal statutes, SCOTUS & circuit opinions)"),
+    "rag_medicine_biomed.txt": ("Public Domain / CC-BY 4.0 / CC-BY-SA 4.0", "NIH/MedlinePlus/PubMed OA/OpenStax (informational only)"),
+    "rag_econ_finance.txt": ("Public Domain / CC-BY 4.0 / CC-BY-SA 4.0", "OpenStax Economics, FRED/Fed/SEC educational refs, Wikipedia"),
+    "rag_sports.txt": ("Public Domain / CC-BY-SA 4.0", "Curated rules/history cards & Wikipedia"),
+    "rag_weather_meteorology.txt": ("Public Domain / CC-BY-SA 4.0", "NOAA/NWS meteorology refs, curated cards & Wikipedia"),
+    "rag_world_religions.txt": ("Public Domain / CC-BY-SA 4.0", "Neutral comparative theology cards & Wikipedia"),
+}
 
 MB = 1024 * 1024
 
@@ -617,13 +652,83 @@ def build_silrag_index(shale_bin: str, in_paths: List[Path], out_path: Path) -> 
     if proc.returncode != 0:
         raise RuntimeError(f"--build-rag-index failed (rc={proc.returncode}):\n{proc.stdout}")
     log(proc.stdout.strip())
-    return {
+    info: Dict[str, object] = {
         "file": out_path.name,
         "bytes": out_path.stat().st_size,
         "sha256": sha256_file(out_path),
         "elapsed_sec": round(dt, 2),
         "sources": [p.name for p in in_paths if p.exists()],
     }
+    m = re.search(r"\bdocs=(\d+)\b", proc.stdout)
+    if m:
+        info["docs"] = int(m.group(1))
+    return info
+
+
+def write_open_rag_attribution(
+    out_path: Path,
+    open_pack_names: List[str],
+    silrag_info: Dict[str, object],
+) -> None:
+    size_bytes = int(silrag_info.get("bytes", 0))
+    size_mb = size_bytes / MB
+    docs = silrag_info.get("docs", "unknown")
+    sha = silrag_info.get("sha256", "")
+    lines = [
+        "# Shale Open Redistributable RAG (`rag_open_v7.silrag`) — Attribution & Notices",
+        "",
+        "This offline BM25 `SILRAG` v1 index bundles only redistributable public-domain, CC0 1.0,",
+        "MIT/BSD/Apache-2.0, CC-BY 4.0, CC-BY-SA 4.0, PSF/Linux man-pages, and verbatim IETF RFC",
+        "sources. It contains **zero** AI-generated text and **zero** local/third-party blog scrapes.",
+        "",
+        "## Bundle Details",
+        "",
+        f"- **File:** `{OPEN_RAG_NAME}`",
+        f"- **Documents:** `{docs:,}`" if isinstance(docs, int) else f"- **Documents:** `{docs}`",
+        f"- **Size:** `{size_bytes:,}` bytes (`{size_mb:.2f} MB`)",
+        f"- **SHA-256:** `{sha}`",
+        f"- **Included packs:** `{len(open_pack_names)}`",
+        f"- **Generated:** `{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}`",
+        "",
+        "## Included Packs & Licenses",
+        "",
+        "| Pack | License | Provenance Summary |",
+        "| :--- | :--- | :--- |",
+    ]
+    for name in open_pack_names:
+        lic, desc = PACK_LICENSES.get(name, ("Unlisted", "Verify license before redistribution"))
+        lines.append(f"| `{name}` | {lic} | {desc} |")
+    lines.extend([
+        "",
+        "## Excluded Local-Only Packs",
+        "",
+        "The following local-only packs in `rag_all_v7.silrag` are **strictly excluded** from `rag_open_v7.silrag`:",
+        "",
+    ])
+    for name in sorted(LOCAL_ONLY_PACKS):
+        lines.append(f"- `{name}`")
+    lines.extend([
+        "",
+        "## Standard Attributions & Notices",
+        "",
+        "- **Wikipedia (`rag_wiki_2026.txt` & domain articles):** Licensed under **Creative Commons Attribution-ShareAlike 4.0 (CC-BY-SA 4.0)** — <https://creativecommons.org/licenses/by-sa/4.0/>.",
+        "- **StackExchange (`rag_code_se.txt`, `rag_everyday_extended.txt`):** User contributions licensed under **CC-BY-SA 4.0** (older revisions **CC-BY-SA 3.0**).",
+        "- **OpenStax / OER (`rag_stem_oer.txt`, `rag_astronomy.txt`, `rag_medicine_biomed.txt`, `rag_econ_finance.txt`):** Licensed under **Creative Commons Attribution 4.0 (CC-BY 4.0)** — <https://openstax.org/>.",
+        "- **arXiv API Metadata & Abstracts:** Thank you to arXiv for use of its open access interoperability. arXiv descriptive metadata and abstracts are dedicated to the public domain under **CC0 1.0 Universal**.",
+        "- **IETF RFCs (`rag_ietf_rfcs.txt`):** Verbatim unmodified RFC text reproduced under the **IETF Trust Legal Provisions** (<https://trustee.ietf.org/license-info/>).",
+        "- **U.S. Government Works (`rag_us_law.txt`, NASA, NIST, NOAA/NWS, NIH/MedlinePlus):** Public domain works of the United States Government (17 U.S.C. § 105).",
+        "- **Shale Docs & Code (`rag_shale_docs.txt`, `rag_shale_codebase.txt`):** MIT License.",
+        "",
+        "## Informational-Only Disclaimer",
+        "",
+        "Medical, biomedical, health, and legal reference passages are provided for general educational",
+        "and informational lookup only and do **not** constitute medical, clinical, or legal advice.",
+        "",
+    ])
+    tmp = out_path.with_suffix(".md.tmp")
+    tmp.write_text("\n".join(lines), encoding="utf-8")
+    tmp.replace(out_path)
+    log(f"[ATTR] Wrote {out_path} ({len(open_pack_names)} packs)")
 
 
 def _chunk_repo_file(path: Path, rel_path: str, tag: str, max_chars: int = 900, overlap_lines: int = 3) -> List[str]:
@@ -782,8 +887,17 @@ def main() -> int:
             key=lambda a: (0 if a == "rag_wiki_2026.txt" else 1, a),
         )
         all_paths = [DATA_DIR / fn for fn in ordered_names]
+        open_paths = [p for p in all_paths if p.name not in LOCAL_ONLY_PACKS]
+        # Guardrail: ensure zero local-only packs or frontier-blog markers enter rag_open_v7.silrag
+        for p in open_paths:
+            if p.name in LOCAL_ONLY_PACKS:
+                raise RuntimeError(f"Refusing to include local-only pack {p.name} in {OPEN_RAG_NAME}")
+            if re.search(r"(?m)^\[Frontier-Blog \| ", p.read_text(encoding="utf-8", errors="ignore")):
+                raise RuntimeError(f"Detected local-only [Frontier-Blog | passage inside {p.name}")
         silrag_indices["rag_wiki_2026.silrag"] = build_silrag_index(args.shale_bin, [DATA_DIR / "rag_wiki_2026.txt"], DATA_DIR / "rag_wiki_2026.silrag")
         silrag_indices["rag_all_v7.silrag"] = build_silrag_index(args.shale_bin, all_paths, DATA_DIR / "rag_all_v7.silrag")
+        silrag_indices[OPEN_RAG_NAME] = build_silrag_index(args.shale_bin, open_paths, DATA_DIR / OPEN_RAG_NAME)
+        write_open_rag_attribution(OPEN_RAG_ATTRIBUTION, [p.name for p in open_paths], silrag_indices[OPEN_RAG_NAME])
 
     manifest: Dict[str, object] = {
         "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
