@@ -180,6 +180,7 @@ def rollout_and_verify_batch(
                 "--backend", args.rollout_backend, "--threads", str(args.threads),
                 "--tokens", str(args.tokens), "--n-samples", str(args.group_size),
                 "--temp", str(args.temp), "--top-p", str(args.top_p), "--min-p", str(args.min_p),
+                "--stop", "\\nUser:",
                 "--seed", str(args.seed + rnd * 97 + wave * 313),
             ]
             rc = subprocess.run(gen_cmd, cwd=repo_cwd, check=False).returncode
@@ -415,8 +416,8 @@ def main() -> int:
             "--grpo-norm-len", str(args.grpo_norm_len),
             "--moe-bias-lr", "0", "--rho-keep", "1.0",
             "--size", args.size, "--batch", str(args.batch), "--seq-len", str(args.seq_len),
-            "--grad-accum", str(args.grad_accum), "--grad-ckpt",
-            "--opt", "normuon", "--qknorm", "--vres", "--softcap", "--attnres",
+            "--grad-accum", str(args.grad_accum), "--grad-ckpt", "--sac-full", "2",
+            "--opt", "normuon", "--moe-pe-steps", "3", "--qknorm", "--vres", "--softcap", "--attnres", "--qat",
             "--lr", str(args.lr), "--min-lr", f"{min_lr:.8g}", "--lr-sched", "cosine",
             "--steps", str(args.steps_per_round), "--ckpt-every", "0", "--eval-every", "0",
             "--seed", str(args.seed + rnd * 1009),

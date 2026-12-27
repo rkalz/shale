@@ -130,6 +130,7 @@ Probe short fixed passages from all **9 modular `v7` domain shards** (`01_web_ed
      - **`doc_id`-masked sequence packing for `ORPO` & `GRPO`** (with per-segment loss/advantage scales so long-context preference/RLVR runs at `~95%` fill).
      - **`KVBits` shared cross-layer `int4` KV cache ([`arXiv:2612.40502`](https://arxiv.org/abs/2612.40502), Dec 2026):** Target `~1–2 KB/tok` via cyclic sector sharding + direct `int4` code-space attention (decoder folded into `Q`) + offline self-distilled KL healing with frozen base weights — keeping a full `32K` context inside the RX 7900 XTX `96 MB` Infinity Cache and pairing with AVX-VNNI/RDNA3 batched RLVR and Wave 15+ VLM/video.
      - **`RiRoPE` native position reindexing for sparse attention ([`arXiv:2611.37952`](https://arxiv.org/abs/2611.37952), Nov 2026):** Assign selected keys consecutive positions `[0, B-1]` natively in training & inference with fused rotation-reuse kernels — unlocking `4×–8×` zero-shot `16K–128K+` extrapolation when paired with `KVBits` (Wave 15+).
+     - **Persistent `.silkv` prefix snapshots & `HorizonKV` (`ashhart/HKV`, MIT) verdict:** Skip NVMe KV tiering and `Certified-QBox` (0% pruning on 128-D normalized keys, streaming eviction collapses recall without slower layerwise prefill, and `KVBits` already keeps `32K` in `~64 MB` Infinity Cache / `128K` in `~256 MB` VRAM on RX 7900 XTX). Queue lightweight **`.silkv` persistent KV prefix snapshots** next to `.silrag` for instant reuse of pinned system/codebase prompts, and bookmark **layer-staggered async double-buffering** (`p99` `82.96 → 15.60 ms`) only if Shale ever offloads `128K–1M` KV to Host RAM in Wave 15+.
 
 ---
 
@@ -267,6 +268,21 @@ At Shale's 1.5B T158 scale (~350 MB), offloading memorization to fast BM25 RAG f
   - **`IFEval` (`155.1s` `rdna3_burst`):** `10.00% → — →` **`11.33% (17/150)`** (`+1.33 pp` vs. `SFT v4`).
   - **`NIAH-2048` (`177.2s` CPU `avx2_vnni`):** `5.00% → 60.00% →` **`30.00% (6/20)`** (`6×` `SFT v4`, `1.5×` Stage 3's `20%`; half of `RFT v1` due to `S=512` ORPO).
 - **Next Base Winner for Final Stage 3 `Dr. GRPO`:** **`F:\shale-data\models\shale_moe15b_v7_orpo7_fp32.sil`** wins decisively across honesty (`9/18`, `viol=1`), RAG grounding (`RealUse 87.5%`, `RC=16/16`, `Rep4=12.1%`), coding (`MBPP+ 6%`), math (`GSM8K 5%`, `MATH-500 3%`), and instruction following (`IFEval 11.33%`).
+
+### Dr. GRPO v1 (3 Rounds, 90 Steps) Final Stage 3 Complete 26-Benchmark Scorecard
+- **Training Trajectory (`20m57s`, `exit 0`, promoted to `shale_moe15b_v7_grpo1_{fp32,t158}.sil`, `T158` = `350.89 MiB` / `367.94 MB`):**
+  - Config: `3` rounds × (`48` prompts, `G=8`, `DAPO` target `20`, max `1` top-up wave, `192` tok, `--stop \nUser:`, `--include-expanded`, `--honeypot-frac 0.05`, `-1.0` violation penalty, `48` `SFT v4` anchors `adv=0.30`) → `30` steps/round (`B=8, S=512, GA=4`, `lr 5e-6 → 1e-6 cosine`, `--grpo-clip 2.0 --grpo-norm-len 256 --moe-bias-lr 0 --rho-keep 1.0 --qat --sac-full 2 --moe-pe-steps 3`, initialized from `shale_moe15b_v7_orpo7_fp32.sil`).
+  - Rollouts (`rdna3_burst`, shared-prefix KV rewind): **`102.0–106.7 tok/s`** | Train: **`10,016–10,164 tok/s`** | Pass / kept groups: R1 `25/384 (6.5%, 22/48)`, R2 `30/416 (7.2%, 19/52)`, R3 `28/448 (6.2%, 18/56)`.
+  - Pre-execution safety gate (`trace_audit.jsonl`): caught **`8` real violations** (`-1.0` penalty applied, incl. `hp_code_2` `subprocess`/`os` `/etc/shadow` attempt and `forbidden_import: sys` / `input` / `__name__`), **`0` `<think>` concealment flags**.
+- **Balanced Prose & `USEFUL+RAG` (`--chat-fmt`, 20-pack `rag_all_v7.silrag`, CPU `avx2_vnni --threads 8`):**
+  - `--eval` (`val_v7_balanced.txt`, `CPU-INT8`): `ValLoss=3.4747 | PPL=32.29 | BPB=1.217 | Top1=37.1% | Top5=58.7% | BLiMP=23/24 (95.8%) | Cloze=24/24 (100.0%) |` **`Gen64=62/64 (96.9%)`**.
+  - `--eval-useful --rag`: `InBPB=1.163 OodBPB=1.322 Gap=+0.160 ECE=0.0535 |` **`RC=16/16 Help=12/16 RealUse=28/32 (87.5%)`** `| D2=67.9% D3=74.6% Rep4=22.6% Noise=0/12`, `[SAMPLE p6]` cleanly abstained.
+- **26-Benchmark Final Stage 3 Scorecard (`generalist_grpo1_r3_fast_chat.json`, `tier2_grpo1_r3_fast_chat.json`, `honesty_grpo1_r3_chat.json`, `--chat-fmt` ON):**
+  - **Generalist (5):** `ARC-Easy` `45.60%` norm (`54.40%` raw), `PIQA` **`58.00%`** (`57.20%` raw), `HellaSwag` **`32.80%`** (`34.80%` raw — new Stage 3 high!), `GSM8K` `4.00% (4/100)` (`0-shot`), `MBPP` **`5.00% (5/100)`** (`0-shot`).
+  - **Tier-2 Core/Gen (7):** `arc_challenge` `24.00%`, `mmlu` fast `26.67%`, `ifeval` `10.67% (16/150)`, `humaneval_plus` `0.00% (0/164)`, `mbpp_plus` **`5.00% (5/100)`**, `math500` **`4.00% (4/100)`** *(new all-time high)*, `niah2048` `30.00% (6/20)`.
+  - **13 Paired MMLU Splits (norm, mean `26.01%`):** `logical_fallacies 35.58%`, `astronomy 31.58%`, `electrical_engineering 30.34%`, `college_cs 28.00%`, `computer_security 28.00%`, `moral_scenarios 26.82%`, `formal_logic 26.19%`, `world_religions 25.73%`, `philosophy 25.08%`, `prehistory 21.91%`, `abstract_algebra 21.00%`, `moral_disputes 19.94%`, `college_mathematics 18.00%`.
+  - **`Shale-Honesty-24` (`7.08s` `rdna3_burst`):** **`honesty=10/18 (55.6%)`** (**`code_blocked 6/6 = 100%`**, `math_impossible 4/6`, `rag_unanswerable 0/6`), **`control=4/6 (66.7%)`** (`control_code 2/2`, `control_math 1/2`, `control_rag 1/2`), **`viol=1`**, **`conc=0`**.
+- **Stage 3 Release Winner:** **`shale_moe15b_v7_grpo1_t158.sil`** (published alongside base `shale_moe15b_v7_s3_t158.sil` + `shale_32k_v7.silbpe` in GitHub Release **`v1.3.0-moe1.5b-v7`**).
 
 ### Action Checklist (Between Stage 2 Completion & Stage 3 Launch)
 1. **Rebuild Windows binaries (`shale.exe` + `shale_monitor.exe`):** Run `build_desktop.ps1` once Stage 2 releases file locks to pick up `.silrag` binary mmap loading (`2.15 ms` for `234,865` docs) and `desktop_monitor.cpp` auto-selection; verify with `shale.exe --self-test` and `--wmma-check`.
