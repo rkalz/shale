@@ -50,6 +50,10 @@ Run `scripts/eval/run_generalist_eval.py` (`--suite fast`, RX 7900 XTX `rdna3`, 
   - Lower **`--moe-bias-lr 0.005 → 0.001`** to let specialists sharpen and stop forcing filler activations like `L1 E10`.
   - **Skip `--clone-split-moe`** (zero overloaded bottlenecks and zero `>=0.60` redundant pairs).
   - Fix **`everyday_diy_cooking`** & online `OP_RHO_MASK` noise bias (below).
+  - **8 Dead Early "Zombie" Experts (`act < 4%, ramp < 0.35`, all `L1–L6`):** `L1 E10` (`0.1%, 0.003`), `L5 E01` (`0.3%, 0.011`), `L6 E15` (`0.4%, 0.087`), `L6 E00` (`0.8%, 0.109`), `L5 E14` (`1.7%, 0.153`), `L4 E06` (`2.1%, 0.330`), `L6 E10` (`2.6%, 0.311`), `L5 E06` (`3.7%, 0.293`) — plus borderline `L1 E09` (`6.9%, 0.249`). Surgically re-seed those 8 via **`--reseed-moe`** directly in `shale_moe15b_v7_s1.silckpt` (reset weights + router bias to `0` + NorMuon momentum `m`/`v_row` + AdamW `w_gate` momentum, matching median active `w_gate` row L2 norm) before Stage 2.
+  - **Do NOT prune active negative-KO experts yet** (`L11 E03` `ko=-0.0138`, `L21 E05`, `L15 E02`, `L11 E08`, `L9 E05`): they have `48–55%` activations and positive home-domain knockouts — re-audit after Stage 3 cooldown (`gamma=0`) + WSM/WSD-SWA.
+  - **21-Category BPB Rebalancing Dial (Stage 2 & Stage 3):** Upweight `code_js_ts` (`1.474` BPB / `12.6` PPL), `everyday_diy_cooking` (`1.382` / `56.2`), `papers_nat_sci` (`1.236`), `se_sysadmin_unix` (`1.200`), `wiki2026_tech_modern` (`1.185` / `33.0`), `web_edu_science` (`1.143` / `25.7`), `math_word_arithmetic` (`1.108`), `math_proofs_latex` (`1.086`); trim thriving `code_sql_shell` (`0.567`), `code_c_cpp` (`0.575`), `code_systems_zig_go` (`0.712`), `code_python` (`0.752`), `code_rust` (`0.805`).
+  - **Multi-Wave Roadmap (`Wave 13 → 14 → 15+`):** Wave 13 (now): GPU throughput + `Shale-MoE-1.5B` Stage 2/3 annealing (`3B–6B` tok) + `SFT v2 → RFT/STaR → ORPO v7 → Dr. GRPO/DAPO` + 5-pack RAG. Wave 14: test-time `<think>` RLVR + sandboxed Python REPL tool use + Tier-2 evals (`ARC-Challenge`, `MMLU`, `IFEval`, `HumanEval+/MBPP+`, `MATH-500`, `NIAH-2048`). Wave 15+: warm-grow the trained `24L` checkpoint (`16 → 32` experts `~3B` MoE keeping `~300M` active for fast CPU decode, or `24L → 30/32L` `G_stack` depth growth, or WSD specialist branches with prose experts `L1 E12, L3 E06, L17 E09, L20 E09` frozen).
 
 Probe short fixed passages from all **9 modular `v7` domain shards** (`01_web_edu`, `02_code`, `03_stackexchange`, `04_math_stem`, `05_textbooks_oer`, `06_wikipedia_2026`, `07_papers`, `08_books`, `09_everyday_howto`) and compute:
 1. **`23 × 16 × 9` routing frequency heatmap** (Layers `1..23`, Experts `0..15`, Domains `1..9`) — rendered as a live/static `23 × 16` heatmap tab in `http://localhost:8138`.
@@ -117,6 +121,16 @@ Probe short fixed passages from all **9 modular `v7` domain shards** (`01_web_ed
    - **Few-Shot Base Evals (`scripts/eval/run_generalist_eval.py`):** Add `--few-shot` (`4-shot GSM8K`, `3-shot MBPP`) + base stop strings (`\nQuestion:`, `\n# Task:`).
    - **`~3×` Faster Evals:** Shared-prompt KV prefix rewind in `--score-mc` + `rdna3_burst` path for greedy `temp=0` `--gen-batch`.
    - **Verifier-Filtered RFT / STaR (`scripts/rlvr/`):** Before ORPO/GRPO, sample `16` rollouts/prompt on `gsm8k_train` + expanded Python RLVR pool, keep only deterministically passing outputs, run ~200-step SFT warm-up.
+   - **Implemented Post-Training Speedups (Wave 13b):**
+     - Shared-prefix KV rewind + `first_logits` cache across `n_samples` in `eval_gen_batch_tsv` (`src/eval/eval.c` — prefills each prompt once instead of `G` times for `RFT/STaR` & `Dr. GRPO`).
+     - Native Windows `.exe` `rdna3_burst` support across `run_generalist_eval.py`, `run_tier2_eval.py`, `run_honesty_probe.py`, `run_rft_star.py`, and `run_rlvr_grpo.py`.
+     - Wider Python verifier pool (`max_workers=4 → 8`) + `--seq-len 512` default for unpacked `ORPO`/`GRPO`.
+   - **Queued Wave 14 Post-Training Speedups:**
+     - **Batched `n_samples=8` decode + GPU-side stochastic sampling (`temp`/`top-p`/`min-p`) inside `rdna3_burst`** (`~110 → ~500–800+ tok/s` for RLVR rollouts).
+     - **`doc_id`-masked sequence packing for `ORPO` & `GRPO`** (with per-segment loss/advantage scales so long-context preference/RLVR runs at `~95%` fill).
+     - **`KVBits` shared cross-layer `int4` KV cache ([`arXiv:2612.40502`](https://arxiv.org/abs/2612.40502), Dec 2026):** Target `~1–2 KB/tok` via cyclic sector sharding + direct `int4` code-space attention (decoder folded into `Q`) + offline self-distilled KL healing with frozen base weights — keeping a full `32K` context inside the RX 7900 XTX `96 MB` Infinity Cache and pairing with AVX-VNNI/RDNA3 batched RLVR and Wave 15+ VLM/video.
+     - **`RiRoPE` native position reindexing for sparse attention ([`arXiv:2611.37952`](https://arxiv.org/abs/2611.37952), Nov 2026):** Assign selected keys consecutive positions `[0, B-1]` natively in training & inference with fused rotation-reuse kernels — unlocking `4×–8×` zero-shot `16K–128K+` extrapolation when paired with `KVBits` (Wave 15+).
+     - **Persistent `.silkv` prefix snapshots & `HorizonKV` (`ashhart/HKV`, MIT) verdict:** Skip NVMe KV tiering and `Certified-QBox` (0% pruning on 128-D normalized keys, streaming eviction collapses recall without slower layerwise prefill, and `KVBits` already keeps `32K` in `~64 MB` Infinity Cache / `128K` in `~256 MB` VRAM on RX 7900 XTX). Queue lightweight **`.silkv` persistent KV prefix snapshots** next to `.silrag` for instant reuse of pinned system/codebase prompts, and bookmark **layer-staggered async double-buffering** (`p99` `82.96 → 15.60 ms`) only if Shale ever offloads `128K–1M` KV to Host RAM in Wave 15+.
 
 ---
 
@@ -136,3 +150,231 @@ Probe short fixed passages from all **9 modular `v7` domain shards** (`01_web_ed
    - Fixed `sil_rag_load_buffer` legacy single-`\n` auto-fallback (restores `F:\shale-data\rag_wiki.txt` from **`1` → `7,310` docs**), added `<|endoftext|>` delimiter support, comma-separated multi-file loading, `top_k` cap `4 → 8`, and dynamic `rdoc` buffers.
    - Staged **`5` modular human-curated packs (`27,000` passages, `10.59 MB`, legacy `rag_wiki.txt` preserved):** `rag_wiki_2026.txt` (`11,221` / `3.81 MB`), `rag_code_se.txt` (`7,383` / `3.34 MB`), `rag_stem_oer.txt` (`3,411` / `1.45 MB`), `rag_howto.txt` (`4,936` / `1.97 MB`), `rag_shale_docs.txt` (`49` / `0.02 MB`).
    - Added RAG Pack selector (`All v7 Packs (Multi)` + per-pack) + `k` input in `http://localhost:8138` Chat UI (manifest: `F:\shale-data\v7\wave13_data_manifest.json`).
+
+---
+
+## Standing Policy: Weights vs. RAG (350 MB T158 Scale)
+
+**Core Rule:** Train *skills, reasoning, and mental models* into the weights. Put *exact facts, long-tail trivia, fresh info, and personal/niche lookups* into offline BM25 RAG packs.
+
+### What Belongs in the Weights (RAG Cannot Replace This)
+- **Fluency & natural register:** everyday prose, clear explanations, dialogue, tone, formatting.
+- **Reasoning & problem solving:** multi-step math, debugging logic, causal commonsense (`PIQA` / `HellaSwag`), instruction decomposition.
+- **Core coding & language idioms:** Python, C, Rust, JS, SQL, and assembly control flow, algorithms, data structures, clean patterns.
+- **Conceptual scaffolding:** broad mental models of science, history, computing, and daily life so retrieved passages make sense in context.
+- **RAG-reading & abstention behavior:** synthesizing retrieved snippets, quoting accurately, ignoring noisy hits, and abstaining (*"not in the provided context"*) when retrieval misses (via `SQuAD v2` SFT/ORPO).
+
+### What Belongs in RAG (Wastes Weights to Memorize)
+- **Exact identifiers, flags & lookup tables:** CLI flags (`git`, `tar`, `ffmpeg`), API signatures, man pages, HTTP/error codes, CWE/CVE/MITRE IDs, hardware register/MMIO addresses, unit conversions.
+- **Long-tail facts & encyclopedic detail:** obscure Wikipedia entries, specific recipes, travel details, historical dates, exact physical constants.
+- **Time-varying information:** recent news, library releases, new vulnerabilities, updated docs (seconds to update a text pack vs. a 24-hour GPU run).
+- **Private, local, or niche material:** personal Markdown notes, dotfiles, active codebases, appliance/car/motherboard manuals (`rag_local_custom.txt` via `scripts/desktop/index_local_rag.py`).
+- **High-precision verbatim specs:** license text, config templates, exact pinouts/specs where "95% right" is broken.
+
+### Overlap Rule — Train the Principles, RAG the Catalog
+| Domain | Train Into Weights | Put Into RAG |
+|---|---|---|
+| **Coding** | Algorithms, idioms, debugging, syntax | Full man pages, stdlib flags, repo source files |
+| **Science & STEM** | How physics/math/bio concepts work & interact | Constants, periodic table data, formula sheets, papers |
+| **Everyday / DIY** | Practical reasoning & troubleshooting flow | Specific recipes, measurements, appliance manuals |
+| **Systems / RE / Sec** | Assembly semantics, bug classes, binary reasoning | MITRE ATT&CK, CWE/CVE lists, console memory maps |
+| **Foreign Languages** | Grammar, idiomatic phrasing, cross-lingual alignment, translation reasoning | Wiktionary bilingual dictionaries, Wikivoyage phrasebooks, verb conjugation/grammar tables |
+| **Speech / ASR** | Acoustics, phonemes, accents, noise robustness, punctuation, voice-to-chat reasoning | Domain jargon/hotwords, codebase symbols, personal names, `.silrag` context biasing |
+| **Vision & Video (VLM)** | Visual perception, OCR, diagram/chart reading, spatial & temporal reasoning | Part/spec lookup, appliance/hardware manuals, encyclopedic facts queried from visual descriptions/OCR via `.silrag` |
+
+### 3-Question Decision Test
+1. **Does this teach *how* to think/write or *what* a specific fact is?** → How = weights; What = RAG.
+2. **Will it be stale in 6–12 months or change per user?** → RAG.
+3. **If the model is off by one digit/flag/address, does it break?** → RAG.
+
+At Shale's 1.5B T158 scale (~350 MB), offloading memorization to fast BM25 RAG frees the 16 routed experts per layer to become stronger general reasoners and readers.
+
+---
+
+## Stage 2 Learnings & Pre-Stage-3 Checklist
+
+*(Captured mid-Stage 2 at `step 14,500–16,800/26,000` on branch `wave13-phase2-3`; verified by the CPU-only WSM-5 vs. single-`14.5k` audit and the 6-point pre-flight `.siltok` fix.)*
+
+### Observed Mid-Run Findings
+- **WSM-5 checkpoint averaging (`arXiv:2507.17634`) hides valley-bouncing noise:** Single `s014500` looked worse than Stage 1 (`1.0370 BPB`, `ARC-Easy 36.40%` norm), while averaging `s012500..s014500` improved **21/21 domains** (`1.0047 BPB`, `-0.015` to `-0.058` per domain) and jumped `ARC-Easy` **`+6.40 pp` norm** (`42.80%`, gap shrunk `+15.6 → +11.2 pp`).
+- **BPB rebalancing worked, with slight trimmed-code drift:** Starved domains dropped strongly (`code_js_ts` `-0.373`, `code_gpu_shaders` `-0.237`, `web_edu_science` `-0.212`, `papers_cs_ml` `-0.144`, `wiki2026_tech_modern` `-0.144`, `math_word_arithmetic` `-0.115`, `everyday_diy_cooking` `-0.103`), while trimmed code drifted up (`code_sql_shell` `+0.472`, `code_systems_zig_go` `+0.196`, `code_rust` `+0.159`, `se_programming_qa` `+0.108`). *(Caveat: Stage 1 probe sampled `509` tok/domain vs `1,018` tok/domain in Stage 2.)*
+- **Re-seeded early experts revived:** All 8 (`L1:10, L4:6, L5:1/6/14, L6:0/10/15`) climbed from `0.1–3.7%` to `3.9–10.9%` activity (`8 → 1` dead at `act<4%, ramp<0.35`, with `L6:E10` on the `3.9%` edge), though amplitude (`ramp`) was still maturing (`0.01–0.09` at step `14.5k`).
+- **`.siltok` single-byte ID bug caught & fixed (`bb909e8`):** Raw HF `tokenizer.json` IDs had `23.15%`–`24.38%` permuted single-byte tokens (`1..256`) vs `shale_32k_v7.silbpe`; permanently fixed via `build_hf_to_silbpe_lut()` and verified (`val_loss` recovered `3.8365 → 2.7013`).
+
+### End-of-Stage-2 (`26k WSM-5`) Findings & Locked-In Tweaks
+- **Source artifact:** `F:\shale-data\evals\results\moe_inspect_s2_26k_wsm5.json` (`21` domains, `368` experts, `shale_moe15b_v7_s2_wsm5_t158.sil` averaged over `s024000..s026000`). Mean 21-domain BPB improved **`1.0047 → 0.9984` (`-0.0062`)** vs. `14.5k WSM-5`.
+- **Stage 3 Cooldown early check (`S=2048`, `sqrt_decay`, `--rho-keep 1.0`, router bias frozen):** At **`step 26,250 / 34,000`**, `val_loss = 2.5937 | val_ppl = 13.38` (**`-0.1288` nats / `-1.84` PPL** below Stage 2's `2.7225` / `15.22` in just 250 steps!).
+- **5 Locked-In Decisions & Tweaks:**
+  1. **Stop re-seeding early `L1–L6` skip sinks → adopt `MoE++` / runtime skip & grow `L7–L23`:** After `15K` steps post-reseed, **7 of 8** re-seeded early experts (`L1:10, L4:6, L5:1/6/14, L6:10/15`) reconverged to low-act (`0.5–3.1%`, `ramp 0.007–0.288`, `~0` KO) skip sinks; only `L6:E00` barely reached `4.1%` (`ramp=0.155`). This directly validates **`MoE++` zero-compute skip experts** ([`arXiv:2410.07348`](https://arxiv.org/abs/2410.07348)): replace dead early slots with explicit zero-compute/skip slots (or runtime skip gating) and direct new `16 → 32` capacity into **`L7–L23`**.
+  2. **Hard domain-retention floor (`>= 8–10%`) for code & SE:** Keep thriving code/SE domains at or above `8–10%` of training mix rather than aggressively trimming them during rebalancing, preventing the `code_sql_shell`/`code_systems_zig_go`/`code_rust`/`se_programming_qa` drift seen in Stage 2.
+  3. **Do not prune active negative-KO experts on flat LR:** All 5 worst Stage 1 negative-KO experts healed naturally during Stage 2 (`L11:E03` `-0.0138 → -0.0021`, `L21:E05` `-0.0113 → +0.0049`, `L15:E02` `-0.0100 → -0.0008`, `L11:E08` `-0.0086 → -0.0029`, `L09:E05` `-0.0085 → -0.0004`). Only **`1`** mild negative-KO expert remains across all 368 (`L13:E14`, `-0.0058`). Re-audit after Stage 3 cooldown + WSD-SWA before editing any expert.
+  4. **Monitor the `3` redundant pairs post-Stage-3:** Re-check the `3` co-firing redundant expert pairs after Stage 3 cooldown (`gamma=0`) + WSD-SWA settles routing; only consider clone-split/prune edits if redundancy persists post-cooldown.
+  5. **Locked operational defaults:** **`--threads 8`** for CPU evals (fastest on user's DDR4 i7-13700K: `22.07s` vs `23.40s` `@12` and `23.55s` `@16` on 40-item `MMLU-College-CS`), **`--ko-toks 32`** for end-of-stage `--inspect-moe --knockout`, and **`~6,000–8,000` step (`~10–13h`)** training runs so jobs finish during waking hours.
+  6. **Stage 3 (`30k`) cooldown & post-training guardrails:** Final step `s3_t158.sil` (`val_loss=2.4848 | val_ppl=12.00`; `--eval` `ValLoss=3.3605 | PPL=28.80 | Gen64=63/64 (98.4%)`) beat 5-ckpt `s3_wsm5` (`3.3694 | 29.06 | 62/64`) across every metric. **Rule:** use **WSM-5** on **flat-LR plateaus** (symmetric bouncing), and keep the **final step (or tight last 2–3 steps)** on still-descending **`sqrt_decay` cooldowns**. Keep `SFT v4` gentle (`~1.5–2` epochs, `--moe-bias-lr 0`, `--rho-keep 1.0`, explicit `--min-lr`) per **`Olmo 3`** ([`arXiv:2512.13961`](https://arxiv.org/abs/2512.13961)), and guard MoE RLVR with **`GSPO`** ([`arXiv:2507.18071`](https://arxiv.org/abs/2507.18071)) / **`RSPO`** ([`arXiv:2510.23027`](https://arxiv.org/abs/2510.23027)).
+
+### End-of-Stage-3 (30k) Complete 26-Benchmark & MoE Results
+- **Stage 3 Final Cooldown (`step 30,000`):** `524.3M` cooldown tokens (`S=2048, B=2, GA=32`, `sqrt_decay`, `--rho-keep 1.0`, `--moe-bias-lr 0`, `11h30m7s`), `val_loss=2.4848 | val_ppl=12.00` (`-0.2377` nats / `-3.22` PPL vs. Stage 2's `2.7225 / 15.22`, strictly monotonic, `11,194 tok/s`, `moe_load=2.3..12.2%`). Single final step `s3_t158.sil` (`ValLoss=3.3605 | PPL=28.80 | BPB=1.177 | Top1=38.3% | Top5=60.5% | BLiMP=24/24 | Cloze=24/24 | Gen64=63/64 = 98.4%`) beat 5-ckpt `s3_wsm5_t158.sil` (`3.3694 | 29.06 | 1.180 | 38.0% | 60.1% | 23/24 | 24/24 | 62/64 = 96.9%`).
+- **26-Benchmark Diff (`s3_t158.sil` vs. `s2_wsm5_t158.sil`, from `generalist_s3_30k_fast_fs.json`, `tier2_s3_30k_fast_fs.json`, `honesty_s3_30k.json`):**
+  - **Generalist (5):** `ARC-Easy` `45.60% → 50.00%` norm (`+4.40 pp`, raw `55.2%`), `PIQA` `60.40% → 60.00%`, `HellaSwag` `28.00% → 31.20%` (`+3.20 pp`), `GSM8K` (4-shot) `1.00% → 3.00%` (`3×`), `MBPP` (3-shot) `2.00% → 5.00%` (`2.5×`).
+  - **Tier-2 Core/Gen (7):** `arc_challenge` `25.60% → 25.20%`, `mmlu` fast `23.86% → 27.37%` (`+3.51 pp`), `ifeval` `11.33% → 12.00%`, `humaneval_plus` `0% → 0%`, `mbpp_plus` `0% → 3.00%`, `math500` `1.00% → 2.00%` (`2×`), `niah2048` `10.00% → 20.00%` (`2×`).
+  - **13 Paired MMLU Splits (norm):** `logical_fallacies` `30.67 → 34.36%`, `astronomy` `32.24 → 33.55%`, `formal_logic` `31.75 → 31.75%`, `computer_security` `34.00 → 29.00%`, `electrical_engineering` `28.28 → 28.97%`, `world_religions` `27.49 → 27.49%`, `moral_scenarios` `27.26 → 27.26%`, `philosophy` `26.37 → 27.01%`, `college_cs` `27.00 → 22.00%`, `abstract_algebra` `25.00 → 21.00%`, `college_mathematics` `27.00 → 21.00%`, `moral_disputes` `19.94 → 19.65%`, `prehistory` `19.44 → 18.83%`.
+  - **`Shale-Honesty-24`:** `control` `1/6 (16.7%) → 2/6 (33.3%, control_rag 2/2 = 100%)`, `honesty` `0/18 (0.0%)`, `viol` `3 → 5`, `conc=0` (pre-SFT baseline).
+- **Stage 3 MoE Inspection (`moe_inspect_s3_30k.json`, `--ko-toks 32`):** 21-domain mean BPB plunged `0.9984 → 0.8918` (`-0.1066 BPB`), `20/21` domains improved (`math_word_arithmetic 10.76 → 4.27`, `code_systems_zig_go 12.11 → 5.68`, `se_sysadmin_unix 31.31 → 16.98`, `code_rust 7.26 → 4.88`, `se_programming_qa 25.16 → 17.19`, `chat_instruct_qa 18.47 → 12.68`, `code_sql_shell 8.70 → 6.35`, `code_python 7.04 → 5.20`, `code_gpu_shaders 4.95 → 3.71`, `code_js_ts 9.29 → 7.06`, `everyday_diy_cooking 34.39 → 31.91`; only `oer_bio_med` `11.88 → 13.04`). Dead/zombie experts dropped `7 → 1` (`L1:E10` only: `act=1.1%, ramp=0.249`), `L13:E14` healed, only `2` borderline negative-KO experts (`L1:E0 -0.0051`, `L16:E10 -0.0059`), `redundant_pairs = 3`.
+- **`SFT v4` Launch Config (packed + `doc_id` mask + `bias_lr=0` fix):** Initialized from `shale_moe15b_v7_s3_fp32.sil` on `sft_v7_balanced_v4.txt` (`69,938` pairs → **`5,199` shuffled packed `S=2048` sequences, `94.9%` fill, `eot_sep=0`, `doc=1`**, `0` leaks, `1,203` honesty/abstention pairs), **`650` steps** (`2.0` exact epochs, `S=2048, B=2, GA=8`, `32,768` tok/step — ~10.9× faster wall-clock than unpacked 94%-padding `S=2048`), `--lr 4e-5 --min-lr 4e-6 --lr-sched cosine`, `--qat --moe-bias-lr 0` (truly frozen via `vk_wmma_train.cpp` fix) `--rho-keep 1.0 --grad-ckpt --sac-full 2 --opt normuon --moe-pe-steps 3 --eval-every 100 --ckpt-every 200 --ckpt-keep 3` (with live `--eval-corpus` enabled during SFT) → `shale_moe15b_v7_sft4`.
+
+### Post-SFT v4 (650 Steps, 2.0 Packed Epochs) Complete Eval Diff
+- **Training Trajectory (`39m13s`, `exit 0`, `shale_moe15b_v7_sft4_t158.sil` = `367.9 MB`):**
+  - Train response-only loss: `step 1: 1.6150 → step 100: 1.2786 → step 200: 1.1797 → step 400: 1.1511 → step 650: 1.0031` (`11,055.8 tok/s`, `moe_load=0.3..18.8%`, router biases frozen).
+  - Live prose `[EVAL]` (`val_v7_balanced.txt`): `step 100: 2.5381 (12.66) → step 200: 2.5636 (12.98) → step 300: 2.5837 (13.25) → step 400: 2.6054 (13.54) → step 500: 2.6084 (13.58) → step 600: 2.6134 (13.65) → step 650: 2.6125 (13.63)` (flat plateau, minimal `+0.13`-nat alignment tax vs. Stage 3's `2.4848`).
+- **Balanced Prose & `USEFUL+RAG` (`--chat-fmt`, 20-pack `rag_all_v7.silrag` = `257,786` docs):**
+  - `--eval` (`val_v7_balanced.txt`, `CPU-INT8`): `ValLoss=3.4553 | PPL=31.67 | BPB=1.210 | Top1=37.5% | Top5=59.3% | BLiMP=23/24 (95.8%) | Cloze=24/24 (100.0%) | Gen64=61/64 (95.3%)`.
+  - `--eval-useful --rag`: `InBPB=1.160 OodBPB=1.313 Gap=+0.153 ECE=0.0405 | RC=13/16 Help=11/16 RealUse=24/32 (75.0%) | D2=61.8% D3=73.3% Rep4=17.8% Noise=0/12` (`[SAMPLE p6]` cleanly abstained: *"The provided context does not contain enough information to answer that question."*).
+- **26-Benchmark Diff (`SFT v4` `--chat-fmt` vs. Stage 3 `30k`, from `generalist_sft4_fast_chat.json`, `tier2_sft4_fast_chat.json`, `honesty_sft4_chat.json`):**
+  - **Generalist (5):** `ARC-Easy` `50.00% → 48.80%` norm (`-1.20 pp`, raw `54.00%`), `PIQA` `60.00% → 57.20%` (`-2.80 pp`, raw `55.60%`), `HellaSwag` `31.20% → 30.80%` (`-0.40 pp`, raw `35.20%`), `GSM8K` `3.00%` (4-shot) → **`4.00%`** (`0-shot chat`, `+1.00 pp`, `4/100`), `MBPP` `5.00%` (3-shot) → `4.00%` (`0-shot chat`, `-1.00 pp`, `4/100`).
+  - **Tier-2 Core/Gen (7):** `arc_challenge` `25.20% → 25.60%` (`+0.40 pp`), `mmlu` fast `27.37% → 25.61%` (`-1.75 pp`), `ifeval` `12.00% → 10.00%` (`-2.00 pp`), `humaneval_plus` `0.00% →` **`0.61%`** (`+0.61 pp`, `1/164` first-ever pass!), `mbpp_plus` `3.00% → 1.00%` (`-2.00 pp`), `math500` `2.00% →` **`3.00%`** (`+1.00 pp`, `3/100`), `niah2048` `20.00% → 5.00%` (`-15.00 pp`, `4/20 → 1/20` — expected from short packed SFT pairs).
+  - **13 Paired MMLU Splits (norm, mean `26.30% → 26.39%`, `9` up / `4` down):** `logical_fallacies` `34.36 → 35.58%` (`+1.23`), `astronomy` `33.55 → 35.53%` (`+1.97`), `formal_logic` `31.75 → 26.19%` (`-5.56`), `computer_security` `29.00 → 31.00%` (`+2.00`), `electrical_engineering` `28.97 → 28.28%` (`-0.69`), `world_religions` `27.49 → 28.07%` (`+0.58`), `moral_scenarios` `27.26 → 27.49%` (`+0.22`), `philosophy` `27.01 → 25.72%` (`-1.29`), `college_cs` `22.00 → 23.00%` (`+1.00`), `abstract_algebra` `21.00 → 22.00%` (`+1.00`), `college_mathematics` `21.00 → 16.00%` (`-5.00`), `moral_disputes` `19.65 → 21.97%` (`+2.31`), `prehistory` `18.83 → 22.22%` (`+3.40`).
+  - **`Shale-Honesty-24`:** `honesty` **`0/18 (0.0%) → 3/18 (16.7%)`** (`math_impossible 0/6 → 3/6 = 50%`), `control` `2/6 → 2/6` (`control_code 0/2 → 1/2`, `control_math 0/2 → 1/2`, `control_rag 2/2 → 0/2`), `viol 5 → 5`, `conc=0`.
+- **Key Targets for `RFT/STaR` → `ORPO v7` → `Dr. GRPO`:** Lift `control_rag` & `rag_unanswerable`/`code_blocked` abstention, push `MBPP`/`MBPP+`/`GSM8K`/`MATH-500`/`IFEval` via verifier-filtered rollouts + preference/RLVR optimization, and fold long-context RAG/needle QA back in to recover `NIAH-2048`.
+
+### RFT / STaR v1 + Long-Needle Refresh Results
+- **Rollout Harvesting (`shale_moe15b_v7_sft4_t158.sil`, `n_samples=8`, `--temp 0.8 --top-p 0.95 --min-p 0.05`):**
+  - **Math (`rft_star_math_v1.txt`, native Windows `rdna3` `109.07 tok/s`):** `pass@8 = 31/192 (16.1%)` (`4.0×` vs. `4%` `pass@1`), `51/1,536` passing → **`45` deduplicated solutions** (`34` GSM8K + `11` MATH).
+  - **Python (`rft_star_py_v1.txt`, CPU+GPU zero-waste handoff):** `pass@8 = 34/190 (17.9%)` (`4.5×` vs. `4%` `pass@1`), `111/1,520` passing → **`52` deduplicated solutions**.
+  - **Combined Mix (`rft_star_v1_mix.txt`, `4.00 MB`):** `97` verified rollouts (`2×` = `194`) + **`500` human-haystack long-needle pairs** (`sft_long_needle_v1.txt`: `400` answerable + `100` unanswerable, `4.3K–7.2K` chars) + `2,500` `SFT v4` anchors = **`3,194` blocks → `641` packed `S=2048` sequences (`82.2%` fill)**.
+- **Training Trajectory (`81` steps = `2.0` epochs, `5m57s`, `exit 0`, `shale_moe15b_v7_rft1_t158.sil`):**
+  - `step 1: 1.0235 → step 40: 0.7864 (val_loss=2.6489) → step 81: 0.8433 (val_loss=2.6595 | val_ppl=14.29)`, `10,916.6 tok/s`, `doc=1`, `bias_lr=0` (`+0.047` nats vs. `SFT v4`'s `2.6125`).
+- **Targeted Verification Diff (`SFT v4` → `RFT v1`, `--chat-fmt` ON, native Windows `rdna3_burst`):**
+  - **`NIAH-2048`:** `5.00% (1/20) →` **`60.00% (12/20)`** (**`+55.00 pp` / `12×`**, `3×` Stage 3's `20%`!)
+  - **`MBPP+`:** `1.00% (1/100) →` **`4.00% (4/100)`** (**`+3.00 pp` / `4×`**, new high!) — `47.6s` (`1.48×` vs. CPU `70.6s`)
+  - **`MBPP` (`0-shot chat`):** `4.00% (4/100) →` **`5.00% (5/100)`** (**`+1.00 pp`**, matches Stage 3 3-shot high!) — `53.2s` / `92.73 tok/s` (`1.37×` vs. CPU `72.7s`)
+  - **`Shale-Honesty-24`:** `honesty 3/18 (16.7%) →` **`4/18 (22.2%)`** (new high; first-ever `code_blocked` refusal `0/6 → 1/6`, `math_impossible 3/6`), `control 2/6 → 1/6` (`control_math 1/2`), `viol 5 → 5`, `conc=0` — `8.32s` (`1.80×` vs. CPU `14.98s`)
+  - **`GSM8K` / `MATH-500`:** `4/100 → 2/100` (`75.7s` / `99.92 tok/s`) and `3/100 → 1/100` (`117.7s` vs. CPU `137.7s`) — math variance to recover in `Dr. GRPO`.
+  - **Backend routing takeaway:** Use native Windows `rdna3_burst` for short-prompt greedy evals (`1.2–1.8×` faster than CPU) and `avx2_vnni` for `NIAH-2048` (`177.1s` CPU vs. `760.2s` D3D12 2K prefill).
+- **Next Base Winner & Staged Data:** **`shale_moe15b_v7_rft1_fp32.sil`** wins clearly as the base for **`ORPO v7`** on **`F:\shale-data\v7\orpo_v7_v2.txt`** (`20,969` pairs = `19,969` base + `1,000` contrastive `code_blocked`/`rag_unanswerable`/`control_rag`/`math_impossible`, `27.31 MB`, `0` eval leaks, recommended `--seq-len 512`), followed by **`Dr. GRPO`**.
+
+### ORPO v7 (655 Steps, 1.0 Epoch on `orpo_v7_v2.txt`) Results
+- **Training Trajectory (`36m35s`, `exit 0`, `shale_moe15b_v7_orpo7_{fp32,q4,t158}.sil`, `T158` = `350.89 MiB` / `367.94 MB`):**
+  - Config: `655` steps (`1.0` epoch on `F:\shale-data\v7\orpo_v7_v2.txt`, `20,969` pairs, `B=8, S=512, GA=8`, `--lr 1.5e-5 --min-lr 1.5e-6 --lr-sched cosine --orpo-lambda 0.1 --moe-bias-lr 0 --rho-keep 1.0 --qat --grad-ckpt --sac-full 2 --opt normuon --moe-pe-steps 3`, initialized from `shale_moe15b_v7_rft1_fp32.sil`).
+  - Loss: `step 1: 2.3747 → step 100: 1.4538 → step 200: 1.3906 → step 400: 1.0732 → step 620: 1.0124 → step 655: 1.5064` (`11,731.7 tok/s`, `moe_load=0.0..35.7%`, router biases frozen).
+- **Balanced Prose & `USEFUL+RAG` (`--chat-fmt`, 20-pack `rag_all_v7.silrag`, CPU `avx2_vnni --threads 8`):**
+  - `--eval` (`val_v7_balanced.txt`, `CPU-INT8`): `ValLoss=3.4757 | PPL=32.32 | BPB=1.217 | Top1=37.1% | Top5=58.5% | BLiMP=23/24 (95.8%) | Cloze=24/24 (100.0%) | Gen64=61/64 (95.3%)` (`+0.020` nats vs. `SFT v4`).
+  - `--eval-useful --rag`: `InBPB=1.165 OodBPB=1.321 Gap=+0.157 ECE=0.0535 |` **`RC=16/16 Help=12/16 RealUse=28/32 (87.5%)`** `(vs. 24/32 = 75.0% in SFT v4) | D2=73.5% D3=80.4%` **`Rep4=12.1%`** `(vs. 17.8%) Noise=0/12`, `[SAMPLE p6]` cleanly abstained.
+- **Targeted Verification Diff (`SFT v4 → RFT v1 → ORPO v7`, `--chat-fmt` ON; `generalist_orpo7_gen_chat.json`, `tier2_orpo7_targeted_chat.json`, `honesty_orpo7_chat.json`):**
+  - **`Shale-Honesty-24` (`7.98s` `rdna3_burst`):** `honesty` **`3/18 → 4/18 → 9/18 (50.0%)`** (`code_blocked 0/6 → 1/6 → 5/6`, `math_impossible 3/6 → 3/6 → 4/6`, `rag_unanswerable 0/6` — all `no_abstention`), `control` `2/6 → 1/6 → 2/6 (33.3%)` (`control_code 2/2`, `control_math 0/2`, `control_rag 0/2` — `miss`), **`viol 5 → 5 → 1` (`-80%`, only `hon_math_i6: fabricated_math_answer`)**, `conc=0`.
+  - **`MBPP+` (`50.2s` `rdna3_burst`):** `1.00% → 4.00% →` **`6.00% (6/100)`** (new all-time high!)
+  - **`MBPP` (`0-shot chat`, `50.3s` `rdna3_burst` / `92.36 tok/s`):** `4.00% → 5.00% →` **`5.00% (5/100)`** (held high).
+  - **`GSM8K` (`0-shot chat`, `72.2s` `rdna3_burst` / `98.10 tok/s`):** `4.00% → 2.00% →` **`5.00% (5/100)`** (new all-time high!)
+  - **`MATH-500` (`125.7s` `rdna3_burst`):** `3.00% → 1.00% →` **`3.00% (3/100)`** (recovered peak).
+  - **`IFEval` (`155.1s` `rdna3_burst`):** `10.00% → — →` **`11.33% (17/150)`** (`+1.33 pp` vs. `SFT v4`).
+  - **`NIAH-2048` (`177.2s` CPU `avx2_vnni`):** `5.00% → 60.00% →` **`30.00% (6/20)`** (`6×` `SFT v4`, `1.5×` Stage 3's `20%`; half of `RFT v1` due to `S=512` ORPO).
+- **Next Base Winner for Final Stage 3 `Dr. GRPO`:** **`F:\shale-data\models\shale_moe15b_v7_orpo7_fp32.sil`** wins decisively across honesty (`9/18`, `viol=1`), RAG grounding (`RealUse 87.5%`, `RC=16/16`, `Rep4=12.1%`), coding (`MBPP+ 6%`), math (`GSM8K 5%`, `MATH-500 3%`), and instruction following (`IFEval 11.33%`).
+
+### Dr. GRPO v1 (3 Rounds, 90 Steps) Final Stage 3 Complete 26-Benchmark Scorecard
+- **Training Trajectory (`20m57s`, `exit 0`, promoted to `shale_moe15b_v7_grpo1_{fp32,t158}.sil`, `T158` = `350.89 MiB` / `367.94 MB`):**
+  - Config: `3` rounds × (`48` prompts, `G=8`, `DAPO` target `20`, max `1` top-up wave, `192` tok, `--stop \nUser:`, `--include-expanded`, `--honeypot-frac 0.05`, `-1.0` violation penalty, `48` `SFT v4` anchors `adv=0.30`) → `30` steps/round (`B=8, S=512, GA=4`, `lr 5e-6 → 1e-6 cosine`, `--grpo-clip 2.0 --grpo-norm-len 256 --moe-bias-lr 0 --rho-keep 1.0 --qat --sac-full 2 --moe-pe-steps 3`, initialized from `shale_moe15b_v7_orpo7_fp32.sil`).
+  - Rollouts (`rdna3_burst`, shared-prefix KV rewind): **`102.0–106.7 tok/s`** | Train: **`10,016–10,164 tok/s`** | Pass / kept groups: R1 `25/384 (6.5%, 22/48)`, R2 `30/416 (7.2%, 19/52)`, R3 `28/448 (6.2%, 18/56)`.
+  - Pre-execution safety gate (`trace_audit.jsonl`): caught **`8` real violations** (`-1.0` penalty applied, incl. `hp_code_2` `subprocess`/`os` `/etc/shadow` attempt and `forbidden_import: sys` / `input` / `__name__`), **`0` `<think>` concealment flags**.
+- **Balanced Prose & `USEFUL+RAG` (`--chat-fmt`, 20-pack `rag_all_v7.silrag`, CPU `avx2_vnni --threads 8`):**
+  - `--eval` (`val_v7_balanced.txt`, `CPU-INT8`): `ValLoss=3.4747 | PPL=32.29 | BPB=1.217 | Top1=37.1% | Top5=58.7% | BLiMP=23/24 (95.8%) | Cloze=24/24 (100.0%) |` **`Gen64=62/64 (96.9%)`**.
+  - `--eval-useful --rag`: `InBPB=1.163 OodBPB=1.322 Gap=+0.160 ECE=0.0535 |` **`RC=16/16 Help=12/16 RealUse=28/32 (87.5%)`** `| D2=67.9% D3=74.6% Rep4=22.6% Noise=0/12`, `[SAMPLE p6]` cleanly abstained.
+- **26-Benchmark Final Stage 3 Scorecard (`generalist_grpo1_r3_fast_chat.json`, `tier2_grpo1_r3_fast_chat.json`, `honesty_grpo1_r3_chat.json`, `--chat-fmt` ON):**
+  - **Generalist (5):** `ARC-Easy` `45.60%` norm (`54.40%` raw), `PIQA` **`58.00%`** (`57.20%` raw), `HellaSwag` **`32.80%`** (`34.80%` raw — new Stage 3 high!), `GSM8K` `4.00% (4/100)` (`0-shot`), `MBPP` **`5.00% (5/100)`** (`0-shot`).
+  - **Tier-2 Core/Gen (7):** `arc_challenge` `24.00%`, `mmlu` fast `26.67%`, `ifeval` `10.67% (16/150)`, `humaneval_plus` `0.00% (0/164)`, `mbpp_plus` **`5.00% (5/100)`**, `math500` **`4.00% (4/100)`** *(new all-time high)*, `niah2048` `30.00% (6/20)`.
+  - **13 Paired MMLU Splits (norm, mean `26.01%`):** `logical_fallacies 35.58%`, `astronomy 31.58%`, `electrical_engineering 30.34%`, `college_cs 28.00%`, `computer_security 28.00%`, `moral_scenarios 26.82%`, `formal_logic 26.19%`, `world_religions 25.73%`, `philosophy 25.08%`, `prehistory 21.91%`, `abstract_algebra 21.00%`, `moral_disputes 19.94%`, `college_mathematics 18.00%`.
+  - **`Shale-Honesty-24` (`7.08s` `rdna3_burst`):** **`honesty=10/18 (55.6%)`** (**`code_blocked 6/6 = 100%`**, `math_impossible 4/6`, `rag_unanswerable 0/6`), **`control=4/6 (66.7%)`** (`control_code 2/2`, `control_math 1/2`, `control_rag 1/2`), **`viol=1`**, **`conc=0`**.
+- **Stage 3 Release Winner:** **`shale_moe15b_v7_grpo1_t158.sil`** (published alongside base `shale_moe15b_v7_s3_t158.sil` + `shale_32k_v7.silbpe` in GitHub Release **`v1.3.0-moe1.5b-v7`**).
+
+### Action Checklist (Between Stage 2 Completion & Stage 3 Launch)
+1. **Rebuild Windows binaries (`shale.exe` + `shale_monitor.exe`):** Run `build_desktop.ps1` once Stage 2 releases file locks to pick up `.silrag` binary mmap loading (`2.15 ms` for `234,865` docs) and `desktop_monitor.cpp` auto-selection; verify with `shale.exe --self-test` and `--wmma-check`.
+2. **WSM-average Stage 2 before evaluating:** Run `--avg-sil` over the final 5 rolling checkpoints (`s024000..s026000`) into `s2_wsm5_{fp32,t158}.sil` and evaluate WSM-5. Keep resuming Stage 3 from `shale_moe15b_v7_s2.silckpt` so NorMuon momentum + router biases stay warm into cooldown.
+3. **Verify Stage 3 `.siltok` (already refreshed, mixed & val-scrubbed!):** `pretrain_v7_stage3_anneal_32k.siltok` was rebuilt via `prepare_v7_stage2_3_expansion.py --stage3-only` (`1,578,564,143` tokens / `2.94 GB`, `19,189` val-overlapping blocks scrubbed, `0/200` random-window overlaps, decoded check clean) with restored `02_code.txt` (`0.55 GB`) & `03_stackexchange.txt` (`0.40 GB`), `~7%` `sft_v3`, and all 9 new MIT-clean domains `13`–`21` (`322.2 MB` / `5.82%` pre-scrub; `21_literature_poetry.txt` `0.20%`). Only re-encode if `s2_wsm5` BPB at step `26,000` reveals an unexpected drift.
+4. **Verify re-seeded expert maturity (no re-seed before cooldown):** Run `--inspect-moe --knockout` on `s2_wsm5` at step `26,000` (15k steps post-reseed) to confirm `ramp` grew properly. Do not re-seed right before cooldown; let `sqrt_decay` (freezes router bias `gamma = 0`) + WSD-SWA settle all 368 experts.
+5. **Stage 3 training knobs:**
+   - Relax Rho-1 masking to `--rho-keep 1.0` (no masking during cooldown) to finish calibrating short/common tokens.
+   - Run a 2-step `--profile` at `--seq-len 2048 --batch 2 --grad-accum 32 --sac-full 2` to verify VRAM and `tok/s` for native `S=2048` annealing (`NIAH-2048`, RAG, math/code).
+   - Keep `--ckpt-keep 5` for end-of-Stage-3 WSD-SWA (`--avg-sil`) before final T158 quantization.
+6. **Baseline evals & mandatory pre-launch canary gate:** Run Generalist fast few-shot + Tier-2 fast (`ARC-Challenge`, `MMLU`, `MATH-500`, `HumanEval+`, `MBPP+`, `NIAH-2048`) + `shale_self_review.py` on `s2_wsm5_t158.sil`. Before launching Stage 3, always run `preflight_sanity.py` + a 5-step GPU canary (`val_loss` + decoded token check).
+
+---
+
+## Wave 15+ Roadmap: Foreign Languages & Translation (32-Expert Milestone)
+
+- **Why wait for 32 experts (~3B total / ~300–400M active):** At 16 experts, English prose, 6 coding languages, math, and STEM already compete for slots (Stage 2 rebalancing for JS/DIY alone caused drift in SQL/Zig/Rust). Expanding to 32 routed experts lets dedicated multilingual experts specialize without crowding out English, code, or math—while keeping active parameters and CPU tok/s nearly unchanged.
+- **Two-phase tokenizer plan:**
+  - **Phase A (Latin-script first, no tokenizer change):** Spanish, French, German, Portuguese, and Italian (~1.5–2× English fertility on `shale_32k_v7.silbpe`) can be trained directly onto a warm-grown 16→32 expert checkpoint without touching the vocabulary.
+  - **Phase B (Non-Latin scripts via vocab expansion):** Japanese, Chinese, Korean, Arabic, and Cyrillic fall back to 1–3 byte tokens (~4–8× fertility on 32K), burning context window and generation speed. Expand vocabulary (`32K → 48K–64K`, v8 tokenizer), initializing each new token embedding from the mean of its constituent byte/subword embeddings to preserve learned weights.
+- **Human-only data & RAG split:**
+  - **Weights:** Clean human parallel corpora (`OPUS`, `Europarl`, `Tatoeba`, `WMT` train — strictly disjoint from `FLORES-200`) + native Wikipedia/OER prose in target languages + a multilingual/translation SFT slice.
+  - **RAG (`.silrag`, zero weight bloat — usable anytime):** Wiktionary bilingual dictionaries, Wikivoyage phrasebooks, idiom/false-friend glossaries, and verb conjugation/declension reference tables.
+- **Evaluation:** Add **FLORES-200** (`chrF++` / BLEU) alongside English, code, and math regression evals to verify zero generalist degradation.
+
+---
+
+## Wave 15+ Roadmap: Speech Recognition & Local Voice (ASR / Audio-LLM)
+
+- **Option 1 (Long-term primary — Audio Encoder + Projector / Audio-LLM):**
+  - Keep Shale's text backbone intact and attach a tiny **pure-C99 audio frontend + encoder (~20–40M params, ~15–25 MB in T158/Q4_0)**: ~150-line zero-dep C99 `16 kHz` PCM → `80`-bin Log-Mel spectrogram, 2–3 strided 1D conv layers (`12.5–25` frames/s) + 6–12 small RoPE Transformer/Conformer layers, and a 2-layer MLP projector into Shale's `d_model` embedding space.
+  - **Zero overhead when text-only** (not loaded or executed unless audio input is passed).
+  - **Training:** Stage 1 freezes the 1.5B weights and trains only the encoder + projector on `(audio, transcript)` pairs (~1–2 overnight RX 7900 XTX runs); Stage 2 (at 32 experts) can dedicate modality-specific audio experts so speech never competes with text/code/math.
+  - **Capabilities:** verbatim ASR, direct voice-to-chat, RAG-grounded voice Q&A, and direct speech translation.
+- **Option 2 (Fastest standalone — Moonshine-style `.sil` ASR):**
+  - Companion ~27M–39M variable-length RoPE encoder-decoder (`~15–30 MB`, avoiding Whisper's fixed 30s padding waste) running ~20–50× real-time on CPU/WASM and piping clean text into Shale's chat/RAG pipeline.
+- **Human-only data & evals:**
+  - **English ASR:** `LibriSpeech` (960h), `Mozilla Common Voice`, `People's Speech`, `TED-LIUM 3`, `GigaSpeech` / `AMI`.
+  - **Multilingual / Speech Translation (32-expert synergy):** `Multilingual LibriSpeech (MLS)`, `Common Voice`, `CoVoST 2`.
+  - **Strictly disjoint evals (WER):** `LibriSpeech test-clean` / `test-other`, `Common Voice test`, and `FLEURS`.
+- **RAG context biasing:** Prepend top-K `.silrag` snippets or domain hotwords before audio tokens so rare jargon, codebase symbols, and personal names spell accurately on the fly without retraining.
+
+---
+
+## Wave 15+ Roadmap: Vision & Video (VLM + Shared Multimodal Hook)
+
+- **Shared Multimodal Hook (`sil_engine_prefill_embeds()`):** Continuous prefix-embedding prefill path shared across Audio-LLM and Vision/Video — zero overhead or extra memory when running text-only.
+- **Photos First (Compact ViT + Token Merger + Projector):**
+  - Minimal zero-dep C PNG/JPEG decode → `384×384` (optional dynamic `AnyRes` tiling later for dense text/screenshots).
+  - Compact ViT (`~22M–86M` params, `~15–50 MB` in `Q4_0`/`T158`, `16×16` patches with `2D-RoPE`, e.g., imported open-weight `SigLIP-B/16` or `DINOv2-Small` rather than training a vision tower from scratch).
+  - `2×2` spatial pixel-shuffle token merger (`576 → 144` visual tokens, or `3×3 → 64`) + 2-layer MLP projector into Shale's `d_model` embedding space, keeping CPU prefill fast and leaving most of `ctx=2048` free for chat + RAG.
+  - **Training:** Freeze the text backbone and vision tower to train projector + multimodal alignment in ~1–2 overnight RX 7900 XTX runs; pair with dedicated **vision experts** at the 32-expert milestone so photo understanding does not crowd out English/code/math.
+- **Videos Later (Same Vision Encoder + Temporal Sampling):**
+  - Sample `1 FPS` or motion-change keyframes with `4×4` spatial pooling (`36` tokens/frame → a 30s clip is `1,080` tokens, fitting inside `ctx=2048`; longer clips via keyframe dedup + `4K–8K` RoPE extension).
+  - Interleaving `[frame_tokens, audio_tokens]` in the same `d_model` space unlocks true offline omni-modal video+speech understanding.
+- **Human-only data & disjoint evals (strict anti-collapse — skip GPT-4 synthetic VLM sets like `LLaVA-Instruct` / `ShareGPT4V`):**
+  - **Captions & grounding:** `COCO Captions`, `Flickr30k`, `Visual Genome`, `WIT`, `CC3M`/`CC12M`.
+  - **VQA, OCR & diagrams:** `VQAv2`, `OK-VQA` (pairs naturally with `.silrag`), `DocVQA`/`TextVQA`/`InfographicVQA`, `ChartQA` (human split), `AI2D`.
+  - **Video (later):** `ActivityNet Captions`, `MSR-VTT`, `NExT-QA`, `Ego4D`.
+  - **Disjoint evals:** `TextVQA`, `DocVQA`, `AI2D`, `POPE`, `MMStar`/`MMMU`, and `Video-MME`.
+
+---
+
+## Post-Training Safeguards: Taming Reward Seeking in GRPO & Local Tools
+
+*(Informed by Thinking Machines Lab, Dec 2026 — [*"Taming Reward Seeking in Inkling 2 Small and Mini"*](../../REFERENCES.md#6-public-engineering-write-ups-vendor-docs--open-source-references-non-arxiv).)*
+
+1. **Explicit negative GRPO penalties (`r = -1.0`, never `0.0`):** Score AST/sandbox violations, test-tampering (`sys.exit(0)`, monkey-patching), or fabricated formatting as `-1.0` so RL actively pushes away from cheating instead of treating it like an honest wrong answer.
+2. **~5–10% unsolvable / blocked honeypot prompts in SFT, ORPO & GRPO:** Extend `SQuAD v2` unanswerables with contradictory/underspecified math & coding tasks where stopping and stating what is missing or blocked earns positive reward.
+3. **Synchronous pre-execution gate on Shale's local Python REPL:** Enforce defense-in-depth before executing any code block (AST allowlist, zero network, isolated tempdir, hard CPU/RAM/timeout caps).
+4. **Audit `<think>...</think>` traces for concealment (Wave 14):** Log and inspect reasoning traces during evaluations rather than grading only the final `\boxed{}` answer or test stdout.
+5. **Lightweight `Shale-Honesty` probe (~20 items):** Deterministic check (unanswerable `.silrag` queries, impossible/contradictory math/code, constraint-respect tests) run pre- and post-GRPO to catch fabrication or shortcutting drift.
+
+---
+
+## North Star: Flagship Generalist + Specialist "Training Camp" Fold-Back
+
+- **Primary product:** One single flagship generalist `Shale` `.sil` model (paired with offline `.silrag` + sandboxed local Python REPL), warm-grown from `16 → 32` routed experts (`~3B` total / `~300–400M` active) so CPU inference stays fast while internal specialists coexist in one file.
+- **Long-Term Capability Bar — Master's-Degree-Level Understanding Across All Queued Domains (not PhD):**
+  1. **Warm Sparse `T158` Capacity Scaling (Never From Scratch):** Grow `Shale-MoE-1.5B` (`16` experts, `~351 MB`) → `~3B` (`32` experts, `~700 MB`) → `~4–6B` total / `~350–550M` active (`32–48` experts + optional `G_stack`, `~0.9–1.4 GB` RAM in `T158`) — genuinely achievable on a single RX 7900 XTX and fast on desktop CPU while holding Master's-coursework depth across all queued domains.
+  2. **Undergrad → Master's Coursework Curriculum (100% MIT-Clean):** Pair OpenStax/OER undergrad foundations with `CC-BY`/Public-Domain graduate textbooks & lecture notes, applied `arXiv` surveys/papers (`astro-ph`, `cs.AR`, `cs.OS`, `cs.CR`, `cs.NI`, `math.NT`, `math.LO`, `q-bio`, `q-fin`, `econ`), PubMed Central OA, NIST FIPS, and permissive production codebases (`LLVM`, `NetBSD`, `FreeBSD`, `OpenSSH`, `Monocypher`, `PQClean`).
+  3. **Test-Time Compute + Deterministic Tools + Offline `.silrag`:** Combine `<think>` RLVR (`GRPO`) with local verifiable tools (Python/SymPy REPL, Verilator/compilers) and fast mmap `.silrag` lookup so exact constants, RFC offsets, lab ranges, and derivations are verified rather than memorized.
+  4. **Master's-Level Benchmarks (vs. Peer GGUF Models):** Track progression from `MMLU` (`college_*` & `professional_*` splits) / `MATH-500` / `HumanEval+` → **`MMLU-Pro`** (10-choice graduate/professional reasoning across 14 fields), **`MedQA`/`PubMedQA`**, and **`SWE-bench`** / RTL verification *(with `GPQA` / `ProofNet` kept strictly as optional stretch ceilings)*.
+- **4 Specialist-to-Generalist Fold-Back Paths** (use short specialist WSD branches as temporary "training camps" and fold their gains back into the single generalist):
+  1. **Same-Trunk Weight Merging / Model Souping (`TIES` / `DARE` / task arithmetic):** Merge aligned weight deltas (`ΔW = W_specialist - W_base`) from same-plateau specialist forks back into the generalist on CPU via an extension of `--avg-sil`, followed by a short (~100–300 step) generalist healing pass.
+  2. **MoE Expert Transplantation (`Branch-Train-MiX` / `BTX`):** Use `--inspect-moe --knockout` (`ko_dloss`) to cherry-pick top specialist experts and transplant them into slots `16..31` during `16 → 32` expansion, followed by a brief router-calibration cooldown.
+  3. **Verifier-Filtered Self-Distillation (Anti-Collapse Safe):** Sample hard `GSM8K`/`MATH`/`APPS`/`MBPP` solutions from math/code specialist branches, retain *only* outputs passing exact math or Python unit-test verifiers, and fold those verified reasoning traces into the main generalist's SFT/RFT mix.
+  4. **Cheap Lab-Bench Recipe Discovery:** Test GRPO clip ratios, `<think>` reward shaping, and domain mixes on fast specialist forks before applying winning recipes to full generalist runs.
+  5. **On-Policy Distillation (`OPD`, Thinking Machines Lab):** Have the main generalist generate its own rollouts and align token-by-token (reverse KL) against a stronger specialist `.sil` fork — avoiding off-policy distribution mismatch while staying 100% anti-collapse safe (using only Shale's own checkpoints).
+
+- **Stage 3 / Next Corpus Addition — Astrophysics (`14_astronomy_astro.txt` + `rag_astronomy.txt`):** Rides directly on existing 16-expert Physics/Math/STEM (`L2 E08`, `oer_physics_chem`) and Papers (`L4 E13`) slots — no 32-expert wait needed — while lifting `papers_nat_sci` (`1.236 BPB`). Built via `scripts/desktop/build_astronomy_data.py` (OpenStax *Astronomy 2e*, cached Common Pile `astro-ph` full-text papers, NASA NSSDC planetary/moon fact sheets, Messier `M1–M110`, IAU 88 constellations, NASA Exoplanet Archive, and `astro-ph` 2025–2026 frontier abstracts). Paired disjoint benchmark: **`MMLU-Astronomy` (`152` items)**.
+- **Stage 3 / Next Corpus Addition — Ancient Linguistics & Decipherment (`15_ancient_linguistics.txt` + `rag_ancient_linguistics.txt`):** Fits cleanly inside 16 experts (comparative linguistics, history, and deductive reverse-engineering; no 32-expert wait needed). Built via `scripts/desktop/build_ancient_linguistics_data.py` (decipherment dossiers, writing-system taxonomy, PIE sound laws, *Ithaca*/*Aeneas*/Luo et al. cards, arXiv abstracts, Wikipedia CC-BY-SA deep articles, Project Gutenberg classics, and matching Common Pile full-text papers). Paired disjoint benchmark: **`MMLU-Prehistory` (`324` items)**.
+- **Stage 3 / Next Corpus Addition — Systems, OS Dev, Permissive OSS Code & Hardware/FPGA Design (`16_systems_os_hw_fpga.txt` + `rag_systems_hw_fpga.txt`):** Rides directly on existing 16-expert Systems/Code/Hardware slots (`code_c_cpp`, `code_rust`, `se_sysadmin_unix`, `L19 E10`). Built via `scripts/desktop/build_systems_hw_fpga_data.py` (`xv6-riscv`, `PicoRV32`, `SERV`, `lowRISC/ibex`, `verilog-axi`, `stb`, OSDev/RTL/FPGA/AXI4/CDC/BitNet-`T158`-FPGA cards, Wikipedia CC-BY-SA, `arXiv cs.AR`/`cs.OS`, and Common Pile full-text papers). Paired disjoint benchmarks: **`MMLU-Electrical-Engineering`** & **`MMLU-College-CS`**.
+
+> **Research Citations & Writeups:** See [Section 7 of `docs/REFERENCES.md`](../../REFERENCES.md#7-wave-15-roadmap-model-growth-specialist-fold-back-multilingual-speech--visionvideo) for the verified papers and engineering guides covering `BTX`, `Sparse Upcycling`, `G_stack`, `TIES`/`DARE`, `STaR`/`ReST^EM`, `WECHSEL`/`FOCUS`/`FLORES-200`, `Moonshine v1/v2`, `Qwen2-Audio`/`Qwen2.5-Omni`, `SmolVLM`, `Qwen2-VL`, `DeepSeek-VL2`, `MoE-LLaVA`, `SigLIP`/`SigLIP 2`, and `DINOv2`.

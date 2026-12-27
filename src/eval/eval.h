@@ -52,7 +52,12 @@ int eval_gen_batch_tsv(const char* model_path, const char* bpe_path,
                        const char* backend_name, int num_threads,
                        int max_new, int n_samples, float temp, float top_p,
                        float min_p, float rep_pen, uint32_t seed,
-                       int chat_fmt, int ctx_override);
+                       int chat_fmt, int ctx_override,
+                       const char* const* stops, int n_stops);
+
+/* WSM / WSD-SWA FP64-accumulated weighted average of FP32 .sil checkpoints. */
+int eval_avg_sil(const char* out_model_path, const char* const* in_paths,
+                 const double* weights, int n_models);
 
 /* Fine-Grained Sparse MoE inspector (RAMP, HOPE co-activation, PEEP cosine, MAESTRO Markov,
  * top activating tokens, per-domain loss/BPB, and optional single-expert knockout dLoss). */

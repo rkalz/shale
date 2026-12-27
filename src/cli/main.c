@@ -279,11 +279,15 @@ static int load_sft_dataset(const SilBpe* bpe, const char* path, int32_t S,
     clean[clen] = '\0';
     free(raw);
 
-    size_t cap = 64, count = 0;
-    int32_t* in_arr  = (int32_t*)malloc(cap * (size_t)S * sizeof(int32_t));
-    int32_t* tgt_arr = (int32_t*)malloc(cap * (size_t)S * sizeof(int32_t));
-    int32_t* ptoks = (int32_t*)malloc((size_t)(S + 64) * sizeof(int32_t));
-    int32_t* rtoks = (int32_t*)malloc((size_t)(S + 64) * sizeof(int32_t));
+    typedef struct {
+        const char* start;
+        size_t      plen_b;
+        const char* split;
+        size_t      rlen_b;
+    } SftSpan;
+
+    size_t span_cap = 1024, n_spans = 0;
+    SftSpan* spans = (SftSpan*)malloc(span_cap * sizeof(SftSpan));
 
     char* cur = clean;
     while (*cur) {
@@ -302,35 +306,93 @@ static int load_sft_dataset(const SilBpe* bpe, const char* path, int32_t S,
             if (*split == ' ') split++;    /* and trailing space */
             size_t plen_b = (size_t)(split - cur);
             size_t rlen_b = strlen(split);
-            int32_t np = bpe_encode(bpe, cur, plen_b, ptoks, S - 2);
-            int32_t nr = bpe_encode(bpe, split, rlen_b, rtoks, S);
-            if (np >= 1 && nr >= 1) {
-                if (np + nr > S) nr = S - np;
-                if (nr >= 1) {
-                    rtoks[nr++] = BPE_EOS_ID;
-                    if (count >= cap) {
-                        cap *= 2u;
-                        in_arr  = (int32_t*)realloc(in_arr,  cap * (size_t)S * sizeof(int32_t));
-                        tgt_arr = (int32_t*)realloc(tgt_arr, cap * (size_t)S * sizeof(int32_t));
-                    }
-                    int32_t* dst_i = in_arr  + count * (size_t)S;
-                    int32_t* dst_t = tgt_arr + count * (size_t)S;
-                    for (int32_t k = 0; k < S; k++) { dst_i[k] = BPE_EOS_ID; dst_t[k] = -1; }
-                    for (int32_t k = 0; k < np - 1; k++) { dst_i[k] = ptoks[k]; dst_t[k] = -1; }
-                    dst_i[np - 1] = ptoks[np - 1];
-                    dst_t[np - 1] = rtoks[0];
-                    for (int32_t j = 0; j < nr - 1 && (np + j) < S; j++) {
-                        dst_i[np + j] = rtoks[j];
-                        dst_t[np + j] = rtoks[j + 1];
-                    }
-                    count++;
+            if (plen_b > 0 && rlen_b > 0) {
+                if (n_spans >= span_cap) {
+                    span_cap *= 2u;
+                    spans = (SftSpan*)realloc(spans, span_cap * sizeof(SftSpan));
                 }
+                spans[n_spans].start  = cur;
+                spans[n_spans].plen_b = plen_b;
+                spans[n_spans].split  = split;
+                spans[n_spans].rlen_b = rlen_b;
+                n_spans++;
             }
         }
         cur = (*end == '\0' && (size_t)(end - clean) < clen) ? (end + 2) : end;
     }
 
-    free(ptoks); free(rtoks); free(clean);
+    /* Deterministic Fisher-Yates shuffle so packed rows mix domains evenly */
+    uint32_t rng = 20260401u;
+    for (size_t i = n_spans; i > 1; i--) {
+        rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+        size_t j = (size_t)(rng % (uint32_t)i);
+        SftSpan tmp = spans[i - 1];
+        spans[i - 1] = spans[j];
+        spans[j] = tmp;
+    }
+
+    size_t cap = 64, count = 0, packed_pairs = 0;
+    uint64_t total_real_toks = 0;
+    int32_t* in_arr  = (int32_t*)malloc(cap * (size_t)S * sizeof(int32_t));
+    int32_t* tgt_arr = (int32_t*)malloc(cap * (size_t)S * sizeof(int32_t));
+    int32_t* ptoks = (int32_t*)malloc((size_t)(S + 64) * sizeof(int32_t));
+    int32_t* rtoks = (int32_t*)malloc((size_t)(S + 64) * sizeof(int32_t));
+    int have_row = 0;
+    int32_t cur_pos = 0;
+
+    for (size_t si = 0; si < n_spans; si++) {
+        int32_t np = bpe_encode(bpe, spans[si].start, spans[si].plen_b, ptoks, S - 2);
+        int32_t nr = bpe_encode(bpe, spans[si].split, spans[si].rlen_b, rtoks, S);
+        if (np < 1 || nr < 1) continue;
+        if (np + nr > S - 1) nr = (S - 1) - np;
+        if (nr < 1) continue;
+        int32_t need = np + nr + 1; /* +1 trailing BPE_EOS_ID separator for doc_id mask */
+
+        if (have_row && cur_pos + need > S) {
+            count++;
+            have_row = 0;
+            cur_pos = 0;
+        }
+        if (!have_row) {
+            if (count >= cap) {
+                cap *= 2u;
+                in_arr  = (int32_t*)realloc(in_arr,  cap * (size_t)S * sizeof(int32_t));
+                tgt_arr = (int32_t*)realloc(tgt_arr, cap * (size_t)S * sizeof(int32_t));
+            }
+            int32_t* r_i = in_arr  + count * (size_t)S;
+            int32_t* r_t = tgt_arr + count * (size_t)S;
+            for (int32_t k = 0; k < S; k++) { r_i[k] = BPE_EOS_ID; r_t[k] = -1; }
+            have_row = 1;
+            cur_pos = 0;
+        }
+
+        int32_t* dst_i = in_arr  + count * (size_t)S;
+        int32_t* dst_t = tgt_arr + count * (size_t)S;
+        int32_t off = cur_pos;
+        for (int32_t k = 0; k < np - 1; k++) { dst_i[off + k] = ptoks[k]; dst_t[off + k] = -1; }
+        dst_i[off + np - 1] = ptoks[np - 1];
+        dst_t[off + np - 1] = rtoks[0];
+        for (int32_t j = 0; j < nr - 1; j++) {
+            dst_i[off + np + j] = rtoks[j];
+            dst_t[off + np + j] = rtoks[j + 1];
+        }
+        dst_i[off + np + nr - 1] = rtoks[nr - 1];
+        dst_t[off + np + nr - 1] = BPE_EOS_ID;
+        dst_i[off + np + nr]     = BPE_EOS_ID;
+        dst_t[off + np + nr]     = -1;
+
+        cur_pos += need;
+        total_real_toks += (uint64_t)need;
+        packed_pairs++;
+    }
+    if (have_row && cur_pos > 0) count++;
+
+    printf("[SFT] Packed %zu pairs -> %zu sequences (S=%d, fill=%.1f%%, eot_sep=%d)\n",
+           packed_pairs, count, S,
+           count ? (100.0 * (double)total_real_toks / ((double)count * (double)S)) : 0.0,
+           BPE_EOS_ID);
+
+    free(spans); free(ptoks); free(rtoks); free(clean);
     *out_in  = in_arr;
     *out_tgt = tgt_arr;
     *out_n   = count;
@@ -935,6 +997,7 @@ int main(int argc, char** argv) {
                "  --backends\n"
                "  --self-test\n"
                "  --train-bpe <corpus> <out_bpe> [vocab=4096] [max_mb=4]\n"
+               "  --build-rag-index <in.txt[,...]> <out.silrag>\n"
                "  --train-check\n"
                "  --train-check-dual\n"
                "  --train <corpus> <bpe> <out_prefix> [--size 2m|13m|25m|50m|85m|125m|300m|moe1.3b|moe1.5b] [--steps N] [--batch N] [--seq-len N] [--max-seq N]\n"
@@ -979,6 +1042,30 @@ int main(int argc, char** argv) {
         if (!bpe) return 1;
         bpe_save(bpe, argv[3]);
         bpe_free(bpe);
+        return 0;
+    }
+
+    if (strcmp(argv[1], "--build-rag-index") == 0 && argc >= 4) {
+        double t0 = wall_sec();
+        SilRagIndex* idx = sil_rag_load(argv[2]);
+        if (!idx) {
+            fprintf(stderr, "[RAG] Failed to load source pack(s): %s\n", argv[2]);
+            return 1;
+        }
+        double t1 = wall_sec();
+        if (sil_rag_save(idx, argv[3]) != 0) {
+            fprintf(stderr, "[RAG] Failed to write index: %s\n", argv[3]);
+            sil_rag_free(idx);
+            return 1;
+        }
+        double t2 = wall_sec();
+        long fsz = -1;
+        FILE* ff = fopen(argv[3], "rb");
+        if (ff) { fseek(ff, 0, SEEK_END); fsz = ftell(ff); fclose(ff); }
+        printf("[RAG] Built %s | docs=%d | bytes=%ld (%.2f MB) | build=%.3fs save=%.3fs\n",
+               argv[3], sil_rag_doc_count(idx), fsz, (fsz > 0) ? (double)fsz / (1024.0 * 1024.0) : 0.0,
+               t1 - t0, t2 - t1);
+        sil_rag_free(idx);
         return 0;
     }
 
@@ -1034,15 +1121,19 @@ int main(int argc, char** argv) {
         float orpo_lambda = 0.1f;
         int grpo_mode = 0;
         float grpo_clip = 2.0f;
+        int grpo_norm_len = 0;
         int use_muon = 0;
         int use_subln = 0;
         uint32_t arch_flags = 0;
         uint32_t custom_seed = 0;
         int lr_sched = 1; /* default WSD */
         int ckpt_every = 100;
+        int ckpt_keep = 0;
         int eval_every = 100;
         int max_train_mb = 12;
         int max_seq = 256;
+        int sac_full_layers = 0;
+        float custom_rope_theta = 10000.0f;
         int profile_gpu = 0;
         const char* resume_path = NULL;
         const char* init_path = NULL;
@@ -1052,6 +1143,7 @@ int main(int argc, char** argv) {
         uint64_t data_offset = 0ULL;
         uint64_t data_len = 0ULL;
         float rho_keep = 0.0f;
+        float rho_drop_top = -1.0f;
         int rho_after = 0;
         int mtp_enable = 0;
         float mtp_weight = 0.3f;
@@ -1109,6 +1201,9 @@ int main(int argc, char** argv) {
             else if (strcmp(argv[i], "--orpo-lambda") == 0 && i + 1 < argc) { orpo_mode = 1; orpo_lambda = (float)atof(argv[++i]); }
             else if (strcmp(argv[i], "--grpo") == 0) { grpo_mode = 1; }
             else if (strcmp(argv[i], "--grpo-clip") == 0 && i + 1 < argc) { grpo_mode = 1; grpo_clip = (float)atof(argv[++i]); }
+            else if (strcmp(argv[i], "--grpo-norm-len") == 0 && i + 1 < argc) { grpo_mode = 1; grpo_norm_len = atoi(argv[++i]); }
+            else if (strcmp(argv[i], "--sac-full") == 0 && i + 1 < argc) { sac_full_layers = atoi(argv[++i]); }
+            else if (strcmp(argv[i], "--rope-theta") == 0 && i + 1 < argc) { custom_rope_theta = (float)atof(argv[++i]); }
             else if (strcmp(argv[i], "--subln") == 0) { use_subln = 1; }
             else if (strcmp(argv[i], "--qknorm") == 0) { arch_flags |= SIL_FLAG_QKNORM; }
             else if (strcmp(argv[i], "--vres") == 0) { arch_flags |= SIL_FLAG_VRES; }
@@ -1122,6 +1217,7 @@ int main(int argc, char** argv) {
                 else use_muon = 0;
             }
             else if (strcmp(argv[i], "--ckpt-every") == 0 && i + 1 < argc) { ckpt_every = atoi(argv[++i]); }
+            else if (strcmp(argv[i], "--ckpt-keep") == 0 && i + 1 < argc) { ckpt_keep = atoi(argv[++i]); }
             else if (strcmp(argv[i], "--eval-every") == 0 && i + 1 < argc) { eval_every = atoi(argv[++i]); }
             else if (strcmp(argv[i], "--eval-corpus") == 0 && i + 1 < argc) { eval_corpus = argv[++i]; }
             else if (strcmp(argv[i], "--lr") == 0 && i + 1 < argc) { custom_lr = (float)atof(argv[++i]); }
@@ -1138,6 +1234,7 @@ int main(int argc, char** argv) {
             else if (strcmp(argv[i], "--data-offset") == 0 && i + 1 < argc) { data_offset = (uint64_t)strtoull(argv[++i], NULL, 10); }
             else if (strcmp(argv[i], "--data-len") == 0 && i + 1 < argc) { data_len = (uint64_t)strtoull(argv[++i], NULL, 10); }
             else if (strcmp(argv[i], "--rho-keep") == 0 && i + 1 < argc) { rho_keep = (float)atof(argv[++i]); }
+            else if (strcmp(argv[i], "--rho-drop-top") == 0 && i + 1 < argc) { rho_drop_top = (float)atof(argv[++i]); }
             else if (strcmp(argv[i], "--rho-after") == 0 && i + 1 < argc) { rho_after = atoi(argv[++i]); }
             else if (strcmp(argv[i], "--rho-ref-loss") == 0 && i + 1 < argc) { rho_ref_path = argv[++i]; }
             else if (strcmp(argv[i], "--mtp") == 0) { mtp_enable = 1; }
@@ -1157,6 +1254,7 @@ int main(int argc, char** argv) {
                 if (strcmp(ls, "cosine") == 0) lr_sched = 0;
                 else if (strcmp(ls, "decay") == 0) lr_sched = 2;
                 else if (strcmp(ls, "constant") == 0) lr_sched = 3;
+                else if (strcmp(ls, "sqrt_decay") == 0) lr_sched = 4;
                 else lr_sched = 1;
             }
         }
@@ -1258,7 +1356,7 @@ int main(int argc, char** argv) {
         cfg.head_dim   = (base_sz == 300) ? 64   : ((base_sz == 125) ? 64   : 32);
         cfg.d_ff       = (base_sz == 300) ? 3072 : ((base_sz == 125) ? 2048 : ((base_sz == 85) ? 1920 : ((base_sz == 50) ? 1664 : ((base_sz == 25) ? 1280 : ((base_sz == 13) ? 960 : 480)))));
         cfg.max_seq_len = max_seq;
-        cfg.rope_theta = 10000.0f;
+        cfg.rope_theta = (custom_rope_theta > 0.0f) ? custom_rope_theta : 10000.0f;
         cfg.rms_eps    = 1e-5f;
         cfg.quant_type = SIL_QUANT_FP32;
         cfg.tied_embeddings = 1;
@@ -1272,7 +1370,7 @@ int main(int argc, char** argv) {
         opts.seq_len      = seq_len;
         opts.steps        = steps;
         opts.lr           = (custom_lr > 0.0f) ? custom_lr : def_lr;
-        opts.min_lr       = (custom_min_lr > 0.0f) ? custom_min_lr : 1e-4f;
+        opts.min_lr       = (custom_min_lr > 0.0f) ? custom_min_lr : (opts.lr * 0.1f);
         opts.weight_decay = 0.01f;
         opts.grad_clip    = 1.0f;
         opts.qat_t158     = qat;
@@ -1288,7 +1386,7 @@ int main(int argc, char** argv) {
         opts.ckpt_every   = ckpt_every;
         opts.eval_every   = eval_every;
         opts.profile_gpu  = profile_gpu;
-        opts.eot_id       = (sft_mode || orpo_mode || grpo_mode) ? -1 : ((bpe->mode == BPE_MODE_SHALE) ? BPE_EOS_ID : ((bpe->eot_id >= 0) ? bpe->eot_id : bpe->eos_id));
+        opts.eot_id       = (orpo_mode || grpo_mode) ? -1 : (sft_mode ? BPE_EOS_ID : ((bpe->mode == BPE_MODE_SHALE) ? BPE_EOS_ID : ((bpe->eot_id >= 0) ? bpe->eot_id : bpe->eos_id)));
         opts.seed         = custom_seed ? custom_seed : def_seed;
         opts.out_prefix   = prefix;
         opts.resume_path  = resume_path;
@@ -1308,15 +1406,19 @@ int main(int argc, char** argv) {
         opts.orpo_n_pairs  = orpo_n;
         opts.grpo_mode     = grpo_mode;
         opts.grpo_adv_clip = grpo_clip;
+        opts.grpo_norm_len = grpo_norm_len;
         opts.grpo_in       = grpo_in;
         opts.grpo_tgt      = grpo_tgt;
         opts.grpo_adv      = grpo_adv;
         opts.grpo_n_seqs   = grpo_n;
+        opts.ckpt_keep     = ckpt_keep;
+        opts.sac_full_layers = sac_full_layers;
         opts.tokens_u16    = tok_map.u16;
         opts.n_tokens_u16  = tok_map.u16 ? tok_map.n_tok : 0ULL;
         opts.data_offset   = data_offset;
         opts.data_len      = data_len;
         opts.rho_keep      = rho_keep;
+        opts.rho_drop_top  = rho_drop_top;
         opts.rho_after     = rho_after;
         opts.rho_ref_u8    = rho_ref_u8;
         opts.rho_ref_n     = rho_ref_n;
@@ -1483,6 +1585,9 @@ int main(int argc, char** argv) {
         uint32_t custom_seed = 0;
         int chat_fmt = 0;
         int ctx_override = 0;
+        const char* stops[8] = {0};
+        char stop_bufs[8][128];
+        int n_stops = 0;
         for (int i = 6; i < argc; i++) {
             if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) backend = argv[++i];
             else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) threads = atoi(argv[++i]);
@@ -1495,10 +1600,23 @@ int main(int argc, char** argv) {
             else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) custom_seed = (uint32_t)strtoul(argv[++i], NULL, 10);
             else if (strcmp(argv[i], "--chat-fmt") == 0) chat_fmt = 1;
             else if (strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) ctx_override = atoi(argv[++i]);
+            else if (strcmp(argv[i], "--stop") == 0 && i + 1 < argc && n_stops < 8) {
+                const char* src = argv[++i];
+                size_t j = 0;
+                for (size_t k = 0; src[k] && j + 1 < sizeof(stop_bufs[0]); k++) {
+                    if (src[k] == '\\' && src[k + 1] == 'n') { stop_bufs[n_stops][j++] = '\n'; k++; }
+                    else if (src[k] == '\\' && src[k + 1] == 't') { stop_bufs[n_stops][j++] = '\t'; k++; }
+                    else if (src[k] == '\\' && src[k + 1] == 'r') { stop_bufs[n_stops][j++] = '\r'; k++; }
+                    else stop_bufs[n_stops][j++] = src[k];
+                }
+                stop_bufs[n_stops][j] = '\0';
+                stops[n_stops] = stop_bufs[n_stops];
+                n_stops++;
+            }
         }
         return eval_gen_batch_tsv(argv[2], argv[3], argv[4], argv[5], backend, threads,
                                   tokens, n_samples, temp, top_p, min_p, rep_pen,
-                                  custom_seed, chat_fmt, ctx_override);
+                                  custom_seed, chat_fmt, ctx_override, stops, n_stops);
     }
 
     if (strcmp(argv[1], "--inspect-moe") == 0 && argc >= 6) {
@@ -1530,6 +1648,63 @@ int main(int argc, char** argv) {
             else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) seed = (uint32_t)strtoul(argv[++i], NULL, 10);
         }
         return eval_clone_split_moe(argv[2], argv[3], layer, src_e, dst_e, noise, seed);
+    }
+
+    if (strcmp(argv[1], "--avg-sil") == 0 && argc >= 4) {
+        const char* out_p = argv[2];
+        const char* in_ps[64];
+        double wts[64];
+        int n_in = 0, has_w = 0;
+        for (int i = 3; i < argc; i++) {
+            if (strcmp(argv[i], "--weights") == 0 && i + 1 < argc) {
+                has_w = 1;
+                const char* ws = argv[++i];
+                int wi = 0;
+                while (*ws && wi < 64) {
+                    wts[wi++] = atof(ws);
+                    const char* cm = strchr(ws, ',');
+                    if (!cm) break;
+                    ws = cm + 1;
+                }
+            } else if (n_in < 64) {
+                in_ps[n_in++] = argv[i];
+            }
+        }
+        return eval_avg_sil(out_p, in_ps, has_w ? wts : NULL, n_in);
+    }
+
+    if (strcmp(argv[1], "--reseed-moe") == 0 && argc >= 4) {
+#if SIL_HAVE_VULKAN_WMMA && defined(_WIN32)
+        const char* out_fp32 = NULL;
+        int32_t l_arr[128], e_arr[128];
+        int n_tgt = 0, mode_clone = 0;
+        float noise = 1e-3f;
+        uint32_t seed = 20261301u;
+        for (int i = 4; i < argc; i++) {
+            if (strcmp(argv[i], "--experts") == 0 && i + 1 < argc) {
+                const char* s = argv[++i];
+                while (*s && n_tgt < 128) {
+                    int li = -1, ei = -1;
+                    if (sscanf(s, "%d:%d", &li, &ei) == 2) { l_arr[n_tgt] = li; e_arr[n_tgt] = ei; n_tgt++; }
+                    const char* cm = strchr(s, ',');
+                    if (!cm) break;
+                    s = cm + 1;
+                }
+            } else if (strcmp(argv[i], "--mode") == 0 && i + 1 < argc) {
+                mode_clone = (strcmp(argv[++i], "clone") == 0) ? 1 : 0;
+            } else if (strcmp(argv[i], "--noise") == 0 && i + 1 < argc) {
+                noise = (float)atof(argv[++i]);
+            } else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) {
+                seed = (uint32_t)strtoul(argv[++i], NULL, 10);
+            } else if (strcmp(argv[i], "--out-fp32") == 0 && i + 1 < argc) {
+                out_fp32 = argv[++i];
+            }
+        }
+        return vk_wmma_reseed_moe_ckpt(argv[2], argv[3], l_arr, e_arr, n_tgt, mode_clone, noise, seed, out_fp32);
+#else
+        fprintf(stderr, "[RESEED] --reseed-moe requires a Windows Vulkan WMMA build.\n");
+        return 1;
+#endif
     }
 
     if (strcmp(argv[1], "--bench") == 0 && argc >= 3) {

@@ -83,7 +83,9 @@ $vkOps = @(
     @("OP_SCALE_ROWS_F16","tr_scale_rows_f16"), @("OP_RHO_MASK","tr_rho_mask"),
     @("OP_MOE_GATE_FWD","tr_moe_gate_fwd"), @("OP_MOE_ASSIGN_SLOTS","tr_moe_assign_slots"), @("OP_MOE_GATHER_F16","tr_moe_gather_f16"),
     @("OP_MOE_SCATTER_ADD","tr_moe_scatter_add"), @("OP_MOE_BWD_PREP","tr_moe_bwd_prep"),
-    @("OP_MOE_BWD_SCATTER","tr_moe_bwd_scatter"), @("OP_MOE_GATE_BWD_DW","tr_moe_gate_bwd_dw")
+    @("OP_MOE_BWD_SCATTER","tr_moe_bwd_scatter"), @("OP_MOE_GATE_BWD_DW","tr_moe_gate_bwd_dw"),
+    @("OP_MUON_AOL_ROWS","tr_muon_aol_rows"), @("OP_MUON_AOL_APPLY","tr_muon_aol_apply"),
+    @("OP_MUON_AOL_X","tr_muon_aol_x"), @("OP_MOE_GATE_GRAD_CENTER","tr_moe_gate_grad_center")
 )
 foreach ($p in $vkOps) {
     & $glslang -V --target-env vulkan1.3 "-D$($p[0])" kernels\rdna3_vk_train_ops.comp -o "$spvDir\$($p[1]).spv" | Out-Null
@@ -99,14 +101,15 @@ foreach ($fm in $faModes) {
 }
 Write-Host "  Compiled $(8 + $vkOps.Count + 9) SPIR-V shader objects -> build\spv\"
 
-# 3. Compile C/C++ objects (-O3 -march=raptorlake -Werror)
-$cflags = @(
-    "-O3", "-march=raptorlake", "-mavx2", "-mfma", "-mf16c", "-mavxvnni",
+# 3. Compile C/C++ objects (-O3 -march=<raptorlake|haswell> -Werror)
+$march = if ($env:SHALE_MARCH) { $env:SHALE_MARCH } else { "raptorlake" }
+$isaFlags = @("-march=$march", "-mavx2", "-mfma", "-mf16c")
+if ($march -eq "raptorlake") { $isaFlags += "-mavxvnni" }
+$cflags = @("-O3") + $isaFlags + @(
     "-Wall", "-Wextra", "-Werror", "-Isrc",
     "-DSIL_HAVE_X86_AVX2=1", "-DSIL_HAVE_D3D12_PC=1", "-DSIL_HAVE_VULKAN_WMMA=1", "-DSIL_NO_OPENCL"
 )
-$cxxflags = @(
-    "-O3", "-std=c++17", "-march=raptorlake", "-mavx2", "-mfma", "-mf16c", "-mavxvnni",
+$cxxflags = @("-O3", "-std=c++17") + $isaFlags + @(
     "-Wall", "-Wextra", "-Werror", "-Isrc", "-I$dxinc", "-I$vkinc",
     "-DSIL_HAVE_X86_AVX2=1", "-DSIL_HAVE_D3D12_PC=1", "-DSIL_HAVE_VULKAN_WMMA=1", "-DSIL_NO_OPENCL"
 )
@@ -151,7 +154,7 @@ Write-Host "[DONE] Built $outExe cleanly (0 warnings)."
 $monExe = Join-Path $outDir "shale_monitor.exe"
 $monObj = Join-Path $objDir "desktop_monitor.o"
 Write-Host "[5/5] Building $monExe..."
-& $clangxx -O3 -std=c++17 -march=raptorlake -Wall -Wextra -Werror -c "src/ui/desktop/desktop_monitor.cpp" -o $monObj
+& $clangxx -O3 -std=c++17 "-march=$march" -Wall -Wextra -Werror -c "src/ui/desktop/desktop_monitor.cpp" -o $monObj
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $clangxx -static $monObj -o $monExe -lws2_32
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

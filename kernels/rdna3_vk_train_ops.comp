@@ -25,6 +25,7 @@ layout(std430, set = 0, binding = 4) buffer B4 { uint u[]; } b4;
 layout(std430, set = 0, binding = 5) buffer B5 { uint u[]; } b5;
 layout(std430, set = 0, binding = 6) buffer B6 { uint u[]; } b6;
 layout(std430, set = 0, binding = 7) buffer B7 { uint u[]; } b7;
+layout(std430, set = 0, binding = 8) buffer B8 { uint u[]; } b8;
 
 #define LD_F(buf, idx) uintBitsToFloat(buf.u[idx])
 #define ST_F(buf, idx, val) buf.u[idx] = floatBitsToUint(val)
@@ -541,7 +542,8 @@ void main() {
 
 /* ============================================================================
  * 11b. OP_ATTN_PRE_D: Precompute D_vec = rowsum(O * dO) (4 rows/WG, zero barriers)
- *      p0 = BS_nh, p1 = hd. b0 = O, b1 = dO, b2 = D_vec. Dispatch: ((BS_nh + 3) / 4, 1, 1)
+ *      p0 = BS_nh, p1 = hd, p2 = o_is_f16 (0=fp32, 1=packed fp16).
+ *      b0 = O, b1 = dO, b2 = D_vec. Dispatch: ((BS_nh + 3) / 4, 1, 1)
  * ============================================================================ */
 #elif defined(OP_ATTN_PRE_D)
 layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
@@ -549,10 +551,22 @@ void main() {
     uint r = gl_WorkGroupID.x * 4u + gl_LocalInvocationID.y;
     if (r >= pc.p0) return;
     uint lx = gl_LocalInvocationID.x;
-    uint base = r * pc.p1;
+    uint hd = pc.p1;
+    uint o_is_f16 = pc.p2;
+    uint base = r * hd;
     float s = 0.0;
-    for (uint i = lx; i < pc.p1; i += 32u) {
-        s += LD_F(b0, base + i) * LD_F(b1, base + i);
+    if (o_is_f16 != 0u && (hd & 1u) == 0u) {
+        uint hd2 = hd >> 1;
+        uint base2 = base >> 1;
+        for (uint i2 = lx; i2 < hd2; i2 += 32u) {
+            vec2 ov = unpackHalf2x16(b0.u[base2 + i2]);
+            uint i0 = i2 << 1;
+            s += ov.x * LD_F(b1, base + i0) + ov.y * LD_F(b1, base + i0 + 1u);
+        }
+    } else {
+        for (uint i = lx; i < hd; i += 32u) {
+            s += LD_F(b0, base + i) * LD_F(b1, base + i);
+        }
     }
     float D = subgroupAdd(s);
     if (lx == 0u) ST_F(b2, r, D);
@@ -660,18 +674,14 @@ void main() {
     uint qrow = (b * S + min(qpos, S - 1u)) * qdim + h * hd;
     float lse_l2 = is_active ? (LD_F(b5, (b * S + qpos) * nh + h) * 1.4426950408889634) : 0.0;
 
-    float doreg[4], oreg[4], dqreg[4], qreg[4];
-    float dp = 0.0;
+    float doreg[4], dqreg[4], qreg[4];
     for (uint j = 0u; j < 4u; j++) {
         uint idx = lx + j * 32u;
         doreg[j] = (is_active && idx < hd) ? LD_F(b4, qrow + idx) : 0.0;
-        oreg[j]  = (is_active && idx < hd) ? LD_F(b3, qrow + idx) : 0.0;
         qreg[j]  = (is_active && idx < hd) ? LD_F(b0, qrow + idx) : 0.0;
         dqreg[j] = 0.0;
-        dp += doreg[j] * oreg[j];
     }
-    float D = subgroupAdd(dp);
-    if (is_active && lx == 0u) ST_F(b7, (b * S + qpos) * nh + h, D);
+    float D = is_active ? LD_F(b7, (b * S + qpos) * nh + h) : 0.0;
 
     for (uint t0 = 0u; t0 <= q_max; t0 += 16u) {
         uint t_end = min(16u, q_max - t0 + 1u);
@@ -1323,7 +1333,7 @@ void main() {
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 shared float g_ar[16][16];
 void main() {
-    uint BS = pc.p0, d = pc.p1, n_comp = pc.p2, has_p = pc.p3, fuse_rms = pc.p5;
+    uint BS = pc.p0, d = pc.p1, n_comp = pc.p2, has_p = pc.p3, fuse_rms = pc.p5, pool_f16 = pc.p6;
     float eps = uintBitsToFloat(pc.p4);
     uint K = n_comp + has_p;
     uint r = gl_WorkGroupID.x;
@@ -1344,11 +1354,14 @@ void main() {
 
         #define AR_FWD_LOAD(k) if ((k) < K) { \
             uint sb_ = ((k) < n_comp) ? (((k) * BS + r) * d) : ob; \
+            uint sb2_ = sb_ >> 1; \
             vec2 a0_ = vec2(0.0), a1_ = vec2(0.0); \
-            if (h0) a0_ = ((k) < n_comp) ? vec2(LD_F(b0, sb_ + c0), LD_F(b0, sb_ + c0 + 1u)) \
-                                         : vec2(LD_F(b1, sb_ + c0), LD_F(b1, sb_ + c0 + 1u)); \
-            if (h1) a1_ = ((k) < n_comp) ? vec2(LD_F(b0, sb_ + c1), LD_F(b0, sb_ + c1 + 1u)) \
-                                         : vec2(LD_F(b1, sb_ + c1), LD_F(b1, sb_ + c1 + 1u)); \
+            if (h0) a0_ = ((k) < n_comp) \
+                ? ((pool_f16 != 0u) ? unpackHalf2x16(b0.u[sb2_ + i2_0]) : vec2(LD_F(b0, sb_ + c0), LD_F(b0, sb_ + c0 + 1u))) \
+                : vec2(LD_F(b1, sb_ + c0), LD_F(b1, sb_ + c0 + 1u)); \
+            if (h1) a1_ = ((k) < n_comp) \
+                ? ((pool_f16 != 0u) ? unpackHalf2x16(b0.u[sb2_ + i2_1]) : vec2(LD_F(b0, sb_ + c1), LD_F(b0, sb_ + c1 + 1u))) \
+                : vec2(LD_F(b1, sb_ + c1), LD_F(b1, sb_ + c1 + 1u)); \
             s0[k] = a0_; s1[k] = a1_; \
             float ss_ = dot(a0_, a0_) + dot(a1_, a1_); \
             float dw_ = dot(w0, a0_) + dot(w1, a1_); \
@@ -1426,7 +1439,15 @@ void main() {
         float ss = 0.0, dot_w = 0.0;
         uint sbase = (k < n_comp) ? ((k * BS + r) * d) : (r * d);
         for (uint i = tid; i < d; i += 256u) {
-            float sv = (k < n_comp) ? LD_F(b0, sbase + i) : LD_F(b1, sbase + i);
+            float sv;
+            if (k < n_comp) {
+                if (pool_f16 != 0u) {
+                    vec2 pv = unpackHalf2x16(b0.u[(sbase + i) >> 1]);
+                    sv = ((i & 1u) != 0u) ? pv.y : pv.x;
+                } else sv = LD_F(b0, sbase + i);
+            } else {
+                sv = LD_F(b1, sbase + i);
+            }
             ss += sv * sv;
             dot_w += LD_F(b2, i) * sv;
         }
@@ -1457,7 +1478,16 @@ void main() {
     for (uint i = tid; i < d; i += 256u) {
         float acc = 0.0;
         for (uint k = 0u; k < K; k++) {
-            float sv = (k < n_comp) ? LD_F(b0, (k * BS + r) * d + i) : LD_F(b1, ob + i);
+            float sv;
+            if (k < n_comp) {
+                uint off = (k * BS + r) * d + i;
+                if (pool_f16 != 0u) {
+                    vec2 pv = unpackHalf2x16(b0.u[off >> 1]);
+                    sv = ((i & 1u) != 0u) ? pv.y : pv.x;
+                } else sv = LD_F(b0, off);
+            } else {
+                sv = LD_F(b1, ob + i);
+            }
             acc += alpha[k] * sv;
         }
         ST_F(b3, ob + i, acc);
@@ -1493,7 +1523,7 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 shared float g_ar[16][16];
 shared float s_meta[32]; /* 0..7=inv, 8..15=alpha, 16..23=z, 24..31=dz */
 void main() {
-    uint BS = pc.p0, d = pc.p1, n_comp = pc.p2, has_p = pc.p3;
+    uint BS = pc.p0, d = pc.p1, n_comp = pc.p2, has_p = pc.p3, pool_f16 = pc.p6;
     uint K = n_comp + has_p;
     uint r = gl_WorkGroupID.x;
     if (r >= BS) return;
@@ -1525,10 +1555,13 @@ void main() {
 
         #define AR_BWD_LOAD(k, a0v, a1v) if ((k) < K) { \
             uint sb_ = ((k) < n_comp) ? (((k) * BS + r) * d) : rb; \
-            if (h0) a0v = ((k) < n_comp) ? vec2(LD_F(b0, sb_ + c0), LD_F(b0, sb_ + c0 + 1u)) \
-                                         : vec2(LD_F(b1, sb_ + c0), LD_F(b1, sb_ + c0 + 1u)); \
-            if (h1) a1v = ((k) < n_comp) ? vec2(LD_F(b0, sb_ + c1), LD_F(b0, sb_ + c1 + 1u)) \
-                                         : vec2(LD_F(b1, sb_ + c1), LD_F(b1, sb_ + c1 + 1u)); \
+            uint sb2_ = sb_ >> 1; \
+            if (h0) a0v = ((k) < n_comp) \
+                ? ((pool_f16 != 0u) ? unpackHalf2x16(b0.u[sb2_ + i2_0]) : vec2(LD_F(b0, sb_ + c0), LD_F(b0, sb_ + c0 + 1u))) \
+                : vec2(LD_F(b1, sb_ + c0), LD_F(b1, sb_ + c0 + 1u)); \
+            if (h1) a1v = ((k) < n_comp) \
+                ? ((pool_f16 != 0u) ? unpackHalf2x16(b0.u[sb2_ + i2_1]) : vec2(LD_F(b0, sb_ + c1), LD_F(b0, sb_ + c1 + 1u))) \
+                : vec2(LD_F(b1, sb_ + c1), LD_F(b1, sb_ + c1 + 1u)); \
             float wdp_ = subgroupAdd(dot(dy0, a0v) + dot(dy1, a1v)); \
             if (subgroupElect()) g_ar[k][sg] = wdp_; \
         }
@@ -1587,7 +1620,15 @@ void main() {
         float dp = 0.0;
         uint sbase = (k < n_comp) ? ((k * BS + r) * d) : rb;
         for (uint i = tid; i < d; i += 256u) {
-            float sv = (k < n_comp) ? LD_F(b0, sbase + i) : LD_F(b1, sbase + i);
+            float sv;
+            if (k < n_comp) {
+                if (pool_f16 != 0u) {
+                    vec2 pv = unpackHalf2x16(b0.u[(sbase + i) >> 1]);
+                    sv = ((i & 1u) != 0u) ? pv.y : pv.x;
+                } else sv = LD_F(b0, sbase + i);
+            } else {
+                sv = LD_F(b1, sbase + i);
+            }
             dp += LD_F(b3, rb + i) * sv;
         }
         float ga_k = wg_sum(dp, tid, 256u);
@@ -1613,7 +1654,11 @@ void main() {
             float dz_k  = s_meta[24u + k];
             if (k < n_comp) {
                 uint off = (k * BS + r) * d + i;
-                float s_i = LD_F(b0, off);
+                float s_i;
+                if (pool_f16 != 0u) {
+                    vec2 pv = unpackHalf2x16(b0.u[off >> 1]);
+                    s_i = ((i & 1u) != 0u) ? pv.y : pv.x;
+                } else s_i = LD_F(b0, off);
                 float ds_i = al_k * dy_i + dz_k * inv_k * (w_i - z_d * inv_k * s_i);
                 ST_F(b5, off, LD_F(b5, off) + ds_i);
             } else {
@@ -1636,7 +1681,7 @@ void main() {
 layout(local_size_x = 32, local_size_y = 16, local_size_z = 1) in;
 shared float s_col[16][32];
 void main() {
-    uint BS = pc.p0, d = pc.p1, n_comp = pc.p2, has_p = pc.p3;
+    uint BS = pc.p0, d = pc.p1, n_comp = pc.p2, has_p = pc.p3, pool_f16 = pc.p6;
     uint K = n_comp + has_p;
     uint lx = gl_LocalInvocationID.x;
     uint ly = gl_LocalInvocationID.y;
@@ -1647,7 +1692,16 @@ void main() {
             uint mb = r * 24u;
             uint zb = r * 8u;
             for (uint k = 0u; k < K; k++) {
-                float sv = (k < n_comp) ? LD_F(b0, (k * BS + r) * d + c) : LD_F(b1, r * d + c);
+                float sv;
+                if (k < n_comp) {
+                    uint off = (k * BS + r) * d + c;
+                    if (pool_f16 != 0u) {
+                        vec2 pv = unpackHalf2x16(b0.u[off >> 1]);
+                        sv = ((c & 1u) != 0u) ? pv.y : pv.x;
+                    } else sv = LD_F(b0, off);
+                } else {
+                    sv = LD_F(b1, r * d + c);
+                }
                 acc += LD_F(b3, zb + k) * LD_F(b2, mb + k) * sv;
             }
         }
@@ -1671,12 +1725,12 @@ void main() {
 #elif defined(OP_SCALE_ROWS_F16)
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 void main() {
-    uint BS = pc.p0, S = pc.p1, V_pad2 = pc.p2 >> 1, per_tok = pc.p3;
+    uint BS = pc.p0, S = pc.p1, V_pad2 = pc.p2 >> 1, per_tok = pc.p3, row_off = pc.p4;
     uint idx = gl_GlobalInvocationID.x;
     uint total = BS * V_pad2;
     if (idx >= total) return;
     uint tok = idx / V_pad2;
-    float sc = (per_tok != 0u) ? LD_F(b1, tok) : LD_F(b1, tok / S);
+    float sc = (per_tok != 0u) ? LD_F(b1, tok) : LD_F(b1, (tok + row_off) / S);
     b0.u[idx] = packHalf2x16(unpackHalf2x16(b0.u[idx]) * sc);
 }
 
@@ -1698,6 +1752,7 @@ void main() {
     float rho_keep = uintBitsToFloat(pc.p1);
     float drop_top_frac = uintBitsToFloat(pc.p2);
     uint has_ref = pc.p3;
+    uint accum_stats = pc.p4;
     uint tid = gl_LocalInvocationID.x;
 
     float mn = 1e30, mx = -1e30, raw_sum = 0.0;
@@ -1719,7 +1774,7 @@ void main() {
 
     if (total_val == 0u) {
         for (uint i = tid; i < BS; i += 256u) b3.u[i] = 0u;
-        if (tid == 0u) {
+        if (tid == 0u && accum_stats == 0u) {
             ST_F(b4, 0u, 0.0); ST_F(b4, 1u, 0.0); ST_F(b4, 2u, 0.0); ST_F(b4, 3u, 0.0);
         }
         return;
@@ -1731,10 +1786,14 @@ void main() {
             ST_F(b3, i, (int(b2.u[i]) >= 0) ? 1.0 : 0.0);
         }
         if (tid == 0u) {
-            ST_F(b4, 0u, float(total_val));
-            ST_F(b4, 1u, total_raw);
-            ST_F(b4, 2u, total_raw);
-            ST_F(b4, 3u, float(total_val));
+            float p0s = (accum_stats != 0u) ? LD_F(b4, 0u) : 0.0;
+            float p1s = (accum_stats != 0u) ? LD_F(b4, 1u) : 0.0;
+            float p2s = (accum_stats != 0u) ? LD_F(b4, 2u) : 0.0;
+            float p3s = (accum_stats != 0u) ? LD_F(b4, 3u) : 0.0;
+            ST_F(b4, 0u, p0s + float(total_val));
+            ST_F(b4, 1u, p1s + total_raw);
+            ST_F(b4, 2u, p2s + total_raw);
+            ST_F(b4, 3u, p3s + float(total_val));
         }
         return;
     }
@@ -1795,10 +1854,14 @@ void main() {
     float total_kept = wg_sum(float(k_cnt), tid, 256u);
     float total_kloss = wg_sum(k_loss, tid, 256u);
     if (tid == 0u) {
-        ST_F(b4, 0u, total_kept);
-        ST_F(b4, 1u, total_kloss);
-        ST_F(b4, 2u, total_raw);
-        ST_F(b4, 3u, float(total_val));
+        float p0s = (accum_stats != 0u) ? LD_F(b4, 0u) : 0.0;
+        float p1s = (accum_stats != 0u) ? LD_F(b4, 1u) : 0.0;
+        float p2s = (accum_stats != 0u) ? LD_F(b4, 2u) : 0.0;
+        float p3s = (accum_stats != 0u) ? LD_F(b4, 3u) : 0.0;
+        ST_F(b4, 0u, p0s + total_kept);
+        ST_F(b4, 1u, p1s + total_kloss);
+        ST_F(b4, 2u, p2s + total_raw);
+        ST_F(b4, 3u, p3s + float(total_val));
     }
 }
 
@@ -1958,7 +2021,10 @@ void main() {
         cnt += s_as_chunk;
         barrier();
     }
-    if (tid == 0u) b2.u[e] += cnt;
+    if (tid == 0u) {
+        b2.u[e] += cnt;
+        b3.u[e] = min(cnt, C_cap);
+    }
 }
 
 /* ============================================================================
@@ -2188,6 +2254,110 @@ void main() {
         uint out_i = e * d + c;
         ST_F(b3, out_i, LD_F(b3, out_i) + acc);
     }
+}
+
+/* ============================================================================
+ * 36. OP_MUON_AOL_ROWS: Turbo-Muon (arXiv:2512.04632) AOL scaling vector
+ *     p0 = gdim (M<=N ? M : N). b0 = A [B, gdim, gdim], b1 = s [B, gdim]
+ *     Dispatch: (gdim, B, 1)
+ * ============================================================================ */
+#elif defined(OP_MUON_AOL_ROWS)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+void main() {
+    uint g = pc.p0;
+    uint r = gl_WorkGroupID.x;
+    uint b = gl_WorkGroupID.y;
+    if (r >= g) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint base = (b * g + r) * g;
+    float sum_a = 0.0;
+    for (uint c = tid; c < g; c += 256u) sum_a += abs(LD_F(b0, base + c));
+    float tot = wg_sum(sum_a, tid, 256u);
+    if (tid == 0u) ST_F(b1, b * g + r, inversesqrt(max(tot, 1e-7)));
+}
+
+/* ============================================================================
+ * 37. OP_MUON_AOL_APPLY: Apply s[i]*s[j] to A[B,g,g] and pack FP16 A_f16
+ *     p0 = gdim (even). b0 = A [B, g, g], b1 = s [B, g], b2 = A_f16 [B, g, g/2]
+ *     Dispatch: (gdim, B, 1)
+ * ============================================================================ */
+#elif defined(OP_MUON_AOL_APPLY)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+void main() {
+    uint g = pc.p0;
+    uint g2 = g >> 1;
+    uint r = gl_WorkGroupID.x;
+    uint b = gl_WorkGroupID.y;
+    if (r >= g) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint sb = b * g;
+    float sr = LD_F(b1, sb + r);
+    uint abase = (sb + r) * g;
+    uint hbase = (sb + r) * g2;
+    for (uint c2 = tid; c2 < g2; c2 += 256u) {
+        uint c = c2 << 1;
+        float v0 = LD_F(b0, abase + c)      * sr * LD_F(b1, sb + c);
+        float v1 = LD_F(b0, abase + c + 1u) * sr * LD_F(b1, sb + c + 1u);
+        ST_F(b0, abase + c,      v0);
+        ST_F(b0, abase + c + 1u, v1);
+        b2.u[hbase + c2] = packHalf2x16(vec2(v0, v1));
+    }
+}
+
+/* ============================================================================
+ * 38. OP_MUON_AOL_X: Apply row (M<=N) or col (M>N) AOL scale s to X & pack FP16
+ *     p0 = M, p1 = N (even), p2 = scale_rows (1 if M<=N else 0)
+ *     b0 = X [B, M, N], b1 = s [B, g], b2 = X_f16 [B, M, N/2]
+ *     Dispatch: (M, B, 1)
+ * ============================================================================ */
+#elif defined(OP_MUON_AOL_X)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+void main() {
+    uint M = pc.p0, N = pc.p1, scale_rows = pc.p2;
+    uint N2 = N >> 1;
+    uint r = gl_WorkGroupID.x;
+    uint b = gl_WorkGroupID.y;
+    if (r >= M) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint xbase = (b * M + r) * N;
+    uint hbase = (b * M + r) * N2;
+    if (scale_rows != 0u) {
+        float sr = LD_F(b1, b * M + r);
+        for (uint c2 = tid; c2 < N2; c2 += 256u) {
+            uint c = c2 << 1;
+            float v0 = LD_F(b0, xbase + c)      * sr;
+            float v1 = LD_F(b0, xbase + c + 1u) * sr;
+            ST_F(b0, xbase + c,      v0);
+            ST_F(b0, xbase + c + 1u, v1);
+            b2.u[hbase + c2] = packHalf2x16(vec2(v0, v1));
+        }
+    } else {
+        uint sb = b * N;
+        for (uint c2 = tid; c2 < N2; c2 += 256u) {
+            uint c = c2 << 1;
+            float v0 = LD_F(b0, xbase + c)      * LD_F(b1, sb + c);
+            float v1 = LD_F(b0, xbase + c + 1u) * LD_F(b1, sb + c + 1u);
+            ST_F(b0, xbase + c,      v0);
+            ST_F(b0, xbase + c + 1u, v1);
+            b2.u[hbase + c2] = packHalf2x16(vec2(v0, v1));
+        }
+    }
+}
+
+/* ============================================================================
+ * 39. OP_MOE_GATE_GRAD_CENTER: Zero common-mode drift on router weight grads
+ *     p0 = E, p1 = d. b0 = d_w_gate [E, d]. Dispatch: ((d + 255) / 256, 1, 1)
+ * ============================================================================ */
+#elif defined(OP_MOE_GATE_GRAD_CENTER)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+void main() {
+    uint E = pc.p0, d = pc.p1;
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= d || E == 0u) return;
+    float sum = 0.0;
+    for (uint e = 0u; e < E; e++) sum += LD_F(b0, e * d + c);
+    float mean = sum / float(E);
+    for (uint e = 0u; e < E; e++) ST_F(b0, e * d + c, LD_F(b0, e * d + c) - mean);
 }
 
 #else

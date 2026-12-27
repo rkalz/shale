@@ -19,6 +19,7 @@ typedef struct {
     void      (*reset_kv)(void* ctx);
     int32_t   (*forward_token)(void* ctx, int32_t token, int32_t pos, float* out_logits);
     int       (*prefill_tokens)(void* ctx, const int32_t* tokens, int n_tokens, int32_t start_pos);
+    int       (*forward_burst)(void* ctx, int32_t first_token, int32_t start_pos, int n_steps, int32_t* out_toks);
     double    (*get_ffn_sparsity)(const void* ctx);
 } SilBackendOps;
 
@@ -30,6 +31,8 @@ void        sil_engine_free(SilEngine* e);
 void        sil_engine_reset_kv(SilEngine* e);
 int32_t     sil_engine_forward_token(SilEngine* e, int32_t token, int32_t pos, float* out_logits);
 int         sil_engine_prefill(SilEngine* e, const int32_t* tokens, int n_tokens, int32_t start_pos);
+int         sil_engine_can_burst(const SilEngine* e);
+int         sil_engine_forward_burst(SilEngine* e, int32_t first_token, int32_t start_pos, int n_steps, int32_t* out_toks);
 const char* sil_engine_name(const SilEngine* e);
 double      sil_engine_ffn_sparsity(const SilEngine* e);
 

@@ -660,7 +660,7 @@ function syncChatDropdowns(d) {
     }
     if (!chatInitDone) {
       const cf = $('chChatFmt'), mn = mSel.value || '';
-      if (cf) cf.checked = !(mn.includes('_base') || mn.includes('_s1') || mn.includes('_s2') || mn.includes('_s3'));
+      if (cf) cf.checked = !(mn.includes('_base') || mn.includes('_s1') || mn.includes('_s2') || mn.includes('_s3') || mn.includes('_step'));
     }
   }
   if (bSel.dataset.k !== bsKey) {
@@ -676,7 +676,7 @@ function syncChatDropdowns(d) {
   if (rpSel && rpSel.dataset.k !== rpKey) {
     const prev = rpSel.value;
     rpSel.dataset.k = rpKey;
-    const opts = ['<option value="all_v7">All v7 Packs (Multi)</option>']
+    const opts = ['<option value="all_v7">All Packs (Multi)</option>']
       .concat(rPacks.map(n => `<option value="${esc(n)}">${esc(n)}</option>`));
     rpSel.innerHTML = opts.join('');
     if (prev === 'all_v7' || rPacks.includes(prev)) rpSel.value = prev;
@@ -692,7 +692,7 @@ function autoPickBpe() {
                ((mn.includes('300m') || mn.includes('v6')) ? opts.find(o => o.includes('16k')) : opts.find(o => o.includes('8k')))) || opts[0];
   if (want) $('chBpe').value = want;
   const cf = $('chChatFmt');
-  if (cf) cf.checked = !(mn.includes('_base') || mn.includes('_s1') || mn.includes('_s2') || mn.includes('_s3'));
+  if (cf) cf.checked = !(mn.includes('_base') || mn.includes('_s1') || mn.includes('_s2') || mn.includes('_s3') || mn.includes('_step'));
 }
 $('chModel').onchange = autoPickBpe;
 function addChatMsg(cls, text, st) {

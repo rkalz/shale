@@ -16,7 +16,9 @@
 - [`SIL-FORMAT.md`](SIL-FORMAT.md) — Binary `.sil`, `.silckpt`, and `.silbpe` (`BPE1`/`BPE2`) file format specification
 - [`PORTING-PLAYBOOK.md`](PORTING-PLAYBOOK.md) — Hardware-first lessons from implemented backends + future target porting matrix (`AVX2/VNNI`, `ARM64 NEON`, Apple `Metal`, `GCN/RDNA`, `Intel Xe`, `RVV 1.0`)
 - [`DEAD-ENDS.md`](DEAD-ENDS.md) — Rejected, reverted, and non-default experiments with measured root causes
-- [`REFERENCES.md`](REFERENCES.md) — Formal papers and technical documentation mapped to Shale implementations
+- [`GLOSSARY.md`](GLOSSARY.md) — Plain-English glossary of LLM research, MoE, quantization, eval, and hardware abbreviations used in Shale
+- [`REFERENCES.md`](REFERENCES.md) — Formal papers and technical documentation for **model architecture, optimizer, quantization & kernel design**
+- [`DATA-SOURCES.md`](DATA-SOURCES.md) — Provenance ledger of **training corpora, open-source code repos, `.silrag` RAG packs & disjoint evaluation benchmarks**
 
 ---
 

@@ -23,6 +23,13 @@ int vk_wmma_train_sanity_check(const char* spv_dir);
 SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* tokens, size_t n_tokens,
                               const SilTrainOpts* opts, const char* spv_dir);
 
+/* Surgical offline MoE expert re-seeding directly on a VKCK .silckpt file (resets weights,
+ * router bias, NorMuon momentum m/v_row, and AdamW w_gate row state cleanly). */
+int vk_wmma_reseed_moe_ckpt(const char* in_ckpt, const char* out_ckpt,
+                            const int32_t* layers_arr, const int32_t* experts_arr,
+                            int n_targets, int mode_clone, float noise_scale,
+                            uint32_t seed, const char* out_fp32_sil);
+
 #ifdef __cplusplus
 }
 #endif

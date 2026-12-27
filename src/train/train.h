@@ -54,6 +54,7 @@ typedef struct {
     uint64_t        data_len;
     /* Wave 11: Rho-1 selective excess-loss token masking */
     float           rho_keep;
+    float           rho_drop_top;
     int             rho_after;
     const uint8_t*  rho_ref_u8;
     uint64_t        rho_ref_n;
@@ -74,10 +75,14 @@ typedef struct {
     /* RLVR / GRPO advantage-weighted policy optimization */
     int             grpo_mode;
     float           grpo_adv_clip;
+    int             grpo_norm_len;
     const int32_t*  grpo_in;
     const int32_t*  grpo_tgt;
     const float*    grpo_adv;
     size_t          grpo_n_seqs;
+    /* Wave 13: rolling FP32 snapshots for WSM + Selective Activation Checkpointing */
+    int             ckpt_keep;
+    int             sac_full_layers;
 } SilTrainOpts;
 
 /* Benchmarks Kepler 64x64 SGEMM and runs a 1-batch overfit gradient check. Returns 0 on pass. */

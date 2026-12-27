@@ -34,12 +34,14 @@ layout(push_constant) uniform Push {
     uint M;
     uint N;
     uint K;
-    uint accum; /* 0 = C = A*B, 1 = C += A*B */
+    uint accum;    /* 0 = C = A*B, 1 = C += A*B */
+    uint dyn_mode; /* 0 = static, 1 = skip m0>=cnt[batch], 2 = clamp k_end=cnt[batch] */
 } pc;
 
 layout(std430, set = 0, binding = 0) readonly buffer BufA { uvec4 data[]; } A;
 layout(std430, set = 0, binding = 1) readonly buffer BufB { uvec4 data[]; } B;
 layout(std430, set = 0, binding = 2) buffer BufC { float data[]; } C;
+layout(std430, set = 0, binding = 3) readonly buffer BufCnt { uint cnt[]; } Cnt;
 
 #if WMMA_MODE == 2
 shared uvec4 sA[32 * 9];
@@ -70,13 +72,23 @@ void main() {
     uint tiles_per = (k_tiles + gl_NumWorkGroups.z - 1u) / gl_NumWorkGroups.z;
     uint k_beg = (gl_WorkGroupID.z * tiles_per) << 5;
     uint k_end = min(k_beg + (tiles_per << 5), pc.K);
+    uint active_k = pc.K;
     uint a_base = 0u;
     uint b_base = 0u;
     uint c_base = gl_WorkGroupID.z * pc.M * pc.N;
 #else
     uint k_beg = 0u;
     uint k_end = pc.K;
+    uint active_k = pc.K;
     uint batch = gl_WorkGroupID.z;
+    if (pc.dyn_mode == 1u) {
+        uint active_m = min(Cnt.cnt[batch], pc.M);
+        if (m0 >= active_m) return;
+    } else if (pc.dyn_mode == 2u) {
+        active_k = min(Cnt.cnt[batch], pc.K);
+        if (active_k == 0u && pc.accum != 0u) return;
+        k_end = active_k;
+    }
 #if WMMA_MODE == 2
     uint a_base = batch * pc.K * M8;
 #else
@@ -123,7 +135,7 @@ void main() {
             {
                 uint kr = idx >> 3;   /* 0..31 */
                 uint m8 = idx & 7u;   /* 0..7 */
-                uvec4 av = ((k0 + kr) < pc.K && ((m0 >> 3) + m8) < M8)
+                uvec4 av = ((k0 + kr) < active_k && ((m0 >> 3) + m8) < M8)
                     ? A.data[a_base + (k0 + kr) * M8 + ((m0 >> 3) + m8)]
                     : uvec4(0u);
                 sA[kr * 9u + m8] = av;
@@ -152,7 +164,7 @@ void main() {
             {
                 uint kr = idx >> 3;   /* 0..31 */
                 uint n8 = idx & 7u;   /* 0..7 */
-                uvec4 bv = ((k0 + kr) < pc.K && ((n0 >> 3) + n8) < N8)
+                uvec4 bv = ((k0 + kr) < active_k && ((n0 >> 3) + n8) < N8)
                     ? B.data[b_base + (k0 + kr) * N8 + ((n0 >> 3) + n8)]
                     : uvec4(0u);
                 sB[kr * 9u + n8] = bv;
@@ -208,12 +220,14 @@ layout(push_constant) uniform Push {
     uint M;
     uint N;
     uint K;
-    uint accum; /* 0 = C = A*B, 1 = C += A*B */
+    uint accum;    /* 0 = C = A*B, 1 = C += A*B */
+    uint dyn_mode; /* 0 = static, 1 = skip m0>=cnt[batch], 2 = clamp k_end=cnt[batch] */
 } pc;
 
 layout(std430, set = 0, binding = 0) readonly buffer BufA { uvec4 data[]; } A;
 layout(std430, set = 0, binding = 1) readonly buffer BufB { uvec4 data[]; } B;
 layout(std430, set = 0, binding = 2) buffer BufC { float data[]; } C;
+layout(std430, set = 0, binding = 3) readonly buffer BufCnt { uint cnt[]; } Cnt;
 
 /* Padding of +1 uvec4 (+8 FP16 = 16 B) per row avoids LDS bank conflicts.
  * Layout A:
@@ -244,7 +258,7 @@ shared uvec4 sB[32 * 17];
     if (WMMA_MODE == 2) { \
         uint kr_ = idx >> 4; \
         uint m8_ = idx & 15u; \
-        dst_var = (((k_pos) + kr_) < pc.K && ((m0 >> 3) + m8_) < M8) \
+        dst_var = (((k_pos) + kr_) < active_k && ((m0 >> 3) + m8_) < M8) \
             ? A.data[a_base + ((k_pos) + kr_) * M8 + ((m0 >> 3) + m8_)] : uvec4(0u); \
     } else { \
         uint r_  = idx >> 2; \
@@ -264,7 +278,7 @@ shared uvec4 sB[32 * 17];
     } else { \
         uint kr_ = idx >> 4; \
         uint n8_ = idx & 15u; \
-        dst_var = (((k_pos) + kr_) < pc.K && ((n0 >> 3) + n8_) < N8) \
+        dst_var = (((k_pos) + kr_) < active_k && ((n0 >> 3) + n8_) < N8) \
             ? B.data[b_base + ((k_pos) + kr_) * N8 + ((n0 >> 3) + n8_)] : uvec4(0u); \
     } \
 } while (false)
@@ -296,13 +310,23 @@ void main() {
     uint tiles_per = (k_tiles + gl_NumWorkGroups.z - 1u) / gl_NumWorkGroups.z;
     uint k_beg = (gl_WorkGroupID.z * tiles_per) << 5;
     uint k_end = min(k_beg + (tiles_per << 5), pc.K);
+    uint active_k = pc.K;
     uint a_base = 0u;
     uint b_base = 0u;
     uint c_base = gl_WorkGroupID.z * pc.M * pc.N;
 #else
     uint k_beg = 0u;
     uint k_end = pc.K;
+    uint active_k = pc.K;
     uint batch = gl_WorkGroupID.z;
+    if (pc.dyn_mode == 1u) {
+        uint active_m = min(Cnt.cnt[batch], pc.M);
+        if (m0 >= active_m) return;
+    } else if (pc.dyn_mode == 2u) {
+        active_k = min(Cnt.cnt[batch], pc.K);
+        if (active_k == 0u && pc.accum != 0u) return;
+        k_end = active_k;
+    }
 #if WMMA_MODE == 2
     uint a_base = batch * pc.K * M8;
 #else

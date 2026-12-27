@@ -176,51 +176,54 @@ static int32_t wrap_d3d12_pc_fwd(void* ctx, int32_t tok, int32_t pos, float* out
 static int wrap_d3d12_pc_prefill(void* ctx, const int32_t* tokens, int n_tokens, int32_t start_pos) {
     return d3d12_pc_prefill_tokens((SilD3d12PcState*)ctx, tokens, n_tokens, start_pos);
 }
+static int wrap_d3d12_pc_burst(void* ctx, int32_t first_token, int32_t start_pos, int n_steps, int32_t* out_toks) {
+    return d3d12_pc_forward_burst((SilD3d12PcState*)ctx, first_token, start_pos, n_steps, out_toks);
+}
 static double wrap_d3d12_pc_sparsity(const void* ctx) { (void)ctx; return 0.0; }
 #endif
 
 static const SilBackendOps g_backends[] = {
     { "scalar", "Portable ISO C99 reference (zero SIMD/OS/GPU deps)", 0,
-      wrap_scalar_create, wrap_scalar_free, wrap_scalar_reset, wrap_scalar_fwd, wrap_scalar_prefill, wrap_scalar_sparsity },
+      wrap_scalar_create, wrap_scalar_free, wrap_scalar_reset, wrap_scalar_fwd, wrap_scalar_prefill, NULL, wrap_scalar_sparsity },
 #if SIL_HAVE_X86_AVX2
     { "avx2", "Raptor Lake i7-13700K AVX2 + FMA3 + F16C + sparse W2^T", 1,
-      wrap_avx2_create, wrap_avx2_free, wrap_avx2_reset, wrap_avx2_fwd, wrap_avx2_prefill, wrap_avx2_sparsity },
+      wrap_avx2_create, wrap_avx2_free, wrap_avx2_reset, wrap_avx2_fwd, wrap_avx2_prefill, NULL, wrap_avx2_sparsity },
     { "avx2_vnni", "Raptor Lake 256-bit vpshufb INT8 + AVX-VNNI vpdpbusd", 1,
-      wrap_avx2_vnni_create, wrap_avx2_free, wrap_avx2_reset, wrap_avx2_fwd, wrap_avx2_prefill, wrap_avx2_sparsity },
+      wrap_avx2_vnni_create, wrap_avx2_free, wrap_avx2_reset, wrap_avx2_fwd, wrap_avx2_prefill, NULL, wrap_avx2_sparsity },
 #endif
 #if SIL_HAVE_D3D12_PC
     { "rdna3", "AMD Radeon RX 7900 XTX (D3D12 SM 6.6 Wave32 DXIL, Win+WSL2)", 1,
-      wrap_rdna3_create, wrap_d3d12_pc_free, wrap_d3d12_pc_reset, wrap_d3d12_pc_fwd, wrap_d3d12_pc_prefill, wrap_d3d12_pc_sparsity },
+      wrap_rdna3_create, wrap_d3d12_pc_free, wrap_d3d12_pc_reset, wrap_d3d12_pc_fwd, wrap_d3d12_pc_prefill, NULL, wrap_d3d12_pc_sparsity },
     { "rdna3_burst", "AMD Radeon RX 7900 XTX (D3D12 SM 6.6 Wave32 Burst)", 1,
-      wrap_rdna3_burst_create, wrap_d3d12_pc_free, wrap_d3d12_pc_reset, wrap_d3d12_pc_fwd, wrap_d3d12_pc_prefill, wrap_d3d12_pc_sparsity },
+      wrap_rdna3_burst_create, wrap_d3d12_pc_free, wrap_d3d12_pc_reset, wrap_d3d12_pc_fwd, wrap_d3d12_pc_prefill, wrap_d3d12_pc_burst, wrap_d3d12_pc_sparsity },
     { "xe", "Intel UHD Graphics 770 (D3D12 SM 6.6 Wave16 DXIL, Win+WSL2)", 1,
-      wrap_xe_create, wrap_d3d12_pc_free, wrap_d3d12_pc_reset, wrap_d3d12_pc_fwd, wrap_d3d12_pc_prefill, wrap_d3d12_pc_sparsity },
+      wrap_xe_create, wrap_d3d12_pc_free, wrap_d3d12_pc_reset, wrap_d3d12_pc_fwd, wrap_d3d12_pc_prefill, NULL, wrap_d3d12_pc_sparsity },
 #endif
 #if SIL_HAVE_JAGUAR
     { "jaguar", "Xbox One S AMD Jaguar 6C AVX1 + F16C + L2-Padded", 1,
-      wrap_jaguar_create, wrap_jaguar_free, wrap_jaguar_reset, wrap_jaguar_fwd, wrap_jaguar_prefill, wrap_jaguar_sparsity },
+      wrap_jaguar_create, wrap_jaguar_free, wrap_jaguar_reset, wrap_jaguar_fwd, wrap_jaguar_prefill, NULL, wrap_jaguar_sparsity },
     { "jaguar_int8", "Xbox One S AMD Jaguar 6C SSSE3 pshufb INT8 LUT", 1,
-      wrap_jaguar_int8_create, wrap_jaguar_free, wrap_jaguar_reset, wrap_jaguar_fwd, wrap_jaguar_prefill, wrap_jaguar_sparsity },
+      wrap_jaguar_int8_create, wrap_jaguar_free, wrap_jaguar_reset, wrap_jaguar_fwd, wrap_jaguar_prefill, NULL, wrap_jaguar_sparsity },
 #endif
 #if SIL_HAVE_D3D12
     { "d3d12", "Xbox One S AMD GCN 1.1 Direct3D 12 Compute (12 CU)", 1,
-      wrap_d3d12_create, wrap_d3d12_free, wrap_d3d12_reset, wrap_d3d12_fwd, wrap_d3d12_prefill, wrap_d3d12_sparsity },
+      wrap_d3d12_create, wrap_d3d12_free, wrap_d3d12_reset, wrap_d3d12_fwd, wrap_d3d12_prefill, NULL, wrap_d3d12_sparsity },
 #endif
 #if SIL_HAVE_X86_AVX1
     { "cpu", "x86-64 Ivy Bridge AVX1 + F16C + sparse W2^T", 1,
-      wrap_cpu_avx_create, wrap_cpu_free, wrap_cpu_reset, wrap_cpu_fwd, wrap_cpu_prefill, wrap_cpu_sparsity },
+      wrap_cpu_avx_create, wrap_cpu_free, wrap_cpu_reset, wrap_cpu_fwd, wrap_cpu_prefill, NULL, wrap_cpu_sparsity },
     { "cpu_int8", "x86-64 SSSE3 pshufb 16-way INT8 LUT", 1,
-      wrap_cpu_int8_create, wrap_cpu_free, wrap_cpu_reset, wrap_cpu_fwd, wrap_cpu_prefill, wrap_cpu_sparsity },
+      wrap_cpu_int8_create, wrap_cpu_free, wrap_cpu_reset, wrap_cpu_fwd, wrap_cpu_prefill, NULL, wrap_cpu_sparsity },
 #endif
 #if SIL_HAVE_OPENCL
     { "mega", "NVIDIA GT 740M (Kepler sm_35 2-SMX persistent megakernel)", 1,
-      wrap_mega_create, wrap_gpu_free, wrap_gpu_reset, wrap_gpu_fwd, wrap_gpu_prefill, wrap_gpu_sparsity },
+      wrap_mega_create, wrap_gpu_free, wrap_gpu_reset, wrap_gpu_fwd, wrap_gpu_prefill, NULL, wrap_gpu_sparsity },
     { "gt740m", "NVIDIA GT 740M (Kepler sm_35 fused PTX kernels)", 1,
-      wrap_gt740m_create, wrap_gpu_free, wrap_gpu_reset, wrap_gpu_fwd, wrap_gpu_prefill, wrap_gpu_sparsity },
+      wrap_gt740m_create, wrap_gpu_free, wrap_gpu_reset, wrap_gpu_fwd, wrap_gpu_prefill, NULL, wrap_gpu_sparsity },
     { "hd4000", "Intel HD Graphics 4000 (1-WG SLM megakernel / zero-copy OpenCL)", 1,
-      wrap_hd4000_create, wrap_gpu_free, wrap_gpu_reset, wrap_gpu_fwd, wrap_gpu_prefill, wrap_gpu_sparsity },
+      wrap_hd4000_create, wrap_gpu_free, wrap_gpu_reset, wrap_gpu_fwd, wrap_gpu_prefill, NULL, wrap_gpu_sparsity },
     { "hd4000_mega", "Intel HD Graphics 4000 (explicit Gen7 1-WG persistent megakernel)", 1,
-      wrap_hd4000_mega_create, wrap_gpu_free, wrap_gpu_reset, wrap_gpu_fwd, wrap_gpu_prefill, wrap_gpu_sparsity },
+      wrap_hd4000_mega_create, wrap_gpu_free, wrap_gpu_reset, wrap_gpu_fwd, wrap_gpu_prefill, NULL, wrap_gpu_sparsity },
 #endif
 };
 
@@ -287,6 +290,15 @@ int sil_engine_prefill(SilEngine* e, const int32_t* tokens, int n_tokens, int32_
         e->ops->forward_token(e->ctx, tokens[i], start_pos + i, NULL);
     }
     return 0;
+}
+
+int sil_engine_can_burst(const SilEngine* e) {
+    return (e && e->ops && e->ops->forward_burst != NULL) ? 1 : 0;
+}
+
+int sil_engine_forward_burst(SilEngine* e, int32_t first_token, int32_t start_pos, int n_steps, int32_t* out_toks) {
+    if (!e || !e->ops || !e->ops->forward_burst) return -1;
+    return e->ops->forward_burst(e->ctx, first_token, start_pos, n_steps, out_toks);
 }
 
 const char* sil_engine_name(const SilEngine* e) {
