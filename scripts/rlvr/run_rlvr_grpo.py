@@ -354,6 +354,8 @@ def main() -> int:
     ap.add_argument("--eval-dir", default=r"F:\shale-data\evals")
     ap.add_argument("--out-dir", default=r"F:\shale-data\rlvr\runs\exp0")
     ap.add_argument("--size", default="moe1.5b")
+    ap.add_argument("--rope-theta", type=float, default=50000.0,
+                    help="RoPE base frequency passed to shale --train")
     ap.add_argument("--rounds", type=int, default=4)
     ap.add_argument("--prompts-per-round", type=int, default=64)
     ap.add_argument("--target-groups", type=int, default=0,
@@ -584,7 +586,8 @@ def main() -> int:
             "--grpo", "--grpo-clip", str(args.grpo_clip),
             "--grpo-norm-len", str(args.grpo_norm_len),
             "--moe-bias-lr", "0", "--rho-keep", "1.0",
-            "--size", args.size, "--batch", str(args.batch), "--seq-len", str(args.seq_len),
+            "--size", args.size, "--rope-theta", f"{args.rope_theta:g}",
+            "--batch", str(args.batch), "--seq-len", str(args.seq_len),
             "--grad-accum", str(args.grad_accum), "--grad-ckpt", "--sac-full", "2",
             "--opt", "normuon", "--moe-pe-steps", "3", "--qknorm", "--vres", "--softcap", "--attnres", "--qat",
             "--lr", str(args.lr), "--min-lr", f"{min_lr:.8g}", "--lr-sched", "cosine",

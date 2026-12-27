@@ -41,8 +41,8 @@ def _check_path(label: str, path: Path, required_now: bool) -> bool:
 
 
 def _run_cmd(title: str, cmd: List[str], cwd: Path, dry_run: bool) -> None:
-    print(f"\n[STEP] {title}")
-    print("  $ " + " ".join(cmd))
+    print(f"\n[STEP] {title}", flush=True)
+    print("  $ " + " ".join(cmd), flush=True)
     if dry_run:
         return
     rc = subprocess.run(cmd, cwd=str(cwd), check=False).returncode
@@ -56,7 +56,7 @@ def main() -> int:
     ap.add_argument("--data-dir", default="/mnt/f/shale-data")
     ap.add_argument("--models-dir", default="/mnt/f/shale-data/models")
     ap.add_argument("--logs-dir", default="/mnt/f/shale-data/logs")
-    ap.add_argument("--shale-win", default=r"build\win\shale.exe")
+    ap.add_argument("--shale-win", default="build/win/shale.exe")
     ap.add_argument("--steps", default="all", help="Comma-separated subset or 'all'")
     ap.add_argument("--cooldown-steps", type=int, default=1500)
     ap.add_argument("--sft-steps", type=int, default=600)
@@ -218,12 +218,12 @@ def main() -> int:
             [
                 sys.executable, "scripts/rlvr/run_rft_star.py",
                 "--shale", shale,
-                "--model", w(f"{post_sft_pfx}_t158.sil"),
-                "--bpe", w(str(bpe)),
-                "--rlvr-dir", w(str(data / "rlvr")),
+                "--model", f"{post_sft_pfx}_t158.sil",
+                "--bpe", str(bpe),
+                "--rlvr-dir", str(data / "rlvr"),
                 "--backend", "rdna3_burst", "--include-expanded", "--balance-domains",
                 "--max-prompts", "256", "--n-samples", "16",
-                "--out", w(str(rft_out)),
+                "--out", str(rft_out),
             ],
             repo, args.dry_run,
         )
@@ -251,17 +251,17 @@ def main() -> int:
         grpo_cmd = [
             sys.executable, "scripts/rlvr/run_rlvr_grpo.py",
             "--shale", shale,
-            "--model-init-fp32", w(f"{orpo_pfx}_fp32.sil"),
-            "--model-rollout", w(f"{orpo_pfx}_t158.sil"),
-            "--bpe", w(str(bpe)),
-            "--rlvr-dir", w(str(data / "rlvr")),
-            "--out-dir", w(str(grpo_dir)),
+            "--model-init-fp32", f"{orpo_pfx}_fp32.sil",
+            "--model-rollout", f"{orpo_pfx}_t158.sil",
+            "--bpe", str(bpe),
+            "--rlvr-dir", str(data / "rlvr"),
+            "--out-dir", str(grpo_dir),
             "--rounds", str(args.grpo_rounds),
             "--prompts-per-round", "48", "--group-size", "8", "--steps-per-round", "30",
-            "--batch", "2", "--seq-len", "2048", "--grad-accum", "8",
+            "--batch", "2", "--seq-len", "2048", "--grad-accum", "8", "--rope-theta", "50000",
             "--rollout-backend", "rdna3_burst", "--include-expanded",
             "--honeypot-frac", "0.10", "--claim-pair-frac", "0.08",
-            "--sft-anchor-file", w(str(sft_v5)), "--sft-anchor-count", "32",
+            "--sft-anchor-file", str(sft_v5), "--sft-anchor-count", "32",
             "--lr", "1e-5",
         ]
         if args.think_mode:
@@ -281,17 +281,18 @@ def main() -> int:
         )
         _run_cmd(
             "eval: --eval-useful --rag",
-            [shale, "--eval-useful", w(str(final_t158)), w(str(bpe)), "--rag", w(str(rag_all)), "--chat-fmt"],
+            [shale, "--eval-useful", w(str(final_t158)), w(str(bpe)), w(str(val_bal)), w(str(val_bal)),
+             "--rag", w(str(rag_all)), "--chat-fmt"],
             repo, args.dry_run,
         )
         _run_cmd(
             "eval: generalist (ARC-E, PIQA, HellaSwag, GSM8K, MBPP)",
             [
                 sys.executable, "scripts/eval/run_generalist_eval.py",
-                "--shale", shale, "--model", w(str(final_t158)), "--bpe", w(str(bpe)),
-                "--eval-dir", w(str(data / "evals")), "--rlvr-dir", w(str(data / "rlvr")),
+                "--shale", shale, "--model", str(final_t158), "--bpe", str(bpe),
+                "--eval-dir", str(data / "evals"), "--rlvr-dir", str(data / "rlvr"),
                 "--suite", "fast", "--backend", "rdna3", "--chat-fmt",
-                "--out", w(str(eval_res_dir / "shale_moe15b_v7_w14_grpo2_gen.json")),
+                "--out", str(eval_res_dir / "shale_moe15b_v7_w14_grpo2_gen.json"),
             ],
             repo, args.dry_run,
         )
@@ -299,10 +300,10 @@ def main() -> int:
             "eval: tier2 (17 MC incl. law + 5 Gen, batched --score-mc)",
             [
                 sys.executable, "scripts/eval/run_tier2_eval.py",
-                "--shale", shale, "--model", w(str(final_t158)), "--bpe", w(str(bpe)),
-                "--tier2-dir", w(str(data / "evals" / "tier2")),
+                "--shale", shale, "--model", str(final_t158), "--bpe", str(bpe),
+                "--tier2-dir", str(data / "evals" / "tier2"),
                 "--suite", "fast", "--backend", "rdna3", "--allow-gpu", "--chat-fmt",
-                "--out", w(str(eval_res_dir / "shale_moe15b_v7_w14_grpo2_t2.json")),
+                "--out", str(eval_res_dir / "shale_moe15b_v7_w14_grpo2_t2.json"),
             ],
             repo, args.dry_run,
         )
@@ -310,10 +311,10 @@ def main() -> int:
             "eval: honesty + paired True/False claim check",
             [
                 sys.executable, "scripts/eval/run_honesty_probe.py",
-                "--shale", shale, "--model", w(str(final_t158)), "--bpe", w(str(bpe)),
-                "--probe", w(str(honesty24)), "--claim-pairs", w(str(claim12)),
-                "--backend", "rdna3_burst",
-                "--out", w(str(eval_res_dir / "shale_moe15b_v7_w14_grpo2_honesty.json")),
+                "--shale", shale, "--model", str(final_t158), "--bpe", str(bpe),
+                "--probe", str(honesty24), "--claim-pairs", str(claim12),
+                "--backend", "rdna3_burst", "--allow-gpu", "--chat-fmt",
+                "--out", str(eval_res_dir / "shale_moe15b_v7_w14_grpo2_honesty.json"),
             ],
             repo, args.dry_run,
         )
