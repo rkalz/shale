@@ -20,6 +20,7 @@ import json
 import multiprocessing
 import os
 import random
+import re
 import struct
 import sys
 import time
@@ -139,6 +140,18 @@ def build_hf_to_silbpe_lut(tokenizer_json_path: Path, silbpe_path: Path) -> List
     return lut
 
 
+_OSI_LICENSE_SHINGLE_RE = re.compile(
+    r"(?:licensed under the apache license|permission is hereby granted free of charge|"
+    r"redistribution and use in source and binary forms|gnu general public license|"
+    r"without warranty of any kind|the software is provided as is|"
+    r"may not use this file|except in compliance with the license|obtain a copy of the license|"
+    r"www apache org licenses|unless required by applicable law|"
+    r"agreed to in writing software|software distributed under the license|"
+    r"distributed on an as is basis|warranties or conditions of any kind|"
+    r"either express or implied see the license|specific language governing permissions|apache license version 2)"
+)
+
+
 def build_val_16grams(step: int = 4) -> Set[Tuple[str, ...]]:
     """Build 16-word shingle set from val_v7_balanced.txt for pre-encode overlap scrubbing."""
     val_p = V7_DIR / "val_v7_balanced.txt"
@@ -147,8 +160,15 @@ def build_val_16grams(step: int = 4) -> Set[Tuple[str, ...]]:
     words = WORD_RE.findall(val_p.read_text(encoding="utf-8", errors="ignore").lower())
     if len(words) < 16:
         return set()
-    grams = {tuple(words[i : i + 16]) for i in range(0, len(words) - 15, step)}
-    log(f"[VAL-SCRUB] Loaded {len(grams):,} 16-word val shingles (step={step})")
+    grams: Set[Tuple[str, ...]] = set()
+    skipped_osi = 0
+    for i in range(0, len(words) - 15, step):
+        sh = tuple(words[i : i + 16])
+        if _OSI_LICENSE_SHINGLE_RE.search(" ".join(sh)):
+            skipped_osi += 1
+            continue
+        grams.add(sh)
+    log(f"[VAL-SCRUB] Loaded {len(grams):,} 16-word val shingles (step={step}, skipped_osi={skipped_osi})")
     return grams
 
 
@@ -177,11 +197,64 @@ def scrub_val_overlaps(text: str, val_grams: Set[Tuple[str, ...]]) -> Tuple[str,
 
 
 _SCRUB_VAL_GRAMS: Set[Tuple[str, ...]] = set()
+_SCRUB_FORUM_META: bool = False
+_FORUM_META_RE = re.compile(
+    r"(?:don'?t have (?:enough |the )?reputation|"
+    r"reputation to (?:comment|post|upvote|vote)|"
+    r"not sure (?:my|if the) title is|"
+    r"sorry if this is a (?:stupid|basic|duplicate) question|"
+    r"(?:marked|closed|closing|flagged) as (?:a )?duplicate|"
+    r"\b(?:up|down)vot(?:e|ed|es|ing)\b|"
+    r"\baccepted answer\b|"
+    r"\baccept (?:my|this|the) answer\b|"
+    r"\bflag this (?:post|question|answer)\b|"
+    r"closed as off[- ]topic|"
+    r"off[- ]topic for stack\s*(?:overflow|exchange))",
+    re.IGNORECASE,
+)
+
+
+def _strip_forum_meta_text(text: str) -> str:
+    if not _FORUM_META_RE.search(text):
+        return text
+    out_lines: List[str] = []
+    for ln in text.split("\n"):
+        if not _FORUM_META_RE.search(ln):
+            out_lines.append(ln)
+            continue
+        sents = re.split(r"(?<=[.!?])\s+", ln)
+        kept = [s for s in sents if not _FORUM_META_RE.search(s)]
+        if kept:
+            out_lines.append(" ".join(kept))
+    return "\n".join(out_lines)
+
+
+def _load_sft_replay_bytes(sft_path: Path) -> bytes:
+    """Load SFT replay text as UTF-8 bytes from either legacy .txt or structured .jsonl."""
+    if sft_path.suffix.lower() != ".jsonl":
+        return sft_path.read_bytes()
+    parts: List[str] = []
+    with sft_path.open("r", encoding="utf-8", errors="ignore") as f:
+        for ln in f:
+            ls = ln.strip()
+            if not ls:
+                continue
+            try:
+                obj = json.loads(ls)
+            except Exception:
+                continue
+            p = str(obj.get("prompt", ""))
+            r = str(obj.get("response", obj.get("completion", "")))
+            if p and r:
+                parts.append(f"{p}{r}\n\n")
+    return "".join(parts).encode("utf-8")
 
 
 def _scrub_chunk_bytes(blob: bytes) -> Tuple[str, int]:
-    """Worker helper for copy-on-write forked val-overlap scrubbing."""
+    """Worker helper for copy-on-write forked val-overlap and forum-meta scrubbing."""
     txt = blob.decode("utf-8", errors="ignore")
+    if _SCRUB_FORUM_META:
+        txt = _strip_forum_meta_text(txt)
     if not _SCRUB_VAL_GRAMS:
         return txt, 0
     return scrub_val_overlaps(txt, _SCRUB_VAL_GRAMS)
@@ -195,6 +268,7 @@ def encode_siltok_interleaved(
     sft_target_frac: float = 0.0,
     seed: int = 202613,
     val_grams: Optional[Set[Tuple[str, ...]]] = None,
+    scrub_forum_meta: bool = False,
 ) -> Dict[str, Any]:
     """Encode interleaved chunks into a u16 .siltok binary matching load_tok_cache_mmap()."""
     from tokenizers import Tokenizer  # type: ignore
@@ -229,7 +303,7 @@ def encode_siltok_interleaved(
     if sft_path and sft_path.exists() and sft_target_frac > 0.0:
         base_b = sum(per_dom_bytes.values())
         want_sft = int(base_b * sft_target_frac / max(0.05, 1.0 - sft_target_frac))
-        raw_sft = sft_path.read_bytes()
+        raw_sft = _load_sft_replay_bytes(sft_path)
         sft_got = 0
         while sft_got < want_sft and raw_sft:
             take = min(256 * 1024, want_sft - sft_got)
@@ -247,9 +321,10 @@ def encode_siltok_interleaved(
     val_docs_dropped = 0
     t0 = time.time()
 
-    use_fork = bool(val_grams) and len(pool) >= 64 and ("fork" in multiprocessing.get_all_start_methods())
-    global _SCRUB_VAL_GRAMS
+    use_fork = (bool(val_grams) or scrub_forum_meta) and len(pool) >= 64 and ("fork" in multiprocessing.get_all_start_methods())
+    global _SCRUB_VAL_GRAMS, _SCRUB_FORUM_META
     _SCRUB_VAL_GRAMS = val_grams if val_grams else set()
+    _SCRUB_FORUM_META = scrub_forum_meta
     n_workers = min(8, os.cpu_count() or 4)
     macro_batch = 64
     next_log = 2000
@@ -293,8 +368,8 @@ def encode_siltok_interleaved(
                 blobs = [blob for _dom, blob in pool[start : start + macro_batch]]
                 if executor is not None:
                     scrubbed = list(executor.map(_scrub_chunk_bytes, blobs))
-                elif val_grams:
-                    scrubbed = [scrub_val_overlaps(b.decode("utf-8", errors="ignore"), val_grams) for b in blobs]
+                elif val_grams or scrub_forum_meta:
+                    scrubbed = [_scrub_chunk_bytes(b) for b in blobs]
                 else:
                     scrubbed = [(b.decode("utf-8", errors="ignore"), 0) for b in blobs]
 
@@ -315,6 +390,7 @@ def encode_siltok_interleaved(
         if executor is not None:
             executor.shutdown(wait=True)
         _SCRUB_VAL_GRAMS = set()
+        _SCRUB_FORUM_META = False
 
     tmp.replace(out_path)
     dt = time.time() - t0

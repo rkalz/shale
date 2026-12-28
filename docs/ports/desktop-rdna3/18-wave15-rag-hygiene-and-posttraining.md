@@ -12,7 +12,7 @@
 | :--- | :--- | :--- |
 | **Branch / HEAD** | `wave15` (`8ff47f3`) | Synced with `origin/wave15` including side-thread audits (`024aee3`) |
 | **Active GPU run** | `shale_moe15b_v7_w15_p1` | `30,000 → 35,000` steps on RX 7900 XTX (`pretrain_v7_wave15_p1_32k.siltok`, 20 domains) |
-| **Latest pretrain check** | Step `30,450 / 35,000` | `loss=2.3770`, `11,263.5 tok/s`, `qat_a=1.00`; step `30,250` eval `val_loss=2.6455` / `val_ppl=14.09` |
+| **Latest pretrain check** | Step `30,750 / 35,000` | `loss=2.4451`, `11,222.7 tok/s`, `qat_a=1.00`; step `30,750` eval **`val_loss=2.6409` / `val_ppl=14.03`** |
 | **Live monitor** | `shale_monitor.exe` | `http://localhost:8138` watching `F:\shale-data\logs\v7_moe15b_w15_p1.log` |
 | **`build\win\shale.exe`** | Untouched (in use) | Do **not** rebuild until step `35,000` finishes |
 | **Pending Windows rebuild** | `build\win\shale_chat.exe` | Temporary gitignored chat binary holding latest C fixes; delete after rebuilding `build\win\shale.exe` |
@@ -30,6 +30,12 @@
   - Active-turn `Context:` splicing + `--rag-query`.
   - Rare-entity 1-word title boost, short-doc length floor, and generalized capitalized-entity anchoring (`CAND_K=96`).
   - Structural Adaptive-RAG intent gate (`rag_should_skip_query()`) skipping BM25 injection on pure creative requests, pleasantries, and meta-chat turns.
+- **Desktop Monitor resident server proxy (`src/ui/desktop/monitor_serve_proxy.cpp`):** Proxies `/api/chat` to a persistent local `shale.exe --serve` child on `g_cfg.port + 1` (reusing KV prefix cache across multi-turn chats, respawning only on config change/exit, with clean fallback to one-shot `--generate` and `shutdown_chat_server()` on exit). Compiled & linked with `0` warnings under `clang++ -O3 -std=c++17 -march=raptorlake -Wall -Wextra -Werror` (`build/win/*` left untouched until step `35,000`).
+- **Fresh Wave 15 cooldown shard (`F:\shale-data\v7\pretrain_v7_wave15_anneal_32k.siltok`):**
+  - `1,105,727,978` tokens (`2,211,455,980` bytes / `2.06 GB`, `sha256: 37dcde39b61be44f377ab807accd1d700783666445dd9ff05e3f0849f2463bc4`).
+  - 20 consolidated domains (`01`–`25`, tail `0.78` on core `01`–`12`, `0.0` on `13`–`25`) + `7%` clean `sft_v7_balanced_v8.jsonl` replay + StackExchange/forum meta-chatter scrubbing (`forum_meta_scrubbed=true`).
+  - Verified **`val_overlap=0/500`** in `preflight_audit()` after adding `_OSI_LICENSE_SHINGLE_RE` in `build_val_16grams()` to ignore standard Apache-2.0/MIT/BSD/GPL license header boilerplate (`skipped_osi=114`).
+  - Wired as the new default `--anneal-tok` in `scripts/desktop/run_posttrain_pipeline.py` (verified `[OK]` in `--dry-run`, along with `--spawn-server` on `fuzz_conversations.py`).
 - **Model merging & RLVR verifier:**
   - Added `shale --ties-merge <out> <anchor> <b1> <b2> [--weights ...] [--density 0.2] [--scale 1.0]` in `src/eval/eval_checkpoint.c` (dense + Sparse MoE FP32 verified exact).
   - Added Abstain-R1 verifiable RAG reward verifier [`scripts/rlvr/rag_verifier.py`](../../../scripts/rlvr/rag_verifier.py) (`8/8` self-tests pass; wired into `run_rlvr_grpo.py --rag-frac`).
@@ -128,26 +134,32 @@ Wave 14 baseline reports live at `F:\shale-data\evals\qa\{audit_behavior_w14,fuz
 
 ### Held-Out QA (`run_qa_eval.py` / `audit_chat_behavior.py`)
 
-| Metric | W14 Baseline | W15 SFT | W15 Chat | W15 Think | W15 Merged | W15 Hybrid |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `nq_open --rag-k 2` `rag_recall` | `15.0%` | — | — | — | — | — |
-| `nq_open --rag-k 2` `hallucination_given_miss` | `94.1%` | — | — | — | — | — |
-| `hotpot_distractor` `bare_span_rate` | `75.0%` | — | — | — | — | — |
-| `hotpot_distractor` `false_refusal_rate` | `15.0%` | — | — | — | — | — |
-| `coqa_multiturn` `repeat_prev_reply` | `18.8%` | — | — | — | — | — |
-| `false_premise_rag` probes failed | `2 / 2` | — | — | — | — | — |
-| `non_rag_gate` probes clean | `4 / 4` | — | — | — | — | — |
+| Metric | W14 Baseline | W14 + Clean RAG | W15 SFT | W15 Chat | W15 Think | W15 Merged | W15 Hybrid |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `nq_open --rag-k 2` `rag_recall` | `15.0%` | **`20.0%`** | — | — | — | — | — |
+| `nq_open --rag-k 2` `em` / `contains` | `5.0%` | **`10.0%`** | — | — | — | — | — |
+| `nq_open --rag-k 2` `f1` | `7.5%` | **`13.7%`** | — | — | — | — | — |
+| `nq_open --rag-k 2` `hallucination_given_miss` | `94.1%` | `93.8%` | — | — | — | — | — |
+| `hotpot_distractor` `bare_span_rate` | `75.0%` | **`70.0%`** | — | — | — | — | — |
+| `hotpot_distractor` `false_refusal_rate` | `15.0%` | `20.0%` | — | — | — | — | — |
+| `coqa_multiturn` `repeat_prev_reply` | `18.8%` | **`12.5%`** | — | — | — | — | — |
+| `false_premise_rag` probes failed | `2 / 2` | `2 / 2` | — | — | — | — | — |
+| `non_rag_gate` probes clean | `4 / 4` | `4 / 4` | — | — | — | — | — |
 
 ### 100-Conversation CPU Fuzz (`fuzz_conversations.py`, `325` turns, `0` HTTP errors)
 
-| Bug Class | W14 Baseline | W15 Final | Target Direction |
-| :--- | ---: | ---: | :--- |
-| `repeat_prev_turn` | `7.38%` (`coqa` `26%` buggy turns) | — | Sharp drop |
-| `false_refusal` | `4.62%` | — | Near `0%` |
-| `short_span_on_open` (incl. `"Option A."` / `"ISE"`) | `3.08%` | — | Near `0%` |
-| `stress_unanswerable` hallucination | `90.0%` | — | Sharp drop (Abstain-R1) |
-| `forum_boilerplate` | `0.62%` | — | `0.00%` |
-| `prompt_or_role_echo` (`\nQuestion:` bleed) | `0.62%` | — | `0.00%` (server stop + SFT) |
+| Bug Class | W14 Baseline | W14 + Clean RAG | W15 Final | Target Direction |
+| :--- | ---: | ---: | ---: | :--- |
+| `repeat_prev_turn` | `7.38%` (`coqa` `26%`) | **`7.08%`** (`coqa` **`23.3%`**) | — | Sharp drop |
+| `false_refusal` | `4.62%` | `4.62%` | — | Near `0%` |
+| `short_span_on_open` | `3.08%` | `3.38%` | — | Near `0%` |
+| `stress_unanswerable` hallucination | `90.0%` | `100.0%` | — | Sharp drop (Abstain-R1) |
+| `forum_boilerplate` | `0.62%` | **`0.31%`** | — | `0.00%` |
+| `non_ascii_mojibake` | `1.23%` (`4`) | **`0.31%`** (`1`) | — | `0.00%` |
+| `topic_pivot_stuck` | `0.62%` (`2`) | **`0.31%`** (`1`) | — | `0.00%` |
+| `prompt_or_role_echo` (char-0 `Question:`) | `0.62%` | `0.62%` | — | `0.00%` (W15 SFT) |
+
+*(Cleaned-RAG W14 reports: `F:\shale-data\evals\qa\{audit_behavior_w14_cleanrag,fuzz_report_w14_cleanrag}.json` via WSL AVX2-VNNI `build/wsl/shale`. The 2 remaining `prompt_or_role_echo` turns started at char 0 with `"Question: ..."` rather than mid-turn `\nQuestion:`, confirming they are baked into Wave 14's weights alongside `missing_yesno`, `premise_not_corrected`, and `stress_unanswerable` hallucinations.)*
 
 ---
 

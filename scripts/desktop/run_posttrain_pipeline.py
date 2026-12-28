@@ -103,7 +103,7 @@ def main() -> int:
     ap.add_argument("--shale-win", default="build/win/shale.exe")
     ap.add_argument("--run-tag", default="w15")
     ap.add_argument("--base-fp32", default="", help="Override base FP32 checkpoint path")
-    ap.add_argument("--anneal-tok", default="pretrain_v7_wave14_anneal_32k.siltok")
+    ap.add_argument("--anneal-tok", default="pretrain_v7_wave15_anneal_32k.siltok")
     ap.add_argument("--stages", default="all", help="Comma-separated subset or 'all'")
     ap.add_argument("--cooldown-steps", type=int, default=1500)
     ap.add_argument("--sft-steps", type=int, default=650)
@@ -400,7 +400,8 @@ def main() -> int:
         )
         _run_cmd(
             "eval: 100-conv fuzz vs Wave 14 baseline",
-            [sys.executable, "scripts/eval/fuzz_conversations.py", "--shale", shale, "--model", str(final_t158),
+            [sys.executable, "scripts/eval/fuzz_conversations.py", "--spawn-server",
+             "--shale", shale, "--model", str(final_t158),
              "--bpe", str(bpe), "--rag", str(rag_open), "--eval-dir", str(eval_qa_dir),
              "--backend", args.eval_backend, "--allow-gpu",
              "--out", str(eval_res_dir / f"{tag}_final_fuzz.json")],

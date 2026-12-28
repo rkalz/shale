@@ -635,6 +635,7 @@ int main(int argc, char** argv) {
 
     g_stop.store(true);
     closesocket(ls);
+    shutdown_chat_server();
     if (ht) { WaitForSingleObject(ht, 3000); CloseHandle(ht); }
     DeleteCriticalSection(&g_chat_cs);
     DeleteCriticalSection(&g_json_cs);

@@ -21,7 +21,9 @@
 
 - [x] **Adaptive-RAG intent gate** — Added `rag_should_skip_query()` in `src/cli/cli_generate.c` to skip BM25 injection on pure creative requests, pleasantries, and meta-chat turns.
 - [ ] **Rebuild `build\win\shale.exe` after Wave 15 training finishes** — Fold the RAG/n-gram/multi-turn fixes, BM25 rare-entity title boost, Adaptive-RAG gate, and `--ties-merge` into the main binary and drop temporary `build\win\shale_chat.exe`.
-- [ ] **Optional: Proxy Desktop Monitor `/api/chat` to resident `shale --serve`** — Reuse KV prefix cache across multi-turn chats instead of re-prefilling via `shale.exe --generate`.
+- [x] **Optional: Proxy Desktop Monitor `/api/chat` to resident `shale --serve`** — Added `src/ui/desktop/monitor_serve_proxy.cpp` (reuses KV prefix cache across multi-turn chats with automatic fallback to `--generate`; compiled 0 warnings under `-Werror` in `%TEMP%`, picked up on post-Wave-15 `shale_monitor.exe` rebuild).
+- [x] **Fresh Wave 15 cooldown shard (`pretrain_v7_wave15_anneal_32k.siltok`)** — `1,105,727,978` tokens (`2.06 GB`), 20 consolidated domains + `7%` `sft_v7_balanced_v8.jsonl` + forum-meta scrubbing, **`val_overlap=0/500`** (OSI license headers excluded), wired into `run_posttrain_pipeline.py`.
+- [x] **Clean-RAG Wave 14 CPU re-measurement** — Verified on untouched Wave 14 weights via `build/wsl/shale`: `nq_open` `rag_recall` `15% → 20%`, `em/contains` `5% → 10%`, `f1` `7.5% → 13.7%`, `coqa` `repeat_prev_reply` `18.8% → 12.5%` / buggy turns `26.0% → 23.3%`, `mojibake` `4 → 1`, `forum_boilerplate` `2 → 1`.
 
 ## RAG Pack Hygiene (Next `.silrag` Rebuild)
 

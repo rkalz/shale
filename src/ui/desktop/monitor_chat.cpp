@@ -328,6 +328,15 @@ std::string run_chat_generate(const std::string& req_body) {
         }
     }
 
+    std::string resident_json;
+    if (try_chat_via_resident_server(exe, cwd, mpath, bpath, backend, kv,
+                                     prompt, eff_prompt, history,
+                                     tokens, temp, top_p, min_p, no_rep,
+                                     use_rag && rag_ok, rpath, rag_k, chat_fmt,
+                                     resident_json)) {
+        return resident_json;
+    }
+
     EnterCriticalSection(&g_chat_cs);
     ULONGLONG t0 = GetTickCount64();
 
