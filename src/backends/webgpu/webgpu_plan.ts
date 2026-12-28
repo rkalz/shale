@@ -216,7 +216,7 @@ export interface PrefillChunkHost {
   batchX: GPUBuffer;
   batchV0: GPUBuffer;
   batchDyn: GPUBuffer;
-  batchDynScratch: Uint32Array;
+  batchDynScratch: Uint32Array<ArrayBuffer>;
   batchXHostScratch: Float32Array;
   batchOps: Op[];
   batchLayerStart: number[];

@@ -18,6 +18,7 @@ extern const size_t      g_xbox_index_parts_count;
 
 void xbox_srv_lock_replace(void);
 void xbox_srv_unlock_replace(void);
+void sil_xbox_pin_server_thread(void);
 
 void xbox_srv_detect_lan_ip(char* out, size_t out_sz);
 void xbox_srv_send_all(SOCKET s, const char* data, size_t len);

@@ -155,7 +155,7 @@ export function gpuAllocCoreScratch(
   qStride: number,
   kvStride: number,
   ffStride: number,
-  argDynScratch: Uint32Array,
+  argDynScratch: Uint32Array<ArrayBuffer>,
 ): CoreScratchBufs {
   mem.trackTarget = null;
   const kvElemBytes = useKvFp16 ? 2 : 4;

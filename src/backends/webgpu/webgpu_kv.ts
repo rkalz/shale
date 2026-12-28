@@ -112,7 +112,7 @@ export interface ProfileHost {
   ops: Op[];
   layerStart: number[];
   dyn: GPUBuffer;
-  dynScratch: Uint32Array;
+  dynScratch: Uint32Array<ArrayBuffer>;
   readback: GPUBuffer;
   xStride: number;
   kvStride: number;
