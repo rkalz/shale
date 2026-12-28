@@ -451,8 +451,8 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
     }
     free(ckpt_tmp);
     if (use_muon) {
-        d3d12_train_free_buf(&mu_X); d3d12_train_free_buf(&mu_X2); d3d12_train_free_buf(&mu_A);
-        d3d12_train_free_buf(&mu_A2); d3d12_train_free_buf(&mu_B); d3d12_train_free_buf(&mu_partial); d3d12_train_free_buf(&mu_inv);
+        d3d12_train_free_buf(&mu_X); d3d12_train_free_buf(&mu_X2); d3d12_train_free_buf(&mu_A); d3d12_train_free_buf(&mu_A2);
+        d3d12_train_free_buf(&mu_B); d3d12_train_free_buf(&mu_partial); d3d12_train_free_buf(&mu_inv);
     }
 
     d3d12_train_readback_bytes(c, &p_emb.w, (size_t)cfg->vocab_size * d * sizeof(float), model->token_emb);
@@ -481,12 +481,9 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
     }
     SafeRelT(rs.stage_up); SafeRelT(rs.stage_rb);
     free(rs.h_in_all); free(rs.h_tgt_all); free(rs.h_loss);
-    d3d12_train_free_buf(&rs.d_toks); d3d12_train_free_buf(&rs.d_tgts);
-    d3d12_train_free_buf(&rs.d_rcos); d3d12_train_free_buf(&rs.d_rsin); d3d12_train_free_buf(&d_adam);
-    d3d12_train_free_buf(&rs.x_final); d3d12_train_free_buf(&rs.x_norm); d3d12_train_free_buf(&rs.inv_final);
-    d3d12_train_free_buf(&rs.logits); d3d12_train_free_buf(&rs.losses);
-    d3d12_train_free_buf(&rs.dx); d3d12_train_free_buf(&rs.d_tmp);
-    d3d12_train_free_buf(&rs.dq); d3d12_train_free_buf(&rs.dk); d3d12_train_free_buf(&rs.dv);
+    d3d12_train_free_buf(&rs.d_toks); d3d12_train_free_buf(&rs.d_tgts); d3d12_train_free_buf(&rs.d_rcos); d3d12_train_free_buf(&rs.d_rsin); d3d12_train_free_buf(&d_adam);
+    d3d12_train_free_buf(&rs.x_final); d3d12_train_free_buf(&rs.x_norm); d3d12_train_free_buf(&rs.inv_final); d3d12_train_free_buf(&rs.logits); d3d12_train_free_buf(&rs.losses);
+    d3d12_train_free_buf(&rs.dx); d3d12_train_free_buf(&rs.d_tmp); d3d12_train_free_buf(&rs.dq); d3d12_train_free_buf(&rs.dk); d3d12_train_free_buf(&rs.dv);
     d3d12_train_free_buf(&rs.d_attn_dot); d3d12_train_free_buf(&rs.d_h1); d3d12_train_free_buf(&rs.d_h3); d3d12_train_free_buf(&rs.d_glu);
     for (int32_t l = 0; l < cfg->n_layers; l++) {
         d3d12_train_free_buf(&rs.la[l].x_in); d3d12_train_free_buf(&rs.la[l].x_att); d3d12_train_free_buf(&rs.la[l].inv_att);
@@ -498,8 +495,6 @@ SilModel* d3d12_train_model(const SilConfig* cfg, const int32_t* tokens, size_t 
         d3d12_train_free_param(&lp[l].wq); d3d12_train_free_param(&lp[l].wk); d3d12_train_free_param(&lp[l].wv);
         d3d12_train_free_param(&lp[l].wo); d3d12_train_free_param(&lp[l].w1); d3d12_train_free_param(&lp[l].w3); d3d12_train_free_param(&lp[l].w2);
     }
-    free(rs.la); free(lp);
-    d3d12_train_free_param(&p_emb); d3d12_train_free_param(&p_rms_f);
-    d3d12_train_free_ctx(c);
+    free(rs.la); free(lp); d3d12_train_free_param(&p_emb); d3d12_train_free_param(&p_rms_f); d3d12_train_free_ctx(c);
     return model;
 }

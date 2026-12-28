@@ -3,6 +3,28 @@
 #include <math.h>
 #include <stdio.h>
 
+void d3d12_train_free_ctx(D3d12TrainCtx* c) {
+    if (!c) return;
+    SafeRelT(c->pso_sgemm_nn); SafeRelT(c->pso_sgemm_nt); SafeRelT(c->pso_sgemm_tn);
+    SafeRelT(c->pso_sgemm_nn_128); SafeRelT(c->pso_sgemm_nt_128); SafeRelT(c->pso_sgemm_tn_128);
+    SafeRelT(c->pso_sgemm_nn_128x64); SafeRelT(c->pso_sgemm_nt_128x64); SafeRelT(c->pso_sgemm_tn_128x64);
+    SafeRelT(c->pso_ste_t158); SafeRelT(c->pso_emb_fwd); SafeRelT(c->pso_emb_bwd);
+    SafeRelT(c->pso_rms_fwd); SafeRelT(c->pso_rms_dx); SafeRelT(c->pso_rms_dw);
+    SafeRelT(c->pso_rope); SafeRelT(c->pso_attn_fwd); SafeRelT(c->pso_attn_dq); SafeRelT(c->pso_attn_dkv);
+    SafeRelT(c->pso_attn_fwd_64); SafeRelT(c->pso_attn_dq_64); SafeRelT(c->pso_attn_dkv_64);
+    SafeRelT(c->pso_attn_fwd_tile64); SafeRelT(c->pso_attn_dq_tile64); SafeRelT(c->pso_attn_dkv_tile64);
+    SafeRelT(c->pso_attn_fwd_tile32); SafeRelT(c->pso_attn_dq_tile32); SafeRelT(c->pso_attn_dkv_tile32);
+    SafeRelT(c->pso_glu_fwd); SafeRelT(c->pso_glu_bwd); SafeRelT(c->pso_vec_add);
+    SafeRelT(c->pso_zero); SafeRelT(c->pso_ce); SafeRelT(c->pso_adamw);
+    SafeRelT(c->pso_muon_prep); SafeRelT(c->pso_muon_frob_part); SafeRelT(c->pso_muon_frob_inv);
+    SafeRelT(c->pso_muon_scale); SafeRelT(c->pso_muon_axpby); SafeRelT(c->pso_muon_apply);
+    SafeRelT(c->ts_rb); SafeRelT(c->ts_heap);
+    if (c->fence_ev) CloseHandle(c->fence_ev);
+    SafeRelT(c->fence); SafeRelT(c->rs); SafeRelT(c->list); SafeRelT(c->alloc);
+    SafeRelT(c->queue); SafeRelT(c->dev);
+    free(c);
+}
+
 void d3d12_train_dispatch_sgemm_ex(D3d12TrainCtx* c, int trans_a, int trans_b,
                                    uint32_t M, uint32_t N, uint32_t K,
                                    const TrainBuf* A, const TrainBuf* B, TrainBuf* C,
