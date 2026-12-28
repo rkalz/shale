@@ -24,10 +24,22 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "rlvr"))
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+_THIS_DIR = str(Path(__file__).resolve().parent)
+_RLVR_DIR = str(Path(__file__).resolve().parent.parent / "rlvr")
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+if _RLVR_DIR not in sys.path:
+    sys.path.insert(0, _RLVR_DIR)
+
 import verifiers as V  # noqa: E402
 import tier2_verifiers as T2  # noqa: E402
+from _eval_lib.mc_runner import (  # noqa: E402, F401
+    _clean_tsv_field,
+    _to_bin_path,
+    load_jsonl,
+    run_mc_task as _run_mc_task_impl,
+    run_mc_tasks_batched as _run_mc_tasks_batched_impl,
+)
 
 MC_TASKS = {
     "arc_challenge": ("arc_challenge_test_250.jsonl", "arc_challenge_test.jsonl"),
@@ -62,23 +74,6 @@ GEN_TASKS = {
     "niah2048": ("niah_2048.jsonl", "niah_2048.jsonl"),
 }
 GPU_BACKENDS = {"rdna3", "rdna3_burst", "vulkan", "d3d12", "gpu", "gt740m", "mega", "hd4000", "hd4000_mega"}
-
-
-def _to_bin_path(path: Path, is_win_exe: bool) -> str:
-    s = str(path.resolve())
-    if is_win_exe and s.startswith("/mnt/") and len(s) >= 7 and s[6] == "/":
-        return f"{s[5].upper()}:\\" + s[7:].replace("/", "\\")
-    return s
-
-
-def load_jsonl(path: Path) -> List[Dict[str, Any]]:
-    rows: List[Dict[str, Any]] = []
-    with path.open("r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if line:
-                rows.append(json.loads(line))
-    return rows
 
 
 def format_gen_prompt(task: str, row: Dict[str, Any], chat_fmt: bool, few_shot: bool, think_mode: bool = False) -> str:
@@ -117,16 +112,6 @@ def format_gen_prompt(task: str, row: Dict[str, Any], chat_fmt: bool, few_shot: 
     return str(row.get("prompt", ""))
 
 
-def _clean_tsv_field(s: str) -> str:
-    return (
-        s.replace("\x85", "...")
-        .replace("\u2028", " ")
-        .replace("\u2029", " ")
-        .replace("\x0b", " ")
-        .replace("\x0c", " ")
-    )
-
-
 def run_mc_task(
     shale: str,
     model: str,
@@ -140,70 +125,11 @@ def run_mc_task(
     tmp_dir: Path,
     think_mode: bool = False,
 ) -> Dict[str, Any]:
-    rows = load_jsonl(data_path)
-    in_tsv = tmp_dir / f"{task}_in.tsv"
-    out_tsv = tmp_dir / f"{task}_out.tsv"
-    with in_tsv.open("w", encoding="utf-8", newline="\n") as f:
-        for r in rows:
-            parts = [str(r["id"]), str(r["gold_idx"]), V.escape_tsv(_clean_tsv_field(r["prompt"]))]
-            for c in r["choices"]:
-                parts.append(V.escape_tsv(_clean_tsv_field(c)))
-            f.write("\t".join(parts) + "\n")
-
-    if dry_run:
-        # Verify TSV round-trip integrity (split strictly on '\n', not Unicode linebreaks)
-        parsed = [ln.split("\t") for ln in in_tsv.read_text(encoding="utf-8").split("\n") if ln.strip()]
-        assert len(parsed) == len(rows), f"{task}: TSV row mismatch {len(parsed)} vs {len(rows)}"
-        for parts, r in zip(parsed, rows):
-            assert int(parts[1]) == int(r["gold_idx"])
-            assert V.unescape_tsv(parts[2]) == _clean_tsv_field(r["prompt"])
-            assert len(parts) == 3 + len(r["choices"])
-        print(f"  [{task}] DRY-RUN PASS | N={len(rows)} TSV round-trip OK")
-        return {"task": task, "type": "mc", "dry_run": True, "n": len(rows), "acc_norm": 0.0, "acc_raw": 0.0, "ok_raw": 0, "ok_norm": 0, "elapsed_sec": 0.0}
-
-    is_win_exe = shale.lower().endswith(".exe")
-    repo_cwd = "/mnt/c/Users/aleez/.gemini/antigravity/scratch/shale" if is_win_exe and Path("/mnt/c/Users/aleez/.gemini/antigravity/scratch/shale").exists() else None
-    cmd = [
-        shale, "--score-mc",
-        _to_bin_path(Path(model), is_win_exe),
-        _to_bin_path(Path(bpe), is_win_exe),
-        _to_bin_path(in_tsv, is_win_exe),
-        _to_bin_path(out_tsv, is_win_exe),
-        "--backend", backend, "--threads", str(threads),
-    ]
-    if ctx > 0:
-        cmd += ["--ctx", str(ctx)]
-    t0 = time.time()
-    proc = subprocess.run(cmd, cwd=repo_cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False)
-    dt = time.time() - t0
-    if proc.returncode != 0:
-        raise RuntimeError(f"--score-mc failed for {task} (rc={proc.returncode}):\n{proc.stdout}")
-
-    preds = []
-    ok_raw = 0
-    ok_norm = 0
-    for line in out_tsv.read_text(encoding="utf-8").splitlines():
-        parts = line.split("\t")
-        if len(parts) < 6:
-            continue
-        item_id, gold_s, pr_s, pn_s, raw_csv, norm_csv = parts[:6]
-        gold, pr, pn = int(gold_s), int(pr_s), int(pn_s)
-        if pr == gold:
-            ok_raw += 1
-        if pn == gold:
-            ok_norm += 1
-        preds.append({
-            "id": item_id, "gold": gold, "pred_raw": pr, "pred_norm": pn,
-            "raw": [float(x) for x in raw_csv.split(",")],
-            "norm": [float(x) for x in norm_csv.split(",")],
-        })
-    n = len(preds)
-    print(f"  [{task}] N={n} norm={100.0 * ok_norm / n if n else 0:.2f}% raw={100.0 * ok_raw / n if n else 0:.2f}% ({dt:.1f}s)")
-    return {
-        "task": task, "type": "mc", "n": n,
-        "acc_raw": (ok_raw / n) if n else 0.0, "acc_norm": (ok_norm / n) if n else 0.0,
-        "ok_raw": ok_raw, "ok_norm": ok_norm, "elapsed_sec": round(dt, 2), "preds": preds,
-    }
+    _ = think_mode
+    return _run_mc_task_impl(
+        shale, model, bpe, task, data_path, backend, threads, ctx, tmp_dir,
+        dry_run=dry_run, clean_tsv=True, log_style="tier2",
+    )
 
 
 def run_mc_tasks_batched(
@@ -217,82 +143,10 @@ def run_mc_tasks_batched(
     dry_run: bool,
     tmp_dir: Path,
 ) -> Dict[str, Dict[str, Any]]:
-    """Score multiple MC tasks in a single `shale --score-mc` model load."""
-    if not task_specs:
-        return {}
-    if dry_run or len(task_specs) == 1:
-        return {
-            task: run_mc_task(shale, model, bpe, task, data_path, backend, threads, ctx, dry_run, tmp_dir)
-            for task, data_path in task_specs
-        }
-
-    in_tsv = tmp_dir / "all_mc_in.tsv"
-    out_tsv = tmp_dir / "all_mc_out.tsv"
-    expected_n: Dict[str, int] = {}
-    with in_tsv.open("w", encoding="utf-8", newline="\n") as f:
-        for task, data_path in task_specs:
-            rows = load_jsonl(data_path)
-            expected_n[task] = len(rows)
-            for r in rows:
-                parts = [f"{task}::{r['id']}", str(r["gold_idx"]), V.escape_tsv(_clean_tsv_field(r["prompt"]))]
-                for c in r["choices"]:
-                    parts.append(V.escape_tsv(_clean_tsv_field(c)))
-                f.write("\t".join(parts) + "\n")
-
-    is_win_exe = shale.lower().endswith(".exe")
-    repo_cwd = "/mnt/c/Users/aleez/.gemini/antigravity/scratch/shale" if is_win_exe and Path("/mnt/c/Users/aleez/.gemini/antigravity/scratch/shale").exists() else None
-    cmd = [
-        shale, "--score-mc",
-        _to_bin_path(Path(model), is_win_exe),
-        _to_bin_path(Path(bpe), is_win_exe),
-        _to_bin_path(in_tsv, is_win_exe),
-        _to_bin_path(out_tsv, is_win_exe),
-        "--backend", backend, "--threads", str(threads),
-    ]
-    if ctx > 0:
-        cmd += ["--ctx", str(ctx)]
-    t0 = time.time()
-    proc = subprocess.run(cmd, cwd=repo_cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False)
-    dt = time.time() - t0
-    if proc.returncode != 0:
-        raise RuntimeError(f"Batched --score-mc failed (rc={proc.returncode}):\n{proc.stdout}")
-
-    grouped: Dict[str, List[Dict[str, Any]]] = {task: [] for task, _ in task_specs}
-    ok_raw_map: Dict[str, int] = {task: 0 for task, _ in task_specs}
-    ok_norm_map: Dict[str, int] = {task: 0 for task, _ in task_specs}
-    for line in out_tsv.read_text(encoding="utf-8").splitlines():
-        parts = line.split("\t")
-        if len(parts) < 6 or "::" not in parts[0]:
-            continue
-        task, item_id = parts[0].split("::", 1)
-        if task not in grouped:
-            continue
-        gold, pr, pn = int(parts[1]), int(parts[2]), int(parts[3])
-        if pr == gold:
-            ok_raw_map[task] += 1
-        if pn == gold:
-            ok_norm_map[task] += 1
-        grouped[task].append({
-            "id": item_id, "gold": gold, "pred_raw": pr, "pred_norm": pn,
-            "raw": [float(x) for x in parts[4].split(",")],
-            "norm": [float(x) for x in parts[5].split(",")],
-        })
-
-    out: Dict[str, Dict[str, Any]] = {}
-    tot_items = max(1, sum(len(v) for v in grouped.values()))
-    for task, _ in task_specs:
-        preds = grouped[task]
-        n = len(preds)
-        ok_r = ok_raw_map[task]
-        ok_n = ok_norm_map[task]
-        t_dt = round(dt * (n / tot_items), 2)
-        print(f"  [{task}] N={n} norm={100.0 * ok_n / n if n else 0:.2f}% raw={100.0 * ok_r / n if n else 0:.2f}% (batched, {dt:.1f}s total)")
-        out[task] = {
-            "task": task, "type": "mc", "n": n,
-            "acc_raw": (ok_r / n) if n else 0.0, "acc_norm": (ok_n / n) if n else 0.0,
-            "ok_raw": ok_r, "ok_norm": ok_n, "elapsed_sec": t_dt, "preds": preds,
-        }
-    return out
+    return _run_mc_tasks_batched_impl(
+        shale, model, bpe, task_specs, backend, threads, ctx, tmp_dir,
+        dry_run=dry_run, clean_tsv=True, log_style="tier2",
+    )
 
 
 def _grade_gen_items(task: str, items_out: List[Dict[str, Any]], by_id: Dict[str, Dict[str, Any]], think_mode: bool = False) -> Tuple[int, List[Dict[str, Any]], Dict[str, Any]]:
@@ -350,7 +204,6 @@ def _grade_gen_items(task: str, items_out: List[Dict[str, Any]], by_id: Dict[str
             preds.append({"id": it["id"], "passed": passed, "gold": src["passkey"], "extracted": ext, "target_tokens": src["target_tokens"], "depth": src["depth"], "n_gen": it["n_gen"]})
         return ok, preds, extra
 
-    # HumanEval+ / MBPP+
     is_he = (task == "humaneval_plus")
 
     def _grade(it: Dict[str, Any]) -> Dict[str, Any]:
@@ -420,7 +273,6 @@ def run_gen_task(
     if dry_run:
         parsed = [ln.split("\t") for ln in in_tsv.read_text(encoding="utf-8").split("\n") if ln.strip()]
         assert len(parsed) == len(rows), f"{task}: TSV row mismatch"
-        # Self-grade gold/synthetic completions on a sample to verify verifiers live on the real dataset
         sample_rows = rows[: min(10, len(rows))]
         synth: List[Dict[str, Any]] = []
         think_prefix = "<think>Step by step reasoning.</think>\n" if think_mode and task in ("math500", "humaneval_plus", "mbpp_plus") else ""

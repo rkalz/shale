@@ -321,7 +321,7 @@ jobs:
           python-version: '3.12'
       - name: Syntax-check Python scripts & run unit tests
         run: |
-          python3 -m py_compile scripts/desktop/*.py scripts/eval/*.py scripts/rlvr/*.py scripts/tools/*.py
+          python3 -m py_compile scripts/desktop/*.py scripts/desktop/_desktop_lib/*.py scripts/eval/*.py scripts/eval/_eval_lib/*.py scripts/rlvr/*.py scripts/rlvr/_rlvr_lib/*.py scripts/tools/*.py scripts/harness/*.py
           python3 scripts/rlvr/test_verifiers.py
           python3 scripts/eval/test_tier2_verifiers.py
           python3 scripts/tools/test_python_repl.py
