@@ -1,5 +1,7 @@
 # Shale TODO
 
+> Detailed Wave 15 engineering tracker, before/after RAG metrics, dataset SHA-256s, and eval gate table: [docs/ports/desktop-rdna3/18-wave15-rag-hygiene-and-posttraining.md](docs/ports/desktop-rdna3/18-wave15-rag-hygiene-and-posttraining.md).
+
 ## Wave 15 Post-Training Research Roadmap
 
 - [ ] **RAFT multi-passage SFT** (*Zhang et al.*) — Pair 80% of RAG SFT examples with 1 gold passage + 1–2 distractors and 20% with distractors only; include open-ended summaries (`"Tell me about X"`, `"What can you tell me about X?"`) and paraphrase/abbreviation variations (data staged in `sft_v7_balanced_v8.jsonl`; ready for Wave 15 GPU run).

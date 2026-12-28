@@ -1,0 +1,160 @@
+# 18 — Wave 15: RAG Corpus Hygiene, Generalized Post-Training Datasets, TIES-Merge & QA/Fuzz Eval Gate
+
+> Central engineering tracker for **Shale-MoE-1.5B (`v7`, Wave 15)** — consolidating the active RX 7900 XTX pretraining status, runtime/chat fixes, RAG corpus cleanup before/after metrics, staged zero-distillation post-training datasets, the parallel-branch TIES-Merge recipe, and Wave 14 vs. Wave 15 stage-by-stage QA/behavior/fuzz eval gates.
+>
+> Live checklist: [`../../../TODO.md`](../../../TODO.md) · Previous spec: [`17-wave13-between-runs-plan.md`](17-wave13-between-runs-plan.md) · Eval suite policy: `F:\shale-data\evals\qa\manifest_qa.json` (**strictly eval-only — never train on**).
+
+---
+
+## 1. Active Pretraining & Runtime State
+
+| Item | State | Notes |
+| :--- | :--- | :--- |
+| **Branch / HEAD** | `wave15` (`8ff47f3`) | Synced with `origin/wave15` including side-thread audits (`024aee3`) |
+| **Active GPU run** | `shale_moe15b_v7_w15_p1` | `30,000 → 35,000` steps on RX 7900 XTX (`pretrain_v7_wave15_p1_32k.siltok`, 20 domains) |
+| **Latest pretrain check** | Step `30,450 / 35,000` | `loss=2.3770`, `11,263.5 tok/s`, `qat_a=1.00`; step `30,250` eval `val_loss=2.6455` / `val_ppl=14.09` |
+| **Live monitor** | `shale_monitor.exe` | `http://localhost:8138` watching `F:\shale-data\logs\v7_moe15b_w15_p1.log` |
+| **`build\win\shale.exe`** | Untouched (in use) | Do **not** rebuild until step `35,000` finishes |
+| **Pending Windows rebuild** | `build\win\shale_chat.exe` | Temporary gitignored chat binary holding latest C fixes; delete after rebuilding `build\win\shale.exe` |
+| **Linux CPU `build/shale`** | Up to date | Includes all C/RAG/TIES-merge/`\nQuestion:` stop fixes; `test_harness.py` green |
+
+---
+
+## 2. Runtime, Web UI & Server Fixes (`f709fc7`..`8ff47f3`)
+
+- **Multi-turn UI & thinking history:** Preserved multi-turn chat history (`app.js`, `monitor_chat.cpp`), preserved unclosed `<think>` turns safely, and added safe `stripThinkText()` fallback.
+- **Sampling & loop hygiene:** Stopped seeding `no_repeat_ngram` and `rep_pen` with prompt/RAG tokens (`src/cli/cli_generate.c`, `src/runtime/server_generate.c`).
+- **Turn-boundary stop in `shale --serve`:** Added `srv_add_stop(req, "\nQuestion:", 10u);` in `src/runtime/server_kv_cache.c` so multi-turn generation terminates before emitting synthetic `\nQuestion: ... \nAssistant:` turns.
+- **RAG formatting & BM25 ranking:**
+  - Fair per-doc byte splitting with `768` B/doc budget and header-stub guard (`rag_query.c`, `cli_generate.c`).
+  - Active-turn `Context:` splicing + `--rag-query`.
+  - Rare-entity 1-word title boost, short-doc length floor, and generalized capitalized-entity anchoring (`CAND_K=96`).
+  - Structural Adaptive-RAG intent gate (`rag_should_skip_query()`) skipping BM25 injection on pure creative requests, pleasantries, and meta-chat turns.
+- **Model merging & RLVR verifier:**
+  - Added `shale --ties-merge <out> <anchor> <b1> <b2> [--weights ...] [--density 0.2] [--scale 1.0]` in `src/eval/eval_checkpoint.c` (dense + Sparse MoE FP32 verified exact).
+  - Added Abstain-R1 verifiable RAG reward verifier [`scripts/rlvr/rag_verifier.py`](../../../scripts/rlvr/rag_verifier.py) (`8/8` self-tests pass; wired into `run_rlvr_grpo.py --rag-frac`).
+
+---
+
+## 3. RAG Corpus Hygiene — Before vs. After
+
+All 28 active `rag_*.txt` packs (excluding legacy `rag_wiki.txt` and separated `rag_shale_codebase.txt`) were refined via:
+1. [`scripts/desktop/refine_retro_sdks_rag.py`](../../../scripts/desktop/refine_retro_sdks_rag.py) (idempotent): expanded 16 console/handheld hardware cards with standard abbreviations/aliases and split 2 multi-console umbrella cards (`Open Console SDKs I/II`) into 14 per-platform SDK cards (`298 → 310` passages, cleaned to `368` `<=768`-char chunks).
+2. [`scripts/desktop/clean_rag_packs.py`](../../../scripts/desktop/clean_rag_packs.py) (idempotent, pack-aware): normalized `1,855` stray `<|endoftext|>` delimiters to `\n\n`, added `2,330` `[Source | Title]` headers (stripping stray `= Article =` prefixes), chunked `138,480` oversized passages at sentence/line boundaries (`<= 768` chars, repeating headers on continuations), grouped `7,478` short `[Dictionary | ...]` entries into compact glossary chunks, dropped `1,367` junk `<80`-char stubs, and stripped MediaWiki templates/media/table markup, HTML tags/entities, and forum meta-chatter while preserving code/Markdown syntax in `rag_cli_dev`, `rag_code_se`, and `rag_shale_docs`.
+
+### Corpus Audit (`scripts/eval/audit_rag_corpus.py`)
+
+Source JSONs: `F:\shale-data\evals\qa\audit_corpus.json` (before) vs. `F:\shale-data\evals\qa\audit_corpus_cleaned.json` (after).
+
+| Metric | Before (`172,592` passages) | After (`353,468` passages) | Notes |
+| :--- | ---: | ---: | :--- |
+| **Oversized (`> 768` chars)** | `64.83%` | **`0.00%`** | Sentence/line chunked with repeated `[Source \| Title]` header |
+| **Missing `[Source \| Title]` header** | `~99%` on 5 packs | **`0.00%`** | Restored across `rag_sports`, `rag_us_law`, `rag_world_religions`, `rag_weather_meteorology`, `rag_everyday_extended` |
+| **Mixed `<\|endoftext\|>` delimiters** | `1,855` occurrences across 9 packs | **`0`** | Strictly `\n\n`-delimited |
+| **Tiny stubs (`< 80` chars)** | `28.62%` (`rag_reference_almanac`) | **`0.00%`** | Short dictionary entries grouped; junk fragments dropped |
+| **Forum meta-chatter** | `2.65%` (`rag_everyday_extended`) | **`0.00%`** total (`0.01%` everyday) | Generalized sentence scrubber |
+| **Raw HTML tags/entities** | Present in wiki/SE/law | **`0.00%`** total | Decoded/stripped pack-safely |
+| **Raw MediaWiki templates (`Tpl%`)** | `6.24%` econ, `3.54%` astro, `0.18%` wiki | **`0.01%`** total (`0.00%` prose) | Residual is literal code/Markdown in `rag_cli_dev`/`rag_code_se`/`rag_shale_docs` |
+| **Media/table syntax (`Media%`)** | `1.56%` wiki | **`0.07%`** total (`0.00%` wiki) | Residual is literal shell/code `\|\|` in `rag_cli_dev`/`rag_code_se`/`rag_shale_docs` |
+
+### Rebuilt `.silrag` Indices (In Place, `rag_manifest.json`)
+
+| Index File | Docs | Size (MB) | Build Time | SHA-256 |
+| :--- | ---: | ---: | ---: | :--- |
+| `rag_wiki_2026.silrag` | `184,484` | `120.90` | `5.92s` | `4268d4ab24aa70e85ab7c5b0f7be0600f1b6d6881412fdd0c8975a430def04ae` |
+| `rag_all_v7.silrag` | `353,468` | `224.77` | `10.63s` | `03ec2795491bdac140cd94100bb7dcf2ddd95385911077e436a140332c5ae049` |
+| `rag_open_v7.silrag` | `348,117` | `221.34` | `10.97s` | `9b8e6f184bd804183a29fadec83b657f99f1ed4f9d29791704959f66dd01f079` |
+| `rag_shale_code_v7.silrag` | `11,905` | `10.67` | `0.44s` | `a662800137bccdd57dc86de534b51fd5d4dad56360d1bd4f49acbef84fd2ac17` |
+
+- **CPU retrieval probe (`rag_open_v7.silrag`):** **10/10** clean top-2 hits across `PS2`, `N64`, `GCN`, `PS3`, `PS1`, `TCP`, `DNA`, `Bayesian inference`, `Federal Reserve monetary policy`, and `FBI UCR NIBRS`. (Temporary `rag_{all,open}_v7_rebuilt.silrag` files were removed after the in-place rebuild succeeded.)
+
+---
+
+## 4. Staged Wave 15 Post-Training Datasets
+
+Generated by [`scripts/desktop/prepare_posttrain_jsonl.py`](../../../scripts/desktop/prepare_posttrain_jsonl.py) with modular helpers [`raft_builders.py`](../../../scripts/desktop/_desktop_lib/raft_builders.py), [`chat_quality_slices.py`](../../../scripts/desktop/_desktop_lib/chat_quality_slices.py), and [`grounded_qa_slices.py`](../../../scripts/desktop/_desktop_lib/grounded_qa_slices.py).
+
+- **Policy:** Strictly human-authored / programmatic / open corpora — **zero** external teacher LLM distillation.
+- **Generalization:** Domain-agnostic paraphrase swaps only (`US↔United States`, `UK↔United Kingdom`, `won↔defeated`, `released↔launched`, etc.), corpus-wide automatic `Full Name (ACRONYM)` extraction across `14,052` passages, cross-domain dynamic multi-turn and calibration generation, and model-size-agnostic Shale identity text.
+- **Leak scrubber:** Recursive index across `val_v7_balanced.txt` and all `F:\shale-data\evals\**\*.jsonl` (including `evals/qa/*.jsonl`, `story`, `context`, and CoQA `turns[].question`): `exact=33,451`, `shingles=209,271`.
+
+### Output Files (`F:\shale-data\v7\posttrain_v8_manifest.json`)
+
+| Dataset | Format / Rows | Size (MB) | Key Composition / Scrubbing | SHA-256 |
+| :--- | ---: | ---: | :--- | :--- |
+| `sft/sft_v7_balanced_v8.jsonl` | `66,708` rows | `54.06` | `gen_writ 23,622`, `math 19,987`, `code 15,909`, `raft_ans 3,999`, `raft_abs 1,000`, `edit_repair 610`, `raft_yesno 500`, `raft_false_premise 450`, `multi_turn 402`, `honesty 109`, `identity 60`, `calibration 60` · Dropped `1,428` trunc openers, `40` forum meta, `14` base leaks · Stripped `172` stray URLs, `42` forum meta, `20` `Confidence:` bleeds | `e1daf8c947de4d36de0b5d44c294a099400fdd4d547eae1647ee0d9510a40f76` |
+| `orpo_v7_v6.jsonl` | `22,808` pairs | `29.52` | Hard `Context:` refusals capped at **`200`** (`334` dropped) · Added `+800` RAFT, `+150` Yes/No, `+150` false-premise, `+400` `<think>` preservation, `+40` identity · Stripped `1,214` `Confidence:` bleeds, `219` stray URLs · Dropped `11` trunc openers, `2` MC leaks, `1` forum meta | `d31b4ed1e3434f4a86abdac5fdd4ccf40cf98e4ed4d69c4f8483eecac38a8d58` |
+| `sft/sft_hybrid_think_v3.jsonl` | `7,297` rows | `6.25` | Post-ORPO hybrid-control tuning: **`2,797` think (`38.3%`)** (`gsm 850`, `math 550`, `raft_think 550`, `py 400`, `abs 247`, `repl 200`) / **`4,500` no-think (`61.7%`)** · **Prompt overlap = `0`** | `a1153f273b0c59a56f728222225f0c4ff875823d98b21ab27176f52c3c956b07` |
+| `rlvr/rag_abstain_rlvr.jsonl` | `1,200` items | `1.53` | Abstain-R1 multi-passage verifiable pool: `900` answerable / `300` distractor-only unanswerable | `ccfefd16caff90813285c1bae4c6c536f6d5b9f81ed420c4ea7f074172221f95` |
+
+### Pre-Training Linter Verification (`scripts/harness/lint_post_data.py --eval-dir /mnt/f/shale-data/evals`)
+
+| File | Result | `bad` | `odd_fences` | `eot_lit` | `calc_tags` | `orphan_ctx` | `conf_bleed` | `unclosed_think` | `forum_meta` | `trunc_opener` | `mc_leak` | `leaks` | RAG `ans%` |
+| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `sft_v7_balanced_v8.jsonl` | **PASS** | `0` | `0` | `0` | `0` | `0` | `0` | `0` | `0` | `0` | `0` | `0` | `87.1%` (`6,064`) |
+| `sft_hybrid_think_v3.jsonl` | **PASS** | `0` | `0` | `0` | `0` | `0` | `0` | `0` | `0` | `0` | `0` | `0` | `76.3%` (`1,134`) |
+| `orpo_v7_v6.jsonl` | **PASS** | `0` | `0` | `0` | `0` | `0` | `0` | `0` | `0` | `0` | `0` | `0` | `91.9%` (`3,476`) |
+
+---
+
+## 5. Wave 15 Post-Training Pipeline (`scripts/desktop/run_posttrain_pipeline.py`)
+
+Verified with `--dry-run` (all pre-built assets `[OK]`, `base_fp32` pending Leg 1 completion):
+
+```mermaid
+flowchart LR
+    P1["Wave 15 Leg 1 (35K FP32)"] --> CD["cooldown (1500, S=2048)"]
+    CD --> WSM["wsm (avg last 5 ckpts)"]
+    WSM --> SFT["sft anchor (650 steps, sft_v8.jsonl)"]
+    SFT --> BC["branch_chat: ORPO v6 (380 steps)"]
+    SFT --> BT["branch_think: Think SFT (160) + CREMA RLVR (3 rds, rag=0.20, er=0.10)"]
+    BC --> TM["ties_merge (density=0.2, scale=1.0)"]
+    BT --> TM
+    TM --> HT["hybrid_tune (120 steps, hybrid_v3.jsonl)"]
+    HT --> EV["Full Eval + QA + Behavior Audit + 100-Conv Fuzz"]
+```
+
+- Run after step `35,000` completes and `build\win\shale.exe` is rebuilt:
+  ```bash
+  python3 scripts/desktop/run_posttrain_pipeline.py --allow-gpu --full-stage-audit
+  ```
+- Stage-by-stage `run_qa_eval.py` gate is enabled by default; `--full-stage-audit` also runs `audit_chat_behavior.py` after each intermediate stage.
+
+---
+
+## 6. Wave 14 Baselines vs. Wave 15 Eval Gate Tracker
+
+Wave 14 baseline reports live at `F:\shale-data\evals\qa\{audit_behavior_w14,fuzz_report_w14}.json`. Populate Wave 15 columns as each post-training stage completes.
+
+### Held-Out QA (`run_qa_eval.py` / `audit_chat_behavior.py`)
+
+| Metric | W14 Baseline | W15 SFT | W15 Chat | W15 Think | W15 Merged | W15 Hybrid |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `nq_open --rag-k 2` `rag_recall` | `15.0%` | — | — | — | — | — |
+| `nq_open --rag-k 2` `hallucination_given_miss` | `94.1%` | — | — | — | — | — |
+| `hotpot_distractor` `bare_span_rate` | `75.0%` | — | — | — | — | — |
+| `hotpot_distractor` `false_refusal_rate` | `15.0%` | — | — | — | — | — |
+| `coqa_multiturn` `repeat_prev_reply` | `18.8%` | — | — | — | — | — |
+| `false_premise_rag` probes failed | `2 / 2` | — | — | — | — | — |
+| `non_rag_gate` probes clean | `4 / 4` | — | — | — | — | — |
+
+### 100-Conversation CPU Fuzz (`fuzz_conversations.py`, `325` turns, `0` HTTP errors)
+
+| Bug Class | W14 Baseline | W15 Final | Target Direction |
+| :--- | ---: | ---: | :--- |
+| `repeat_prev_turn` | `7.38%` (`coqa` `26%` buggy turns) | — | Sharp drop |
+| `false_refusal` | `4.62%` | — | Near `0%` |
+| `short_span_on_open` (incl. `"Option A."` / `"ISE"`) | `3.08%` | — | Near `0%` |
+| `stress_unanswerable` hallucination | `90.0%` | — | Sharp drop (Abstain-R1) |
+| `forum_boilerplate` | `0.62%` | — | `0.00%` |
+| `prompt_or_role_echo` (`\nQuestion:` bleed) | `0.62%` | — | `0.00%` (server stop + SFT) |
+
+---
+
+## 7. Verification Snapshot & Deferred Items
+
+- **Unit & harness tests passing:** `rag_verifier.py --self-test` (`8/8`), `test_verifiers.py` (`10/10`), `test_edit_repair.py`, `run_qa_eval.py --dry-run`, `test_harness.py` (incl. live `shale --serve`), `run_rlvr_grpo.py --dry-run`, and `run_posttrain_pipeline.py --dry-run`.
+- **Deferred until after Wave 15 step `35,000`:**
+  1. Rebuild `build\win\shale.exe` and remove temporary `build\win\shale_chat.exe`.
+  2. Execute `run_posttrain_pipeline.py --allow-gpu` and fill Section 6 above.
+  3. Optional follow-ups: reserve atomic `<think>`/`</think>` special tokens in the next BPE generation; proxy Desktop Monitor `/api/chat` to resident `shale --serve`; pretraining-pack scrub of StackExchange forum chatter on next corpus rebuild; evaluate DeepCT / SPLADE-lite offline term weighting in `.silrag`.
