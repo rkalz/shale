@@ -121,14 +121,11 @@ $coreC   = @($mkLines | ForEach-Object { if ($_ -match '^SHALE_CORE_C \+= (.+)$'
 $cliC    = @($mkLines | ForEach-Object { if ($_ -match '^SHALE_CLI_C \+= (.+)$') { $Matches[1].Trim() } })
 $srvC    = @($mkLines | ForEach-Object { if ($_ -match '^SHALE_SERVER_C \+= (.+)$') { $Matches[1].Trim() } })
 $monCxx  = @($mkLines | ForEach-Object { if ($_ -match '^SHALE_MONITOR_CXX \+= (.+)$') { $Matches[1].Trim() } })
+$d3d12PcCxx = @($mkLines | ForEach-Object { if ($_ -match '^SHALE_D3D12_PC_CXX \+= (.+)$') { $Matches[1].Trim() } })
+$vkEngineCxx = @($mkLines | ForEach-Object { if ($_ -match '^SHALE_VK_ENGINE_CXX \+= (.+)$') { $Matches[1].Trim() } })
 $vkTrainCxx = @($mkLines | ForEach-Object { if ($_ -match '^SHALE_VK_TRAIN_CXX \+= (.+)$') { $Matches[1].Trim() } })
 $cSrcs   = $coreC + @("src/backends/cpu/cpu_avx2.c") + $srvC + $cliC
-$cxxSrcs = @(
-    "src/backends/d3d12_pc/d3d12_pc_guids.cpp",
-    "src/backends/d3d12_pc/d3d12_pc_engine.cpp",
-    "src/backends/d3d12_pc/d3d12_pc_train.cpp",
-    "src/backends/vulkan_wmma/vk_wmma_engine.cpp"
-) + $vkTrainCxx
+$cxxSrcs = $d3d12PcCxx + $vkEngineCxx + $vkTrainCxx
 
 Write-Host "[3/4] Compiling C/C++ objects (-O3 -march=raptorlake -Werror)..."
 $objs = @()

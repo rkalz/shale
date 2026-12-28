@@ -53,11 +53,7 @@ mapfile -t SHALE_CORE_C < <(sed -n 's/^SHALE_CORE_C += //p' "$ROOT/scripts/sourc
 mapfile -t SHALE_CLI_C < <(sed -n 's/^SHALE_CLI_C += //p' "$ROOT/scripts/sources.mk")
 mapfile -t SHALE_SERVER_C < <(sed -n 's/^SHALE_SERVER_C += //p' "$ROOT/scripts/sources.mk")
 C_SRCS=("${SHALE_CORE_C[@]}" src/backends/cpu/cpu_avx2.c "${SHALE_SERVER_C[@]}" "${SHALE_CLI_C[@]}")
-CXX_SRCS=(
-    src/backends/d3d12_pc/d3d12_pc_guids.cpp
-    src/backends/d3d12_pc/d3d12_pc_engine.cpp
-    src/backends/d3d12_pc/d3d12_pc_train.cpp
-)
+mapfile -t CXX_SRCS < <(sed -n 's/^SHALE_D3D12_PC_CXX += //p' "$ROOT/scripts/sources.mk")
 
 echo "[2/3] Compiling C/C++ objects (-O3 -march=raptorlake -Werror)..."
 OBJS=()

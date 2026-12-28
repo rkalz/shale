@@ -48,6 +48,18 @@ SHALE_MONITOR_CXX += src/ui/desktop/monitor_models.cpp
 SHALE_MONITOR_CXX += src/ui/desktop/monitor_chat.cpp
 SHALE_MONITOR_CXX += src/ui/desktop/desktop_monitor.cpp
 
+SHALE_D3D12_PC_CXX += src/backends/d3d12_pc/d3d12_pc_guids.cpp
+SHALE_D3D12_PC_CXX += src/backends/d3d12_pc/d3d12_pc_ops.cpp
+SHALE_D3D12_PC_CXX += src/backends/d3d12_pc/d3d12_pc_step.cpp
+SHALE_D3D12_PC_CXX += src/backends/d3d12_pc/d3d12_pc_load.cpp
+SHALE_D3D12_PC_CXX += src/backends/d3d12_pc/d3d12_pc_engine.cpp
+SHALE_D3D12_PC_CXX += src/backends/d3d12_pc/d3d12_pc_train_ctx.cpp
+SHALE_D3D12_PC_CXX += src/backends/d3d12_pc/d3d12_pc_train_check.cpp
+SHALE_D3D12_PC_CXX += src/backends/d3d12_pc/d3d12_pc_train.cpp
+
+SHALE_VK_ENGINE_CXX += src/backends/vulkan_wmma/vk_wmma_engine.cpp
+SHALE_VK_ENGINE_CXX += src/backends/vulkan_wmma/vk_wmma_ops.cpp
+
 SHALE_VK_TRAIN_CXX += src/backends/vulkan_wmma/vk_train_ctx.cpp
 SHALE_VK_TRAIN_CXX += src/backends/vulkan_wmma/vk_train_mem.cpp
 SHALE_VK_TRAIN_CXX += src/backends/vulkan_wmma/vk_train_ops.cpp
