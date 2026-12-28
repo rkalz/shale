@@ -70,6 +70,7 @@ def _qa_gate(
     repo: Path,
     backend: str,
     dry_run: bool,
+    full_audit: bool = False,
 ) -> None:
     cmd = [
         sys.executable, "scripts/eval/run_qa_eval.py",
@@ -83,6 +84,15 @@ def _qa_gate(
         "--out", str(out_json),
     ]
     _run_cmd(f"qa_gate: {title}", cmd, repo, dry_run)
+    if full_audit:
+        audit_cmd = [
+            sys.executable, "scripts/eval/audit_chat_behavior.py",
+            "--shale", shale, "--model", str(model_t158), "--bpe", str(bpe),
+            "--rag", str(rag_open), "--eval-dir", str(eval_qa_dir),
+            "--backend", backend, "--allow-gpu",
+            "--out", str(out_json).replace("_qa.json", "_audit.json"),
+        ]
+        _run_cmd(f"audit_gate: {title}", audit_cmd, repo, dry_run)
 
 
 def main() -> int:
@@ -104,6 +114,8 @@ def main() -> int:
     ap.add_argument("--ties-density", type=float, default=0.2)
     ap.add_argument("--ties-scale", type=float, default=1.0)
     ap.add_argument("--no-qa-eval-gate", action="store_true")
+    ap.add_argument("--full-stage-audit", action="store_true",
+                    help="Run audit_chat_behavior.py after each stage gate in addition to run_qa_eval.py")
     ap.add_argument("--eval-backend", default="rdna3")
     ap.add_argument("--dry-run", action="store_true", help="Verify inputs & print commands without running")
     ap.add_argument("--allow-gpu", action="store_true", help="Explicitly permit GPU execution")
@@ -185,6 +197,7 @@ def main() -> int:
     shale = args.shale_win
     w = _fmt_win
     qa_gate = not args.no_qa_eval_gate
+    full_audit = args.full_stage_audit
 
     if "win_rebuild" in stages:
         _run_cmd(
@@ -238,7 +251,7 @@ def main() -> int:
             repo, args.dry_run,
         )
         if qa_gate:
-            _qa_gate("sft", shale, sft_t158, bpe, rag_open, eval_qa_dir, eval_res_dir / f"{tag}_sft_qa.json", repo, args.eval_backend, args.dry_run)
+            _qa_gate("sft", shale, sft_t158, bpe, rag_open, eval_qa_dir, eval_res_dir / f"{tag}_sft_qa.json", repo, args.eval_backend, args.dry_run, full_audit)
 
     if "branch_chat" in stages:
         _run_cmd(
@@ -258,7 +271,7 @@ def main() -> int:
             repo, args.dry_run,
         )
         if qa_gate:
-            _qa_gate("branch_chat", shale, chat_t158, bpe, rag_open, eval_qa_dir, eval_res_dir / f"{tag}_branch_chat_qa.json", repo, args.eval_backend, args.dry_run)
+            _qa_gate("branch_chat", shale, chat_t158, bpe, rag_open, eval_qa_dir, eval_res_dir / f"{tag}_branch_chat_qa.json", repo, args.eval_backend, args.dry_run, full_audit)
 
     if "branch_think" in stages:
         _run_cmd(
@@ -298,7 +311,7 @@ def main() -> int:
             repo, args.dry_run,
         )
         if qa_gate:
-            _qa_gate("branch_think", shale, think_t158, bpe, rag_open, eval_qa_dir, eval_res_dir / f"{tag}_branch_think_qa.json", repo, args.eval_backend, args.dry_run)
+            _qa_gate("branch_think", shale, think_t158, bpe, rag_open, eval_qa_dir, eval_res_dir / f"{tag}_branch_think_qa.json", repo, args.eval_backend, args.dry_run, full_audit)
 
     if "ties_merge" in stages:
         _run_cmd(
@@ -311,7 +324,7 @@ def main() -> int:
             repo, args.dry_run,
         )
         if qa_gate:
-            _qa_gate("ties_merge", shale, merged_t158, bpe, rag_open, eval_qa_dir, eval_res_dir / f"{tag}_merged_qa.json", repo, args.eval_backend, args.dry_run)
+            _qa_gate("ties_merge", shale, merged_t158, bpe, rag_open, eval_qa_dir, eval_res_dir / f"{tag}_merged_qa.json", repo, args.eval_backend, args.dry_run, full_audit)
 
     if "hybrid_tune" in stages:
         _run_cmd(
@@ -330,7 +343,7 @@ def main() -> int:
             repo, args.dry_run,
         )
         if qa_gate:
-            _qa_gate("hybrid_tune", shale, final_t158, bpe, rag_open, eval_qa_dir, eval_res_dir / f"{tag}_hybrid_qa.json", repo, args.eval_backend, args.dry_run)
+            _qa_gate("hybrid_tune", shale, final_t158, bpe, rag_open, eval_qa_dir, eval_res_dir / f"{tag}_hybrid_qa.json", repo, args.eval_backend, args.dry_run, full_audit)
 
     if "eval" in stages:
         _run_cmd("eval: base --eval", [shale, "--eval", w(str(final_t158)), w(str(bpe)), w(str(val_bal))], repo, args.dry_run)
@@ -375,6 +388,22 @@ def main() -> int:
              "--bpe", str(bpe), "--probe", str(honesty24), "--claim-pairs", str(claim12),
              "--backend", "rdna3_burst", "--allow-gpu", "--chat-fmt",
              "--out", str(eval_res_dir / f"{tag}_final_honesty.json")],
+            repo, args.dry_run,
+        )
+        _run_cmd(
+            "eval: behavior audit vs Wave 14 baseline",
+            [sys.executable, "scripts/eval/audit_chat_behavior.py", "--shale", shale, "--model", str(final_t158),
+             "--bpe", str(bpe), "--rag", str(rag_open), "--eval-dir", str(eval_qa_dir),
+             "--backend", args.eval_backend, "--allow-gpu",
+             "--out", str(eval_res_dir / f"{tag}_final_audit_behavior.json")],
+            repo, args.dry_run,
+        )
+        _run_cmd(
+            "eval: 100-conv fuzz vs Wave 14 baseline",
+            [sys.executable, "scripts/eval/fuzz_conversations.py", "--shale", shale, "--model", str(final_t158),
+             "--bpe", str(bpe), "--rag", str(rag_open), "--eval-dir", str(eval_qa_dir),
+             "--backend", args.eval_backend, "--allow-gpu",
+             "--out", str(eval_res_dir / f"{tag}_final_fuzz.json")],
             repo, args.dry_run,
         )
 

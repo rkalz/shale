@@ -40,7 +40,10 @@ from _desktop_lib.grounded_qa_slices import (  # noqa: E402
     build_raft_think_rows,
     build_yesno_grounded_qa,
     has_forum_meta_chatter,
+    has_unprompted_mc_leak,
+    is_truncated_opener,
     strip_forum_meta_chatter,
+    strip_unrequested_urls,
 )
 from _desktop_lib.raft_builders import (  # noqa: E402
     build_raft_orpo_pairs,
@@ -204,8 +207,17 @@ def main() -> int:
             resp, meta_changed = strip_forum_meta_chatter(resp)
             if meta_changed:
                 stats_sft["forum_meta_stripped"] += 1
+            resp, url_changed = strip_unrequested_urls(p, resp, domain=dom)
+            if url_changed:
+                stats_sft["stray_url_stripped"] += 1
             if not resp.strip() or has_forum_meta_chatter(resp) or has_forum_meta_chatter(p):
                 stats_sft["dropped_forum_meta"] += 1
+                continue
+            if is_truncated_opener(p, resp, domain=dom):
+                stats_sft["dropped_trunc_opener"] += 1
+                continue
+            if has_unprompted_mc_leak(p, resp):
+                stats_sft["dropped_mc_leak"] += 1
                 continue
             if has_unclosed_think(resp):
                 stats_sft["dropped_unclosed_think"] += 1
@@ -224,7 +236,10 @@ def main() -> int:
     id_sft = build_identity_sft(rng, target=80)
     cal_sft = build_calibration_sft(rng, entity_docs=entity_docs, is_leaking=is_leaking, target=60)
 
-    new_sft_slices = raft_sft + yesno_sft + fp_sft + mt_sft + id_sft + cal_sft
+    new_sft_slices = [
+        r for r in (raft_sft + yesno_sft + fp_sft + mt_sft + id_sft + cal_sft)
+        if not is_truncated_opener(r["prompt"], r["response"], domain=r["domain"])
+    ]
     for r in new_sft_slices:
         assert not is_leaking(r["prompt"]), f"Leak in new SFT row: {r['prompt'][:120]!r}"
         assert not has_unclosed_think(r["response"]), "Unclosed think in new SFT"
@@ -257,8 +272,17 @@ def main() -> int:
             ch, ch_mc = strip_forum_meta_chatter(ch)
             if ch_mc:
                 stats_orpo["forum_meta_stripped"] += 1
+            ch, ch_uc = strip_unrequested_urls(p, ch, domain="orpo")
+            if ch_uc:
+                stats_orpo["stray_url_stripped"] += 1
             if not ch.strip() or has_forum_meta_chatter(ch) or has_forum_meta_chatter(p):
                 stats_orpo["dropped_forum_meta"] += 1
+                continue
+            if is_truncated_opener(p, ch, domain="orpo"):
+                stats_orpo["dropped_trunc_opener"] += 1
+                continue
+            if has_unprompted_mc_leak(p, ch):
+                stats_orpo["dropped_mc_leak"] += 1
                 continue
             if is_leaking_persona(p, ch):
                 stats_orpo["dropped_bad_persona"] += 1

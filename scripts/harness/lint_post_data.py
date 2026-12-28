@@ -37,17 +37,36 @@ CONF_SUFFIX_RE = re.compile(r"(?:\s*\n+\s*|\s+)Confidence:\s*\d{1,3}%\s*$", re.I
 FORUM_META_RE = re.compile(
     r"(?:don'?t have (?:enough |the )?reputation|"
     r"reputation to (?:comment|post|upvote|vote)|"
+    r"not sure (?:my|if the) title is|"
+    r"sorry if this is a (?:stupid|basic|duplicate) question|"
     r"(?:marked|closed|closing|flagged) as (?:a )?duplicate|"
     r"\b(?:up|down)vot(?:e|ed|es|ing)\b|"
     r"\baccepted answer\b|"
     r"\baccept (?:my|this|the) answer\b|"
     r"\bflag this (?:post|question|answer)\b|"
+    r"closed as off[- ]topic|"
     r"please upvote|thanks in advance|edit:\s*thanks for|"
     r"belongs on (?:superuser|serverfault|meta)|"
     r"off[- ]topic for stack\s*(?:overflow|exchange)|"
     r"\bstack\s*(?:overflow|exchange) (?:community|moderators?|policy)\b)",
     re.IGNORECASE,
 )
+PROMPT_HAS_OPTS_RE = re.compile(r"(?:\boptions?:|(?:\(|^|\n|\s)[A-E][\)\.])", re.IGNORECASE)
+RESP_MC_LEAK_RE = re.compile(
+    r"(?:^\s*(?:option\s+[A-E]\.?|[A-E]\)|answer:\s*[A-E]\.?)\s*$|\brefers to option\s+[A-E]\b|\bthe correct answer is option\s+[A-E]\b)",
+    re.IGNORECASE,
+)
+
+
+def _is_trunc_opener(response: str) -> bool:
+    t = (response or "").strip()
+    if not t or "\n" in t or len(t) > 140 or "```" in t or "####" in t or "{" in t:
+        return False
+    return (t.endswith(":") and len(t.split()) <= 24) or (t.endswith(",") and len(t.split()) <= 4)
+
+
+def _has_mc_leak(prompt: str, response: str) -> bool:
+    return bool(not PROMPT_HAS_OPTS_RE.search(prompt) and RESP_MC_LEAK_RE.search(response))
 WORD_RE = re.compile(r"[a-z0-9]+")
 FENCE = "```"
 EOT_LIT = "<|endoftext|>"
@@ -276,6 +295,8 @@ def lint_sft(
     conf_bleed = 0
     unclosed_think = 0
     forum_meta = 0
+    trunc_opener = 0
+    mc_leak = 0
     leak_hits = 0
     exact, shingles = eval_leaks
     for p, r in recs:
@@ -298,6 +319,10 @@ def lint_sft(
             unclosed_think += 1
         if FORUM_META_RE.search(r):
             forum_meta += 1
+        if _is_trunc_opener(r):
+            trunc_opener += 1
+        if _has_mc_leak(p, r):
+            mc_leak += 1
         if _is_leak(p, exact, shingles):
             leak_hits += 1
     ans_pct = (100.0 * ctx_ans / ctx_total) if ctx_total else 100.0
@@ -311,13 +336,16 @@ def lint_sft(
         and conf_bleed == 0
         and unclosed_think == 0
         and forum_meta == 0
+        and trunc_opener == 0
+        and mc_leak == 0
         and leak_hits == 0
         and (ctx_total < 20 or ans_pct >= min_rag_ans_pct)
     )
     print(
         f"[LINT-SFT] {'PASS' if ok else 'FAIL'} | {path.name} ({fmt}) | records={len(recs):,} bad={bad} "
         f"odd_fences={odd_fences} eot_lit={eot_hits} calc_tags={calc_hits} orphan_ctx={orphan_ctx} "
-        f"conf_bleed={conf_bleed} unclosed_think={unclosed_think} forum_meta={forum_meta} leaks={leak_hits} "
+        f"conf_bleed={conf_bleed} unclosed_think={unclosed_think} forum_meta={forum_meta} "
+        f"trunc_opener={trunc_opener} mc_leak={mc_leak} leaks={leak_hits} "
         f"rag_ctx={ctx_total:,} (ans={ans_pct:.1f}%)"
     )
     return ok
@@ -338,6 +366,8 @@ def lint_orpo(
     conf_bleed = 0
     unclosed_think = 0
     forum_meta = 0
+    trunc_opener = 0
+    mc_leak = 0
     leak_hits = 0
     exact, shingles = eval_leaks
     for p, w, l in recs:
@@ -360,6 +390,10 @@ def lint_orpo(
             unclosed_think += 1
         if FORUM_META_RE.search(w):
             forum_meta += 1
+        if _is_trunc_opener(w):
+            trunc_opener += 1
+        if _has_mc_leak(p, w):
+            mc_leak += 1
         if _is_leak(p, exact, shingles):
             leak_hits += 1
     ans_pct = (100.0 * ctx_ans / ctx_total) if ctx_total else 100.0
@@ -373,13 +407,16 @@ def lint_orpo(
         and conf_bleed == 0
         and unclosed_think == 0
         and forum_meta == 0
+        and trunc_opener == 0
+        and mc_leak == 0
         and leak_hits == 0
         and (ctx_total < 20 or ans_pct >= min_rag_ans_pct)
     )
     print(
         f"[LINT-ORPO] {'PASS' if ok else 'FAIL'} | {path.name} ({fmt}) | pairs={len(recs):,} bad={bad} "
         f"odd_fences={odd_fences} eot_lit={eot_hits} calc_tags={calc_hits} orphan_ctx={orphan_ctx} "
-        f"conf_bleed={conf_bleed} unclosed_think={unclosed_think} forum_meta={forum_meta} leaks={leak_hits} "
+        f"conf_bleed={conf_bleed} unclosed_think={unclosed_think} forum_meta={forum_meta} "
+        f"trunc_opener={trunc_opener} mc_leak={mc_leak} leaks={leak_hits} "
         f"rag_ctx={ctx_total:,} (ans={ans_pct:.1f}%)"
     )
     return ok

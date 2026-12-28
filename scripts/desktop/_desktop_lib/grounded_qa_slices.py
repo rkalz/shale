@@ -13,17 +13,63 @@ from typing import Callable, Dict, List, Sequence, Tuple
 FORUM_META_RE = re.compile(
     r"(?:don'?t have (?:enough |the )?reputation|"
     r"reputation to (?:comment|post|upvote|vote)|"
+    r"not sure (?:my|if the) title is|"
+    r"sorry if this is a (?:stupid|basic|duplicate) question|"
     r"(?:marked|closed|closing|flagged) as (?:a )?duplicate|"
     r"\b(?:up|down)vot(?:e|ed|es|ing)\b|"
     r"\baccepted answer\b|"
     r"\baccept (?:my|this|the) answer\b|"
     r"\bflag this (?:post|question|answer)\b|"
+    r"closed as off[- ]topic|"
     r"please upvote|thanks in advance|edit:\s*thanks for|"
     r"belongs on (?:superuser|serverfault|meta)|"
     r"off[- ]topic for stack\s*(?:overflow|exchange)|"
     r"\bstack\s*(?:overflow|exchange) (?:community|moderators?|policy)\b)",
     re.IGNORECASE,
 )
+
+_PROMPT_HAS_OPTS_RE = re.compile(r"(?:\boptions?:|(?:\(|^|\n|\s)[A-E][\)\.])", re.IGNORECASE)
+_RESP_MC_LEAK_RE = re.compile(
+    r"(?:^\s*(?:option\s+[A-E]\.?|[A-E]\)|answer:\s*[A-E]\.?)\s*$|\brefers to option\s+[A-E]\b|\bthe correct answer is option\s+[A-E]\b)",
+    re.IGNORECASE,
+)
+_PROMPT_WANTS_URL_RE = re.compile(r"\b(?:https?|url|link|website|webpage|domain|cite|source|html)\b", re.IGNORECASE)
+_URL_FRAG_RE = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
+
+
+def is_truncated_opener(prompt: str, response: str, domain: str = "gen_writ") -> bool:
+    """Detect single-line severed lead-in responses ending with ':' or ','."""
+    _ = (prompt, domain)
+    t = (response or "").strip()
+    if not t or "\n" in t or len(t) > 140:
+        return False
+    if "```" in t or "####" in t or "{" in t:
+        return False
+    if t.endswith(":") and len(t.split()) <= 24:
+        return True
+    if t.endswith(",") and len(t.split()) <= 4:
+        return True
+    return False
+
+
+def has_unprompted_mc_leak(prompt: str, response: str) -> bool:
+    """Detect bare exam/MC labels when the prompt supplies no options."""
+    if _PROMPT_HAS_OPTS_RE.search(prompt or ""):
+        return False
+    return bool(_RESP_MC_LEAK_RE.search(response or ""))
+
+
+def strip_unrequested_urls(prompt: str, text: str, domain: str = "gen_writ") -> Tuple[str, bool]:
+    """Remove orphaned URL fragments from open-ended chat when the prompt does not ask for URLs."""
+    if domain not in ("gen_writ", "orpo") or _PROMPT_WANTS_URL_RE.search(prompt or ""):
+        return text, False
+    if not _URL_FRAG_RE.search(text or ""):
+        return text, False
+    cleaned = _URL_FRAG_RE.sub("", text)
+    cleaned = re.sub(r"[ \t]+\n", "\n", cleaned)
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned, (cleaned != (text or "").strip())
 
 _YEAR_RE = re.compile(r"\b(1[89]\d\d|20[0-2]\d)\b")
 _VERBS_RE = re.compile(
