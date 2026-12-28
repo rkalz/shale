@@ -29,8 +29,94 @@ ABS_MARKERS = (
     "does not contain",
 )
 CALC_RE = re.compile(r"<<[0-9+\-*/().\s=]+>>")
+CONF_REQ_RE = re.compile(
+    r"\b(?:confidence|certainty|how sure|how confident|probability|uncertain|calibration)\b",
+    re.IGNORECASE,
+)
+CONF_SUFFIX_RE = re.compile(r"(?:\s*\n+\s*|\s+)Confidence:\s*\d{1,3}%\s*$", re.IGNORECASE)
+FORUM_META_RE = re.compile(
+    r"(?:don'?t have (?:enough |the )?reputation|"
+    r"reputation to (?:comment|post|upvote|vote)|"
+    r"(?:marked|closed|closing|flagged) as (?:a )?duplicate|"
+    r"\b(?:up|down)vot(?:e|ed|es|ing)\b|"
+    r"\baccepted answer\b|"
+    r"\baccept (?:my|this|the) answer\b|"
+    r"\bflag this (?:post|question|answer)\b|"
+    r"please upvote|thanks in advance|edit:\s*thanks for|"
+    r"belongs on (?:superuser|serverfault|meta)|"
+    r"off[- ]topic for stack\s*(?:overflow|exchange)|"
+    r"\bstack\s*(?:overflow|exchange) (?:community|moderators?|policy)\b)",
+    re.IGNORECASE,
+)
+WORD_RE = re.compile(r"[a-z0-9]+")
 FENCE = "```"
 EOT_LIT = "<|endoftext|>"
+
+
+def _norm_words(text: str) -> List[str]:
+    return WORD_RE.findall((text or "").lower())
+
+
+def _load_eval_leaks(eval_dir: Path | None) -> tuple[set[str], set[tuple[str, ...]]]:
+    exact: set[str] = set()
+    shingles: set[tuple[str, ...]] = set()
+    if not eval_dir or not eval_dir.exists():
+        return exact, shingles
+
+    def _add(val: str) -> None:
+        ws = _norm_words(val)
+        if not ws:
+            return
+        nt = " ".join(ws)
+        if len(nt) >= 16:
+            exact.add(nt)
+        if len(ws) >= 16:
+            for i in range(0, len(ws) - 15, 4):
+                shingles.add(tuple(ws[i : i + 16]))
+
+    for jp in sorted(eval_dir.rglob("*.jsonl")):
+        with jp.open("r", encoding="utf-8", errors="ignore") as f:
+            for ln in f:
+                ls = ln.strip()
+                if not ls:
+                    continue
+                try:
+                    row = json.loads(ls)
+                except json.JSONDecodeError:
+                    continue
+                for k in ("prompt", "question", "question_stem", "ctx", "goal", "problem", "needle", "context", "story"):
+                    v = row.get(k)
+                    if isinstance(v, str) and v.strip():
+                        _add(v)
+                turns = row.get("turns")
+                if isinstance(turns, list):
+                    for t in turns:
+                        if isinstance(t, dict) and isinstance(t.get("question"), str):
+                            _add(t["question"])
+    return exact, shingles
+
+
+def _is_leak(text: str, exact: set[str], shingles: set[tuple[str, ...]]) -> bool:
+    if not exact and not shingles:
+        return False
+    ws = _norm_words(text)
+    if not ws:
+        return False
+    if " ".join(ws) in exact:
+        return True
+    if len(ws) >= 16:
+        for i in range(0, len(ws) - 15, 4):
+            if tuple(ws[i : i + 16]) in shingles:
+                return True
+    return False
+
+
+def _has_conf_bleed(prompt: str, text: str) -> bool:
+    return bool(not CONF_REQ_RE.search(prompt) and CONF_SUFFIX_RE.search(text))
+
+
+def _has_unclosed_think(text: str) -> bool:
+    return text.count("<think>") != text.count("</think>")
 
 
 def _is_ctx_q(prompt: str) -> bool:
@@ -175,7 +261,11 @@ def _load_orpo_records(path: Path) -> Tuple[str, List[Tuple[str, str, str]], int
     return "txt", recs, bad
 
 
-def lint_sft(path: Path, min_rag_ans_pct: float) -> bool:
+def lint_sft(
+    path: Path,
+    min_rag_ans_pct: float,
+    eval_leaks: tuple[set[str], set[tuple[str, ...]]] = (set(), set()),
+) -> bool:
     fmt, recs, bad = _load_sft_records(path)
     odd_fences = 0
     eot_hits = 0
@@ -183,6 +273,11 @@ def lint_sft(path: Path, min_rag_ans_pct: float) -> bool:
     orphan_ctx = 0
     ctx_total = 0
     ctx_ans = 0
+    conf_bleed = 0
+    unclosed_think = 0
+    forum_meta = 0
+    leak_hits = 0
+    exact, shingles = eval_leaks
     for p, r in recs:
         full = f"{p}\n{r}"
         if full.count(FENCE) % 2 == 1:
@@ -197,6 +292,14 @@ def lint_sft(path: Path, min_rag_ans_pct: float) -> bool:
             ctx_total += 1
             if not _is_abstention(r):
                 ctx_ans += 1
+        if _has_conf_bleed(p, r):
+            conf_bleed += 1
+        if _has_unclosed_think(r):
+            unclosed_think += 1
+        if FORUM_META_RE.search(r):
+            forum_meta += 1
+        if _is_leak(p, exact, shingles):
+            leak_hits += 1
     ans_pct = (100.0 * ctx_ans / ctx_total) if ctx_total else 100.0
     ok = (
         len(recs) > 0
@@ -205,17 +308,26 @@ def lint_sft(path: Path, min_rag_ans_pct: float) -> bool:
         and eot_hits == 0
         and calc_hits == 0
         and orphan_ctx == 0
+        and conf_bleed == 0
+        and unclosed_think == 0
+        and forum_meta == 0
+        and leak_hits == 0
         and (ctx_total < 20 or ans_pct >= min_rag_ans_pct)
     )
     print(
         f"[LINT-SFT] {'PASS' if ok else 'FAIL'} | {path.name} ({fmt}) | records={len(recs):,} bad={bad} "
         f"odd_fences={odd_fences} eot_lit={eot_hits} calc_tags={calc_hits} orphan_ctx={orphan_ctx} "
+        f"conf_bleed={conf_bleed} unclosed_think={unclosed_think} forum_meta={forum_meta} leaks={leak_hits} "
         f"rag_ctx={ctx_total:,} (ans={ans_pct:.1f}%)"
     )
     return ok
 
 
-def lint_orpo(path: Path, min_rag_ans_pct: float) -> bool:
+def lint_orpo(
+    path: Path,
+    min_rag_ans_pct: float,
+    eval_leaks: tuple[set[str], set[tuple[str, ...]]] = (set(), set()),
+) -> bool:
     fmt, recs, bad = _load_orpo_records(path)
     odd_fences = 0
     eot_hits = 0
@@ -223,6 +335,11 @@ def lint_orpo(path: Path, min_rag_ans_pct: float) -> bool:
     orphan_ctx = 0
     ctx_total = 0
     ctx_ans = 0
+    conf_bleed = 0
+    unclosed_think = 0
+    forum_meta = 0
+    leak_hits = 0
+    exact, shingles = eval_leaks
     for p, w, l in recs:
         full = f"{p}\n{w}\n{l}"
         if full.count(FENCE) % 2 == 1:
@@ -237,6 +354,14 @@ def lint_orpo(path: Path, min_rag_ans_pct: float) -> bool:
             ctx_total += 1
             if not _is_abstention(w):
                 ctx_ans += 1
+        if _has_conf_bleed(p, w) or _has_conf_bleed(p, l):
+            conf_bleed += 1
+        if _has_unclosed_think(w):
+            unclosed_think += 1
+        if FORUM_META_RE.search(w):
+            forum_meta += 1
+        if _is_leak(p, exact, shingles):
+            leak_hits += 1
     ans_pct = (100.0 * ctx_ans / ctx_total) if ctx_total else 100.0
     ok = (
         len(recs) > 0
@@ -245,11 +370,16 @@ def lint_orpo(path: Path, min_rag_ans_pct: float) -> bool:
         and eot_hits == 0
         and calc_hits == 0
         and orphan_ctx == 0
+        and conf_bleed == 0
+        and unclosed_think == 0
+        and forum_meta == 0
+        and leak_hits == 0
         and (ctx_total < 20 or ans_pct >= min_rag_ans_pct)
     )
     print(
         f"[LINT-ORPO] {'PASS' if ok else 'FAIL'} | {path.name} ({fmt}) | pairs={len(recs):,} bad={bad} "
         f"odd_fences={odd_fences} eot_lit={eot_hits} calc_tags={calc_hits} orphan_ctx={orphan_ctx} "
+        f"conf_bleed={conf_bleed} unclosed_think={unclosed_think} forum_meta={forum_meta} leaks={leak_hits} "
         f"rag_ctx={ctx_total:,} (ans={ans_pct:.1f}%)"
     )
     return ok
@@ -260,15 +390,19 @@ def main() -> int:
     ap.add_argument("--sft", action="append", default=[], help="SFT dataset path (repeatable)")
     ap.add_argument("--orpo", action="append", default=[], help="ORPO dataset path (repeatable)")
     ap.add_argument("--min-rag-ans-pct", type=float, default=70.0)
+    ap.add_argument("--eval-dir", default="", help="Optional eval dir for exact + 16-word shingle leak scan")
     args = ap.parse_args()
     if not args.sft and not args.orpo:
         ap.error("Provide at least one --sft or --orpo file.")
+    eval_leaks = _load_eval_leaks(Path(args.eval_dir)) if args.eval_dir else (set(), set())
+    if args.eval_dir:
+        print(f"[LINT-LEAK-INDEX] exact={len(eval_leaks[0]):,} shingles={len(eval_leaks[1]):,} from {args.eval_dir}")
     ok = True
     for sp in args.sft:
-        if not lint_sft(Path(sp), args.min_rag_ans_pct):
+        if not lint_sft(Path(sp), args.min_rag_ans_pct, eval_leaks):
             ok = False
     for op in args.orpo:
-        if not lint_orpo(Path(op), args.min_rag_ans_pct):
+        if not lint_orpo(Path(op), args.min_rag_ans_pct, eval_leaks):
             ok = False
     return 0 if ok else 1
 

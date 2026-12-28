@@ -2,17 +2,17 @@
 
 ## Wave 15 Post-Training Research Roadmap
 
-- [ ] **RAFT multi-passage SFT** (*Zhang et al.*) — Pair 80% of RAG SFT examples with 1 gold passage + 1–2 distractors and 20% with distractors only; include open-ended summaries (`"Tell me about X"`, `"What can you tell me about X?"`) and paraphrase/abbreviation variations (`"US"` ↔ `"United States"`, `"PS2"` ↔ `"PlayStation 2"`, `"won"` ↔ `"defeated"`, `"released"` ↔ `"launched"`).
-- [ ] **Yes/No + explanation grounded QA SFT** (e.g., BoolQ-style `"Is X a Y?"` / `"Does X...?"`) — Answer `"Yes/No — <1–2 sentence grounded explanation>"` instead of copying a bare noun span from `Context:`.
-- [ ] **False-premise / presupposition-correction RAG SFT** (*FalseQA / FreshQA* pattern) — Include questions with wrong counts, categories, or swapped entities over `Context:` so the model corrects the premise from the passage instead of forcing a broken answer or refusing.
-- [ ] **Abstain-R1 RLVR** — Train calibrated RAG abstention with CREMA using [rag_verifier.py](scripts/rlvr/rag_verifier.py) (`+1.0` grounded match, `+0.5` calibrated abstain, `-0.5` false refusal, `-0.75` header echo, `-1.0` hallucination/wrong answer) and dial down hard SQuAD-v2 unanswerable ORPO pressure.
-- [ ] **Parallel post-training branches + TIES-Merging (`--ties-merge`)** — Branch `Chat+RAFT+ORPO` and `Think+Math/Code RLVR` off the same Wave 15 FP32 SFT anchor and merge deltas with `shale --ties-merge <out> <anchor> <b1> <b2> --density 0.2 --scale 1.0` to prevent cross-stage forgetting.
-- [ ] **Hybrid thinking recipe** (*Demystifying Hybrid Thinking*, Sui et al.) — Keep think vs. no-think prompts disjoint, use a majority of clean no-think data, run hybrid-control tuning **after** ORPO, and reserve atomic `<think>`/`</think>` special tokens in the next BPE generation.
-- [ ] **Multi-turn recovery & clarification SFT** (*LLMs Get Lost in Multi-Turn*, Laban et al.) — Add 2–4 turn conversations covering follow-ups, clarifications, corrections, and chat recall/summarization (`"What have we talked about?"`, `"Tell me more"`).
-- [ ] **Clean Shale identity SFT (50–100 pairs)** — Eliminate web-writer persona leakage on `"Who are you?"` and clearly state offline local capabilities.
-- [ ] **Filter StackExchange / forum meta-chatter** — Strip boilerplate like *"don't have the reputation"*, *"marked as duplicate"*, *"upvote"*, and *"accepted answer"* from SFT/pretraining packs so forum noise stops leaking into chat.
-- [ ] **Scope `Confidence: XX%` calibration formatting** — Restrict confidence suffixes strictly to uncertainty/QA prompts so they do not bleed into creative/general chat.
-- [ ] **Stage-by-stage eval gate** — Run `scripts/eval/run_qa_eval.py` (tracking `EM / F1 / Contains`, `False-Refusal %`, and CoQA `followup`) after every post-training stage.
+- [ ] **RAFT multi-passage SFT** (*Zhang et al.*) — Pair 80% of RAG SFT examples with 1 gold passage + 1–2 distractors and 20% with distractors only; include open-ended summaries (`"Tell me about X"`, `"What can you tell me about X?"`) and paraphrase/abbreviation variations (data staged in `sft_v7_balanced_v8.jsonl`; ready for Wave 15 GPU run).
+- [ ] **Yes/No + explanation grounded QA SFT** (e.g., BoolQ-style `"Is X a Y?"` / `"Does X...?"`) — Answer `"Yes/No — <1–2 sentence grounded explanation>"` instead of copying a bare noun span from `Context:` (500 SFT + 150 ORPO pairs staged; ready for Wave 15 GPU run).
+- [ ] **False-premise / presupposition-correction RAG SFT** (*FalseQA / FreshQA* pattern) — Include questions with wrong counts, categories, or swapped entities over `Context:` so the model corrects the premise from the passage instead of forcing a broken answer or refusing (450 SFT + 150 ORPO pairs staged; ready for Wave 15 GPU run).
+- [ ] **Abstain-R1 RLVR** — Train calibrated RAG abstention with CREMA using [rag_verifier.py](scripts/rlvr/rag_verifier.py) (`+1.0` grounded match, `+0.5` calibrated abstain, `-0.5` false refusal, `-0.75` header echo, `-1.0` hallucination/wrong answer) and dial down hard SQuAD-v2 unanswerable ORPO pressure (`rag_abstain_rlvr.jsonl` 1,200 items + `run_rlvr_grpo.py --rag-frac` wired, ORPO refusals capped at 200; ready for Wave 15 GPU run).
+- [ ] **Parallel post-training branches + TIES-Merging (`--ties-merge`)** — Branch `Chat+RAFT+ORPO` and `Think+Math/Code RLVR` off the same Wave 15 FP32 SFT anchor and merge deltas with `shale --ties-merge <out> <anchor> <b1> <b2> --density 0.2 --scale 1.0` to prevent cross-stage forgetting (orchestrator staged in `run_posttrain_pipeline.py`; ready for Wave 15 GPU run).
+- [ ] **Hybrid thinking recipe** (*Demystifying Hybrid Thinking*, Sui et al.) — Keep think vs. no-think prompts disjoint, use a majority of clean no-think data, run hybrid-control tuning **after** ORPO, and reserve atomic `<think>`/`</think>` special tokens in the next BPE generation (`sft_hybrid_think_v3.jsonl` 7,297 rows, 61.7% no-think / 38.3% think, 0 overlap + 400 `<think>` ORPO pairs staged; ready for Wave 15 GPU run).
+- [ ] **Multi-turn recovery & clarification SFT** (*LLMs Get Lost in Multi-Turn*, Laban et al.) — Add 2–4 turn conversations covering follow-ups, clarifications, corrections, and chat recall/summarization (`"What have we talked about?"`, `"Tell me more"`) (402 rows staged in `sft_v7_balanced_v8.jsonl`; ready for Wave 15 GPU run).
+- [ ] **Clean Shale identity SFT (50–100 pairs)** — Eliminate web-writer persona leakage on `"Who are you?"` and clearly state offline local capabilities (60 SFT + 40 ORPO pairs staged; ready for Wave 15 GPU run).
+- [ ] **Filter StackExchange / forum meta-chatter** — Strip boilerplate like *"don't have the reputation"*, *"marked as duplicate"*, *"upvote"*, and *"accepted answer"* from SFT/pretraining packs so forum noise stops leaking into chat (filtered & linted to `forum_meta=0` in SFT v8 / ORPO v6 / Hybrid v3; pretraining pack scrub pending next corpus rebuild).
+- [ ] **Scope `Confidence: XX%` calibration formatting** — Restrict confidence suffixes strictly to uncertainty/QA prompts so they do not bleed into creative/general chat (stripped 1,214 ORPO / 20 SFT bleeds, added 60 scoped calibration rows, linted `conf_bleed=0`).
+- [ ] **Stage-by-stage eval gate** — Run `scripts/eval/run_qa_eval.py` (tracking `EM / F1 / Contains`, `False-Refusal %`, and CoQA `followup`) after every post-training stage (wired into `run_posttrain_pipeline.py`; ready for Wave 15 GPU run).
 
 ## Runtime / Monitor Follow-Ups
 
@@ -22,8 +22,8 @@
 
 ## RAG Pack Hygiene (Next `.silrag` Rebuild)
 
-- [ ] **Index-time alias expansion (*Doc2Query* lite) in `rag_retro_sdks.txt`** — Include standard abbreviations (`PlayStation 2 (PS2)`, `PlayStation 1 (PS1)`, `GameCube (GCN)`, `PS3`, `N64`) and core terms (`hardware`, `libraries`, `SDK`) so abbreviation queries hit the dedicated console card instead of off-topic docs.
-- [ ] **Split multi-console umbrella cards (`Open Console SDKs I/II`)** — Break them into per-console cards (or concise entries) so no console sits past the per-doc retrieval cutoff.
+- [x] **Index-time alias expansion (*Doc2Query* lite) in `rag_retro_sdks.txt`** — Expanded 16 console/handheld cards via `scripts/desktop/refine_retro_sdks_rag.py` (idempotent; staged in `rag_open_v7_rebuilt.silrag` & `rag_all_v7_rebuilt.silrag` pending rename once `shale_chat.exe` releases its lock).
+- [x] **Split multi-console umbrella cards (`Open Console SDKs I/II`)** — Split 2 umbrella cards into 14 per-platform SDK cards (`298 -> 310` passages); verified 5/5 `@1/@2` hits across shorthand console/SDK queries on CPU.
 - [ ] **Optional future IR upgrade: Learned Sparse Retrieval (DeepCT / SPLADE-lite)** — Offline neural term weighting & synonym expansion compiled straight into `.silrag`'s inverted index (preserves zero-GPU, spinning-metal-friendly runtime while fixing BM25 term-importance blind spots).
 
 ## Held-Out QA / RAG Eval Suite (Strictly Eval-Only — NEVER Train On)
