@@ -323,6 +323,11 @@ def main() -> int:
             ],
             repo, args.dry_run,
         )
+        _run_cmd(
+            "ties_merge quantize (t158, fp16-head)",
+            [shale, "--quantize", w(str(merged_fp32)), w(str(merged_t158)), "t158", "--fp16-head"],
+            repo, args.dry_run,
+        )
         if qa_gate:
             _qa_gate("ties_merge", shale, merged_t158, bpe, rag_open, eval_qa_dir, eval_res_dir / f"{tag}_merged_qa.json", repo, args.eval_backend, args.dry_run, full_audit)
 

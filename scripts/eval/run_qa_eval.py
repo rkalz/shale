@@ -200,11 +200,11 @@ def invoke_gen_batch(args: argparse.Namespace, is_win_exe: bool, prompts: List[s
             raise RuntimeError(f"shale --gen-batch failed (rc={proc.returncode}): {proc.stderr[:300]}")
         preds = [""] * len(prompts)
         for line in out_p.read_text(encoding="utf-8", errors="replace").splitlines():
-            parts = line.split("\t", 2)
-            if len(parts) == 3 and parts[0].startswith("item_"):
+            parts = line.split("\t", 3)
+            if len(parts) >= 4 and parts[0].startswith("item_"):
                 idx = int(parts[0].split("_")[1])
                 if 0 <= idx < len(preds):
-                    preds[idx] = parts[2].replace("\\n", "\n").replace("\\t", "\t").strip()
+                    preds[idx] = parts[3].replace("\\n", "\n").replace("\\t", "\t").strip()
         return preds
 
 
