@@ -107,19 +107,10 @@ $CommonFlags = @(
 
 $mkLines = Get-Content (Join-Path $RootDir "scripts\sources.mk")
 $coreC   = @($mkLines | ForEach-Object { if ($_ -match '^SHALE_CORE_C \+= (.+)$') { $Matches[1].Trim() -replace '/', '\' } })
-$CSrcs   = $coreC + @(
-    "src\backends\cpu\cpu_jaguar.c",
-    "src\ui\xbox_uwp\xbox_log.c",
-    "src\ui\xbox_uwp\xbox_runner.c",
-    "src\ui\xbox_uwp\xbox_ui.c",
-    "src\ui\xbox_uwp\xbox_server.c"
-)
+$xboxC   = @($mkLines | ForEach-Object { if ($_ -match '^SHALE_XBOX_C \+= (.+)$') { $Matches[1].Trim() -replace '/', '\' } })
+$CSrcs   = $coreC + $xboxC
 
-$CppSrcs = @(
-    "src\backends\d3d12\d3d12_engine.cpp",
-    "src\backends\d3d12\d3d12_train.cpp",
-    "src\ui\xbox_uwp\xbox_main.cpp"
-)
+$CppSrcs = @($mkLines | ForEach-Object { if ($_ -match '^SHALE_XBOX_CXX \+= (.+)$') { $Matches[1].Trim() -replace '/', '\' } })
 
 Write-Host "[3/5] Cross-compiling C & C++ sources for AMD Jaguar + GCN 1.1 D3D12..."
 $Objs = @()
