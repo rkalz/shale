@@ -2,7 +2,12 @@
 # Keep one path per line (VAR += path) so Make, Bash, and PowerShell parse it identically.
 
 SHALE_CORE_C += src/core/silicon_format.c
+SHALE_CORE_C += src/core/silicon_synth.c
+SHALE_CORE_C += src/core/silicon_io.c
+SHALE_CORE_C += src/core/bpe_tables.c
+SHALE_CORE_C += src/core/bpe_io.c
 SHALE_CORE_C += src/core/bpe.c
+SHALE_CORE_C += src/compat/gguf_dequant.c
 SHALE_CORE_C += src/compat/gguf.c
 SHALE_CORE_C += src/backends/cpu/cpu_scalar.c
 SHALE_CORE_C += src/backends/cpu/cpu_avx1_state.c
@@ -12,6 +17,8 @@ SHALE_CORE_C += src/backends/cpu/cpu_avx1_int8.c
 SHALE_CORE_C += src/backends/cpu/cpu_avx1_layers.c
 SHALE_CORE_C += src/backends/cpu/cpu_avx1.c
 SHALE_CORE_C += src/backends/backend.c
+SHALE_CORE_C += src/backends/opencl/gpu_engine_state.c
+SHALE_CORE_C += src/backends/opencl/gpu_engine_batch.c
 SHALE_CORE_C += src/backends/opencl/gpu_engine.c
 SHALE_CORE_C += src/runtime/speculative.c
 SHALE_CORE_C += src/runtime/rag_tokenize.c
