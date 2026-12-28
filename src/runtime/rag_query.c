@@ -127,8 +127,8 @@ static float rag_title_boost(const RagTokList* raw_q,
 }
 
 static int rag_score_stream_term(const SilRagIndex* idx, const char* tok, size_t tlen,
-                                 float* scores, float* doc_midf2, uint8_t* doc_mcnt,
-                                 float* out_idf) {
+                                 float term_w, float* scores, float* doc_midf2,
+                                 uint8_t* doc_mcnt, uint8_t* doc_ecnt, float* out_idf) {
     FILE* f = idx->fp;
     const SilRagHeader* h = &idx->shdr;
     int32_t flo = 0, fhi = (int32_t)idx->n_fences - 1, fbest = -1;
@@ -202,9 +202,10 @@ static int rag_score_stream_term(const SilRagIndex* idx, const char* tok, size_t
             float tf = (float)(tf_m1 + 1u);
             float norm = (float)idx->doc_dl16[doc_id] / idx->avgdl;
             if (idx->n_docs >= 64 && norm < 0.55f) norm = 0.55f;
-            scores[doc_id] += idf2 * ((tf * (k1 + 1.0f)) / (tf + k1 * (1.0f - b + b * norm)));
+            scores[doc_id] += term_w * idf2 * ((tf * (k1 + 1.0f)) / (tf + k1 * (1.0f - b + b * norm)));
             doc_midf2[doc_id] += idf2;
             if (doc_mcnt[doc_id] < 255u) doc_mcnt[doc_id]++;
+            if (doc_ecnt && doc_ecnt[doc_id] < 255u) doc_ecnt[doc_id]++;
         }
     }
     free(rbuf);
@@ -229,11 +230,16 @@ static int rag_score_candidates(const SilRagIndex* idx, const char* query,
     raw_q.n_toks = 0;
     rag_tokenize_with_digits(query, qlen, 1, rag_toklist_cb, &raw_q);
 
+    RagTokList q_ents;
+    q_ents.n_toks = 0;
+    rag_extract_query_entities(query, qlen, &q_ents);
+
     float* scores = (float*)calloc((size_t)idx->n_docs, sizeof(float));
     float* doc_midf2 = (float*)calloc((size_t)idx->n_docs, sizeof(float));
     uint8_t* doc_mcnt = (uint8_t*)calloc((size_t)idx->n_docs, sizeof(uint8_t));
-    if (!scores || !doc_midf2 || !doc_mcnt) {
-        free(scores); free(doc_midf2); free(doc_mcnt);
+    uint8_t* doc_ecnt = (uint8_t*)calloc((size_t)idx->n_docs, sizeof(uint8_t));
+    if (!scores || !doc_midf2 || !doc_mcnt || !doc_ecnt) {
+        free(scores); free(doc_midf2); free(doc_mcnt); free(doc_ecnt);
         return 0;
     }
 
@@ -243,18 +249,23 @@ static int rag_score_candidates(const SilRagIndex* idx, const char* query,
     float qidf2[64];
     float tot_idf2 = 0.0f;
     int n_in_vocab = 0;
+    int n_ent_in_vocab = 0;
     int n_oov = 0;
 
     for (int qi = 0; qi < qtoks.n_toks; qi++) {
         const char* tok = qtoks.toks[qi];
         size_t tlen = qtoks.lens[qi];
+        int is_ent = (rag_toklist_contains(&q_ents, tok, tlen) >= 0) ? 1 : 0;
+        float term_w = is_ent ? 2.0f : 1.0f;
         qidf2[qi] = 0.0f;
         if (idx->fmt == RAG_FMT_STREAM) {
             float idf = 0.0f;
-            if (rag_score_stream_term(idx, tok, tlen, scores, doc_midf2, doc_mcnt, &idf)) {
+            if (rag_score_stream_term(idx, tok, tlen, term_w, scores, doc_midf2, doc_mcnt,
+                                      is_ent ? doc_ecnt : NULL, &idf)) {
                 qidf2[qi] = idf * idf;
                 tot_idf2 += qidf2[qi];
                 n_in_vocab++;
+                if (is_ent) n_ent_in_vocab++;
             } else {
                 tot_idf2 += idf_max * idf_max;
                 n_oov++;
@@ -279,6 +290,7 @@ static int rag_score_candidates(const SilRagIndex* idx, const char* query,
             qidf2[qi] = idf2;
             tot_idf2 += idf2;
             n_in_vocab++;
+            if (is_ent) n_ent_in_vocab++;
             size_t ppos = 0u;
             int32_t doc_id = 0;
             for (uint32_t j = 0u; j < rt->df; j++) {
@@ -289,9 +301,10 @@ static int rag_score_candidates(const SilRagIndex* idx, const char* query,
                     float tf = (float)(tf_m1 + 1u);
                     float norm = (float)idx->doc_dl16[doc_id] / idx->avgdl;
                     if (idx->n_docs >= 64 && norm < 0.55f) norm = 0.55f;
-                    scores[doc_id] += idf2 * ((tf * (k1 + 1.0f)) / (tf + k1 * (1.0f - b + b * norm)));
+                    scores[doc_id] += term_w * idf2 * ((tf * (k1 + 1.0f)) / (tf + k1 * (1.0f - b + b * norm)));
                     doc_midf2[doc_id] += idf2;
                     if (doc_mcnt[doc_id] < 255u) doc_mcnt[doc_id]++;
+                    if (is_ent && doc_ecnt[doc_id] < 255u) doc_ecnt[doc_id]++;
                 }
             }
         } else {
@@ -307,21 +320,29 @@ static int rag_score_candidates(const SilRagIndex* idx, const char* query,
             qidf2[qi] = idf2;
             tot_idf2 += idf2;
             n_in_vocab++;
+            if (is_ent) n_ent_in_vocab++;
             for (int32_t pi = rt->head_post; pi >= 0; pi = idx->posts[pi].next) {
                 const RagPosting* p = &idx->posts[pi];
                 float tf = (float)p->tf;
                 float norm = (float)idx->doc_dl[p->doc_id] / idx->avgdl;
                 if (idx->n_docs >= 64 && norm < 0.55f) norm = 0.55f;
-                scores[p->doc_id] += idf2 * ((tf * (k1 + 1.0f)) / (tf + k1 * (1.0f - b + b * norm)));
+                scores[p->doc_id] += term_w * idf2 * ((tf * (k1 + 1.0f)) / (tf + k1 * (1.0f - b + b * norm)));
                 doc_midf2[p->doc_id] += idf2;
                 if (doc_mcnt[p->doc_id] < 255u) doc_mcnt[p->doc_id]++;
+                if (is_ent && doc_ecnt[p->doc_id] < 255u) doc_ecnt[p->doc_id]++;
             }
         }
     }
 
     if (n_in_vocab == 0) {
-        free(scores); free(doc_midf2); free(doc_mcnt);
+        free(scores); free(doc_midf2); free(doc_mcnt); free(doc_ecnt);
         return 0;
+    }
+
+    if (idx->n_docs >= 64 && n_ent_in_vocab > 0) {
+        for (int32_t d = 0; d < idx->n_docs; d++) {
+            if (scores[d] > 0.0f && doc_ecnt[d] == 0u) scores[d] *= 0.25f;
+        }
     }
 
     /* Select top 32 candidates by raw BM25 */
@@ -359,6 +380,7 @@ static int rag_score_candidates(const SilRagIndex* idx, const char* query,
     free(scores);
     free(doc_midf2);
     free(doc_mcnt);
+    free(doc_ecnt);
     if (n_cand == 0) return 0;
 
     /* Apply title/subject boost re-ranking on <=32 candidates */

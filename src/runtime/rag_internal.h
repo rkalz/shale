@@ -139,6 +139,7 @@ int      rag_extract_title_span(const char* doc, size_t dlen, const char** out_p
 int      rag_cmp_key(const char* a, size_t alen, const char* b, size_t blen);
 void     rag_tokenize(const char* text, size_t len, RagTokCb cb, void* user);
 void     rag_tokenize_query(const char* text, size_t len, RagTokCb cb, void* user);
+void     rag_extract_query_entities(const char* query, size_t len, RagTokList* out);
 void     rag_tokenize_with_digits(const char* text, size_t len, int use_query_sw, RagTokCb cb, void* user);
 void     rag_toklist_cb(const char* tok, size_t len, void* user);
 int      rag_toklist_contains(const RagTokList* tl, const char* tok, size_t len);

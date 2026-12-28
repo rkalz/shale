@@ -8,6 +8,7 @@
 - [ ] **Hybrid thinking recipe** (*Demystifying Hybrid Thinking*, Sui et al.) — Keep think vs. no-think prompts disjoint, use a majority of clean no-think data, run hybrid-control tuning **after** ORPO, and reserve atomic `<think>`/`</think>` special tokens in the next BPE generation.
 - [ ] **Multi-turn recovery & clarification SFT** (*LLMs Get Lost in Multi-Turn*, Laban et al.) — Add 2–4 turn conversations covering follow-ups, clarifications, corrections, and chat recall/summarization (`"What have we talked about?"`, `"Tell me more"`).
 - [ ] **Clean Shale identity SFT (50–100 pairs)** — Eliminate web-writer persona leakage on `"Who are you?"` and clearly state offline local capabilities.
+- [ ] **Filter StackExchange / forum meta-chatter** — Strip boilerplate like *"don't have the reputation"*, *"marked as duplicate"*, *"upvote"*, and *"accepted answer"* from SFT/pretraining packs so forum noise stops leaking into chat.
 - [ ] **Scope `Confidence: XX%` calibration formatting** — Restrict confidence suffixes strictly to uncertainty/QA prompts so they do not bleed into creative/general chat.
 - [ ] **Stage-by-stage eval gate** — Run `scripts/eval/run_qa_eval.py` (tracking `EM / F1 / Contains`, `False-Refusal %`, and CoQA `followup`) after every post-training stage.
 
@@ -21,6 +22,7 @@
 
 - [ ] **Index-time alias expansion (*Doc2Query* lite) in `rag_retro_sdks.txt`** — Include standard abbreviations (`PlayStation 2 (PS2)`, `PlayStation 1 (PS1)`, `GameCube (GCN)`, `PS3`, `N64`) and core terms (`hardware`, `libraries`, `SDK`) so abbreviation queries hit the dedicated console card instead of off-topic docs.
 - [ ] **Split multi-console umbrella cards (`Open Console SDKs I/II`)** — Break them into per-console cards (or concise entries) so no console sits past the per-doc retrieval cutoff.
+- [ ] **Optional future IR upgrade: Learned Sparse Retrieval (DeepCT / SPLADE-lite)** — Offline neural term weighting & synonym expansion compiled straight into `.silrag`'s inverted index (preserves zero-GPU, spinning-metal-friendly runtime while fixing BM25 term-importance blind spots).
 
 ## Held-Out QA / RAG Eval Suite (Strictly Eval-Only — NEVER Train On)
 
