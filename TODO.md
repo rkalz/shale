@@ -9,6 +9,7 @@
 - [ ] **Multi-turn conversation-recall & follow-up SFT** — Add examples for `"What have we talked about so far?"`, `"Tell me more"`, and `"Summarize our chat"`.
 - [ ] **Clean Shale identity SFT (50–100 pairs)** — Eliminate web-writer persona leakage on `"Who are you?"`.
 - [ ] **Scope `Confidence: XX%` calibration formatting** — Restrict confidence suffixes strictly to uncertainty/QA prompts so they do not bleed into general chat.
+- [ ] **Preserve `<think>...</think>` through ORPO & broaden `<think>` domains** — Include `<think>` preference pairs in ORPO (or run a post-ORPO think refresh) and add general / short-reasoning `<think>` examples beyond math/logic so Think mode stays intact and doesn't derail creative/chat prompts.
 
 ## Runtime / Monitor Follow-Ups
 

@@ -116,7 +116,8 @@ if ($('chThink')) {
 }
 function stripThinkText(text) {
   if (typeof text !== 'string') return '';
-  return text.replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/<think>[\s\S]*$/i, '').trim();
+  const cleaned = text.replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/<think>[\s\S]*$/i, '').trim();
+  return cleaned || text.replace(/<\/?think>/gi, '').trim();
 }
 function buildHistoryPayload(maxChars = 4800) {
   const kept = [];
