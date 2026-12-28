@@ -350,17 +350,17 @@ def test_repo_rag_index() -> None:
         hits = idx.query("quantum flux capacitor", top_k=2)
         assert hits and hits[0].path == "beta.py" and "quantum_flux" in hits[0].symbol, hits
 
-        # Export live .silrag v2 binary index and verify SLRG magic + version 2
+        # Export live .silrag binary index and verify SLRG magic + version 1
         silrag_p = repo / "live.silrag"
         idx.export_silrag(silrag_p, shale_bin)
         hdr = silrag_p.read_bytes()[:8]
         magic, ver = struct.unpack("<4sI", hdr)
-        assert magic == b"SLRG" and ver == 2, (magic, ver)
+        assert magic == b"SLRG" and ver == 1, (magic, ver)
 
     # Real-codebase BM25 retrieval on Shale's own src/runtime/
     packed = pack_context(ROOT / "src" / "runtime", "Fix sil_grammar_mask_logits json_object", char_budget=3000)
     assert ("grammar.h" in packed or "server.c" in packed) and len(packed) <= 3000, packed[:200]
-    print("[PASS] RepoRagIndex (incremental refresh=1, live .silrag v2 export, real src/runtime retrieval)")
+    print("[PASS] RepoRagIndex (incremental refresh=1, live .silrag export, real src/runtime retrieval)")
 
 
 def main() -> int:

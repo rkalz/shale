@@ -1354,6 +1354,7 @@ static std::string run_chat_generate(const std::string& req_body) {
                 if (!(rfd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
                     std::string fn = rfd.cFileName;
                     if (has_w26 && fn == "rag_wiki.txt") continue;
+                    if (fn == "rag_shale_codebase.txt") continue;
                     if (is_safe_filename(fn, ".txt") && fn.compare(0, 4, "rag_") == 0) {
                         packs.push_back(fn);
                         if (!have_txt || CompareFileTime(&rfd.ftLastWriteTime, &newest_txt) > 0) {

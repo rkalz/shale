@@ -2311,7 +2311,7 @@ int cmd_self_test(void) {
                       strcmp(hit, hit_mmap) == 0 &&
                       strcmp(hit, hit_stream) == 0);
         printf("  [%s] %-34s | docs=%d hits=%d mmap_parity=%d stream_parity=%d\n",
-               rag_ok ? "PASS" : "FAIL", "BM25 RAG & .silrag v2 mmap/stream",
+               rag_ok ? "PASS" : "FAIL", "BM25 RAG & .silrag mmap/stream",
                idx ? sil_rag_doc_count(idx) : 0, n_hits,
                (n_hits == n_hits2 && strcmp(hit, hit_mmap) == 0) ? 1 : 0,
                (n_hits == n_hits3 && strcmp(hit, hit_stream) == 0) ? 1 : 0);
@@ -2320,6 +2320,94 @@ int cmd_self_test(void) {
         sil_rag_free(idx2);
         sil_rag_free(idx);
         remove(tmp_rag);
+    }
+
+    /* 6b. RAG title-boost, digit-version preference, X-vs-Y split, and unanswerable cutoff (70 docs) */
+    {
+        size_t cap = 32768u, len = 0u;
+        char* buf = (char*)malloc(cap);
+        int ok6b = 0;
+        if (buf) {
+            buf[0] = '\0';
+            static const char* const KEY_DOCS[] = {
+                "[Wiki | Mercury (element)] Mercury is a chemical element with atomic number 80 and symbol Hg that is liquid at standard room temperature.\n\n",
+                "[Wiki | Thermometer] Early liquid thermometers used mercury element chemical atomic number mercury liquid temperature inside narrow glass capillary tubes.\n\n",
+                "[Wiki | Apollo 11] Apollo 11 was the American spaceflight mission that first landed humans on the Moon in July 1969.\n\n",
+                "[Wiki | Apollo 12] Apollo 12 was the sixth crewed mission in the Apollo program and the second to land on the Moon in November 1969.\n\n",
+                "[Wiki | RISC] RISC is a reduced instruction set computer processor architecture favoring simple fixed-length instructions.\n\n",
+                "[Wiki | CISC] CISC is a complex instruction set computer processor architecture supporting rich multi-cycle instructions.\n\n"
+            };
+            for (size_t i = 0; i < sizeof(KEY_DOCS) / sizeof(KEY_DOCS[0]); i++) {
+                size_t dl = strlen(KEY_DOCS[i]);
+                if (len + dl + 1u < cap) { memcpy(buf + len, KEY_DOCS[i], dl); len += dl; buf[len] = '\0'; }
+            }
+            for (int i = 0; i < 64; i++) {
+                char filler[160];
+                int fl = snprintf(filler, sizeof(filler),
+                    "[Almanac | Topic %d] General filler record number %d covering mundane archival cataloging entry %d.\n\n",
+                    i, i, 1000 + i);
+                if (fl > 0 && len + (size_t)fl + 1u < cap) {
+                    memcpy(buf + len, filler, (size_t)fl);
+                    len += (size_t)fl;
+                    buf[len] = '\0';
+                }
+            }
+            SilRagIndex* idx = sil_rag_load_buffer(buf, len);
+            const char* tmp_rag2 = "shale_selftest_rag2.silrag";
+            int save_ok = idx ? (sil_rag_save(idx, tmp_rag2) == 0) : 0;
+            SilRagIndex* immap = save_ok ? sil_rag_load(tmp_rag2) : NULL;
+            SilRagIndex* istream = save_ok ? sil_rag_open_stream(tmp_rag2) : NULL;
+
+            char m1[512]={0}, s1[512]={0}, m2[512]={0}, s2[512]={0}, m3[1024]={0}, s3[1024]={0}, m4[512]={0}, s4[512]={0};
+            char r1[512]={0}, r2[512]={0}, r3[1024]={0}, r4[512]={0};
+            const char* q1 = "What is the chemical element mercury?";
+            const char* q2 = "When did Apollo 11 land on the Moon?";
+            const char* q3 = "What are the differences between RISC and CISC architecture?";
+            const char* q4 = "What is the capital of Flurbistan?";
+
+            int hr1 = idx ? sil_rag_query(idx, q1, 1, r1, sizeof(r1)) : 0;
+            int hm1 = immap ? sil_rag_query(immap, q1, 1, m1, sizeof(m1)) : 0;
+            int hs1 = istream ? sil_rag_query(istream, q1, 1, s1, sizeof(s1)) : 0;
+
+            int hr2 = idx ? sil_rag_query(idx, q2, 1, r2, sizeof(r2)) : 0;
+            int hm2 = immap ? sil_rag_query(immap, q2, 1, m2, sizeof(m2)) : 0;
+            int hs2 = istream ? sil_rag_query(istream, q2, 1, s2, sizeof(s2)) : 0;
+
+            int hr3 = idx ? sil_rag_query(idx, q3, 2, r3, sizeof(r3)) : 0;
+            int hm3 = immap ? sil_rag_query(immap, q3, 2, m3, sizeof(m3)) : 0;
+            int hs3 = istream ? sil_rag_query(istream, q3, 2, s3, sizeof(s3)) : 0;
+
+            int hr4 = idx ? sil_rag_query(idx, q4, 3, r4, sizeof(r4)) : 0;
+            int hm4 = immap ? sil_rag_query(immap, q4, 3, m4, sizeof(m4)) : 0;
+            int hs4 = istream ? sil_rag_query(istream, q4, 3, s4, sizeof(s4)) : 0;
+
+            int q1_ok = (hr1 == 1 && hm1 == 1 && hs1 == 1 && strstr(m1, "[Wiki | Mercury (element)]") != NULL &&
+                         strcmp(r1, m1) == 0 && strcmp(m1, s1) == 0);
+            int q2_ok = (hr2 == 1 && hm2 == 1 && hs2 == 1 && strstr(m2, "[Wiki | Apollo 11]") != NULL &&
+                         strcmp(r2, m2) == 0 && strcmp(m2, s2) == 0);
+            int q3_ok = (hr3 == 2 && hm3 == 2 && hs3 == 2 &&
+                         strstr(m3, "[Wiki | RISC]") != NULL && strstr(m3, "[Wiki | CISC]") != NULL &&
+                         strcmp(r3, m3) == 0 && strcmp(m3, s3) == 0);
+            int q4_ok = (hr4 == 0 && hm4 == 0 && hs4 == 0 && strcmp(r4, m4) == 0 && strcmp(m4, s4) == 0);
+
+            ok6b = (idx && immap && istream && sil_rag_doc_count(idx) == 70 && q1_ok && q2_ok && q3_ok && q4_ok);
+            printf("  [%s] %-34s | docs=%d title=%d num=%d xvy=%d cutoff0=%d\n",
+                   ok6b ? "PASS" : "FAIL", "RAG title/XvsY/cutoff parity",
+                   idx ? sil_rag_doc_count(idx) : 0, q1_ok, q2_ok, q3_ok, q4_ok);
+            if (!ok6b) {
+                printf("      diag: q1=%d:%s | q2=%d:%s | q3=%d:%s | q4=%d:%s\n",
+                       hm1, m1, hm2, m2, hm3, m3, hm4, m4);
+                failures++;
+            }
+            sil_rag_free(istream);
+            sil_rag_free(immap);
+            sil_rag_free(idx);
+            remove(tmp_rag2);
+            free(buf);
+        } else {
+            printf("  [FAIL] RAG title/XvsY/cutoff alloc failed\n");
+            failures++;
+        }
     }
 
 #if SIL_HAVE_D3D12

@@ -24,10 +24,16 @@ import json
 import multiprocessing
 import os
 import re
+import sys
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Set, Tuple
+
+_PYDEPS = Path("/mnt/f/shale-data/.pydeps")
+if _PYDEPS.is_dir() and str(_PYDEPS) not in sys.path:
+    sys.path.insert(0, str(_PYDEPS))
 
 DATA_DIR = Path("/mnt/f/shale-data")
 V7_DIR = DATA_DIR / "v7"
@@ -42,6 +48,11 @@ OPEN_RAG_ATTRIBUTION = DATA_DIR / "rag_open_v7_ATTRIBUTION.md"
 LOCAL_ONLY_PACKS: Set[str] = {
     "rag_frontier_blogs_local.txt",
     "rag_local_custom.txt",
+}
+
+# Source-code packs separated from general knowledge indices into rag_shale_code_v7.silrag
+CODE_ONLY_PACKS: Set[str] = {
+    "rag_shale_codebase.txt",
 }
 
 PACK_LICENSES: Dict[str, Tuple[str, str]] = {
@@ -297,6 +308,40 @@ def build_periodic_table_passages() -> List[str]:
     return out
 
 
+STDLIB_EXAMPLES: Dict[str, str] = {
+    "os": "os.makedirs('out', exist_ok=True); val = os.environ.get('PATH', ''); entries = os.listdir('.')",
+    "sys": "sys.stderr.write('err\\n'); args = sys.argv[1:]; sys.exit(0)",
+    "re": "m = re.search(r'(\\d+)-(\\w+)', text); out = re.sub(r'\\s+', ' ', text.strip())",
+    "json": "data = json.loads(raw); txt = json.dumps({'ok': True, 'n': 3}, indent=2, ensure_ascii=False)",
+    "pathlib": "p = Path('src') / 'app.py'; txt = p.read_text(encoding='utf-8'); files = sorted(Path('.').rglob('*.c'))",
+    "itertools": "list(itertools.islice(itertools.count(1), 5)); list(itertools.chain.from_iterable([[1,2],[3]]))",
+    "functools": "@functools.lru_cache(maxsize=128) def fib(n): return n if n<2 else fib(n-1)+fib(n-2)",
+    "collections": "cnt = collections.Counter(words); grp = collections.defaultdict(list); dq = collections.deque(maxlen=8)",
+    "datetime": "now = datetime.datetime.now(datetime.timezone.utc); dt = datetime.datetime.fromisoformat('2026-01-15')",
+    "math": "math.hypot(3, 4); math.isclose(0.1+0.2, 0.3); math.comb(10, 3); math.ceil(2.1)",
+    "fractions": "f = fractions.Fraction(3, 4) + fractions.Fraction(1, 6); f.numerator, f.denominator",
+    "decimal": "d = decimal.Decimal('0.1') + decimal.Decimal('0.2'); d.quantize(decimal.Decimal('0.01'))",
+    "hashlib": "h = hashlib.sha256(b'hello').hexdigest(); h2 = hashlib.sha256(path.read_bytes()).hexdigest()",
+    "subprocess": "r = subprocess.run(['ls', '-l'], capture_output=True, text=True, check=True); print(r.stdout)",
+    "sqlite3": "con = sqlite3.connect('app.db'); con.execute('CREATE TABLE IF NOT EXISTS t(id INT PRIMARY KEY, v TEXT)'); con.commit()",
+    "argparse": "p = argparse.ArgumentParser(description='Tool'); p.add_argument('path'); p.add_argument('-n', '--count', type=int, default=1); p.add_argument('--verbose', action='store_true'); args = p.parse_args()",
+    "csv": "rows = list(csv.DictReader(open('in.csv', newline='', encoding='utf-8'))); w = csv.writer(f); w.writerow(['a','b'])",
+    "struct": "buf = struct.pack('<IH', 42, 7); val, tag = struct.unpack('<IH', buf)",
+    "socket": "with socket.create_connection(('example.com', 80), timeout=5) as s: s.sendall(b'HEAD / HTTP/1.0\\r\\n\\r\\n')",
+    "threading": "lock = threading.Lock(); t = threading.Thread(target=fn, args=(1,)); t.start(); t.join()",
+    "asyncio": "async def main(): res = await asyncio.gather(task1(), task2()); asyncio.run(main())",
+    "dataclasses": "@dataclasses.dataclass(frozen=True) class Point: x: float; y: float = 0.0",
+    "typing": "def parse(items: list[str], cfg: dict[str, int] | None = None) -> tuple[int, str]: ...",
+    "heapq": "h = []; heapq.heappush(h, (priority, item)); p, item = heapq.heappop(h); heapq.nlargest(5, nums)",
+    "bisect": "idx = bisect.bisect_left(sorted_xs, target); bisect.insort(sorted_xs, val)",
+    "statistics": "statistics.mean(xs); statistics.median(xs); statistics.pstdev(xs); statistics.quantiles(xs, n=4)",
+    "random": "rng = random.Random(42); rng.randint(1, 6); rng.choice(items); rng.shuffle(items)",
+    "tempfile": "with tempfile.TemporaryDirectory() as d: p = Path(d) / 'tmp.txt'; p.write_text('ok')",
+    "shutil": "shutil.copy2(src, dst); shutil.rmtree(tmp_dir, ignore_errors=True); shutil.which('gcc')",
+    "glob": "paths = sorted(glob.glob('src/**/*.c', recursive=True))",
+}
+
+
 def build_python_stdlib_passages() -> List[str]:
     mods = [
         "os", "sys", "re", "json", "pathlib", "itertools", "functools", "collections",
@@ -313,7 +358,11 @@ def build_python_stdlib_passages() -> List[str]:
         doc = (inspect.getdoc(mod) or "").strip().splitlines()
         summary = " ".join(doc[:4])[:280]
         pub = [a for a in dir(mod) if not a.startswith("_")][:40]
-        out.append(f"[Python Stdlib | {mname}] {summary} | Key symbols: {', '.join(pub)}.")
+        ex = STDLIB_EXAMPLES.get(mname, "")
+        card = f"[Python Stdlib | {mname}] {summary} | Key symbols: {', '.join(pub)}."
+        if ex:
+            card += f" | Example: {ex}"
+        out.append(card)
     return out
 
 
@@ -623,18 +672,334 @@ def build_rag_everyday_extended() -> Dict[str, object]:
     return write_pack(out_p, passages)
 
 
-def build_rag_wiki_2026_v2(wiki_mb: float = 12.0) -> Dict[str, object]:
-    """Expand rag_wiki_2026.txt v2 (default ~12 MB, configurable via --wiki-mb) from 06_wikipedia_2026.txt (never touches rag_wiki.txt)."""
+_WIKI_SKIP_PREFIXES = (
+    "list of ", "index of ", "outline of ", "timeline of ",
+    "category:", "template:", "wikipedia:", "portal:", "file:", "help:",
+)
+_DISAMBIG_RE = re.compile(r"\b(may refer to|can refer to|commonly refers to):\s*$", re.IGNORECASE)
+_EMPTY_PAREN_RE = re.compile(r"\(\s*[,;]?\s*\)")
+
+
+def _clean_wiki_lead(title: str, raw_text: str, max_chars: int = 850) -> Optional[str]:
+    t = (title or "").strip().replace("<|endoftext|>", "")
+    if not t or len(t) < 2:
+        return None
+    tl = t.lower()
+    if tl.startswith(_WIKI_SKIP_PREFIXES) or "(disambiguation)" in tl:
+        return None
+    txt = (raw_text or "").replace("\r", "").replace("<|endoftext|>", "").strip()
+    if not txt:
+        return None
+    # Keep only lead before first section header
+    m_sec = re.search(r"\n==+", txt)
+    if m_sec:
+        txt = txt[: m_sec.start()].strip()
+    paras = [p.strip() for p in re.split(r"\n{2,}", txt) if p.strip()]
+    if not paras:
+        return None
+    lead = " ".join(paras[:2])
+    lead = WS_RE.sub(" ", _EMPTY_PAREN_RE.sub("", lead)).strip()
+    lead = lead.replace(" ,", ",").replace(" .", ".")
+    if len(lead) < 90:
+        return None
+    if GEO_STUB_RE.search(lead[:320]) or _DISAMBIG_RE.search(lead[:240]):
+        return None
+    if "may refer to:" in lead[:260].lower() or "can refer to:" in lead[:260].lower():
+        return None
+    if len(lead) > max_chars:
+        cut = lead.rfind(". ", 0, max_chars)
+        lead = lead[: cut + 1] if cut >= max_chars // 2 else lead[:max_chars]
+    return f"[Wiki | {t}] {lead.strip()}"
+
+
+def _wiki_api_json(params: Dict[str, str], timeout: int = 20) -> Optional[Dict[str, object]]:
+    qs = urllib.parse.urlencode({**params, "format": "json"})
+    url = f"https://en.wikipedia.org/w/api.php?{qs}"
+    for attempt in range(3):
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "ShaleRAGBuilder/1.0 (https://github.com/rkalz/shale; educational offline RAG)"},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8", errors="ignore"))
+        except Exception:
+            if attempt < 2:
+                time.sleep(1.5 * (attempt + 1))
+    return None
+
+
+def _fetch_wiki_vital_leads(cache_path: Path) -> List[Tuple[str, str]]:
+    """Tier 1: Official English Wikipedia CC-BY-SA Vital Articles + Core Tech/CS/Science leads."""
+    if cache_path.exists() and cache_path.stat().st_size > 100_000:
+        out: List[Tuple[str, str]] = []
+        with cache_path.open("r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                try:
+                    row = json.loads(line)
+                    ti, tx = str(row.get("title", "")).strip(), str(row.get("extract", "")).strip()
+                    if ti and tx:
+                        out.append((ti, tx))
+                except Exception:
+                    continue
+        if out:
+            log(f"  [WIKI-T1] Loaded {len(out):,} cached vital leads from {cache_path.name}")
+            return out
+
+    vital_pages = [
+        "Wikipedia:Vital articles/Level 3",
+        "Wikipedia:Vital articles/Level 4/Technology",
+        "Wikipedia:Vital articles/Level 4/Physical sciences",
+        "Wikipedia:Vital articles/Level 4/Biology and health sciences",
+        "Wikipedia:Vital articles/Level 4/Everyday life",
+        "Wikipedia:Vital articles/Level 4/Arts",
+        "Wikipedia:Vital articles/Level 4/Geography",
+        "Wikipedia:Vital articles/Level 4/Mathematics",
+        "Wikipedia:Vital articles/Level 4/History",
+        "Wikipedia:Vital articles/Level 4/People",
+        "Wikipedia:Vital articles/Level 4/Philosophy and religion",
+        "Wikipedia:Vital articles/Level 4/Society and social sciences",
+    ]
+    titles_set: Set[str] = set()
+    for page in vital_pages:
+        plcont: Optional[str] = None
+        while True:
+            params: Dict[str, str] = {
+                "action": "query",
+                "titles": page,
+                "prop": "links",
+                "plnamespace": "0",
+                "pllimit": "500",
+            }
+            if plcont:
+                params["plcontinue"] = plcont
+            data = _wiki_api_json(params, timeout=20)
+            if not data:
+                break
+            pages = (data.get("query") or {}).get("pages") or {}  # type: ignore[union-attr]
+            for pg in pages.values():  # type: ignore[union-attr]
+                for lk in pg.get("links") or []:
+                    ti = str(lk.get("title") or "").strip()
+                    if ti and not ti.lower().startswith(_WIKI_SKIP_PREFIXES):
+                        titles_set.add(ti)
+            cont = data.get("continue") or {}
+            plcont = cont.get("plcontinue") if isinstance(cont, dict) else None
+            if not plcont:
+                break
+
+    titles = sorted(titles_set)
+    log(f"  [WIKI-T1] Discovered {len(titles):,} candidate Vital Articles titles via MediaWiki API")
+    if not titles:
+        return []
+
+    batches = [titles[i : i + 20] for i in range(0, len(titles), 20)]
+
+    def _fetch_batch(bt: List[str]) -> List[Tuple[str, str]]:
+        params = {
+            "action": "query",
+            "prop": "extracts",
+            "exintro": "1",
+            "explaintext": "1",
+            "exlimit": "max",
+            "redirects": "1",
+            "titles": "|".join(bt),
+        }
+        data = _wiki_api_json(params, timeout=25)
+        if not data:
+            return []
+        pages = (data.get("query") or {}).get("pages") or {}  # type: ignore[union-attr]
+        res: List[Tuple[str, str]] = []
+        for pg in pages.values():  # type: ignore[union-attr]
+            if not isinstance(pg, dict) or "missing" in pg:
+                continue
+            ti = str(pg.get("title") or "").strip()
+            ex = str(pg.get("extract") or "").strip()
+            if ti and ex:
+                res.append((ti, ex))
+        return res
+
+    results: List[Tuple[str, str]] = []
+    seen_t: Set[str] = set()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+        for idx_b, chunk in enumerate(ex.map(_fetch_batch, batches)):
+            for ti, ext in chunk:
+                tl = ti.lower()
+                if tl not in seen_t:
+                    seen_t.add(tl)
+                    results.append((ti, ext))
+            if (idx_b + 1) % 50 == 0:
+                log(f"  [WIKI-T1] Fetched {idx_b + 1}/{len(batches)} batches ({len(results):,} leads)")
+
+    if results:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cache_path.with_suffix(".jsonl.tmp")
+        with tmp.open("w", encoding="utf-8") as f:
+            for ti, ext in results:
+                f.write(json.dumps({"title": ti, "extract": ext}, ensure_ascii=False) + "\n")
+        tmp.replace(cache_path)
+        log(f"  [WIKI-T1] Cached {len(results):,} vital leads -> {cache_path.name}")
+    return results
+
+
+def _extract_enwiki_lead_text(ab: object, sc_raw: object) -> str:
+    if isinstance(ab, str) and len(ab.strip()) >= 90:
+        return ab.strip()
+    if not sc_raw:
+        return str(ab or "").strip()
+    try:
+        secs = json.loads(sc_raw) if isinstance(sc_raw, str) else sc_raw
+    except Exception:
+        return str(ab or "").strip()
+    paras: List[str] = []
+
+    def _walk(node: object) -> None:
+        if len(paras) >= 2:
+            return
+        if isinstance(node, dict):
+            if node.get("type") == "paragraph" and isinstance(node.get("value"), str):
+                val = node["value"].strip()
+                if len(val) >= 40:
+                    paras.append(val)
+                return
+            for v in node.values():
+                if isinstance(v, (dict, list)):
+                    _walk(v)
+                    if len(paras) >= 2:
+                        return
+        elif isinstance(node, list):
+            for item in node:
+                _walk(item)
+                if len(paras) >= 2:
+                    return
+
+    _walk(secs)
+    return "\n\n".join(paras) if paras else str(ab or "").strip()
+
+
+def build_rag_wiki_2026_v2(wiki_mb: float = 0.0) -> Dict[str, object]:
+    """Build clean Top ~85K-95K Wikipedia lead-paragraph pack formatted as `[Wiki | <Title>] <lead>`."""
+    import heapq
+    import pyarrow.parquet as pq  # type: ignore
+
+    _ = wiki_mb  # retained for CLI compatibility
     out_p = DATA_DIR / "rag_wiki_2026.txt"
-    passages = mine_text_domain(
-        DOM_DIR / "06_wikipedia_2026.txt",
-        "Wiki2026",
-        int(wiki_mb * MB),
-        filter_re=None,
-        skip_re=GEO_STUB_RE,
-        max_chars=480,
-        stride_skip=1,
-    )
+    seen_titles: Set[str] = set()
+    passages: List[str] = []
+
+    # Tier 1: Official English Wikipedia CC-BY-SA Vital + Core CS/Science/Console leads
+    t1_cache = RAW_ADDON / "enwiki_vital_leads.jsonl"
+    t1_rows = _fetch_wiki_vital_leads(t1_cache)
+    t1_kept = 0
+    for ti, ex in t1_rows:
+        tl = ti.lower()
+        if tl in seen_titles:
+            continue
+        rec = _clean_wiki_lead(ti, ex, max_chars=850)
+        if rec:
+            seen_titles.add(tl)
+            passages.append(rec)
+            t1_kept += 1
+    log(f"  [WIKI] Tier 1 kept: {t1_kept:,} vital English Wikipedia leads")
+
+    # Tier 2: Top 40,000 full-English Wikipedia leads from local enwiki26_*.parquet (ranked by length)
+    t2_cap = 40_000
+    t2_heap: List[Tuple[int, str, str]] = []
+    t2_seen: Set[str] = set()
+    en_shards = sorted((V7_DIR / "raw").glob("enwiki26_*.parquet"))
+    for sp in en_shards:
+        try:
+            pf = pq.ParquetFile(str(sp))
+            avail = set(pf.schema_arrow.names)
+            title_col = "name" if "name" in avail else ("title" if "title" in avail else "")
+            if not title_col:
+                continue
+            cols = [title_col]
+            if "abstract" in avail:
+                cols.append("abstract")
+            if "sections" in avail:
+                cols.append("sections")
+            if "number_of_characters" in avail:
+                cols.append("number_of_characters")
+            for rg in range(pf.num_row_groups):
+                tbl = pf.read_row_group(rg, columns=cols)
+                names = tbl.column(title_col).to_pylist()
+                abs_l = tbl.column("abstract").to_pylist() if "abstract" in cols else [""] * len(names)
+                sec_l = tbl.column("sections").to_pylist() if "sections" in cols else [None] * len(names)
+                nc_l = tbl.column("number_of_characters").to_pylist() if "number_of_characters" in cols else [0] * len(names)
+                for nm, ab, sc, nc in zip(names, abs_l, sec_l, nc_l):
+                    ti = str(nm or "").strip()
+                    if not ti:
+                        continue
+                    tl = ti.lower()
+                    if tl in seen_titles or tl in t2_seen:
+                        continue
+                    if tl.startswith(_WIKI_SKIP_PREFIXES) or "(disambiguation)" in tl:
+                        continue
+                    score = int(nc) if isinstance(nc, (int, float)) and nc > 0 else 0
+                    # Fast reject short rows once heap is full
+                    if len(t2_heap) >= t2_cap and score > 0 and score <= t2_heap[0][0]:
+                        continue
+                    lead_raw = _extract_enwiki_lead_text(ab, sc)
+                    if score <= 0:
+                        score = len(lead_raw)
+                    if len(t2_heap) >= t2_cap and score <= t2_heap[0][0]:
+                        continue
+                    rec = _clean_wiki_lead(ti, lead_raw, max_chars=850)
+                    if not rec:
+                        continue
+                    t2_seen.add(tl)
+                    if len(t2_heap) < t2_cap:
+                        heapq.heappush(t2_heap, (score, tl, rec))
+                    else:
+                        heapq.heapreplace(t2_heap, (score, tl, rec))
+        except Exception as e:
+            log(f"  [WIKI-T2] Skipping {sp.name}: {e}")
+    t2_heap.sort(key=lambda x: -x[0])
+    for _, tl, rec in t2_heap:
+        if tl not in seen_titles:
+            seen_titles.add(tl)
+            passages.append(rec)
+    log(f"  [WIKI] Tier 2 kept: {len(t2_heap):,} enwiki26 leads")
+
+    # Tier 3: Top 55,000 Simple English Wikipedia leads from local wiki_simple.parquet (ranked by text len)
+    t3_cap = 55_000
+    t3_heap: List[Tuple[int, str, str]] = []
+    t3_seen: Set[str] = set()
+    ws_path = RAW_ADDON / "wiki_simple.parquet"
+    if ws_path.exists():
+        pf = pq.ParquetFile(str(ws_path))
+        for rg in range(pf.num_row_groups):
+            tbl = pf.read_row_group(rg, columns=["title", "text"])
+            titles = tbl.column("title").to_pylist()
+            texts = tbl.column("text").to_pylist()
+            for ti_raw, tx_raw in zip(titles, texts):
+                ti = str(ti_raw or "").strip()
+                tx = str(tx_raw or "").strip()
+                if not ti or not tx:
+                    continue
+                tl = ti.lower()
+                if tl in seen_titles or tl in t3_seen:
+                    continue
+                if tl.startswith(_WIKI_SKIP_PREFIXES) or "(disambiguation)" in tl:
+                    continue
+                score = len(tx)
+                if len(t3_heap) >= t3_cap and score <= t3_heap[0][0]:
+                    continue
+                rec = _clean_wiki_lead(ti, tx, max_chars=850)
+                if not rec:
+                    continue
+                t3_seen.add(tl)
+                if len(t3_heap) < t3_cap:
+                    heapq.heappush(t3_heap, (score, tl, rec))
+                else:
+                    heapq.heapreplace(t3_heap, (score, tl, rec))
+    t3_heap.sort(key=lambda x: -x[0])
+    for _, tl, rec in t3_heap:
+        if tl not in seen_titles:
+            seen_titles.add(tl)
+            passages.append(rec)
+    log(f"  [WIKI] Tier 3 kept: {len(t3_heap):,} Simple English Wikipedia leads")
+
     return write_pack(out_p, passages)
 
 
@@ -709,6 +1074,15 @@ def write_open_rag_attribution(
         "",
     ])
     for name in sorted(LOCAL_ONLY_PACKS):
+        lines.append(f"- `{name}`")
+    lines.extend([
+        "",
+        "## Separated Source-Code Packs",
+        "",
+        "The following codebase pack is kept out of the general index and bundled in `rag_shale_code_v7.silrag` (alongside `rag_shale_docs.txt`):",
+        "",
+    ])
+    for name in sorted(CODE_ONLY_PACKS):
         lines.append(f"- `{name}`")
     lines.extend([
         "",
@@ -831,16 +1205,17 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--wiki-mb", type=float, default=12.0, help="Target size in MB for rag_wiki_2026.txt")
     ap.add_argument("--wiki-only", action="store_true", help="Only rebuild rag_wiki_2026.txt (keep other packs intact)")
+    ap.add_argument("--cli-dev-only", action="store_true", help="Only rebuild rag_cli_dev.txt (keep other packs intact)")
     ap.add_argument("--shale-repo-only", action="store_true", help="Only rebuild rag_shale_docs.txt + rag_shale_codebase.txt from git ls-files")
     ap.add_argument("--repo-dir", default="/mnt/c/Users/aleez/.gemini/antigravity/scratch/shale", help="Shale git repo path")
     ap.add_argument("--index-only", action="store_true", help="Only refresh manifest & rebuild .silrag indices without regenerating text packs")
-    ap.add_argument("--build-silrag", action="store_true", help="Build rag_wiki_2026.silrag and rag_all_v7.silrag")
+    ap.add_argument("--build-silrag", action="store_true", help="Build rag_wiki_2026.silrag, rag_all_v7.silrag, rag_open_v7.silrag, and rag_shale_code_v7.silrag")
     ap.add_argument("--shale-bin", default="", help="Path to shale binary with --build-rag-index")
     args = ap.parse_args()
 
     t0 = time.time()
     packs: Dict[str, Dict[str, object]] = {}
-    partial = args.wiki_only or args.index_only or args.shale_repo_only
+    partial = args.wiki_only or args.cli_dev_only or args.index_only or args.shale_repo_only
     if MANIFEST_PATH.exists() and partial:
         try:
             old = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
@@ -853,7 +1228,9 @@ def main() -> int:
         packs["rag_cli_dev.txt"] = build_rag_cli_dev()
         packs["rag_reference_almanac.txt"] = build_rag_reference_almanac()
         packs["rag_everyday_extended.txt"] = build_rag_everyday_extended()
-    if not args.index_only and not args.shale_repo_only:
+    elif args.cli_dev_only:
+        packs["rag_cli_dev.txt"] = build_rag_cli_dev()
+    if args.wiki_only or not partial:
         packs["rag_wiki_2026.txt"] = build_rag_wiki_2026_v2(args.wiki_mb)
     if args.shale_repo_only or not partial:
         d_info, c_info = build_rag_shale_repo(Path(args.repo_dir))
@@ -890,17 +1267,22 @@ def main() -> int:
             [fn for fn in packs.keys() if fn.startswith("rag_") and fn.endswith(".txt") and fn != "rag_wiki.txt" and (DATA_DIR / fn).exists()],
             key=lambda a: (0 if a == "rag_wiki_2026.txt" else 1, a),
         )
-        all_paths = [DATA_DIR / fn for fn in ordered_names]
+        all_paths = [DATA_DIR / fn for fn in ordered_names if fn not in CODE_ONLY_PACKS]
         open_paths = [p for p in all_paths if p.name not in LOCAL_ONLY_PACKS]
+        code_paths = [DATA_DIR / fn for fn in ("rag_shale_codebase.txt", "rag_shale_docs.txt") if (DATA_DIR / fn).exists()]
         # Guardrail: ensure zero local-only packs or frontier-blog markers enter rag_open_v7.silrag
         for p in open_paths:
             if p.name in LOCAL_ONLY_PACKS:
                 raise RuntimeError(f"Refusing to include local-only pack {p.name} in {OPEN_RAG_NAME}")
+            if p.name in CODE_ONLY_PACKS:
+                raise RuntimeError(f"Refusing to include code-only pack {p.name} in {OPEN_RAG_NAME}")
             if re.search(r"(?m)^\[Frontier-Blog \| ", p.read_text(encoding="utf-8", errors="ignore")):
                 raise RuntimeError(f"Detected local-only [Frontier-Blog | passage inside {p.name}")
         silrag_indices["rag_wiki_2026.silrag"] = build_silrag_index(args.shale_bin, [DATA_DIR / "rag_wiki_2026.txt"], DATA_DIR / "rag_wiki_2026.silrag")
         silrag_indices["rag_all_v7.silrag"] = build_silrag_index(args.shale_bin, all_paths, DATA_DIR / "rag_all_v7.silrag")
         silrag_indices[OPEN_RAG_NAME] = build_silrag_index(args.shale_bin, open_paths, DATA_DIR / OPEN_RAG_NAME)
+        if code_paths:
+            silrag_indices["rag_shale_code_v7.silrag"] = build_silrag_index(args.shale_bin, code_paths, DATA_DIR / "rag_shale_code_v7.silrag")
         write_open_rag_attribution(OPEN_RAG_ATTRIBUTION, [p.name for p in open_paths], silrag_indices[OPEN_RAG_NAME])
 
     manifest: Dict[str, object] = {

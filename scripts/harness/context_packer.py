@@ -279,7 +279,7 @@ class RepoChunk:
 
 
 class RepoRagIndex:
-    """Incremental symbol-boundary Okapi BM25 index with live .silrag v2 export."""
+    """Incremental symbol-boundary Okapi BM25 index with live .silrag export."""
 
     def __init__(self, repo_root: Path, max_file_bytes: int = 512_000) -> None:
         self.repo_root = Path(repo_root).resolve()

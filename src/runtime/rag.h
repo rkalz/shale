@@ -16,16 +16,16 @@ typedef struct SilRagIndex SilRagIndex;
  * loads zero-copy via sil_mmap_open(). */
 SilRagIndex* sil_rag_load(const char* path);
 
-/* Loads a prebuilt .silrag binary BM25 index zero-copy via sil_mmap_open() (with portable fopen
- * fallback if mmap is unavailable). Supports both SILRAG v1 and v2 files. */
+/* Loads a prebuilt SILRAG v1 binary BM25 index zero-copy via sil_mmap_open() (with portable fopen
+ * fallback if mmap is unavailable). */
 SilRagIndex* sil_rag_load_mmap(const char* path);
 
-/* Opens a prebuilt SILRAG v2 index in low-RAM streaming mode (no mmap; keeps only fenceposts,
+/* Opens a prebuilt SILRAG v1 index in low-RAM streaming mode (no mmap; keeps only fenceposts,
  * quantized doc_dl, and FILE* handle in RAM, using sequential posting reads + elevator-sorted
  * top-k passage reads). Ideal for spinning metal and no-MMAP retro hardware. */
 SilRagIndex* sil_rag_open_stream(const char* path);
 
-/* Serializes a BM25 index to a portable SILRAG v2 binary file atomically (.tmp + replace).
+/* Serializes a BM25 index to a portable SILRAG v1 binary file atomically (.tmp + replace).
  * Returns 0 on success, -1 on error. */
 int sil_rag_save(const SilRagIndex* idx, const char* path);
 
