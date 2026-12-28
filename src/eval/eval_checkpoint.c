@@ -219,3 +219,176 @@ int eval_avg_sil(const char* out_model_path, const char* const* in_paths,
     printf("[AVG-SIL] Averaged %d FP32 checkpoints -> %s\n", n_models, out_model_path);
     return 0;
 }
+
+static int ties_cmp_f32_asc(const void* a, const void* b) {
+    float fa = *(const float*)a;
+    float fb = *(const float*)b;
+    return (fa > fb) - (fa < fb);
+}
+
+static void ties_merge_f32(float* dst, const float* anchor, const float* const* br,
+                           const double* weights, int nb, size_t n,
+                           float density, float scale) {
+    float thresh[8] = {0};
+    if (density < 0.999f) {
+        enum { MAX_SAMP = 4096 };
+        float samp[MAX_SAMP];
+        size_t stride = (n > MAX_SAMP) ? (n / MAX_SAMP) : 1u;
+        for (int k = 0; k < nb; k++) {
+            size_t ns = 0u;
+            for (size_t i = 0u; i < n && ns < MAX_SAMP; i += stride) {
+                samp[ns++] = fabsf(br[k][i] - anchor[i]);
+            }
+            if (ns > 1u) qsort(samp, ns, sizeof(float), ties_cmp_f32_asc);
+            if (ns > 0u) {
+                double q = (double)(1.0f - density) * (double)(ns - 1u);
+                if (q < 0.0) q = 0.0;
+                size_t qi = (size_t)q;
+                if (qi >= ns) qi = ns - 1u;
+                thresh[k] = samp[qi];
+            }
+        }
+    }
+    for (size_t i = 0u; i < n; i++) {
+        float a = anchor[i];
+        double sign_sum = 0.0;
+        float deltas[8];
+        int kept[8];
+        for (int k = 0; k < nb; k++) {
+            float d = br[k][i] - a;
+            deltas[k] = d;
+            if (fabsf(d) >= thresh[k] && fabsf(d) > 0.0f) {
+                kept[k] = 1;
+                sign_sum += weights[k] * (double)d;
+            } else {
+                kept[k] = 0;
+            }
+        }
+        if (sign_sum == 0.0) {
+            dst[i] = a;
+            continue;
+        }
+        float sgn = (sign_sum > 0.0) ? 1.0f : -1.0f;
+        double m_num = 0.0;
+        double m_den = 0.0;
+        for (int k = 0; k < nb; k++) {
+            if (!kept[k]) continue;
+            if ((deltas[k] > 0.0f && sgn > 0.0f) || (deltas[k] < 0.0f && sgn < 0.0f)) {
+                m_num += weights[k] * (double)deltas[k];
+                m_den += weights[k];
+            }
+        }
+        dst[i] = (m_den > 0.0) ? (a + (float)((double)scale * (m_num / m_den))) : a;
+    }
+}
+
+int eval_ties_merge_sil(const char* out_model_path, const char* anchor_path,
+                        const char* const* branch_paths, const double* weights,
+                        int n_branches, float density, float scale) {
+    if (!out_model_path || !anchor_path || !branch_paths || n_branches < 1 || n_branches > 8) {
+        fprintf(stderr, "[TIES] Need output, anchor, and 1..8 FP32 branch .sil models.\n");
+        return 1;
+    }
+    if (density <= 0.0f) density = 0.2f;
+    if (density > 1.0f) density = 1.0f;
+    double w_local[8];
+    for (int k = 0; k < n_branches; k++) {
+        w_local[k] = (weights && weights[k] > 0.0) ? weights[k] : 1.0;
+    }
+    SilModel* anchor = sil_model_load(anchor_path);
+    if (!anchor || anchor->cfg.quant_type != SIL_QUANT_FP32) {
+        fprintf(stderr, "[TIES] Failed to load FP32 anchor %s\n", anchor_path);
+        if (anchor) sil_model_free(anchor);
+        return 1;
+    }
+    const SilConfig* cfg = &anchor->cfg;
+    int V = cfg->vocab_size, d = cfg->d_model, L = cfg->n_layers;
+    int qd = cfg->n_heads * cfg->head_dim, kvd = cfg->n_kv_heads * cfg->head_dim;
+    int dff = cfg->d_ff, tied = cfg->tied_embeddings ? 1 : 0;
+    int use_ar = (cfg->arch_flags & SIL_FLAG_ATTNRES) != 0u;
+    int use_moe = (cfg->arch_flags & SIL_FLAG_MOE) != 0u;
+    int E = use_moe ? anchor->moe.n_experts : 0;
+    int dffe = use_moe ? anchor->moe.d_ff_expert : 0;
+    int dffs = use_moe ? anchor->moe.d_ff_shared : 0;
+
+    SilModel* branches[8] = {0};
+    for (int k = 0; k < n_branches; k++) {
+        SilModel* m = sil_model_load(branch_paths[k]);
+        if (!m || m->cfg.quant_type != SIL_QUANT_FP32 ||
+            m->cfg.vocab_size != V || m->cfg.d_model != d || m->cfg.n_layers != L ||
+            m->cfg.n_heads != cfg->n_heads || m->cfg.n_kv_heads != cfg->n_kv_heads ||
+            m->cfg.head_dim != cfg->head_dim || m->cfg.d_ff != dff ||
+            (use_moe && memcmp(&m->moe, &anchor->moe, sizeof(SilMoeConfig)) != 0)) {
+            fprintf(stderr, "[TIES] Shape/quant mismatch loading branch %s\n", branch_paths[k]);
+            if (m) sil_model_free(m);
+            for (int j = 0; j < k; j++) sil_model_free(branches[j]);
+            sil_model_free(anchor);
+            return 1;
+        }
+        branches[k] = m;
+    }
+
+    SilModel* out = use_moe ? sil_model_create_moe(cfg, &anchor->moe) : sil_model_create(cfg);
+    if (!out) {
+        for (int k = 0; k < n_branches; k++) sil_model_free(branches[k]);
+        sil_model_free(anchor);
+        return 1;
+    }
+
+    const float* ptrs[8];
+    #define TIES_TENSOR(dst_f, anc_f, br_expr, count) do { \
+        for (int _k = 0; _k < n_branches; _k++) ptrs[_k] = (br_expr); \
+        ties_merge_f32((dst_f), (anc_f), ptrs, w_local, n_branches, (count), density, scale); \
+    } while (0)
+
+    TIES_TENSOR(out->token_emb, anchor->token_emb, branches[_k]->token_emb, (size_t)V * d);
+    TIES_TENSOR(out->rms_final, anchor->rms_final, branches[_k]->rms_final, (size_t)d);
+    if (use_ar) TIES_TENSOR(out->attnres_final, anchor->attnres_final, branches[_k]->attnres_final, (size_t)d);
+    if (!tied) TIES_TENSOR(out->lm_head.f32, anchor->lm_head.f32, branches[_k]->lm_head.f32, (size_t)V * d);
+    for (int l = 0; l < L; l++) {
+        const SilLayer* al = &anchor->layers[l];
+        SilLayer* ol = &out->layers[l];
+        TIES_TENSOR(ol->rms_att, al->rms_att, branches[_k]->layers[l].rms_att, (size_t)d);
+        TIES_TENSOR(ol->rms_ffn, al->rms_ffn, branches[_k]->layers[l].rms_ffn, (size_t)d);
+        if (use_ar) {
+            TIES_TENSOR(ol->attnres_att, al->attnres_att, branches[_k]->layers[l].attnres_att, (size_t)d);
+            TIES_TENSOR(ol->attnres_ffn, al->attnres_ffn, branches[_k]->layers[l].attnres_ffn, (size_t)d);
+        }
+        TIES_TENSOR(ol->wq.f32, al->wq.f32, branches[_k]->layers[l].wq.f32, (size_t)qd * d);
+        TIES_TENSOR(ol->wk.f32, al->wk.f32, branches[_k]->layers[l].wk.f32, (size_t)kvd * d);
+        TIES_TENSOR(ol->wv.f32, al->wv.f32, branches[_k]->layers[l].wv.f32, (size_t)kvd * d);
+        TIES_TENSOR(ol->wo.f32, al->wo.f32, branches[_k]->layers[l].wo.f32, (size_t)d * qd);
+        if (!ol->is_moe) {
+            TIES_TENSOR(ol->w1.f32, al->w1.f32, branches[_k]->layers[l].w1.f32, (size_t)dff * d);
+            TIES_TENSOR(ol->w3.f32, al->w3.f32, branches[_k]->layers[l].w3.f32, (size_t)dff * d);
+            TIES_TENSOR(ol->w2.f32, al->w2.f32, branches[_k]->layers[l].w2.f32, (size_t)d * dff);
+        } else {
+            if (dffs > 0) {
+                TIES_TENSOR(ol->w1.f32, al->w1.f32, branches[_k]->layers[l].w1.f32, (size_t)dffs * d);
+                TIES_TENSOR(ol->w3.f32, al->w3.f32, branches[_k]->layers[l].w3.f32, (size_t)dffs * d);
+                TIES_TENSOR(ol->w2.f32, al->w2.f32, branches[_k]->layers[l].w2.f32, (size_t)d * dffs);
+            }
+            TIES_TENSOR(ol->router_w, al->router_w, branches[_k]->layers[l].router_w, (size_t)E * d);
+            TIES_TENSOR(ol->router_bias, al->router_bias, branches[_k]->layers[l].router_bias, (size_t)E);
+            for (int e = 0; e < E; e++) {
+                TIES_TENSOR(ol->exp_w1[e].f32, al->exp_w1[e].f32, branches[_k]->layers[l].exp_w1[e].f32, (size_t)dffe * d);
+                TIES_TENSOR(ol->exp_w3[e].f32, al->exp_w3[e].f32, branches[_k]->layers[l].exp_w3[e].f32, (size_t)dffe * d);
+                TIES_TENSOR(ol->exp_w2[e].f32, al->exp_w2[e].f32, branches[_k]->layers[l].exp_w2[e].f32, (size_t)d * dffe);
+            }
+        }
+    }
+    #undef TIES_TENSOR
+    if (tied) memcpy(out->lm_head.f32, out->token_emb, (size_t)V * d * sizeof(float));
+
+    for (int k = 0; k < n_branches; k++) sil_model_free(branches[k]);
+    sil_model_free(anchor);
+    int rc = sil_model_save(out, out_model_path);
+    sil_model_free(out);
+    if (rc != 0) {
+        fprintf(stderr, "[TIES] Failed to save %s\n", out_model_path);
+        return 1;
+    }
+    printf("[TIES] Merged %d FP32 branches (density=%.2f scale=%.2f) -> %s\n",
+           n_branches, density, scale, out_model_path);
+    return 0;
+}

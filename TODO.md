@@ -1,25 +1,25 @@
 # Shale TODO
 
-## Wave 15 Post-Training (SFT / ORPO / Chat UX)
+## Wave 15 Post-Training Research Roadmap
 
-- [ ] **Open-ended / abstractive RAG SFT + ORPO pairs** — Add `"What can you tell me about X?"`, `"Tell me about X"`, and `"Summarize X"` paired with `Context: [Wiki | X] ...` (**chosen:** 2–4 sentence grounded summary; **rejected:** false refusal or bare `[Wiki]` tag) to fix Wave 14 SQuAD short-span / refusal bias.
-- [ ] **Paraphrase & abbreviation RAG SFT + ORPO pairs** — Include wording variations (`"US"` ↔ `"United States"`, `"PS2"` ↔ `"PlayStation 2"`, `"won"` ↔ `"defeated"`, `"released"` ↔ `"launched"`; **chosen:** grounded answer, **rejected:** false refusal) so refusal doesn't trigger on minor string mismatches.
-- [ ] **Multi-passage distractor RAG SFT** — Pair 1 relevant passage + 1 closely related distractor passage so the model answers from the matching doc rather than refusing or grabbing a span from the distractor.
-- [ ] **Dial down SQuAD-v2 unanswerable ORPO ratio/weight** — Reduce unanswerable refusal pressure so abstention only fires on genuinely absent facts rather than minor wording differences.
-- [ ] **Multi-turn conversation-recall & follow-up SFT** — Add examples for `"What have we talked about so far?"`, `"Tell me more"`, and `"Summarize our chat"`.
-- [ ] **Clean Shale identity SFT (50–100 pairs)** — Eliminate web-writer persona leakage on `"Who are you?"`.
-- [ ] **Scope `Confidence: XX%` calibration formatting** — Restrict confidence suffixes strictly to uncertainty/QA prompts so they do not bleed into general chat.
-- [ ] **Preserve `<think>...</think>` through ORPO & broaden `<think>` domains** — Include `<think>` preference pairs in ORPO (or run a post-ORPO think refresh) and add general / short-reasoning `<think>` examples beyond math/logic so Think mode stays intact and doesn't derail creative/chat prompts.
+- [ ] **RAFT multi-passage SFT** (*Zhang et al.*) — Pair 80% of RAG SFT examples with 1 gold passage + 1–2 distractors and 20% with distractors only; include open-ended summaries (`"Tell me about X"`, `"What can you tell me about X?"`) and paraphrase/abbreviation variations (`"US"` ↔ `"United States"`, `"PS2"` ↔ `"PlayStation 2"`, `"won"` ↔ `"defeated"`, `"released"` ↔ `"launched"`).
+- [ ] **Abstain-R1 RLVR** — Train calibrated RAG abstention with CREMA using [rag_verifier.py](scripts/rlvr/rag_verifier.py) (`+1.0` grounded match, `+0.5` calibrated abstain, `-0.5` false refusal, `-0.75` header echo, `-1.0` hallucination/wrong answer) and dial down hard SQuAD-v2 unanswerable ORPO pressure.
+- [ ] **Parallel post-training branches + TIES-Merging (`--ties-merge`)** — Branch `Chat+RAFT+ORPO` and `Think+Math/Code RLVR` off the same Wave 15 FP32 SFT anchor and merge deltas with `shale --ties-merge <out> <anchor> <b1> <b2> --density 0.2 --scale 1.0` to prevent cross-stage forgetting.
+- [ ] **Hybrid thinking recipe** (*Demystifying Hybrid Thinking*, Sui et al.) — Keep think vs. no-think prompts disjoint, use a majority of clean no-think data, run hybrid-control tuning **after** ORPO, and reserve atomic `<think>`/`</think>` special tokens in the next BPE generation.
+- [ ] **Multi-turn recovery & clarification SFT** (*LLMs Get Lost in Multi-Turn*, Laban et al.) — Add 2–4 turn conversations covering follow-ups, clarifications, corrections, and chat recall/summarization (`"What have we talked about?"`, `"Tell me more"`).
+- [ ] **Clean Shale identity SFT (50–100 pairs)** — Eliminate web-writer persona leakage on `"Who are you?"` and clearly state offline local capabilities.
+- [ ] **Scope `Confidence: XX%` calibration formatting** — Restrict confidence suffixes strictly to uncertainty/QA prompts so they do not bleed into creative/general chat.
+- [ ] **Stage-by-stage eval gate** — Run `scripts/eval/run_qa_eval.py` (tracking `EM / F1 / Contains`, `False-Refusal %`, and CoQA `followup`) after every post-training stage.
 
 ## Runtime / Monitor Follow-Ups
 
-- [ ] **Rebuild `build\win\shale.exe` after Wave 15 training finishes** — Fold the RAG/n-gram/multi-turn fixes (and BM25 rare-entity title boost) into the main binary and drop temporary `build\win\shale_chat.exe`.
+- [x] **Adaptive-RAG intent gate** — Added `rag_should_skip_query()` in `src/cli/cli_generate.c` to skip BM25 injection on pure creative requests, pleasantries, and meta-chat turns.
+- [ ] **Rebuild `build\win\shale.exe` after Wave 15 training finishes** — Fold the RAG/n-gram/multi-turn fixes, BM25 rare-entity title boost, Adaptive-RAG gate, and `--ties-merge` into the main binary and drop temporary `build\win\shale_chat.exe`.
 - [ ] **Optional: Proxy Desktop Monitor `/api/chat` to resident `shale --serve`** — Reuse KV prefix cache across multi-turn chats instead of re-prefilling via `shale.exe --generate`.
-- [ ] **Optional: Conversational / meta-query RAG gating** — Avoid firing RAG on pure meta-chat like `"can you not fetch the content from somewhere"`.
 
 ## RAG Pack Hygiene (Next `.silrag` Rebuild)
 
-- [ ] **Add shorthand aliases & core terms to `rag_retro_sdks.txt` cards** — Include standard abbreviations (`PlayStation 2 (PS2)`, `PlayStation 1 (PS1)`, `GameCube (GCN)`, `PS3`, `N64`) and core terms (`hardware`, `libraries`, `SDK`) so abbreviation queries hit the dedicated console card instead of off-topic docs.
+- [ ] **Index-time alias expansion (*Doc2Query* lite) in `rag_retro_sdks.txt`** — Include standard abbreviations (`PlayStation 2 (PS2)`, `PlayStation 1 (PS1)`, `GameCube (GCN)`, `PS3`, `N64`) and core terms (`hardware`, `libraries`, `SDK`) so abbreviation queries hit the dedicated console card instead of off-topic docs.
 - [ ] **Split multi-console umbrella cards (`Open Console SDKs I/II`)** — Break them into per-console cards (or concise entries) so no console sits past the per-doc retrieval cutoff.
 
 ## Held-Out QA / RAG Eval Suite (Strictly Eval-Only — NEVER Train On)

@@ -374,6 +374,30 @@ int main(int argc, char** argv) {
         return eval_avg_sil(out_p, in_ps, has_w ? wts : NULL, n_in);
     }
 
+    if (strcmp(argv[1], "--ties-merge") == 0 && argc >= 5) {
+        const char* out_p = argv[2];
+        const char* anc_p = argv[3];
+        const char* br_ps[8];
+        double wts[8] = {0};
+        int n_br = 0, has_w = 0;
+        float density = 0.2f, scale = 1.0f;
+        for (int i = 4; i < argc; i++) {
+            if (strcmp(argv[i], "--weights") == 0 && i + 1 < argc) {
+                has_w = 1;
+                const char* ws = argv[++i];
+                for (int wi = 0; *ws && wi < 8; wi++) {
+                    wts[wi] = atof(ws);
+                    const char* cm = strchr(ws, ',');
+                    if (!cm) break;
+                    ws = cm + 1;
+                }
+            } else if (strcmp(argv[i], "--density") == 0 && i + 1 < argc) { density = (float)atof(argv[++i]); }
+            else if (strcmp(argv[i], "--scale") == 0 && i + 1 < argc) { scale = (float)atof(argv[++i]); }
+            else if (n_br < 8) { br_ps[n_br++] = argv[i]; }
+        }
+        return eval_ties_merge_sil(out_p, anc_p, br_ps, has_w ? wts : NULL, n_br, density, scale);
+    }
+
     if (strcmp(argv[1], "--reseed-moe") == 0 && argc >= 4) {
 #if SIL_HAVE_VULKAN_WMMA && defined(_WIN32)
         const char* out_fp32 = NULL;
