@@ -3,6 +3,9 @@
 ## Wave 15 Post-Training (SFT / ORPO / Chat UX)
 
 - [ ] **Open-ended / abstractive RAG SFT + ORPO pairs** — Add `"What can you tell me about X?"`, `"Tell me about X"`, and `"Summarize X"` paired with `Context: [Wiki | X] ...` (**chosen:** 2–4 sentence grounded summary; **rejected:** false refusal or bare `[Wiki]` tag) to fix Wave 14 SQuAD short-span / refusal bias.
+- [ ] **Paraphrase & abbreviation RAG SFT + ORPO pairs** — Include wording variations (`"US"` ↔ `"United States"`, `"PS2"` ↔ `"PlayStation 2"`, `"won"` ↔ `"defeated"`, `"released"` ↔ `"launched"`; **chosen:** grounded answer, **rejected:** false refusal) so refusal doesn't trigger on minor string mismatches.
+- [ ] **Multi-passage distractor RAG SFT** — Pair 1 relevant passage + 1 closely related distractor passage so the model answers from the matching doc rather than refusing or grabbing a span from the distractor.
+- [ ] **Dial down SQuAD-v2 unanswerable ORPO ratio/weight** — Reduce unanswerable refusal pressure so abstention only fires on genuinely absent facts rather than minor wording differences.
 - [ ] **Multi-turn conversation-recall & follow-up SFT** — Add examples for `"What have we talked about so far?"`, `"Tell me more"`, and `"Summarize our chat"`.
 - [ ] **Clean Shale identity SFT (50–100 pairs)** — Eliminate web-writer persona leakage on `"Who are you?"`.
 - [ ] **Scope `Confidence: XX%` calibration formatting** — Restrict confidence suffixes strictly to uncertainty/QA prompts so they do not bleed into general chat.
