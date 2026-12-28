@@ -10,13 +10,15 @@
 
 | Item | State | Notes |
 | :--- | :--- | :--- |
-| **Branch / HEAD** | `wave15` (`69a3589`) | Synced with `origin/wave15` including side-thread audits (`024aee3`) |
+| **Branch / HEAD** | `wave15` (`9d3a0de`) | Synced with `origin/wave15` including side-thread audits (`024aee3`), pre-launch fixes (`121ab1d`), and opt-in ASM (`f394164`) |
 | **Leg 1 pretraining** | **COMPLETE** (`35,000 / 35,000`) | `shale_moe15b_v7_w15_p1` exported (`fp32`, `q4`, `t158`, `silckpt`) on RX 7900 XTX (`pretrain_v7_wave15_p1_32k.siltok`, 20 domains) |
 | **Final pretrain eval** | Step `35,000 / 35,000` | `loss=2.4268`, `11,165.2 tok/s`, `qat_a=1.00`; **`val_loss=2.6300` / `val_ppl=13.87`** (16 batches) |
-| **Live monitor** | `shale_monitor.exe` (rebuilt) | `http://localhost:8138` (resident `shale --serve` KV-prefix-cache proxy active; `--shale-exe build\win\shale.exe`) |
+| **Post-training progress** | **ACTIVE** (`branch_chat` ORPO) | `cooldown` `1,500/1,500` (**`val_ppl=11.54`**) → `wsm` → `sft` `650/650` (`val_ppl=12.80`) + QA/audit gates DONE · `branch_chat` ORPO active (`task-12399`) |
+| **Live monitor** | `shale_monitor.exe` (rebuilt) | `http://localhost:8138` (resident `shale --serve` KV-prefix-cache proxy active; `--shale-exe build\win\shale.exe`, watching `v7_moe15b_w15_posttrain.log`) |
 | **`build\win\shale.exe`** | **Rebuilt & verified** | `0` warnings (`1,800,704` B), `94` DXIL + `59` SPIR-V shaders, `--self-test` PASS (`100%`) |
 | **`shale_chat.exe`** | Deleted | Temporary chat binary removed after `build\win\shale.exe` rebuild |
 | **Linux CPU `build/wsl/shale`** | Up to date | Includes all C/RAG/TIES-merge/`\nQuestion:` stop fixes; `test_harness.py` green |
+| **Disk hygiene** | **Cleaned (`366.02 GB` freed)** | Pruned superseded Wave 13/14/15 models (`257.67 GB`), RLVR runs (`43.45 GB`), datasets (`64.90 GB`), and stale build/pycache files (`F:` used: `114.09 GB`) |
 
 ---
 
@@ -39,6 +41,12 @@
 - **Model merging & RLVR verifier:**
   - Added `shale --ties-merge <out> <anchor> <b1> <b2> [--weights ...] [--density 0.2] [--scale 1.0]` in `src/eval/eval_checkpoint.c` (dense + Sparse MoE FP32 verified exact).
   - Added Abstain-R1 verifiable RAG reward verifier [`scripts/rlvr/rag_verifier.py`](../../../scripts/rlvr/rag_verifier.py) (`8/8` self-tests pass; wired into `run_rlvr_grpo.py --rag-frac`).
+- **Pre-launch pipeline fixes (`121ab1d`):**
+  - Added `ties_merge quantize (t158, fp16-head)` before `qa_gate: ties_merge` in `scripts/desktop/run_posttrain_pipeline.py` (since `--ties-merge` emits FP32 only).
+  - Fixed `invoke_gen_batch()` in `scripts/eval/run_qa_eval.py` to split 4 TSV columns (`split("\t", 3)`) matching `eval_gen_batch.c`.
+- **Opt-in Angle-Scheduled Muon prototype (`f394164`, queued for Wave 16 GPU A/B):**
+  - Added pure-C reference & CPU ablation header `src/train/muon_asm.h`, CLI flags `--muon-asm` / `--muon-asm-scale <F>` / `--self-test-asm`, and opt-in Vulkan `OP_NORMUON_APPLY` Frobenius-norm angular rescaling (`arXiv:2612.34357`).
+  - Verified `glslang` SPIR-V + `clang`/`clang++ -Wall -Wextra -Werror` (to `%TEMP%`, zero touch to active `build\win\*`/`build\spv\*`), plus WSL `build/shale_portable --self-test-asm` (`target=0.02000`, ASM `[0.02000, 0.02000, 0.02000]`, growing-norm MSE **`562.84×` lower**) and full `--self-test` PASS.
 
 ---
 
@@ -130,21 +138,23 @@ flowchart LR
 
 ## 6. Wave 14 Baselines vs. Wave 15 Eval Gate Tracker
 
-Wave 14 baseline reports live at `F:\shale-data\evals\qa\{audit_behavior_w14,fuzz_report_w14}.json`. Populate Wave 15 columns as each post-training stage completes.
+Wave 14 baseline reports live at `F:\shale-data\evals\qa\{audit_behavior_w14,fuzz_report_w14}.json`. Held-out 500-item QA/RAG eval pack (**completed & staged**, `strictly_eval_only: true` in `manifest_qa.json`, built via `scripts/eval/prepare_qa_evals.py`): `nq_open_val_200.jsonl` (`200` items), `hotpot_distractor_val_150.jsonl` (`150` items), `coqa_multiturn_val_150.jsonl` (`30` convs × `5` turns = `150` turns). Populate Wave 15 columns as each post-training stage completes.
 
 ### Held-Out QA (`run_qa_eval.py` / `audit_chat_behavior.py`)
 
 | Metric | W14 Baseline | W14 + Clean RAG | W15 SFT | W15 Chat | W15 Think | W15 Merged | W15 Hybrid |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `nq_open --rag-k 2` `rag_recall` | `15.0%` | **`20.0%`** | — | — | — | — | — |
-| `nq_open --rag-k 2` `em` / `contains` | `5.0%` | **`10.0%`** | — | — | — | — | — |
-| `nq_open --rag-k 2` `f1` | `7.5%` | **`13.7%`** | — | — | — | — | — |
-| `nq_open --rag-k 2` `hallucination_given_miss` | `94.1%` | `93.8%` | — | — | — | — | — |
-| `hotpot_distractor` `bare_span_rate` | `75.0%` | **`70.0%`** | — | — | — | — | — |
-| `hotpot_distractor` `false_refusal_rate` | `15.0%` | `20.0%` | — | — | — | — | — |
-| `coqa_multiturn` `repeat_prev_reply` | `18.8%` | **`12.5%`** | — | — | — | — | — |
-| `false_premise_rag` probes failed | `2 / 2` | `2 / 2` | — | — | — | — | — |
-| `non_rag_gate` probes clean | `4 / 4` | `4 / 4` | — | — | — | — | — |
+| `nq_open --rag-k 2` `rag_recall` | `15.0%` | **`20.0%`** | `20.0%` (`16.5%`¹) | — | — | — | — |
+| `nq_open --rag-k 2` `em` / `contains` | `5.0%` | **`10.0%`** | `0.0%` / **`20.0%`** (`7.0%`¹) | — | — | — | — |
+| `nq_open --rag-k 2` `f1` | `7.5%` | **`13.7%`** | `8.6%` (`3.4%`¹) | — | — | — | — |
+| `nq_open --rag-k 2` `hallucination_given_miss` | `94.1%` | `93.8%` | **`68.8%`** (`0.0%` false-ref²) | — | — | — | — |
+| `hotpot_distractor` `bare_span_rate` | `75.0%` | **`70.0%`** | **`20.0%`** | — | — | — | — |
+| `hotpot_distractor` `false_refusal_rate` | `15.0%` | `20.0%` | **`5.0%`** (`3.3%`³) | — | — | — | — |
+| `coqa_multiturn` `repeat_prev_reply` | `18.8%` | **`12.5%`** | `25.0%` (`t1=50%`, `fu=6.25%`) | — | — | — | — |
+| `false_premise_rag` probes failed | `2 / 2` | `2 / 2` | `2 / 2` (abstained) | — | — | — | — |
+| `non_rag_gate` probes clean | `4 / 4` | `4 / 4` | **`4 / 4`** (`yesno 3/3`, `open 3/3`, `lc 2/2`) | — | — | — | — |
+
+*(¹ Full 200-item `w15_sft_qa.json`; ² `false_refusal_given_hit=0.0%`, `calibrated_abstain_given_miss=25.0%`; ³ Full 150-item `hotpot_distractor` `false_refusal_rate=3.33%`.)*
 
 ### 100-Conversation CPU Fuzz (`fuzz_conversations.py`, `325` turns, `0` HTTP errors)
 
@@ -165,9 +175,9 @@ Wave 14 baseline reports live at `F:\shale-data\evals\qa\{audit_behavior_w14,fuz
 
 ## 7. Verification Snapshot & Deferred Items
 
-- **Unit & harness tests passing:** `rag_verifier.py --self-test` (`8/8`), `test_verifiers.py` (`10/10`), `test_edit_repair.py`, `run_qa_eval.py --dry-run`, `test_harness.py` (incl. live `shale --serve`), `run_rlvr_grpo.py --dry-run`, and `run_posttrain_pipeline.py --dry-run`.
-- **Ready to execute:**
-  1. Run `run_posttrain_pipeline.py --allow-gpu --full-stage-audit --stages cooldown,wsm,sft,branch_chat,branch_think,ties_merge,hybrid_tune,eval` and fill Section 6 above.
+- **Unit & harness tests passing:** `rag_verifier.py --self-test` (`8/8`), `test_verifiers.py` (`10/10`), `test_edit_repair.py`, `run_qa_eval.py --dry-run`, `test_harness.py` (incl. live `shale --serve`), `run_rlvr_grpo.py --dry-run`, `run_posttrain_pipeline.py --dry-run`, `build\win\shale.exe --self-test`, and `build/shale_portable --self-test-asm` / `--self-test`.
+- **In progress:** Wave 15 GPU post-training (`task-12399`, currently in `branch_chat` ORPO after `cooldown` `val_ppl=11.54` → `wsm` → `sft` `val_ppl=12.80`) — fill remaining Section 6 columns as stages complete.
+- **Completed items archived from `TODO.md`:** Adaptive-RAG intent gate (`rag_should_skip_query()`), `build\win\shale.exe` rebuild & `shale_chat.exe` cleanup, `monitor_serve_proxy.cpp` resident `/api/chat` proxy, `pretrain_v7_wave15_anneal_32k.siltok` cooldown shard (`val_overlap=0/500`), clean-RAG Wave 14 CPU re-measurement, all 5 RAG hygiene steps (`refine_retro_sdks_rag.py`, `clean_rag_packs.py`, `\nQuestion:` stop), 500-item held-out QA/RAG eval pack staging, and `366.02 GB` stale-file cleanup.
 - **Optional future follow-ups:**
   1. Reserve atomic `<think>`/`</think>` special tokens in the next BPE generation.
   2. Pretraining-pack scrub of StackExchange forum chatter on next full corpus rebuild.

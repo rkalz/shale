@@ -1,6 +1,7 @@
 # Shale TODO
 
-> Detailed Wave 15 engineering tracker, before/after RAG metrics, dataset SHA-256s, and eval gate table: [docs/ports/desktop-rdna3/18-wave15-rag-hygiene-and-posttraining.md](docs/ports/desktop-rdna3/18-wave15-rag-hygiene-and-posttraining.md).
+> Detailed Wave 15 engineering tracker, completed items, before/after RAG metrics, dataset SHA-256s, and eval gate table: [docs/ports/desktop-rdna3/18-wave15-rag-hygiene-and-posttraining.md](docs/ports/desktop-rdna3/18-wave15-rag-hygiene-and-posttraining.md).
+> Policy: Keep only open (`- [ ]`) items here — remove items as they are implemented/finished and log them in the active wave summary markdown.
 
 ## Wave 15 Post-Training Research Roadmap
 
@@ -17,29 +18,6 @@
 - [ ] **Scope `Confidence: XX%` calibration formatting** — Restrict confidence suffixes strictly to uncertainty/QA prompts so they do not bleed into creative/general chat (stripped 1,214 ORPO / 20 SFT bleeds, added 60 scoped calibration rows, linted `conf_bleed=0`).
 - [ ] **Stage-by-stage eval gate** — Run `scripts/eval/run_qa_eval.py`, `scripts/eval/audit_chat_behavior.py`, and `scripts/eval/fuzz_conversations.py` after every post-training stage (wired into `run_posttrain_pipeline.py`). Wave 14 baselines: `nq_open` `rag_recall=15%`, `hallucination_given_miss=94.1%`; `hotpot` `bare_span_rate=75%`, `false_refusal=15%`; `coqa` `repeat_prev_reply=18.8%`; 100-conv fuzz (`325` turns, `0` HTTP errors) `repeat_prev_turn=7.38%`, `false_refusal=4.62%`, `short_span_on_open=3.08%`, `stress_unanswerable=90.0%` hallucination.
 
-## Runtime / Monitor Follow-Ups
-
-- [x] **Adaptive-RAG intent gate** — Added `rag_should_skip_query()` in `src/cli/cli_generate.c` to skip BM25 injection on pure creative requests, pleasantries, and meta-chat turns.
-- [x] **Rebuild `build\win\shale.exe` after Wave 15 training finishes** — Folded the RAG/n-gram/multi-turn fixes, BM25 rare-entity title boost, Adaptive-RAG gate, and `--ties-merge` into the main binary (`0` warnings, `--self-test` PASS) and dropped temporary `build\win\shale_chat.exe`.
-- [x] **Optional: Proxy Desktop Monitor `/api/chat` to resident `shale --serve`** — Added `src/ui/desktop/monitor_serve_proxy.cpp` (reuses KV prefix cache across multi-turn chats with automatic fallback to `--generate`; compiled 0 warnings under `-Werror` in `%TEMP%`, picked up on post-Wave-15 `shale_monitor.exe` rebuild).
-- [x] **Fresh Wave 15 cooldown shard (`pretrain_v7_wave15_anneal_32k.siltok`)** — `1,105,727,978` tokens (`2.06 GB`), 20 consolidated domains + `7%` `sft_v7_balanced_v8.jsonl` + forum-meta scrubbing, **`val_overlap=0/500`** (OSI license headers excluded), wired into `run_posttrain_pipeline.py`.
-- [x] **Clean-RAG Wave 14 CPU re-measurement** — Verified on untouched Wave 14 weights via `build/wsl/shale`: `nq_open` `rag_recall` `15% → 20%`, `em/contains` `5% → 10%`, `f1` `7.5% → 13.7%`, `coqa` `repeat_prev_reply` `18.8% → 12.5%` / buggy turns `26.0% → 23.3%`, `mojibake` `4 → 1`, `forum_boilerplate` `2 → 1`.
-
-## RAG Pack Hygiene (Next `.silrag` Rebuild)
-
-- [x] **Index-time alias expansion (*Doc2Query* lite) in `rag_retro_sdks.txt`** — Expanded 16 console/handheld cards via `scripts/desktop/refine_retro_sdks_rag.py` and rebuilt `rag_open_v7.silrag` / `rag_all_v7.silrag` in place.
-- [x] **Split multi-console umbrella cards (`Open Console SDKs I/II`)** — Split 2 umbrella cards into 14 per-platform SDK cards (`298 -> 310` passages, cleaned to `368` `<=768`-char chunks); verified 5/5 `@1/@2` hits across shorthand console/SDK queries on CPU.
-- [x] **Fix oversized passages & mixed delimiters (`clean_rag_packs.py`, `353,468` passages / `28` packs)** — Normalized `1,855` `<|endoftext|>` delimiters, added `2,330` `[Source | Title]` headers, chunked `138,480` oversized docs, grouped `7,478` dictionary entries, and dropped `1,367` junk stubs (`>768%`: `64.83% → 0.00%`, `NoHdr%`: `0.00%`, `Stub%`: `0.00%`, `Forum%`: `0.00%`).
-- [x] **Strip raw MediaWiki templates & HTML/table markup** — Cleaned across all prose packs via `clean_rag_packs.py` (`Tpl%`: `0.01%`, `Media%`: `0.07%`, `HTML%`: `0.00%` total; residual `Tpl`/`Media` is literal code/Markdown syntax in `rag_cli_dev`/`rag_code_se`/`rag_shale_docs`).
-- [x] **Optional: Stop `shale --serve` on `\nQuestion:`** — Added `srv_add_stop(req, "\nQuestion:", 10u);` in `src/runtime/server_kv_cache.c` (WSL `build/shale` verified; Windows binary picks it up on post-Wave-15 rebuild).
-- [ ] **Optional future IR upgrade: Learned Sparse Retrieval (DeepCT / SPLADE-lite)** — Offline neural term weighting & synonym expansion compiled straight into `.silrag`'s inverted index (preserves zero-GPU, spinning-metal-friendly runtime while fixing BM25 term-importance blind spots).
-
-## Held-Out QA / RAG Eval Suite (Strictly Eval-Only — NEVER Train On)
-
-- [x] **Stage 500-item held-out QA/RAG eval pack** in `F:\shale-data\evals\qa\` via `scripts/eval/prepare_qa_evals.py` (`strictly_eval_only: true` in `manifest_qa.json`):
-  - `nq_open_val_200.jsonl` (`200` items, `google-research-datasets/nq_open` validation)
-  - `hotpot_distractor_val_150.jsonl` (`150` items, `hotpotqa/hotpot_qa` distractor validation)
-  - `coqa_multiturn_val_150.jsonl` (`30` conversations × `5` turns = `150` turns, `stanfordnlp/coqa` validation)
 - [ ] **Track `EM / F1 / Contains` + `False-Refusal %` on Wave 15 checkpoints** via `scripts/eval/run_qa_eval.py` (with and without `--rag`).
 
 ## Wave 16+ Research Backlog (arXiv Scout — Dec 27–28, 2026)
@@ -48,6 +26,7 @@
 - [ ] **KVBits — The 2KB Token** (`arXiv:2612.40502`, `hashgrid-labs/kvbits`) — 64–72× cross-layer `int4` KV compression via offline self-distilled KL healing (zero external teacher) + fused code-space attention kernel; target for 8K–32K coding-harness KV prefix caching and RAM-constrained retro/handheld ports.
 - [ ] **SIEVE** (`arXiv:2612.40324`, ICLR 2027, `nguyenngocbaocmt02/SIEVE`) — Training-free query-induced-space KV-cluster sparse attention with zero decode overhead; target once context scales past 8K–16K+.
 - [ ] **Skydive Duo** (`arXiv:2612.27098`, `Skywalker-yqz/SkydiveDuo`) — *CrossLink* layer-wise low-rank additive bridging onto a 100% frozen T158 MoE backbone (`<1%` trainable params, zero text-path drift) for future offline ASR / full-duplex voice.
+- [ ] **Optional future IR upgrade: Learned Sparse Retrieval (DeepCT / SPLADE-lite)** — Offline neural term weighting & synonym expansion compiled straight into `.silrag`'s inverted index (preserves zero-GPU, spinning-metal-friendly runtime while fixing BM25 term-importance blind spots).
 
 ## Wave 16 Post-Training & Eval Learnings (Observed from Wave 15)
 
