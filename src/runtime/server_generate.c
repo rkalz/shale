@@ -347,9 +347,6 @@ void srv_handle_completion(SrvState* st, SrvSock cs, int is_chat, const SrvReq* 
             uint32_t rng = base_seed ^ ((uint32_t)c * 40503u + 0x9e3779b9u);
             if (rng == 0u) rng = 1u;
             int hist_len = 0;
-            int32_t keep_p = (plen < st->max_seq) ? plen : st->max_seq;
-            memcpy(st->history, st->ptoks, (size_t)keep_p * sizeof(int32_t));
-            hist_len = keep_p;
 
             if (req.stream && is_chat) {
                 if (srv_emit_sse_chunk(cs, 1, req_id, created, st->model_id, c, NULL, 0u, NULL, 1) != 0) break;

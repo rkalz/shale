@@ -107,7 +107,8 @@ static int stream_chat_chunk(const SilBpe* bpe, char* hold, int* hold_len, int h
 }
 
 void run_generate(const SilModel* m, const SilBpe* bpe, const char* backend_str,
-                         const char* draft_path, const SilRagIndex* rag, int rag_k, const char* prompt, int max_new,
+                         const char* draft_path, const SilRagIndex* rag, int rag_k,
+                         const char* rag_query, const char* prompt, int max_new,
                          float temp, float top_p, float min_p, float rep_pen, int no_rep_n, int fast_int8,
                          SilKvType kv_type, uint32_t seed, int chat_fmt) {
     int32_t cap = m->cfg.max_seq_len > 512 ? m->cfg.max_seq_len : 512;
@@ -122,11 +123,26 @@ void run_generate(const SilModel* m, const SilBpe* bpe, const char* backend_str,
         if (rcap < 440u) rcap = 440u;
         char* rdoc = (char*)malloc(rcap);
         if (rdoc) {
-            if (sil_rag_query(rag, prompt, rag_k, rdoc, rcap) > 0) {
+            const char* last_u = NULL;
+            if (chat_fmt) {
+                const char* scan = prompt;
+                while ((scan = strstr(scan, "\nUser: ")) != NULL) {
+                    last_u = scan;
+                    scan += 7;
+                }
+            }
+            const char* rq = (rag_query && rag_query[0]) ? rag_query : (last_u ? (last_u + 7) : prompt);
+            if (sil_rag_query(rag, rq, rag_k, rdoc, rcap) > 0) {
                 size_t rl = strlen(rdoc) + strlen(prompt) + 32u;
                 rag_comb = (char*)malloc(rl);
                 if (rag_comb) {
-                    snprintf(rag_comb, rl, "Context: %s\nQuestion: %s", rdoc, prompt);
+                    if (chat_fmt && last_u != NULL) {
+                        size_t pre_len = (size_t)((last_u + 7) - prompt);
+                        snprintf(rag_comb, rl, "%.*sContext: %s\nQuestion: %s",
+                                 (int)pre_len, prompt, rdoc, last_u + 7);
+                    } else {
+                        snprintf(rag_comb, rl, "Context: %s\nQuestion: %s", rdoc, prompt);
+                    }
                     eff_prompt = rag_comb;
                 }
             }
@@ -185,7 +201,6 @@ void run_generate(const SilModel* m, const SilBpe* bpe, const char* backend_str,
     float* logits = need_logits ? (float*)malloc((size_t)m->cfg.vocab_size * sizeof(float)) : NULL;
     int32_t* history = (int32_t*)malloc((size_t)cap * sizeof(int32_t));
     int hist_len = 0;
-    for (int i = 0; i < plen && hist_len < cap; i++) history[hist_len++] = ptoks[i];
     uint32_t rng = seed ? seed : sil_seed_from_clock();
     int32_t pos = 0, tok = ptoks[0];
     int n_pre = plen - 1;
@@ -246,7 +261,7 @@ void run_chat_session(const SilModel* m, const SilBpe* bpe, const char* backend_
             size_t l = strlen(line);
             while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r')) line[--l] = '\0';
             if (l == 0 || strcmp(line, "/quit") == 0) break;
-            run_generate(m, bpe, backend_str, draft_path, rag, rag_k, line, max_new, temp, top_p, min_p, rep_pen, no_rep_n, fast_int8, kv_type, seed, chat_fmt);
+            run_generate(m, bpe, backend_str, draft_path, rag, rag_k, NULL, line, max_new, temp, top_p, min_p, rep_pen, no_rep_n, fast_int8, kv_type, seed, chat_fmt);
         }
         return;
     }
@@ -343,7 +358,7 @@ void run_chat_session(const SilModel* m, const SilBpe* bpe, const char* backend_
         free(fmt_buf);
         free(rag_comb);
 
-        for (int i = 0; i < plen && hist_len < cap; i++) history[hist_len++] = ptoks[i];
+        hist_len = 0;
         int n_pre = plen - 1;
         if (n_pre > m->cfg.max_seq_len - 1 - pos) n_pre = m->cfg.max_seq_len - 1 - pos;
         if (n_pre < 0) n_pre = 0;

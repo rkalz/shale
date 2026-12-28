@@ -33,7 +33,7 @@ int main(int argc, char** argv) {
                "  --bench-power <model.sil> [seconds=2]\n"
                "  --bench-shapes\n"
                "  --generate <model.sil> <bpe> [--backend scalar|cpu|cpu_int8|gt740m|mega|hd4000|hd4000_mega|spec_cpu|spec_hd4000|spec_3way]\n"
-               "             [--fast-int8] [--kv fp32|fp16|int8] [--ctx N] [--chat-fmt] [--draft d.sil] [--rag file.txt] [--rag-k K] [--prompt \"...\"]\n"
+               "             [--fast-int8] [--kv fp32|fp16|int8] [--ctx N] [--chat-fmt] [--draft d.sil] [--rag file.txt] [--rag-k K] [--rag-query \"...\"] [--prompt \"...\"]\n"
                "             [--tokens N] [--temp T] [--top-p P] [--min-p F] [--rep-pen R] [--no-repeat-ngram N] [--seed U]\n"
                "  --chat <model.sil> <bpe> [--backend ...] [--fast-int8] [--kv ...] [--ctx N] [--chat-fmt|--no-chat-fmt] [--draft d.sil] [--rag file.txt] [--rag-k K] [--temp T] [--top-p P] [--min-p F] [--rep-pen R] [--no-repeat-ngram N] [--seed U]\n");
         return 0;
@@ -430,6 +430,7 @@ int main(int argc, char** argv) {
         const char* draft = NULL;
         const char* rag_path = NULL;
         int rag_k = 1;
+        const char* rag_query = NULL;
         const char* prompt = "Once upon a time, there was a little ";
         int tokens = 100;
         float temp = is_chat ? 0.7f : 0.0f;
@@ -447,6 +448,7 @@ int main(int argc, char** argv) {
             else if (strcmp(argv[i], "--draft") == 0 && i + 1 < argc) draft = argv[++i];
             else if (strcmp(argv[i], "--rag") == 0 && i + 1 < argc) rag_path = argv[++i];
             else if (strcmp(argv[i], "--rag-k") == 0 && i + 1 < argc) { rag_k = atoi(argv[++i]); if (rag_k < 1) rag_k = 1; }
+            else if (strcmp(argv[i], "--rag-query") == 0 && i + 1 < argc) rag_query = argv[++i];
             else if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) prompt = argv[++i];
             else if (strcmp(argv[i], "--tokens") == 0 && i + 1 < argc) tokens = atoi(argv[++i]);
             else if (strcmp(argv[i], "--temp") == 0 && i + 1 < argc) temp = (float)atof(argv[++i]);
@@ -473,7 +475,7 @@ int main(int argc, char** argv) {
         }
         if (rag) printf("[RAG] Loaded %d organic passages from %s (top-k=%d)\n", sil_rag_doc_count(rag), rag_path, rag_k);
         if (!is_chat) {
-            run_generate(m, bpe, backend, draft, rag, rag_k, prompt, tokens, temp, top_p, min_p, rep_pen, no_rep_n, fast_int8, kv_type, custom_seed, chat_fmt);
+            run_generate(m, bpe, backend, draft, rag, rag_k, rag_query, prompt, tokens, temp, top_p, min_p, rep_pen, no_rep_n, fast_int8, kv_type, custom_seed, chat_fmt);
         } else {
             run_chat_session(m, bpe, backend, draft, rag, rag_k, tokens, temp, top_p, min_p, rep_pen, no_rep_n, fast_int8, kv_type, custom_seed, chat_fmt);
         }

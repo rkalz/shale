@@ -68,7 +68,8 @@ int load_grpo_dataset(const SilBpe* bpe, const char* path, int32_t S,
 
 /* cli_generate.c */
 void run_generate(const SilModel* m, const SilBpe* bpe, const char* backend_str,
-                  const char* draft_path, const SilRagIndex* rag, int rag_k, const char* prompt,
+                  const char* draft_path, const SilRagIndex* rag, int rag_k,
+                  const char* rag_query, const char* prompt,
                   int max_new, float temp, float top_p, float min_p, float rep_pen, int no_rep_n,
                   int fast_int8, SilKvType kv_type, uint32_t seed, int chat_fmt);
 void run_chat_session(const SilModel* m, const SilBpe* bpe, const char* backend_str,

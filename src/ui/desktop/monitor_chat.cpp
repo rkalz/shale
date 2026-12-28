@@ -150,6 +150,28 @@ static bool json_get_bool(const std::string& j, const char* key, bool def) {
     return def;
 }
 
+static std::string build_rag_query(const std::string& prompt,
+                                   const std::vector<std::pair<std::string, std::string>>& history) {
+    if (history.empty()) return prompt;
+    size_t words = 0;
+    bool in_w = false;
+    for (char c : prompt) {
+        bool sp = (c == ' ' || c == '\t' || c == '\r' || c == '\n');
+        if (!sp && !in_w) { words++; in_w = true; }
+        else if (sp) { in_w = false; }
+    }
+    if (words <= 3 || prompt.size() < 24) {
+        for (size_t i = history.size(); i > 0; i--) {
+            if (history[i - 1].first == "user" && !history[i - 1].second.empty()) {
+                std::string q = history[i - 1].second + " " + prompt;
+                if (q.size() > 512) q.resize(512);
+                return q;
+            }
+        }
+    }
+    return prompt;
+}
+
 std::string run_chat_generate(const std::string& req_body) {
     std::string model = json_get_str(req_body, "model");
     std::string bpe = json_get_str(req_body, "bpe");
@@ -285,6 +307,9 @@ std::string run_chat_generate(const std::string& req_body) {
     if (use_rag && rag_ok) {
         snprintf(num, sizeof(num), " --rag-k %d", rag_k);
         cmd += " --rag " + win_quote_arg(rpath) + num;
+        if (!history.empty()) {
+            cmd += " --rag-query " + win_quote_arg(build_rag_query(prompt, history));
+        }
     }
     cmd += " --prompt " + win_quote_arg(eff_prompt);
 
@@ -361,9 +386,19 @@ std::string run_chat_generate(const std::string& req_body) {
     }
     std::string reply;
     size_t end_r = (st_pos != std::string::npos) ? st_pos : raw_norm.size();
+    size_t match_end = std::string::npos;
     size_t p_pos = raw_norm.find(eff_prompt);
     if (p_pos != std::string::npos && p_pos + eff_prompt.size() <= end_r) {
-        size_t s0 = p_pos + eff_prompt.size();
+        match_end = p_pos + eff_prompt.size();
+    } else if (use_rag) {
+        std::string q_tail = "\nQuestion: " + prompt;
+        size_t q_pos = raw_norm.rfind(q_tail, end_r);
+        if (q_pos != std::string::npos && q_pos + q_tail.size() <= end_r) {
+            match_end = q_pos + q_tail.size();
+        }
+    }
+    if (match_end != std::string::npos) {
+        size_t s0 = match_end;
         if (chat_fmt) {
             const char* suffixes[] = {
                 "\nAssistant:",

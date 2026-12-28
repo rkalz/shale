@@ -445,6 +445,28 @@ static int rag_contains_doc(const int32_t* ids, int n, int32_t d) {
     return 0;
 }
 
+static size_t rag_trim_doc_take(const char* doc, size_t dlen, size_t budget, int already_written) {
+    if (already_written && budget < 80u) return 0u;
+    if (budget == 0u || dlen == 0u) return 0u;
+    size_t take = (dlen <= budget) ? dlen : budget;
+    if (take < dlen) {
+        size_t cut = take;
+        while (cut > take / 2u && doc[cut] != ' ' && doc[cut] != '.') cut--;
+        if (cut > take / 2u) take = cut;
+    }
+    if (doc[0] == '[') {
+        size_t lim = (dlen < 180u) ? dlen : 180u;
+        for (size_t i = 1u; i < lim; i++) {
+            if (doc[i] == ']') {
+                size_t hdr_end = i + 1u;
+                if (already_written && take < hdr_end + 24u) return 0u;
+                break;
+            }
+        }
+    }
+    return take;
+}
+
 static int rag_render_docs(const SilRagIndex* idx, const int32_t* best_ids, int n_win,
                            char* out_buf, size_t out_cap) {
     if (n_win <= 0) return 0;
@@ -489,16 +511,18 @@ static int rag_render_docs(const SilRagIndex* idx, const int32_t* best_ids, int 
         size_t pos = 0u;
         for (int r = 0; r < n_win; r++) {
             if (!docs_txt[r]) continue;
-            if (written > 0 && pos + 2u < out_cap) out_buf[pos++] = '\n';
-            size_t avail = (out_cap > pos + 1u) ? (out_cap - pos - 1u) : 0u;
-            if (avail == 0u) { free(docs_txt[r]); continue; }
-            size_t dlen = (size_t)docs_len[r];
-            size_t take = (dlen <= avail) ? dlen : avail;
-            if (take < dlen) {
-                size_t cut = take;
-                while (cut > take / 2u && docs_txt[r][cut] != ' ' && docs_txt[r][cut] != '.') cut--;
-                if (cut > take / 2u) take = cut;
+            int rem_docs = 0;
+            for (int rr = r; rr < n_win; rr++) {
+                if (docs_txt[rr]) rem_docs++;
             }
+            if (rem_docs < 1) rem_docs = 1;
+            size_t sep = (written > 0) ? 1u : 0u;
+            size_t avail = (out_cap > pos + 1u + sep) ? (out_cap - pos - 1u - sep) : 0u;
+            size_t budget = (rem_docs > 1) ? (avail / (size_t)rem_docs) : avail;
+            size_t dlen = (size_t)docs_len[r];
+            size_t take = rag_trim_doc_take(docs_txt[r], dlen, budget, written);
+            if (take == 0u) { free(docs_txt[r]); continue; }
+            if (written > 0) out_buf[pos++] = '\n';
             memcpy(out_buf + pos, docs_txt[r], take);
             pos += take;
             out_buf[pos] = '\0';
@@ -514,15 +538,14 @@ static int rag_render_docs(const SilRagIndex* idx, const int32_t* best_ids, int 
         int32_t bd = best_ids[k];
         const char* doc = idx->arena + idx->doc_off[bd];
         size_t dlen = (size_t)idx->doc_len[bd];
-        if (written > 0 && pos + 2u < out_cap) out_buf[pos++] = '\n';
-        size_t avail = (out_cap > pos + 1u) ? (out_cap - pos - 1u) : 0u;
-        if (avail == 0u) break;
-        size_t take = (dlen <= avail) ? dlen : avail;
-        if (take < dlen) {
-            size_t cut = take;
-            while (cut > take / 2u && doc[cut] != ' ' && doc[cut] != '.') cut--;
-            if (cut > take / 2u) take = cut;
-        }
+        int rem_docs = n_win - k;
+        if (rem_docs < 1) rem_docs = 1;
+        size_t sep = (written > 0) ? 1u : 0u;
+        size_t avail = (out_cap > pos + 1u + sep) ? (out_cap - pos - 1u - sep) : 0u;
+        size_t budget = (rem_docs > 1) ? (avail / (size_t)rem_docs) : avail;
+        size_t take = rag_trim_doc_take(doc, dlen, budget, written);
+        if (take == 0u) continue;
+        if (written > 0) out_buf[pos++] = '\n';
         memcpy(out_buf + pos, doc, take);
         pos += take;
         out_buf[pos] = '\0';
