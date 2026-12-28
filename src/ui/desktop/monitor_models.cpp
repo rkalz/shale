@@ -274,7 +274,5 @@ std::string build_telemetry_json(
             j += b;
         }
         j += "]}";
-
-        EnterCriticalSection(&g_json_cs);
     return j;
 }
