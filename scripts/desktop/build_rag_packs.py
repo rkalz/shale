@@ -680,7 +680,7 @@ _DISAMBIG_RE = re.compile(r"\b(may refer to|can refer to|commonly refers to):\s*
 _EMPTY_PAREN_RE = re.compile(r"\(\s*[,;]?\s*\)")
 
 
-def _clean_wiki_lead(title: str, raw_text: str, max_chars: int = 850) -> Optional[str]:
+def _clean_wiki_lead(title: str, raw_text: str, max_chars: int = 1050) -> Optional[str]:
     t = (title or "").strip().replace("<|endoftext|>", "")
     if not t or len(t) < 2:
         return None
@@ -697,7 +697,7 @@ def _clean_wiki_lead(title: str, raw_text: str, max_chars: int = 850) -> Optiona
     paras = [p.strip() for p in re.split(r"\n{2,}", txt) if p.strip()]
     if not paras:
         return None
-    lead = " ".join(paras[:2])
+    lead = " ".join(paras[:3])
     lead = WS_RE.sub(" ", _EMPTY_PAREN_RE.sub("", lead)).strip()
     lead = lead.replace(" ,", ",").replace(" .", ".")
     if len(lead) < 90:
@@ -894,7 +894,7 @@ def build_rag_wiki_2026_v2(wiki_mb: float = 0.0) -> Dict[str, object]:
         tl = ti.lower()
         if tl in seen_titles:
             continue
-        rec = _clean_wiki_lead(ti, ex, max_chars=850)
+        rec = _clean_wiki_lead(ti, ex, max_chars=1050)
         if rec:
             seen_titles.add(tl)
             passages.append(rec)
@@ -944,7 +944,7 @@ def build_rag_wiki_2026_v2(wiki_mb: float = 0.0) -> Dict[str, object]:
                         score = len(lead_raw)
                     if len(t2_heap) >= t2_cap and score <= t2_heap[0][0]:
                         continue
-                    rec = _clean_wiki_lead(ti, lead_raw, max_chars=850)
+                    rec = _clean_wiki_lead(ti, lead_raw, max_chars=1050)
                     if not rec:
                         continue
                     t2_seen.add(tl)
@@ -985,7 +985,7 @@ def build_rag_wiki_2026_v2(wiki_mb: float = 0.0) -> Dict[str, object]:
                 score = len(tx)
                 if len(t3_heap) >= t3_cap and score <= t3_heap[0][0]:
                     continue
-                rec = _clean_wiki_lead(ti, tx, max_chars=850)
+                rec = _clean_wiki_lead(ti, tx, max_chars=1050)
                 if not rec:
                     continue
                 t3_seen.add(tl)

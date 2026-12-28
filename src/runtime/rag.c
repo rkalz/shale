@@ -214,7 +214,19 @@ static int rag_extract_title_span(const char* doc, size_t dlen, const char** out
     size_t tl = ilen - sep - 1u;
     while (tl > 0u && (*tp == ' ' || *tp == '\t')) { tp++; tl--; }
     while (tl > 0u && (tp[tl - 1u] == ' ' || tp[tl - 1u] == '\t')) tl--;
-    if (tl < 2u) return 0;
+    if (tl < 2u || tl > 100u) return 0;
+    /* Reject prose headers that merely repeat the opening sentence of the passage body */
+    if (tl >= 40u) {
+        const char* bp = doc + close_pos + 1u;
+        size_t blen = dlen - (close_pos + 1u);
+        while (blen > 0u && (*bp == ' ' || *bp == '\t' || *bp == '\n' || *bp == '\r')) {
+            bp++;
+            blen--;
+        }
+        if (blen >= 32u && memcmp(tp, bp, 32u) == 0) {
+            return 0;
+        }
+    }
     /* Guard against empty/generic title suffixes */
     if (rag_eq_ci_literal(tp, tl, "Wiki") ||
         rag_eq_ci_literal(tp, tl, "Wiki2026") ||
@@ -380,6 +392,25 @@ static int rag_add_posting(SilRagIndex* idx, int32_t ti, int32_t doc_id) {
 
 typedef void (*RagTokCb)(const char* tok, size_t len, void* user);
 
+/* Symmetric algorithmic English plural normalization (pure ISO C99, no dictionary). */
+static size_t rag_singularize(char* tok, size_t len) {
+    if (len < 4u) return len;
+    if (len >= 5u && tok[len - 3u] == 'i' && tok[len - 2u] == 'e' && tok[len - 1u] == 's') {
+        tok[len - 3u] = 'y';
+        len -= 2u;
+    } else if (len >= 5u && tok[len - 2u] == 'e' && tok[len - 1u] == 's' &&
+               (tok[len - 3u] == 's' || tok[len - 3u] == 'x' || tok[len - 3u] == 'z' ||
+                (len >= 6u && tok[len - 3u] == 'h' && (tok[len - 4u] == 'c' || tok[len - 4u] == 's')))) {
+        len -= 2u;
+    } else if (tok[len - 1u] == 's' &&
+               tok[len - 2u] != 's' && tok[len - 2u] != 'u' && tok[len - 2u] != 'i' &&
+               tok[len - 2u] != 'o' && tok[len - 2u] != 'a') {
+        len -= 1u;
+    }
+    tok[len] = '\0';
+    return len;
+}
+
 static void rag_tokenize(const char* text, size_t len, RagTokCb cb, void* user) {
     char tok[48];
     size_t tlen = 0;
@@ -391,6 +422,7 @@ static void rag_tokenize(const char* text, size_t len, RagTokCb cb, void* user) 
             if (tlen + 1u < sizeof(tok)) tok[tlen++] = (char)c;
         } else if (tlen > 0) {
             tok[tlen] = '\0';
+            tlen = rag_singularize(tok, tlen);
             if (!rag_is_stopword(tok, tlen)) cb(tok, tlen, user);
             tlen = 0;
         }
@@ -408,6 +440,7 @@ static void rag_tokenize_query_raw(const char* text, size_t len, RagTokCb cb, vo
             if (tlen + 1u < sizeof(tok)) tok[tlen++] = (char)c;
         } else if (tlen > 0) {
             tok[tlen] = '\0';
+            tlen = rag_singularize(tok, tlen);
             if (!rag_is_query_stopword(tok, tlen)) cb(tok, tlen, user);
             tlen = 0;
         }
@@ -448,6 +481,7 @@ static void rag_tokenize_with_digits(const char* text, size_t len, int use_query
         } else if (tlen > 0) {
             tok[tlen] = '\0';
             int is_single_digit = (tlen == 1u && tok[0] >= '0' && tok[0] <= '9');
+            if (!is_single_digit) tlen = rag_singularize(tok, tlen);
             int skip = is_single_digit ? 0 : (use_query_sw ? rag_is_query_stopword(tok, tlen) : rag_is_stopword(tok, tlen));
             if (!skip) cb(tok, tlen, user);
             tlen = 0;
@@ -1258,7 +1292,8 @@ static int rag_toklist_contains(const RagTokList* tl, const char* tok, size_t le
 static float rag_title_boost(const RagTokList* raw_q,
                              const char* hdr_buf, size_t hdr_len,
                              const RagTokList* qtoks, const float* qidf2,
-                             float tot_idf2, float* out_title_prec) {
+                             float tot_idf2, float doc_cov, int n_q_terms,
+                             float* out_title_prec) {
     *out_title_prec = 0.0f;
     if (!hdr_buf || hdr_len == 0u) return 1.0f;
 
@@ -1337,7 +1372,12 @@ static float rag_title_boost(const RagTokList* raw_q,
     if (subj_cov > 1.0f) subj_cov = 1.0f;
     *out_title_prec = title_prec;
 
-    float mult = 1.0f + 1.6f * title_cov + 1.4f * title_prec * (t_hit > 0 ? 1.0f : 0.0f) + 0.5f * subj_cov;
+    float prec_w = title_prec * (0.45f * title_cov + 0.55f * doc_cov);
+    if (t_tot == 1 && n_q_terms >= 2 && doc_cov < 0.70f) {
+        prec_w *= 0.30f;
+        title_cov *= 0.45f;
+    }
+    float mult = 1.0f + 1.6f * title_cov + 1.4f * prec_w * (t_hit > 0 ? 1.0f : 0.0f) + 0.5f * subj_cov;
     if (digit_mismatch) mult *= 0.45f;
     return mult;
 }
@@ -1575,6 +1615,7 @@ static int rag_score_candidates(const SilRagIndex* idx, const char* query,
     if (n_cand == 0) return 0;
 
     /* Apply title/subject boost re-ranking on <=32 candidates */
+    int n_q = n_in_vocab + n_oov;
     if (idx->fmt == RAG_FMT_STREAM) {
         FILE* f = idx->fp;
         const SilRagHeader* h = &idx->shdr;
@@ -1603,9 +1644,11 @@ static int rag_score_candidates(const SilRagIndex* idx, const char* query,
                 fread(hbuf, 1, take, f) == take) {
                 hbuf[take] = '\0';
                 float tp = 0.0f;
-                float mult = rag_title_boost(&raw_q, hbuf, (size_t)take, &qtoks, qidf2, tot_idf2, &tp);
-                cands[elev[i].rank].title_prec = tp;
-                cands[elev[i].rank].score = cands[elev[i].rank].raw_bm25 * mult;
+                int rk = elev[i].rank;
+                float mult = rag_title_boost(&raw_q, hbuf, (size_t)take, &qtoks, qidf2, tot_idf2,
+                                             cands[rk].cov, n_q, &tp);
+                cands[rk].title_prec = tp;
+                cands[rk].score = cands[rk].raw_bm25 * mult;
             }
         }
     } else {
@@ -1615,7 +1658,8 @@ static int rag_score_candidates(const SilRagIndex* idx, const char* query,
             size_t dlen = (size_t)idx->doc_len[did];
             size_t take = (dlen < 240u) ? dlen : 240u;
             float tp = 0.0f;
-            float mult = rag_title_boost(&raw_q, doc, take, &qtoks, qidf2, tot_idf2, &tp);
+            float mult = rag_title_boost(&raw_q, doc, take, &qtoks, qidf2, tot_idf2,
+                                         cands[i].cov, n_q, &tp);
             cands[i].title_prec = tp;
             cands[i].score = cands[i].raw_bm25 * mult;
         }
@@ -1624,7 +1668,6 @@ static int rag_score_candidates(const SilRagIndex* idx, const char* query,
     qsort(cands, (size_t)n_cand, sizeof(RagHit), rag_hit_cmp_desc);
 
     /* Apply minimum relevance cutoff only when n_docs >= 64 */
-    int n_q = n_in_vocab + n_oov;
     int apply_gate = (idx->n_docs >= 64) ? 1 : 0;
     float best_score = cands[0].score;
     int kept = 0;
@@ -1639,7 +1682,7 @@ static int rag_score_candidates(const SilRagIndex* idx, const char* query,
                 cov_ok = (ch->cov >= 0.55f || (ch->title_prec >= 0.90f && n_oov == 0));
             } else {
                 cov_ok = ((ch->cov >= 0.42f && ch->matched_cnt >= 2) ||
-                          (ch->title_prec >= 0.75f && ch->cov >= 0.30f && n_oov == 0));
+                          (ch->title_prec >= 0.75f && ch->cov >= 0.35f && n_oov == 0 && ch->matched_cnt >= 2));
             }
             if (!cov_ok) continue;
             if (kept > 0 && ch->score < 0.32f * best_score) continue;

@@ -2331,6 +2331,7 @@ int cmd_self_test(void) {
             buf[0] = '\0';
             static const char* const KEY_DOCS[] = {
                 "[Wiki | Mercury (element)] Mercury is a chemical element with atomic number 80 and symbol Hg that is liquid at standard room temperature.\n\n",
+                "[Notes | Mercury is a chemical element with atomic number 80 and symbol Hg in glass] Mercury is a chemical element with atomic number 80 and symbol Hg in glass thermometer tubes.\n\n",
                 "[Wiki | Thermometer] Early liquid thermometers used mercury element chemical atomic number mercury liquid temperature inside narrow glass capillary tubes.\n\n",
                 "[Wiki | Apollo 11] Apollo 11 was the American spaceflight mission that first landed humans on the Moon in July 1969.\n\n",
                 "[Wiki | Apollo 12] Apollo 12 was the sixth crewed mission in the Apollo program and the second to land on the Moon in November 1969.\n\n",
@@ -2362,7 +2363,7 @@ int cmd_self_test(void) {
             char r1[512]={0}, r2[512]={0}, r3[1024]={0}, r4[512]={0};
             const char* q1 = "What is the chemical element mercury?";
             const char* q2 = "When did Apollo 11 land on the Moon?";
-            const char* q3 = "What are the differences between RISC and CISC architecture?";
+            const char* q3 = "What are the differences between RISC and CISC architectures?";
             const char* q4 = "What is the capital of Flurbistan?";
 
             int hr1 = idx ? sil_rag_query(idx, q1, 1, r1, sizeof(r1)) : 0;
@@ -2390,7 +2391,7 @@ int cmd_self_test(void) {
                          strcmp(r3, m3) == 0 && strcmp(m3, s3) == 0);
             int q4_ok = (hr4 == 0 && hm4 == 0 && hs4 == 0 && strcmp(r4, m4) == 0 && strcmp(m4, s4) == 0);
 
-            ok6b = (idx && immap && istream && sil_rag_doc_count(idx) == 70 && q1_ok && q2_ok && q3_ok && q4_ok);
+            ok6b = (idx && immap && istream && sil_rag_doc_count(idx) == 71 && q1_ok && q2_ok && q3_ok && q4_ok);
             printf("  [%s] %-34s | docs=%d title=%d num=%d xvy=%d cutoff0=%d\n",
                    ok6b ? "PASS" : "FAIL", "RAG title/XvsY/cutoff parity",
                    idx ? sil_rag_doc_count(idx) : 0, q1_ok, q2_ok, q3_ok, q4_ok);
