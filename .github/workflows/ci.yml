@@ -2,7 +2,7 @@ name: Shale CI
 
 on:
   push:
-    branches: [ main, xbox-one, web, 'wave*' ]
+    branches: [ main, xbox-one, web, 'wave*', 'refactor/*' ]
   pull_request:
 
 concurrency:
