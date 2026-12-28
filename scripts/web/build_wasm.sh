@@ -39,12 +39,14 @@ fi
 
 FLAGS="-O3 -Wall -Wextra -Werror --target=wasm32 -nostdlib -ffreestanding -fno-builtin -mbulk-memory"
 [ "${WASM_SIMD:-1}" = 1 ] && FLAGS="$FLAGS -msimd128"
+WASM_SRCS="$(sed -n 's/^SHALE_WASM_C += //p' scripts/sources.mk | tr -d '\r' | tr '\n' ' ')"
+[ -n "$WASM_SRCS" ] || { echo "SHALE_WASM_C is empty in scripts/sources.mk"; exit 1; }
 
 # 1. Standalone unshared-memory WASM module (works everywhere, including non-Cross-Origin-Isolated pages)
 # shellcheck disable=SC2086
 "$CLANG_BIN" $FLAGS -fuse-ld="$WASMLD" -Wl,--no-entry -Wl,--export-dynamic -Wl,--allow-undefined \
   -Wl,--initial-memory=1048576 -Wl,-z,stack-size=65536 \
-  -o build/web/shale.wasm src/backends/wasm/wasm_engine.c
+  -o build/web/shale.wasm $WASM_SRCS
 ls -l build/web/shale.wasm
 
 # 2. SharedArrayBuffer multi-worker WASM module (-matomics + imported shared memory + exported __stack_pointer)
@@ -54,7 +56,7 @@ ls -l build/web/shale.wasm
   -Wl,--import-memory -Wl,--shared-memory \
   -Wl,--initial-memory=1048576 -Wl,--max-memory=2147483648 \
   -Wl,-z,stack-size=65536 -Wl,--export=__stack_pointer \
-  -o build/web/shale_mt.wasm src/backends/wasm/wasm_engine.c
+  -o build/web/shale_mt.wasm $WASM_SRCS
 ls -l build/web/shale_mt.wasm
 
 # 3. Tokenizer: the unmodified src/core/bpe.c + a tiny libc shim (src/backends/wasm/libc)

@@ -52,13 +52,9 @@ C_SRCS=()
 while IFS= read -r _s; do
   [ -n "$_s" ] && C_SRCS+=("$ROOT_DIR/$_s")
 done < <(sed -n 's/^SHALE_CORE_C += //p' "$ROOT_DIR/scripts/sources.mk" | tr -d '\r')
-C_SRCS+=(
-  "$ROOT_DIR/src/backends/cpu/cpu_jaguar.c"
-  "$ROOT_DIR/src/ui/xbox_uwp/xbox_log.c"
-  "$ROOT_DIR/src/ui/xbox_uwp/xbox_runner.c"
-  "$ROOT_DIR/src/ui/xbox_uwp/xbox_ui.c"
-  "$ROOT_DIR/src/ui/xbox_uwp/xbox_server.c"
-)
+while IFS= read -r _s; do
+  [ -n "$_s" ] && C_SRCS+=("$ROOT_DIR/$_s")
+done < <(sed -n 's/^SHALE_XBOX_C += //p' "$ROOT_DIR/scripts/sources.mk" | tr -d '\r')
 
 echo "[2/5] Cross-compiling C & C++ sources for AMD Jaguar + GCN 1.1 D3D12..."
 for src in "${C_SRCS[@]}"; do
@@ -66,11 +62,10 @@ for src in "${C_SRCS[@]}"; do
   "$CLANG_CL" "${COMMON_FLAGS[@]}" /c "/Fo$obj" -- "$src"
 done
 
-CPP_SRCS=(
-  "$ROOT_DIR/src/backends/d3d12/d3d12_engine.cpp"
-  "$ROOT_DIR/src/backends/d3d12/d3d12_train.cpp"
-  "$ROOT_DIR/src/ui/xbox_uwp/xbox_main.cpp"
-)
+CPP_SRCS=()
+while IFS= read -r _s; do
+  [ -n "$_s" ] && CPP_SRCS+=("$ROOT_DIR/$_s")
+done < <(sed -n 's/^SHALE_XBOX_CXX += //p' "$ROOT_DIR/scripts/sources.mk" | tr -d '\r')
 for src in "${CPP_SRCS[@]}"; do
   obj="$OBJ_DIR/$(basename "${src%.cpp}").obj"
   "$CLANG_CL" "${COMMON_FLAGS[@]}" /EHsc /std:c++17 /c "/Fo$obj" -- "$src"
