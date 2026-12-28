@@ -117,7 +117,7 @@ static float rag_title_boost(const RagTokList* raw_q,
     *out_title_prec = title_prec;
 
     float prec_w = title_prec * (0.45f * title_cov + 0.55f * doc_cov);
-    if (t_tot == 1 && n_q_terms >= 2 && doc_cov < 0.70f) {
+    if (t_tot == 1 && n_q_terms >= 2 && doc_cov < 0.70f && title_cov < 0.45f) {
         prec_w *= 0.30f;
         title_cov *= 0.45f;
     }
@@ -201,6 +201,7 @@ static int rag_score_stream_term(const SilRagIndex* idx, const char* tok, size_t
         if (doc_id >= 0 && doc_id < idx->n_docs) {
             float tf = (float)(tf_m1 + 1u);
             float norm = (float)idx->doc_dl16[doc_id] / idx->avgdl;
+            if (idx->n_docs >= 64 && norm < 0.55f) norm = 0.55f;
             scores[doc_id] += idf2 * ((tf * (k1 + 1.0f)) / (tf + k1 * (1.0f - b + b * norm)));
             doc_midf2[doc_id] += idf2;
             if (doc_mcnt[doc_id] < 255u) doc_mcnt[doc_id]++;
@@ -287,6 +288,7 @@ static int rag_score_candidates(const SilRagIndex* idx, const char* query,
                 if (doc_id >= 0 && doc_id < idx->n_docs) {
                     float tf = (float)(tf_m1 + 1u);
                     float norm = (float)idx->doc_dl16[doc_id] / idx->avgdl;
+                    if (idx->n_docs >= 64 && norm < 0.55f) norm = 0.55f;
                     scores[doc_id] += idf2 * ((tf * (k1 + 1.0f)) / (tf + k1 * (1.0f - b + b * norm)));
                     doc_midf2[doc_id] += idf2;
                     if (doc_mcnt[doc_id] < 255u) doc_mcnt[doc_id]++;
@@ -309,6 +311,7 @@ static int rag_score_candidates(const SilRagIndex* idx, const char* query,
                 const RagPosting* p = &idx->posts[pi];
                 float tf = (float)p->tf;
                 float norm = (float)idx->doc_dl[p->doc_id] / idx->avgdl;
+                if (idx->n_docs >= 64 && norm < 0.55f) norm = 0.55f;
                 scores[p->doc_id] += idf2 * ((tf * (k1 + 1.0f)) / (tf + k1 * (1.0f - b + b * norm)));
                 doc_midf2[p->doc_id] += idf2;
                 if (doc_mcnt[p->doc_id] < 255u) doc_mcnt[p->doc_id]++;
