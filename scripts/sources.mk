@@ -20,7 +20,15 @@ SHALE_CORE_C += src/eval/eval_mc.c
 SHALE_CORE_C += src/eval/eval_gen_batch.c
 SHALE_CORE_C += src/eval/eval_moe.c
 SHALE_CORE_C += src/eval/eval_checkpoint.c
-SHALE_CORE_C += src/bench/bench.c
+SHALE_CORE_C += src/bench/bench_verify.c
+SHALE_CORE_C += src/bench/bench_verify_gpu.c
+SHALE_CORE_C += src/bench/bench_perf.c
+SHALE_CORE_C += src/bench/bench_power.c
+SHALE_CORE_C += src/bench/bench_shapes.c
+SHALE_CORE_C += src/bench/bench_st_core.c
+SHALE_CORE_C += src/bench/bench_st_bpe_rag.c
+SHALE_CORE_C += src/bench/bench_st_gpu.c
+SHALE_CORE_C += src/bench/bench_st_moe.c
 SHALE_CORE_C += src/train/train.c
 
 SHALE_CLI_C += src/cli/cli_sampling.c
