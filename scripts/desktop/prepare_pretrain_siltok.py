@@ -31,6 +31,8 @@ import prepare_corpus_expansion as P  # noqa: E402
 
 PLATEAU_OUT_SILTOK = P.V7_DIR / "pretrain_v7_wave14_p1_32k.siltok"
 PLATEAU_OUT_MANIFEST = P.V7_DIR / "wave14_p1_manifest.json"
+NEXT_PLATEAU_OUT_SILTOK = P.V7_DIR / "pretrain_v7_wave15_p1_32k.siltok"
+NEXT_PLATEAU_OUT_MANIFEST = P.V7_DIR / "wave15_p1_manifest.json"
 ANNEAL_OUT_SILTOK = P.V7_DIR / "pretrain_v7_wave14_anneal_32k.siltok"
 ANNEAL_OUT_MANIFEST = P.V7_DIR / "wave14_anneal_manifest.json"
 SFT_V5_PATH = P.SFT_DIR / "sft_v7_balanced_v5.txt"
@@ -79,6 +81,52 @@ PLATEAU_START_FRAC: Dict[str, float] = {
     "15_humanities_phil_religion.txt": 0.0,
     "16_systems_hw_net_crypto.txt": 0.0,
     "22_law_governance_urban.txt": 0.0,
+    "25_sports.txt": 0.0,
+}
+
+NEXT_PLATEAU_MIX_GB: Dict[str, float] = {
+    "01_web_edu.txt": 0.95,
+    "02_code.txt": 0.90,
+    "03_stackexchange.txt": 0.55,
+    "04_math_stem.txt": 0.38,
+    "05_textbooks_oer.txt": 0.50,
+    "06_wikipedia_2026.txt": 0.40,
+    "07_papers.txt": 0.32,
+    "08_books.txt": 0.11,
+    "09_everyday_howto.txt": 0.45,
+    "10_math_high_density.txt": 0.85,
+    "11_commonsense_science_howto.txt": 0.35,
+    "12_js_ts_clean.txt": 0.25,
+    "13_llm_research.txt": 0.06,
+    "14_earth_space_science.txt": 0.26,
+    "15_humanities_phil_religion.txt": 0.04,
+    "16_systems_hw_net_crypto.txt": 0.07,
+    "22_law_governance_urban.txt": 0.10,
+    "23_medicine_biomed.txt": 0.15,
+    "24_econ_finance_stem.txt": 0.16,
+    "25_sports.txt": 0.02,
+}
+
+NEXT_PLATEAU_START_FRAC: Dict[str, float] = {
+    "01_web_edu.txt": 0.56,
+    "02_code.txt": 0.46,
+    "03_stackexchange.txt": 0.53,
+    "04_math_stem.txt": 0.84,
+    "05_textbooks_oer.txt": 0.65,
+    "06_wikipedia_2026.txt": 0.73,
+    "07_papers.txt": 0.58,
+    "08_books.txt": 0.74,
+    "09_everyday_howto.txt": 0.79,
+    "10_math_high_density.txt": 0.0,
+    "11_commonsense_science_howto.txt": 0.0,
+    "12_js_ts_clean.txt": 0.0,
+    "13_llm_research.txt": 0.0,
+    "14_earth_space_science.txt": 0.0,
+    "15_humanities_phil_religion.txt": 0.0,
+    "16_systems_hw_net_crypto.txt": 0.0,
+    "22_law_governance_urban.txt": 0.0,
+    "23_medicine_biomed.txt": 0.0,
+    "24_econ_finance_stem.txt": 0.0,
     "25_sports.txt": 0.0,
 }
 
@@ -172,6 +220,16 @@ def build_siltok(mode: str, n_windows: int = 200) -> int:
         sft_path: Optional[Path] = None
         sft_target_frac = 0.0
         seed = 20261401
+        resume_from = "/mnt/f/shale-data/models/shale_moe15b_v7_s2.silckpt"
+    elif mode == "plateau_next":
+        mix_cfg = NEXT_PLATEAU_MIX_GB
+        start_cfg = NEXT_PLATEAU_START_FRAC
+        out_siltok = NEXT_PLATEAU_OUT_SILTOK
+        out_manifest = NEXT_PLATEAU_OUT_MANIFEST
+        sft_path = None
+        sft_target_frac = 0.0
+        seed = 20261501
+        resume_from = "/mnt/f/shale-data/models/shale_moe15b_v7_w14_p1.silckpt"
     elif mode == "anneal":
         mix_cfg = ANNEAL_MIX_GB
         start_cfg = ANNEAL_START_FRAC
@@ -180,6 +238,7 @@ def build_siltok(mode: str, n_windows: int = 200) -> int:
         sft_path = SFT_V5_PATH
         sft_target_frac = 0.07
         seed = 20261403
+        resume_from = ""
     else:
         raise ValueError(f"Unsupported mode: {mode}")
 
@@ -206,19 +265,20 @@ def build_siltok(mode: str, n_windows: int = 200) -> int:
     new_pct = 100.0 * sum(dom_b.get(k, 0) for k in mix_use if k[:2].isdigit() and int(k[:2]) >= 13) / tot_b
     enc_tok_s = enc_info["tokens"] / max(1e-6, enc_info["elapsed_sec"])
 
-    if mode == "plateau":
-        print(f"[MIX] total={tot_b/P.GB:.2f} GB | Code+SE={code_se_pct:.1f}% | Math+STEM={math_pct:.1f}% | New(13-22)={new_pct:.1f}%", flush=True)
+    if mode in ("plateau", "plateau_next"):
+        label = "New(13-25)" if mode == "plateau_next" else "New(13-22)"
+        print(f"[MIX] total={tot_b/P.GB:.2f} GB | Code+SE={code_se_pct:.1f}% | Math+STEM={math_pct:.1f}% | {label}={new_pct:.1f}%", flush=True)
         manifest = {
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "resume_from": "/mnt/f/shale-data/models/shale_moe15b_v7_s2.silckpt",
+            "resume_from": resume_from,
             "code_se_pct": round(code_se_pct, 2),
             "math_stem_pct": round(math_pct, 2),
-            "new_domains_13_22_pct": round(new_pct, 2),
+            "new_domains_pct": round(new_pct, 2),
             "encode": enc_info,
             "audit": audit_info,
             "elapsed_sec": round(time.time() - t0, 1),
         }
-        out_manifest.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        out_manifest.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     else:
         sft_pct = 100.0 * dom_b.get("sft_v3", 0) / tot_b
         print(
@@ -248,9 +308,9 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Build disjoint, val-scrubbed pretraining .siltok shards.")
     ap.add_argument(
         "--mode",
-        choices=("plateau", "anneal"),
+        choices=("plateau", "plateau_next", "anneal"),
         default="anneal",
-        help="Shard recipe to build: 'plateau' (unseen mid-run mix) or 'anneal' (tail cooldown + 7%% SFT v5).",
+        help="Shard recipe to build: 'plateau', 'plateau_next' (consolidated 20-domain mix), or 'anneal'.",
     )
     ap.add_argument("--audit-windows", type=int, default=200, help="Number of random 256-token overlap checks.")
     args = ap.parse_args()
