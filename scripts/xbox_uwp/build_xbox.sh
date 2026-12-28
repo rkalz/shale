@@ -48,11 +48,10 @@ COMMON_FLAGS=(
   -D_CRT_SECURE_NO_WARNINGS
 )
 
-mapfile -t _SHALE_CORE_C < <(sed -n 's/^SHALE_CORE_C += //p' "$ROOT_DIR/scripts/sources.mk")
 C_SRCS=()
-for _s in "${_SHALE_CORE_C[@]}"; do
-  C_SRCS+=("$ROOT_DIR/$_s")
-done
+while IFS= read -r _s; do
+  [ -n "$_s" ] && C_SRCS+=("$ROOT_DIR/$_s")
+done < <(sed -n 's/^SHALE_CORE_C += //p' "$ROOT_DIR/scripts/sources.mk" | tr -d '\r')
 C_SRCS+=(
   "$ROOT_DIR/src/backends/cpu/cpu_jaguar.c"
   "$ROOT_DIR/src/ui/xbox_uwp/xbox_log.c"
