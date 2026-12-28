@@ -1,0 +1,4 @@
+*.comp linguist-language=GLSL
+*.glsl linguist-language=GLSL
+*.hlsli linguist-language=HLSL
+*.cl linguist-language=OpenCL
