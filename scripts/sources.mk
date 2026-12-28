@@ -135,3 +135,11 @@ SHALE_XBOX_CXX += src/backends/d3d12/d3d12_train.cpp
 SHALE_XBOX_CXX += src/ui/xbox_uwp/xbox_uwp_device.cpp
 SHALE_XBOX_CXX += src/ui/xbox_uwp/xbox_uwp_input.cpp
 SHALE_XBOX_CXX += src/ui/xbox_uwp/xbox_main.cpp
+
+SHALE_WASM_C += src/backends/wasm/wasm_mem.c
+SHALE_WASM_C += src/backends/wasm/wasm_quant.c
+SHALE_WASM_C += src/backends/wasm/wasm_t158.c
+SHALE_WASM_C += src/backends/wasm/wasm_gemv.c
+SHALE_WASM_C += src/backends/wasm/wasm_pool.c
+SHALE_WASM_C += src/backends/wasm/wasm_attn.c
+SHALE_WASM_C += src/backends/wasm/wasm_engine.c
