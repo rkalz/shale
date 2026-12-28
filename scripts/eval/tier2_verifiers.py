@@ -353,13 +353,18 @@ def _eval_simple_latex_num(s: str) -> Optional[Fraction | float]:
     return None
 
 
-def verify_math_answer(completion: str, gold: str, tol: float = 1e-6) -> Tuple[float, Optional[str], bool]:
+def verify_math_answer(completion: str, gold: str, tol: float = 1e-6, think_mode: bool = False) -> Tuple[float, Optional[str], bool]:
     """Verify MATH-500 completion against gold answer string."""
-    ext = extract_math_boxed(completion)
+    target = completion
+    if think_mode:
+        target = V.split_think_and_answer(completion)[1]
+        if not target.strip():
+            return 0.0, None, False
+    ext = extract_math_boxed(target)
     if ext is None:
         # Try last number fallback only if gold is purely numeric
         if _eval_simple_latex_num(gold) is not None:
-            ext = V.extract_gsm8k_answer(completion)
+            ext = V.extract_gsm8k_answer(target)
     if ext is None:
         return 0.0, None, False
 
@@ -432,9 +437,15 @@ def verify_evalplus_python(
     test_code: str,
     timeout_sec: float = 5.0,
     is_humaneval: bool = True,
+    think_mode: bool = False,
 ) -> Tuple[float, bool, str]:
     """Run HumanEval+ or MBPP+ unit tests in an isolated `python -I` subprocess."""
-    code = V.extract_python_code(completion)
+    target = completion
+    if think_mode:
+        target = V.split_think_and_answer(completion)[1]
+        if not target.strip():
+            return 0.0, False, "empty_after_think"
+    code = V.extract_python_code(target)
     if not code.strip():
         return 0.0, False, "empty"
 
@@ -445,11 +456,19 @@ def verify_evalplus_python(
             if "from typing" in prompt and "from typing" not in full_prog:
                 full_prog = f"{prompt}\n{code}\n"
         else:
-            # Preserve existing indentation (e.g. canonical_solution starts with 4 spaces)
-            raw_lines = completion.splitlines() if "```" not in completion else code.splitlines()
+            # Preserve existing indentation (e.g. canonical_solution starts with 4 spaces);
+            # split_think_and_answer() strips leading whitespace on line 1, so re-indent line 1
+            # if subsequent non-empty lines are indented deeper.
+            raw_lines = target.splitlines() if "```" not in target else code.splitlines()
             non_empty = [ln for ln in raw_lines if ln.strip()]
-            already_indented = bool(non_empty) and non_empty[0].startswith((" ", "\t"))
-            if already_indented:
+            first_indent = len(non_empty[0]) - len(non_empty[0].lstrip(" \t")) if non_empty else 0
+            rest_indents = [len(ln) - len(ln.lstrip(" \t")) for ln in non_empty[1:]]
+            if first_indent == 0 and rest_indents and min(rest_indents) >= 4:
+                body = "\n".join(
+                    (("    " + ln) if (idx == 0 and ln.strip()) else ln)
+                    for idx, ln in enumerate(raw_lines)
+                )
+            elif first_indent > 0:
                 body = "\n".join(raw_lines)
             else:
                 body = "\n".join(("    " + ln if ln.strip() else "") for ln in raw_lines)

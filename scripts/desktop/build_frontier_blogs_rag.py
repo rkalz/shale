@@ -430,6 +430,13 @@ SOURCES: List[Dict[str, Any]] = [
     {"name": "Stanford-RegLab", "feed": "https://reglab.stanford.edu/feed/", "index": "https://reglab.stanford.edu/publications/", "path_re": r"^/publications/[^/]+/?$", "max_posts": 20, "filter_ml": False},
     {"name": "Brian-Potter-ConstructionPhysics", "feed": "https://www.construction-physics.com/feed", "index": "https://www.construction-physics.com/", "path_re": r"^/p/[^/]+/?$", "max_posts": 25, "filter_ml": False},
     {"name": "Jeff-Asher-Jeffalytics", "feed": "https://jasher.substack.com/feed", "index": "https://jasher.substack.com/", "path_re": r"^/p/[^/]+/?$", "max_posts": 25, "filter_ml": False},
+    # Data-Oriented Design, game-engine & retro console systems engineering (local RAG only)
+    {"name": "Fabian-Giesen-ryg", "feed": "https://fgiesen.wordpress.com/feed/", "max_posts": 25, "filter_ml": False},
+    {"name": "Casey-Muratori-ComputerEnhance", "feed": "https://www.computerenhance.com/feed", "index": "https://www.computerenhance.com/", "path_re": r"^/p/[^/]+/?$", "max_posts": 25, "filter_ml": False},
+    {"name": "Stefan-Reinalter-Molecular", "feed": "https://blog.molecular-matters.com/feed/", "max_posts": 25, "filter_ml": False},
+    {"name": "Arseny-Kapoulkine-zeux", "feed": "https://zeux.io/feed.xml", "max_posts": 25, "filter_ml": False},
+    {"name": "Bruce-Dawson-RandomASCII", "feed": "https://randomascii.wordpress.com/feed/", "max_posts": 25, "filter_ml": False},
+    {"name": "Rodrigo-Copetti-Consoles", "feed": "https://www.copetti.org/index.xml", "index": "https://www.copetti.org/writings/consoles/", "path_re": r"^/writings/consoles/[^/]+/?$", "max_posts": 25, "filter_ml": False},
 ]
 
 

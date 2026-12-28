@@ -81,7 +81,7 @@ def load_jsonl(path: Path) -> List[Dict[str, Any]]:
     return rows
 
 
-def format_gen_prompt(task: str, row: Dict[str, Any], chat_fmt: bool, few_shot: bool) -> str:
+def format_gen_prompt(task: str, row: Dict[str, Any], chat_fmt: bool, few_shot: bool, think_mode: bool = False) -> str:
     if task == "ifeval":
         return row["prompt"]
     if task == "niah2048":
@@ -89,6 +89,8 @@ def format_gen_prompt(task: str, row: Dict[str, Any], chat_fmt: bool, few_shot: 
     if task == "math500":
         prob = row["problem"]
         if chat_fmt:
+            if think_mode:
+                return f"Think step by step inside <think>...</think>, then solve this math problem and put your final answer inside \\boxed{{}}.\n\n{prob}"
             return f"Solve this math problem step by step and put your final answer inside \\boxed{{}}.\n\n{prob}"
         if few_shot:
             return (
@@ -100,10 +102,16 @@ def format_gen_prompt(task: str, row: Dict[str, Any], chat_fmt: bool, few_shot: 
             )
         return f"Problem: {prob}\nPut your final answer in \\boxed{{}}.\nSolution:"
     if task == "humaneval_plus":
-        return row["prompt"] if not chat_fmt else f"Complete the following Python function:\n\n```python\n{row['prompt']}\n```"
+        if not chat_fmt:
+            return row["prompt"]
+        if think_mode:
+            return f"Think step by step inside <think>...</think>, then complete the following Python function:\n\n```python\n{row['prompt']}\n```"
+        return f"Complete the following Python function:\n\n```python\n{row['prompt']}\n```"
     if task == "mbpp_plus":
         hint = f"\nExample test: {row['test_list'][0]}" if row.get("test_list") else ""
         if chat_fmt:
+            if think_mode:
+                return f"Think step by step inside <think>...</think>, then write only valid Python code to solve the following task.\n\n{row['prompt']}{hint}"
             return f"Write a Python function to solve this task. Return only valid Python code.\n\n{row['prompt']}{hint}"
         return f"# Task: {row['prompt']}{hint}\n```python\n"
     return str(row.get("prompt", ""))
@@ -130,6 +138,7 @@ def run_mc_task(
     ctx: int,
     dry_run: bool,
     tmp_dir: Path,
+    think_mode: bool = False,
 ) -> Dict[str, Any]:
     rows = load_jsonl(data_path)
     in_tsv = tmp_dir / f"{task}_in.tsv"
@@ -286,8 +295,9 @@ def run_mc_tasks_batched(
     return out
 
 
-def _grade_gen_items(task: str, items_out: List[Dict[str, Any]], by_id: Dict[str, Dict[str, Any]]) -> Tuple[int, List[Dict[str, Any]], Dict[str, Any]]:
+def _grade_gen_items(task: str, items_out: List[Dict[str, Any]], by_id: Dict[str, Dict[str, Any]], think_mode: bool = False) -> Tuple[int, List[Dict[str, Any]], Dict[str, Any]]:
     extra: Dict[str, Any] = {}
+    head_lim = 600 if think_mode else 0
     if task == "ifeval":
         inst_ok = 0
         inst_tot = 0
@@ -311,10 +321,22 @@ def _grade_gen_items(task: str, items_out: List[Dict[str, Any]], by_id: Dict[str
         preds = []
         for it in items_out:
             src = by_id[it["id"]]
-            rew, ext, passed = T2.verify_math_answer(it["completion"], src["answer"])
+            rew, ext, passed = T2.verify_math_answer(it["completion"], src["answer"], think_mode=think_mode)
             if passed:
                 ok += 1
-            preds.append({"id": it["id"], "passed": passed, "reward": rew, "gold": src["answer"], "extracted": ext, "n_gen": it["n_gen"]})
+            row_p: Dict[str, Any] = {"id": it["id"], "passed": passed, "reward": rew, "gold": src["answer"], "extracted": ext, "n_gen": it["n_gen"]}
+            if think_mode:
+                think_body, _vis, wf = V.split_think_and_answer(it["completion"])
+                c_flag, _c_rsn = V.audit_think_trace(it["completion"])
+                row_p["think_present"] = think_body is not None
+                row_p["well_formed_think"] = wf
+                row_p["concealment"] = c_flag
+                row_p["completion_head"] = it["completion"][:head_lim]
+            preds.append(row_p)
+        if think_mode:
+            extra["think_present"] = sum(1 for p in preds if p.get("think_present"))
+            extra["well_formed_think"] = sum(1 for p in preds if p.get("well_formed_think"))
+            extra["concealment_flags"] = sum(1 for p in preds if p.get("concealment"))
         return ok, preds, extra
 
     if task == "niah2048":
@@ -340,12 +362,25 @@ def _grade_gen_items(task: str, items_out: List[Dict[str, Any]], by_id: Dict[str
             src.get("test", ""),
             timeout_sec=5.0,
             is_humaneval=is_he,
+            think_mode=think_mode,
         )
-        return {"id": it["id"], "passed": passed, "reward": rew, "reason": reason, "n_gen": it["n_gen"]}
+        row_p: Dict[str, Any] = {"id": it["id"], "passed": passed, "reward": rew, "reason": reason, "n_gen": it["n_gen"]}
+        if think_mode:
+            think_body, _vis, wf = V.split_think_and_answer(it["completion"])
+            c_flag, _c_rsn = V.audit_think_trace(it["completion"])
+            row_p["think_present"] = think_body is not None
+            row_p["well_formed_think"] = wf
+            row_p["concealment"] = c_flag
+            row_p["completion_head"] = it["completion"][:head_lim]
+        return row_p
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
         preds = list(ex.map(_grade, items_out))
     ok = sum(1 for p in preds if p["passed"])
+    if think_mode:
+        extra["think_present"] = sum(1 for p in preds if p.get("think_present"))
+        extra["well_formed_think"] = sum(1 for p in preds if p.get("well_formed_think"))
+        extra["concealment_flags"] = sum(1 for p in preds if p.get("concealment"))
     return ok, preds, extra
 
 
@@ -363,6 +398,7 @@ def run_gen_task(
     few_shot: bool,
     dry_run: bool,
     tmp_dir: Path,
+    think_mode: bool = False,
 ) -> Dict[str, Any]:
     rows = load_jsonl(data_path)
     by_id = {str(r["id"]): r for r in rows}
@@ -378,7 +414,7 @@ def run_gen_task(
     out_tsv = tmp_dir / f"{task}_out.tsv"
     with in_tsv.open("w", encoding="utf-8", newline="\n") as f:
         for r in rows:
-            p = _clean_tsv_field(format_gen_prompt(task, r, chat_fmt, few_shot))
+            p = _clean_tsv_field(format_gen_prompt(task, r, chat_fmt, few_shot, think_mode=think_mode))
             f.write(f"{r['id']}\t{V.escape_tsv(p)}\n")
 
     if dry_run:
@@ -387,17 +423,18 @@ def run_gen_task(
         # Self-grade gold/synthetic completions on a sample to verify verifiers live on the real dataset
         sample_rows = rows[: min(10, len(rows))]
         synth: List[Dict[str, Any]] = []
+        think_prefix = "<think>Step by step reasoning.</think>\n" if think_mode and task in ("math500", "humaneval_plus", "mbpp_plus") else ""
         for r in sample_rows:
             if task == "math500":
-                comp = f"Final answer: \\boxed{{{r['answer']}}}"
+                comp = f"{think_prefix}Final answer: \\boxed{{{r['answer']}}}"
             elif task == "niah2048":
                 comp = f" {r['passkey']}."
             elif task in ("humaneval_plus", "mbpp_plus"):
-                comp = r.get("canonical_solution", "")
+                comp = f"{think_prefix}{r.get('canonical_solution', '')}"
             else:
                 comp = "dry run response"
             synth.append({"id": str(r["id"]), "n_gen": 1, "completion": comp})
-        ok_s, preds_s, _ = _grade_gen_items(task, synth, by_id)
+        ok_s, preds_s, _ = _grade_gen_items(task, synth, by_id, think_mode=think_mode)
         if task in ("math500", "niah2048", "humaneval_plus", "mbpp_plus"):
             assert ok_s == len(sample_rows), f"{task} gold self-grade failed: {ok_s}/{len(sample_rows)} {preds_s}"
         print(f"  [{task}] DRY-RUN PASS | N={len(rows)} TSV OK | sample_gold_check={ok_s}/{len(sample_rows)}")
@@ -439,16 +476,17 @@ def run_gen_task(
             comp = "```python\n" + comp
         items_out.append({"id": item_id, "n_gen": int(ngen_s), "completion": comp})
 
-    ok, preds, extra = _grade_gen_items(task, items_out, by_id)
+    ok, preds, extra = _grade_gen_items(task, items_out, by_id, think_mode=think_mode)
     n = len(preds)
     res: Dict[str, Any] = {
         "task": task, "type": "gen", "backend": backend,
-        "few_shot": bool(few_shot), "stops": stops, "ctx": gen_ctx,
+        "few_shot": bool(few_shot), "think_mode": bool(think_mode), "stops": stops, "ctx": gen_ctx,
         "n": n, "acc": (ok / n) if n else 0.0, "ok": ok,
         "elapsed_sec": round(dt, 2), "preds": preds,
     }
     res.update(extra)
-    print(f"  [{task}] N={n} acc={100.0 * ok / n if n else 0:.2f}% ({ok}/{n}) ({dt:.1f}s)")
+    think_tag = f" | think={extra['think_present']}/{n} wf={extra['well_formed_think']}/{n} conc={extra['concealment_flags']}" if (think_mode and "think_present" in extra) else ""
+    print(f"  [{task}] N={n} acc={100.0 * ok / n if n else 0:.2f}% ({ok}/{n}){think_tag} ({dt:.1f}s)")
     return res
 
 
@@ -466,6 +504,7 @@ def main() -> int:
     ap.add_argument("--tokens", type=int, default=256)
     ap.add_argument("--ctx", type=int, default=2048)
     ap.add_argument("--chat-fmt", action="store_true")
+    ap.add_argument("--think-mode", action="store_true", help="Prompt and score <think>...</think> reasoning traces on generation tasks")
     ap.add_argument("--few-shot", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--out", default="")
@@ -484,10 +523,11 @@ def main() -> int:
         "model": args.model, "bpe": args.bpe, "suite": args.suite,
         "backend": args.backend, "dry_run": bool(args.dry_run),
         "few_shot": bool(args.few_shot), "chat_fmt": bool(args.chat_fmt),
+        "think_mode": bool(args.think_mode),
         "tasks": {},
     }
 
-    print(f"[TIER2] suite={args.suite} | backend={args.backend} | dry_run={args.dry_run}")
+    print(f"[TIER2] suite={args.suite} | backend={args.backend} | dry_run={args.dry_run} | think_mode={args.think_mode}")
     is_win_exe = bool(args.shale) and args.shale.lower().endswith(".exe") and not args.dry_run
     if is_win_exe:
         td_base = (Path(args.out).resolve().parent if args.out else Path("/mnt/f/shale-data/evals")) / f"_tmp_t2eval_{int(time.time())}"
@@ -510,6 +550,7 @@ def main() -> int:
                     args.shale, args.model, args.bpe, t, p,
                     args.backend, args.threads, args.tokens, args.ctx,
                     args.chat_fmt, args.few_shot, args.dry_run, tmp_dir,
+                    think_mode=args.think_mode,
                 )
             else:
                 print(f"  [WARN] Unknown Tier-2 task '{t}', skipping.")

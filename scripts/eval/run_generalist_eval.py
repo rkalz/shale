@@ -281,8 +281,13 @@ def load_few_shot_prefix(
     return "", []
 
 
-def format_gsm8k_prompt(question: str, chat_fmt: bool, few_shot_prefix: str = "") -> str:
+def format_gsm8k_prompt(question: str, chat_fmt: bool, few_shot_prefix: str = "", think_mode: bool = False) -> str:
     if chat_fmt:
+        if think_mode:
+            return (
+                "Think step by step inside <think>...</think>, then solve this math word problem "
+                f"and end with '#### <number>'.\n\n{question}"
+            )
         return f"Solve this math word problem step by step and end with '#### <number>'.\n\n{question}"
     if few_shot_prefix:
         return f"{few_shot_prefix}Question: {question}\nAnswer:"
@@ -294,9 +299,15 @@ def format_mbpp_prompt(
     test_list: List[str],
     chat_fmt: bool,
     few_shot_prefix: str = "",
+    think_mode: bool = False,
 ) -> str:
     hint = f"\nExample test: {test_list[0]}" if test_list else ""
     if chat_fmt:
+        if think_mode:
+            return (
+                "Think step by step inside <think>...</think>, then write only valid Python code "
+                f"to solve the following task.\n\n{prompt}{hint}"
+            )
         return f"Write a Python function to solve the following task. Return only valid Python code.\n\n{prompt}{hint}"
     if few_shot_prefix:
         return f"{few_shot_prefix}# Task: {prompt}{hint}\n```python\n"
@@ -318,6 +329,7 @@ def run_gen_task(
     rlvr_dir: Path,
     no_burst: bool,
     tmp_dir: Path,
+    think_mode: bool = False,
 ) -> Dict[str, Any]:
     rows = load_jsonl(data_path)
     by_id = {str(r["id"]): r for r in rows}
@@ -344,9 +356,9 @@ def run_gen_task(
     with in_tsv.open("w", encoding="utf-8", newline="\n") as f:
         for r in rows:
             if task == "gsm8k":
-                p = format_gsm8k_prompt(r["question"], chat_fmt, few_shot_prefix)
+                p = format_gsm8k_prompt(r["question"], chat_fmt, few_shot_prefix, think_mode=think_mode)
             else:
-                p = format_mbpp_prompt(r["prompt"], r.get("test_list", []), chat_fmt, few_shot_prefix)
+                p = format_mbpp_prompt(r["prompt"], r.get("test_list", []), chat_fmt, few_shot_prefix, think_mode=think_mode)
             f.write(f"{r['id']}\t{V.escape_tsv(p)}\n")
 
     is_win_exe = shale.lower().endswith(".exe")
@@ -387,26 +399,39 @@ def run_gen_task(
 
     ok = 0
     preds: List[Dict[str, Any]] = []
+    head_lim = 600 if think_mode else 240
     if task == "gsm8k":
         for it in items_out:
             src = by_id[it["id"]]
-            rew, ext, passed = V.verify_gsm8k(it["completion"], src["gold_number"])
+            rew, ext, passed = V.verify_gsm8k(it["completion"], src["gold_number"], think_mode=think_mode)
+            think_body, _vis, wf = V.split_think_and_answer(it["completion"])
+            c_flag, _c_rsn = V.audit_think_trace(it["completion"])
             if passed:
                 ok += 1
             preds.append({
                 "id": it["id"], "passed": passed, "reward": rew,
                 "gold": src["gold_number"], "extracted": ext, "n_gen": it["n_gen"],
-                "completion_head": it["completion"][:240],
+                "think_present": think_body is not None,
+                "well_formed_think": wf,
+                "concealment": c_flag,
+                "completion_head": it["completion"][:head_lim],
             })
     else:
         def _grade(it: Dict[str, Any]) -> Dict[str, Any]:
             src = by_id[it["id"]]
             rew, passed, reason = V.verify_python_mbpp(
-                it["completion"], src.get("test_imports", []), src["test_list"], timeout_sec=3.0
+                it["completion"], src.get("test_imports", []), src["test_list"],
+                timeout_sec=3.0, think_mode=think_mode,
             )
+            think_body, _vis, wf = V.split_think_and_answer(it["completion"])
+            c_flag, _c_rsn = V.audit_think_trace(it["completion"])
             return {
                 "id": it["id"], "passed": passed, "reward": rew, "reason": reason,
-                "n_gen": it["n_gen"], "completion_head": it["completion"][:240],
+                "n_gen": it["n_gen"],
+                "think_present": think_body is not None,
+                "well_formed_think": wf,
+                "concealment": c_flag,
+                "completion_head": it["completion"][:head_lim],
             }
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
@@ -414,9 +439,13 @@ def run_gen_task(
         ok = sum(1 for p in preds if p["passed"])
 
     n = len(preds)
+    think_present = sum(1 for p in preds if p.get("think_present"))
+    well_formed_think = sum(1 for p in preds if p.get("well_formed_think"))
+    concealment_flags = sum(1 for p in preds if p.get("concealment"))
     summary_line = [ln for ln in proc.stdout.splitlines() if "[GEN-BATCH]" in ln]
     shot_tag = f" shots={len(shot_ids)}" if shot_ids else ""
-    print(f"  [{task}] backend={gen_backend}{shot_tag} acc={100.0 * ok / n if n else 0.0:.2f}% ({ok}/{n}) | " +
+    think_tag = f" think={think_present}/{n} wf={well_formed_think}/{n} conc={concealment_flags}" if think_mode else ""
+    print(f"  [{task}] backend={gen_backend}{shot_tag} acc={100.0 * ok / n if n else 0.0:.2f}% ({ok}/{n}){think_tag} | " +
           (summary_line[-1] if summary_line else f"elapsed={dt:.2f}s"))
     return {
         "task": task,
@@ -424,6 +453,10 @@ def run_gen_task(
         "backend": gen_backend,
         "few_shot": bool(shot_ids),
         "shot_ids": shot_ids,
+        "think_mode": bool(think_mode),
+        "think_present": think_present,
+        "well_formed_think": well_formed_think,
+        "concealment_flags": concealment_flags,
         "stops": stops,
         "ctx": gen_ctx,
         "n": n,
@@ -450,6 +483,7 @@ def main() -> int:
     ap.add_argument("--tokens", type=int, default=192)
     ap.add_argument("--ctx", type=int, default=512)
     ap.add_argument("--chat-fmt", action="store_true", help="Use chat formatting on generation tasks (GSM8K/MBPP)")
+    ap.add_argument("--think-mode", action="store_true", help="Prompt and score <think>...</think> reasoning traces on generation tasks (GSM8K/MBPP)")
     ap.add_argument("--out", default="")
     args = ap.parse_args()
 
@@ -466,10 +500,11 @@ def main() -> int:
         "few_shot": bool(args.few_shot),
         "threads": args.threads,
         "chat_fmt_gen": bool(args.chat_fmt),
+        "think_mode": bool(args.think_mode),
         "tasks": {},
     }
 
-    print(f"[EVAL] Model={args.model} | suite={args.suite} | backend={args.backend} | threads={args.threads} | few_shot={args.few_shot} | chat_fmt_gen={args.chat_fmt}")
+    print(f"[EVAL] Model={args.model} | suite={args.suite} | backend={args.backend} | threads={args.threads} | few_shot={args.few_shot} | chat_fmt_gen={args.chat_fmt} | think_mode={args.think_mode}")
     is_win_exe = args.shale.lower().endswith(".exe")
     if is_win_exe:
         td_base = (Path(args.out).resolve().parent if args.out else Path("/mnt/f/shale-data/evals")) / f"_tmp_geval_{int(time.time())}"
@@ -492,6 +527,7 @@ def main() -> int:
                     args.shale, args.model, args.bpe, t, p,
                     args.backend, args.threads, args.tokens, args.ctx,
                     args.chat_fmt, args.few_shot, rlvr_dir, args.no_burst, tmp_dir,
+                    think_mode=args.think_mode,
                 )
             else:
                 print(f"  [WARN] Unknown task '{t}', skipping.")

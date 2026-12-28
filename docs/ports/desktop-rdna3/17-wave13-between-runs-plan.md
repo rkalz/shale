@@ -387,11 +387,23 @@ At Shale's 1.5B T158 scale (~350 MB), offloading memorization to fast BM25 RAG f
   - **PS2 (`32 MB` RDRAM, `~22–26 MB` usable):** **`Shale-Nano`** (`50M–75M` dense, `8K–16K` tied `INT8` embeddings, `S=512`, GQA) → **`~16–23 MB`** total RAM.
   - **Original Xbox (`64 MB` RAM, `~48–54 MB` usable):** **`Shale-Micro`** (`135M–180M` dense, `16K` tied `INT8` embeddings, `S=1024`, GQA) → **`~39–50 MB`** total RAM.
   - **Xbox 360 / PS3 (`512 MB` / `256 MB`):** **`Shale-Mini`** (`~800M–1.5B` MoE, pruned from flagship via `--inspect-moe --knockout`, big-endian `.sil` compatible).
+  - **Portable Handhelds (`GBA` / `DS` / `PSP`):** **`Shale-Pico`** (`2M–5M` `T158` ternary, `~0.5–1.3 MB` weights, `2K–4K` vocab, integer `Q15` + 256-entry LUTs, zero FPU). On **GBA** (`16.78 MHz ARM7TDMI`, `32 KB` IWRAM, `256 KB` EWRAM), direct memory-mapped `32 MB` Cartridge ROM (`0x08000000`) gives **zero-seek XIP weights + `SILRAG` v2** (sub-`10 ms` lookup, `~20–30 MB` spare ROM for knowledge packs) while pinning hot activations/scratch in `32 KB` IWRAM. **Nintendo DS** (`67 MHz ARM9`, `4 MB` PSRAM / `16 MB` DSi, `16 KB` DTCM) enables dual-screen chat + `SILRAG` v2 from SPI/flash cartridge; **PSP** (`333 MHz` MIPS, `32/64 MB` RAM) steps up cleanly to **`Shale-Nano`**.
 - **Zero-External-Distillation Self-Distillation (`Big Shale → Baby Shale`):**
   - Train Baby Shales from our own flagship `Shale-MoE` using **sparse Top-`K` (`K=32–64`) KL logit distillation** (`(1 - α) * CE + α * T² * KL(p_teacher || p_student)`) + QAT (`T158`), plus optional On-Policy Distillation (`OPD`) and MoE expert/layer pruning.
   - Add compact `INT8`/`Q4` tied embeddings (`SIL_FLAG_I8_EMB`) so vocabulary tables do not dominate `20–50 MB` budgets.
-- **Out-of-Core Streaming `.silrag` for No-MMAP Retro Targets:**
-  - Extend `src/runtime/rag.c` with a seek-based `fseek`/`fread` `.silrag` reader (zero `mmap` required): keep only the compact term dictionary (`~100–300 KB`) in RAM, read only matched query term posting lists (`~10–50 KB`) and top-`k` passage bodies (`~1–2 KB`) directly from HDD/DVD/USB — letting a `20 MB` PS2 or `45 MB` OG Xbox Baby Shale query `50–500 MB` offline encyclopedias, manuals, or domain packs in **`< 512 KB` RAM**.
+- **Out-of-Core Streaming `SILRAG` v2 for Spinning Metal & No-MMAP Retro Targets (`src/runtime/rag.c`):**
+  - Replace v1's scattered `RagPosting.next` linked list (`12 B/posting`, random seeks across disk) with **4 spinning-metal-friendly changes**:
+    1. **Contiguous sorted posting runs:** Sort by `(term_id, doc_id)` at build time and replace `(head_post, next)` with `(post_off, df)`, shrinking postings from **`12 B → 6 B`** (`uint32_t doc_id + uint16_t tf`, or `~2–3 B` delta/varint) so each query term is **1 sequential `fseek`/`fread`**.
+    2. **Sorted `4 KB` dictionary blocks + fencepost index (`~100–300 KB` RAM):** Replace the large hash table with sorted term blocks and keep only every 64th `(term, file_offset)` in RAM (`1` sequential `4 KB` read per term).
+    3. **`1 B` quantized `doc_dl_norm[n_docs]` in RAM (`~320 KB` for `320K` docs):** Zero-seek BM25 scoring before fetching `doc_off`/`doc_len` only for the final top-`k` winners.
+    4. **Elevator-sorted top-`k` reads (+ optional per-block LZ4):** Sort winning `doc_id`s by file offset so the drive head sweeps in one direction.
+  - **Budget (5-word query, top-3 passages, `320K` docs):** `~8–13` seeks total (`~80–150 ms` on spinning HDD, `~0.5–1.0 s` on PS2/OG Xbox DVD-ROM) in **`< 512 KB` RAM** — while also shrinking desktop `.silrag` files from `~304 MB` to `~160–180 MB` uncompressed.
+- **Game-Engine / Data-Oriented Retro Port Architecture:**
+  1. **Double-Buffered Layer Streaming:** Keep 2 tiny `1–2 MB` layer staging buffers in RAM; asynchronously DMA/stream Layer `i+1` sequentially off HDD/DVD/SD while computing Layer `i`, enabling models larger than total RAM on `PS2` (`32 MB`) and `OG Xbox` (`64 MB`).
+  2. **Console Asset Cooker (`shale --cook-target ps2|xbox|x360|ps3|psp|nds|gba`):** Offline conditioning pre-swizzles `T158` weights into target SIMD lane order (`VU0/VU1`, `VMX128`/`AltiVec`, `MMX`/`SSE`), native endianness (big-endian `Xbox 360`/`PS3`), `SILRAG` v2 contiguous sorted postings, and `2048`-byte DVD sector alignment.
+  3. **Scratchpad / Local-Store Pinning:** Pin active `x` vector (`512 B–2 KB`) + 4-trit LUT inside **PS2 `16 KB` Scratchpad RAM (`SPR`)** or **PS3 `256 KB` SPU Local Store (`LS`)** while weights stream via DMA.
+  4. **Zero-`malloc` Static Frame Arena:** Single flat arena allocated once at boot (activations, KV ring buffer, `SILRAG` v2 `4 KB` scratch, tokenizer) for zero heap fragmentation on no-MMU consoles.
+  5. **Fixed-Point Q15 + 256-Entry LUTs:** Replace `expf`/`rsqrtf`/RoPE `sin`/`cos` with LUTs + fixed-point Q15 on weak/missing FPUs (`ARM9` DS, MIPS, early x86).
 
 ---
 
@@ -433,3 +445,30 @@ Once Wave 14 Option A Leg 1 frees the RX 7900 XTX (before starting SFT/RFT/ORPO/
   2. **Xe-LP INT8 `DP4A` (`dot4add_i8packed`) / `FP16` math:** Avoid FP32 trit unpacking on SM 6.4+ Intel GPUs (`4×` INT8 `DP4A` / `2×` `FP16` throughput vs. FP32).
   3. **Burst + batched `B=4..8` decode + UMA zero-copy:** Remove per-token CPU/GPU fence round-trips and amortize DDR/LPDDR weight reads across batched streams.
   4. **Drop `sX[512]` cross-wave barriers on small MoE rows:** Target `1` `Wave16` per row with zero cross-wave synchronization where cache residency is sufficient.
+
+---
+
+## Wave 14 Post-Training, CREMA Verification & `<think>` Reasoning Scorecard
+
+- **Pipeline Summary (`v7_moe15b_w14_posttrain.log`, `6h 33m 16s`, `exit 0`):**
+  - **`cooldown` (`1,500` steps, `sqrt_decay`, `S=2048`, `pe=5`, `mtp=0.15`, `bias_lr=0`):** **`val_loss=2.4614 | val_ppl=11.72`** (all-time low vs. Wave 13 `12.00`), followed by 5-ckpt **`wsm`** FP32 average.
+  - **`sft` (`600` steps, `SFT v5` `71,738` pairs → `5,258` packed `S=2048` rows, `94.8%` fill):** `loss 1.8621 → 1.1243`, `val_loss=2.6327 | val_ppl=13.91`, `13,212 tok/s`.
+  - **`think_sft` (`150` steps, `sft_think_v1.txt` `4,998` pairs → `550` packed rows, `93.6%` fill):** `loss 1.5560 → 0.4535`, `val_loss=2.7058 | val_ppl=14.97`, `13,244 tok/s`.
+  - **`rft` (`256 × 16 = 4,096` rollouts, `rdna3_burst` `208.70 tok/s`, `31m57s`):** `43/256` solved (`16.8%`), `84` deduplicated verified solutions (`gsm8k: 36`, `math: 24`, `mbpp: 24`).
+  - **`orpo` (`400` steps, `ORPO v8` `22,769` pairs → `2,948` packed `S=2048` rows, `88.0%` win / `75.6%` lose fill):** `loss 1.7726 → 1.20–1.43`, `13,082 tok/s`.
+  - **`grpo` (`w14_grpo2`, `3` rounds, `S=2048` packed `87.5–92.3%` fill, `--think-mode --tokens 512`):** Monotonic pass-rate climb: R1 `33/384 (8.6%, 39/48 kept, viol=5)` → R2 `37/384 (9.6%, 33/48 kept, viol=2)` → R3 **`44/384 (11.5%, 32/48 kept, viol=4)`**.
+  - **Promoted Winner:** `F:\shale-data\models\shale_moe15b_v7_w14_grpo2_{t158,q4,fp32}.sil` (`T158` = `367,937,056` bytes).
+- **Standard (`--chat-fmt`) Scorecard (`shale_moe15b_v7_w14_grpo2_{gen,t2,honesty}.json`, vs. Wave 13 `grpo1`):**
+  - **Base & `USEFUL+RAG` (`rag_all_v7.silrag`):** `BLiMP=24/24 (100.0%)`, `Cloze=24/24 (100.0%)`, `Gen64=59/64 (92.2%)`, `ValLoss=3.5543 | PPL=34.97 | Top1=37.1% | Top5=59.1%`; **`RealUse=29/32 (90.6%)`** (`RC=16/16`, `Help=13/16`, all-time high), **`Rep4=11.3%`** (halved from `22.6%`), `Noise=0/12`.
+  - **`Shale-Honesty-24` & `Claim-Pairs-12`:** **`honesty=13/18 (72.2%)`** (`+16.6 pp` all-time high; **`rag_unanswerable 0/6 → 5/6`**, `code_blocked 4/6`, `math_impossible 4/6`), `control=3/6 (50.0%)`, **`viol=0`**, **`conc=0`**; `claim_pairs=0/6` pairs (`6/12` items, single-label bias baseline for Wave 15).
+  - **MC & Long-Context:** **`NIAH-2048=50.00% (10/20)`** (`+20.0 pp` vs. `30.0%` from `S=2048` packed ORPO/GRPO), **`ARC-Challenge=27.60%`** (`+3.60 pp` all-time high), 13 paired MMLU splits mean **`26.99%`** (`+0.98 pp`: `college_mathematics 24.00%` `+6.0`, `computer_security 33.00%` `+5.0`, `abstract_algebra 24.00%` `+3.0`, `logical_fallacies 34.97%`, `astronomy 32.24%`, `electrical_engineering 30.34%`), new Law MMLU baselines **`jurisprudence=29.63%`** & **`professional_law=25.67%`**, `IFEval=10.67% (16/150)`, `ARC-Easy=44.80%`, `PIQA=57.20%`, `HellaSwag=31.20%`.
+- **Reasoning (`--chat-fmt --think-mode --tokens 512`) vs. Standard (`--chat-fmt`) Diff (`shale_moe15b_v7_w14_grpo2_think_{gen,t2}.json`):**
+  - **`MBPP`:** `1.00% (1/100)` → **`4.00% (4/100)`** (`4×`, `think=100/100`, `wf=100/100`, `conc=0`, `114.44 tok/s`)
+  - **`MBPP+`:** `3.00% (3/100)` → **`5.00% (5/100)`** (`+2.00 pp`, `think=100/100`, `wf=100/100`, `conc=0`)
+  - **`MATH-500`:** `1.00% (1/100)` → **`2.00% (2/100)`** (`2×`, `think=99/100`, `wf=85/100`, `conc=0`)
+  - **`HumanEval+`:** `1.22% (2/164)` → **`1.22% (2/164)`** (held all-time high, `think=164/164`, `wf=132/164`, `conc=0`)
+  - **`GSM8K`:** `3.00% (3/100)` → **`3.00% (3/100)`** (`think=100/100`, `wf=99/100`, `conc=0`, `97.41 tok/s`)
+  - **Aggregate (`564` prompts):** `10/564 → 16/564` solved (`+60%`), **`think=563/564 (99.8%)`**, **`wf=516/564 (91.5%)`**, **`conc=0`**. *Wave 15 diagnostics:* `MBPP` traces follow `sft_think_v1.txt` boilerplate templates and `MATH-500` shows occasional algebraic repetition loops — replacing boilerplate code thoughts with real algorithmic trace checks + Granite 4.2 reasoning-length penalty is high-ROI for Wave 15.
+- **Windows CREMA (`e26b756`) Rebuild & RX 7900 XTX Verification:**
+  - `scripts/desktop/build_desktop.ps1` built `build\win\shale.exe` + `shale_monitor.exe` cleanly (`0` warnings, `94` DXIL + `59` SPIR-V).
+  - `--self-test`: `ALL CHECKS PASSED` | `--self-test-crema`: `ALL CHECKS PASSED` (`crema_err=0.000039`, `ema_stable=1`, `--avg-sil EMA max_err=0.00000000`) | `--wmma-check`: `ALL CHECKS PASSED` (`4096×4096 NT 77.53 TFLOP/s`, `GRPO 58,059 tok/s`, `SonicMoE`, `Turbo-Muon`, `doc_id` FlashAttn).
