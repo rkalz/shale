@@ -48,3 +48,17 @@
 - [ ] **KVBits — The 2KB Token** (`arXiv:2612.40502`, `hashgrid-labs/kvbits`) — 64–72× cross-layer `int4` KV compression via offline self-distilled KL healing (zero external teacher) + fused code-space attention kernel; target for 8K–32K coding-harness KV prefix caching and RAM-constrained retro/handheld ports.
 - [ ] **SIEVE** (`arXiv:2612.40324`, ICLR 2027, `nguyenngocbaocmt02/SIEVE`) — Training-free query-induced-space KV-cluster sparse attention with zero decode overhead; target once context scales past 8K–16K+.
 - [ ] **Skydive Duo** (`arXiv:2612.27098`, `Skywalker-yqz/SkydiveDuo`) — *CrossLink* layer-wise low-rank additive bridging onto a 100% frozen T158 MoE backbone (`<1%` trainable params, zero text-path drift) for future offline ASR / full-duplex voice.
+
+## Wave 16 Post-Training & Eval Learnings (Observed from Wave 15)
+
+- [ ] **No-context abstention & false-premise correction SFT/ORPO** — Add 500–800 context-free abstention pairs (fictional entities, post-cutoff/future events, unknowable specifics — balanced with answerable parametric trivia) so calibration holds when the BM25 cutoff drops all `Context:` passages, plus explicit refusal-as-rejected vs. correction-as-chosen ORPO pairs for false premises.
+- [ ] **Scale multi-turn SFT ~10× & curb SFT `val_ppl` drift** — Grow clean multi-turn SFT from `402` rows (`0.6%`) to `4,000–6,000` rows (`6–8%`) using strictly val-disjoint open sources (*CoQA train*, *QuAC*, clean *OASST2*, programmatic RAG follow-ups/pivots), and mix 5–10% clean pretraining replay into SFT (or lower peak LR `5e-5 → 3e-5`) to shrink the `11.54 → 12.80` `val_ppl` jump.
+- [ ] **Mitigate MoE router load drift during post-training** — Post-training with `--moe-bias-lr 0` widened expert load from `4.1..9.4%` (pretrain) to `0.2..15.4%` (SFT) / `0.2..22.9%` (ORPO); add a `--freeze-router` flag or test tiny `--moe-bias-lr 1e-4` during SFT/ORPO/RLVR.
+- [ ] **Raise open-domain RAG recall** — With `false_refusal_given_hit` at `0.0%` on SFT, `nq_open` Top-2 recall (`16.5–20%`) is the main ceiling: expand `rag_wiki_2026` leads (`184K → 350K–500K`), bump default `rag_k` `2 → 3` (with 4K–8K context), and pair with offline SPLADE-lite / DeepCT term weighting in `.silrag`.
+- [ ] **Longer pretraining, cooldown & `--muon-asm` A/B** — Resume Wave 16 Leg 2 off `w15_p1.silckpt` (`35K → 50K+` steps), run a 1–2K-step GPU A/B test of `--muon-asm` vs. baseline NorMuon + T158 QAT, and extend cooldown from `1,500 → 2,000–2,500` steps before WSM averaging (since `val_ppl` was still falling at step `1,500`: `13.87 → 11.54`).
+- [ ] **Accelerate stage-gate evals ~15× via resident `shale --serve`** — Route `scripts/eval/run_qa_eval.py` and `scripts/eval/audit_chat_behavior.py` through `--spawn-server` instead of ~350 cold `--generate` spawns (cuts stage gates from ~10 min to ~30s and tests the exact KV-prefix-cached serving path).
+
+## Wave 16+ Post-Training & SFT Follow-Ups
+
+- [ ] **Scrub generic `"I'm an AI language model..."` boilerplate from base SFT** — Remove or replace canned filler attractors in `sft_general.txt` / base SFT so out-of-distribution prompts fall back to concise Shale identity / honest boundaries instead of generic boilerplate.
+- [ ] **Add explicit brevity / format-constraint SFT examples** — Include `"Answer with only yes or no"` / `"in one word"` / strict format-compliance pairs so the model obeys explicit brevity constraints (helping `IFEval`) without regressing into accidental bare-span stubs on open-ended QA.
