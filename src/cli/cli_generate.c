@@ -116,7 +116,7 @@ void run_generate(const SilModel* m, const SilBpe* bpe, const char* backend_str,
     char* rag_comb = NULL;
     const char* eff_prompt = prompt;
     if (rag) {
-        size_t rcap = (rag_k <= 1) ? 560u : ((size_t)rag_k * 480u);
+        size_t rcap = (rag_k <= 1) ? 800u : ((size_t)rag_k * 768u);
         size_t rmax = (size_t)cap * 2u;
         if (rmax > 3200u) rmax = 3200u;
         if (rcap > rmax) rcap = rmax;
@@ -311,7 +311,7 @@ void run_chat_session(const SilModel* m, const SilBpe* bpe, const char* backend_
         char* rag_comb = NULL;
         const char* eff_line = line;
         if (rag) {
-            size_t rcap = (rag_k <= 1) ? 560u : ((size_t)rag_k * 480u);
+            size_t rcap = (rag_k <= 1) ? 800u : ((size_t)rag_k * 768u);
             size_t rmax = (size_t)cap * 2u;
             if (rmax > 3200u) rmax = 3200u;
             if (rcap > rmax) rcap = rmax;

@@ -15,3 +15,8 @@
 - [ ] **Rebuild `build\win\shale.exe` after Wave 15 training finishes** — Fold the RAG/n-gram/multi-turn fixes (and BM25 rare-entity title boost) into the main binary and drop temporary `build\win\shale_chat.exe`.
 - [ ] **Optional: Proxy Desktop Monitor `/api/chat` to resident `shale --serve`** — Reuse KV prefix cache across multi-turn chats instead of re-prefilling via `shale.exe --generate`.
 - [ ] **Optional: Conversational / meta-query RAG gating** — Avoid firing RAG on pure meta-chat like `"can you not fetch the content from somewhere"`.
+
+## RAG Pack Hygiene (Next `.silrag` Rebuild)
+
+- [ ] **Add shorthand aliases & core terms to `rag_retro_sdks.txt` cards** — Include standard abbreviations (`PlayStation 2 (PS2)`, `PlayStation 1 (PS1)`, `GameCube (GCN)`, `PS3`, `N64`) and core terms (`hardware`, `libraries`, `SDK`) so abbreviation queries hit the dedicated console card instead of off-topic docs.
+- [ ] **Split multi-console umbrella cards (`Open Console SDKs I/II`)** — Break them into per-console cards (or concise entries) so no console sits past the per-doc retrieval cutoff.
