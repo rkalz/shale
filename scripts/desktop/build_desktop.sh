@@ -49,13 +49,10 @@ fi
 CFLAGS=(-O3 -D_GNU_SOURCE -march=raptorlake -mavx2 -mfma -mf16c -mavxvnni -Wall -Wextra -Werror -Isrc -DSIL_HAVE_X86_AVX2=1 -DSIL_HAVE_D3D12_PC=1 -DSIL_HAVE_VULKAN_WMMA=0 -DSIL_HAVE_SERVER=1 -DSIL_NO_OPENCL)
 CXXFLAGS=(-O3 -D_GNU_SOURCE -std=c++17 -march=raptorlake -mavx2 -mfma -mf16c -mavxvnni -Wall -Wextra -Werror -Isrc -I"$DXINC" -I"$DXINC/wsl/stubs" -D__STDC_FORMAT_MACROS -DSIL_HAVE_X86_AVX2=1 -DSIL_HAVE_D3D12_PC=1 -DSIL_HAVE_VULKAN_WMMA=0 -DSIL_NO_OPENCL)
 
-C_SRCS=(
-    src/core/silicon_format.c src/core/bpe.c src/compat/gguf.c
-    src/backends/cpu/cpu_scalar.c src/backends/cpu/cpu_avx1.c src/backends/cpu/cpu_avx2.c
-    src/backends/backend.c src/backends/opencl/gpu_engine.c
-    src/runtime/speculative.c src/runtime/rag.c src/runtime/server.c src/eval/eval.c src/bench/bench.c
-    src/train/train.c src/cli/main.c
-)
+mapfile -t SHALE_CORE_C < <(sed -n 's/^SHALE_CORE_C += //p' "$ROOT/scripts/sources.mk")
+mapfile -t SHALE_CLI_C < <(sed -n 's/^SHALE_CLI_C += //p' "$ROOT/scripts/sources.mk")
+mapfile -t SHALE_SERVER_C < <(sed -n 's/^SHALE_SERVER_C += //p' "$ROOT/scripts/sources.mk")
+C_SRCS=("${SHALE_CORE_C[@]}" src/backends/cpu/cpu_avx2.c "${SHALE_SERVER_C[@]}" "${SHALE_CLI_C[@]}")
 CXX_SRCS=(
     src/backends/d3d12_pc/d3d12_pc_guids.cpp
     src/backends/d3d12_pc/d3d12_pc_engine.cpp

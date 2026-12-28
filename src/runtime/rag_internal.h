@@ -1,0 +1,157 @@
+#ifndef SIL_RAG_INTERNAL_H
+#define SIL_RAG_INTERNAL_H
+
+#include "runtime/rag.h"
+#include "core/platform.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define SIL_RAG_MAGIC        0x47524C53u /* "SLRG" */
+#define SIL_RAG_VERSION      1u
+#define SIL_RAG_FENCE_STRIDE 64u
+
+/* ---------------- Internal in-memory builder structs (RAG_FMT_MEM) ---------------- */
+
+typedef struct {
+    int32_t  doc_id;
+    int32_t  next;
+    uint16_t tf;
+    uint16_t pad;
+} RagPosting;
+
+typedef struct {
+    uint64_t hash;
+    uint32_t key_off;
+    uint16_t key_len;
+    uint16_t pad;
+    int32_t  head_post;
+    int32_t  last_doc;
+    uint32_t df;
+    float    idf;
+} RagTerm;
+
+/* ---------------- SILRAG v1 contiguous delta-varint structs ---------------- */
+
+typedef struct {
+    uint32_t key_off;
+    uint16_t key_len;
+    uint16_t pad;
+    uint32_t df;
+    float    idf;
+    uint64_t post_off;
+} RagTermDisk; /* 24 bytes */
+
+typedef struct {
+    uint32_t key_off;
+    uint16_t key_len;
+    uint16_t pad;
+} RagFence; /* 8 bytes */
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t fence_stride;
+    uint32_t n_fences;
+    int32_t  n_docs;
+    int32_t  n_terms;
+    float    avgdl;
+    uint32_t reserved0;
+    uint64_t post_bytes;
+    uint64_t arena_len;
+    uint64_t key_pool_len;
+    uint64_t off_doc_off;
+    uint64_t off_doc_len;
+    uint64_t off_doc_dl;
+    uint64_t off_terms;
+    uint64_t off_fences;
+    uint64_t off_key_pool;
+    uint64_t off_posts;
+    uint64_t off_arena;
+    uint64_t total_bytes;
+} SilRagHeader; /* 128 bytes */
+
+typedef enum {
+    RAG_FMT_MEM = 0,    /* In-memory builder (hash/posting lists) */
+    RAG_FMT_FLAT = 1,   /* Loaded mmap/slab (sorted terms + delta-varint stream) */
+    RAG_FMT_STREAM = 2  /* Low-RAM no-mmap FILE* streaming */
+} RagFormat;
+
+struct SilRagIndex {
+    RagFormat    fmt;
+
+    char*        arena;
+    size_t       arena_len;
+    uint64_t*    doc_off;
+    uint32_t*    doc_len;
+    int32_t*     doc_dl;    /* MEM */
+    uint16_t*    doc_dl16;  /* FLAT / STREAM */
+    int32_t      n_docs;
+    float        avgdl;
+
+    /* MEM */
+    RagTerm*     terms;
+    int32_t*     htab;
+    int32_t      htab_cap;
+    int32_t      n_terms;
+    int32_t      terms_cap;
+
+    char*        key_pool;
+    size_t       key_pool_len;
+    size_t       key_pool_cap;
+
+    RagPosting*  posts;
+    int32_t      n_posts;
+    int32_t      posts_cap;
+
+    /* FLAT */
+    RagTermDisk* terms_disk;
+    RagFence*    fences;
+    uint32_t     n_fences;
+    uint32_t     fence_stride;
+    uint8_t*     post_stream;
+    uint64_t     post_bytes;
+
+    /* STREAM */
+    FILE*        fp;
+    SilRagHeader shdr;
+    char**       fence_keys;
+    uint16_t*    fence_klens;
+
+    int          is_mmap;
+    SilMmapFile  mf;
+    uint8_t*     slab;
+};
+
+typedef void (*RagTokCb)(const char* tok, size_t len, void* user);
+
+typedef struct {
+    char   toks[64][48];
+    size_t lens[64];
+    int    n_toks;
+} RagTokList;
+
+/* rag_tokenize.c */
+uint64_t rag_fnv1a(const char* s, size_t len);
+int      rag_extract_title_span(const char* doc, size_t dlen, const char** out_ptr, size_t* out_len);
+int      rag_cmp_key(const char* a, size_t alen, const char* b, size_t blen);
+void     rag_tokenize(const char* text, size_t len, RagTokCb cb, void* user);
+void     rag_tokenize_query(const char* text, size_t len, RagTokCb cb, void* user);
+void     rag_tokenize_with_digits(const char* text, size_t len, int use_query_sw, RagTokCb cb, void* user);
+void     rag_toklist_cb(const char* tok, size_t len, void* user);
+int      rag_toklist_contains(const RagTokList* tl, const char* tok, size_t len);
+int      rag_split_comparison(const char* query, char* qa, size_t qa_cap, char* qb, size_t qb_cap);
+
+/* rag_index.c */
+int32_t  rag_find_term(const SilRagIndex* idx, const char* tok, size_t len, uint64_t h);
+int32_t  rag_find_term_flat(const SilRagIndex* idx, const char* tok, size_t len);
+int      rag_append_file(const char* path, char** buf_io, size_t* len_io, size_t* cap_io, int add_sep);
+
+/* rag_io.c */
+size_t   uleb128_encode(uint32_t v, uint8_t* out);
+uint32_t uleb128_decode(const uint8_t* buf, size_t buf_len, size_t* pos_io);
+int      rag_fseek64(FILE* f, uint64_t off);
+
+#endif

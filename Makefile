@@ -4,11 +4,9 @@ SINGLE_THREAD ?= 0
 NO_OPENCL ?= 0
 WERROR ?= 0
 
-SRCS = src/core/silicon_format.c src/core/bpe.c src/compat/gguf.c \
-       src/backends/cpu/cpu_scalar.c src/backends/cpu/cpu_avx1.c \
-       src/backends/backend.c src/backends/opencl/gpu_engine.c \
-       src/runtime/speculative.c src/runtime/rag.c src/eval/eval.c src/bench/bench.c \
-       src/train/train.c src/cli/main.c
+include scripts/sources.mk
+
+SRCS = $(SHALE_CORE_C) $(SHALE_CLI_C)
 
 CFLAGS_COMMON = -O3 -Wall -Wextra -Isrc
 ifeq ($(WERROR),1)
@@ -23,7 +21,7 @@ else
   OUT ?= build/shale
   ARCH_FLAGS ?= -march=ivybridge -mavx -mf16c -msse4.2
   CFLAGS = $(CFLAGS_COMMON) $(ARCH_FLAGS) $(EXTRA_CFLAGS) -DSIL_HAVE_SERVER=1
-  SRCS += src/runtime/server.c
+  SRCS += $(SHALE_SERVER_C)
   ifeq ($(NO_OPENCL),1)
     CFLAGS += -DSIL_NO_OPENCL
   endif

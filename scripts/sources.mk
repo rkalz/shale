@@ -1,0 +1,41 @@
+# Shared C/C++ source lists for Shale build scripts and CI.
+# Keep one path per line (VAR += path) so Make, Bash, and PowerShell parse it identically.
+
+SHALE_CORE_C += src/core/silicon_format.c
+SHALE_CORE_C += src/core/bpe.c
+SHALE_CORE_C += src/compat/gguf.c
+SHALE_CORE_C += src/backends/cpu/cpu_scalar.c
+SHALE_CORE_C += src/backends/cpu/cpu_avx1.c
+SHALE_CORE_C += src/backends/backend.c
+SHALE_CORE_C += src/backends/opencl/gpu_engine.c
+SHALE_CORE_C += src/runtime/speculative.c
+SHALE_CORE_C += src/runtime/rag_tokenize.c
+SHALE_CORE_C += src/runtime/rag_index.c
+SHALE_CORE_C += src/runtime/rag_io.c
+SHALE_CORE_C += src/runtime/rag_query.c
+SHALE_CORE_C += src/eval/eval_common.c
+SHALE_CORE_C += src/eval/eval_ppl.c
+SHALE_CORE_C += src/eval/eval_useful.c
+SHALE_CORE_C += src/eval/eval_mc.c
+SHALE_CORE_C += src/eval/eval_gen_batch.c
+SHALE_CORE_C += src/eval/eval_moe.c
+SHALE_CORE_C += src/eval/eval_checkpoint.c
+SHALE_CORE_C += src/bench/bench.c
+SHALE_CORE_C += src/train/train.c
+
+SHALE_CLI_C += src/cli/cli_sampling.c
+SHALE_CLI_C += src/cli/cli_sft.c
+SHALE_CLI_C += src/cli/cli_orpo_grpo.c
+SHALE_CLI_C += src/cli/cli_generate.c
+SHALE_CLI_C += src/cli/cli_train.c
+SHALE_CLI_C += src/cli/main.c
+
+SHALE_SERVER_C += src/runtime/server_json.c
+SHALE_SERVER_C += src/runtime/server_kv_cache.c
+SHALE_SERVER_C += src/runtime/server_generate.c
+SHALE_SERVER_C += src/runtime/server.c
+
+SHALE_MONITOR_CXX += src/ui/desktop/monitor_log.cpp
+SHALE_MONITOR_CXX += src/ui/desktop/monitor_models.cpp
+SHALE_MONITOR_CXX += src/ui/desktop/monitor_chat.cpp
+SHALE_MONITOR_CXX += src/ui/desktop/desktop_monitor.cpp

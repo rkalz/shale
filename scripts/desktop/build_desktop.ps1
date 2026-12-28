@@ -116,13 +116,12 @@ $cxxflags = @("-O3", "-std=c++17") + $isaFlags + @(
     "-DSIL_HAVE_X86_AVX2=1", "-DSIL_HAVE_D3D12_PC=1", "-DSIL_HAVE_VULKAN_WMMA=1", "-DSIL_NO_OPENCL"
 )
 
-$cSrcs = @(
-    "src/core/silicon_format.c", "src/core/bpe.c", "src/compat/gguf.c",
-    "src/backends/cpu/cpu_scalar.c", "src/backends/cpu/cpu_avx1.c", "src/backends/cpu/cpu_avx2.c",
-    "src/backends/backend.c", "src/backends/opencl/gpu_engine.c",
-    "src/runtime/speculative.c", "src/runtime/rag.c", "src/runtime/server.c", "src/eval/eval.c", "src/bench/bench.c",
-    "src/train/train.c", "src/cli/main.c"
-)
+$mkLines = Get-Content (Join-Path $root "scripts\sources.mk")
+$coreC   = @($mkLines | ForEach-Object { if ($_ -match '^SHALE_CORE_C \+= (.+)$') { $Matches[1].Trim() } })
+$cliC    = @($mkLines | ForEach-Object { if ($_ -match '^SHALE_CLI_C \+= (.+)$') { $Matches[1].Trim() } })
+$srvC    = @($mkLines | ForEach-Object { if ($_ -match '^SHALE_SERVER_C \+= (.+)$') { $Matches[1].Trim() } })
+$monCxx  = @($mkLines | ForEach-Object { if ($_ -match '^SHALE_MONITOR_CXX \+= (.+)$') { $Matches[1].Trim() } })
+$cSrcs   = $coreC + @("src/backends/cpu/cpu_avx2.c") + $srvC + $cliC
 $cxxSrcs = @(
     "src/backends/d3d12_pc/d3d12_pc_guids.cpp",
     "src/backends/d3d12_pc/d3d12_pc_engine.cpp",
@@ -154,10 +153,14 @@ Write-Host "[DONE] Built $outExe cleanly (0 warnings)."
 
 # 5. Build desktop utilization & training monitor (zero hard PE imports on dxgi/pdh/atiadlxx/psapi)
 $monExe = Join-Path $outDir "shale_monitor.exe"
-$monObj = Join-Path $objDir "desktop_monitor.o"
+$monObjs = @()
 Write-Host "[5/5] Building $monExe..."
-& $clangxx -O3 -std=c++17 "-march=$march" -Wall -Wextra -Werror -c "src/ui/desktop/desktop_monitor.cpp" -o $monObj
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-& $clangxx -static $monObj -o $monExe -lws2_32
+foreach ($s in $monCxx) {
+    $o = Join-Path $objDir (($s -replace '/', '_') + ".o")
+    & $clangxx -O3 -std=c++17 "-march=$march" -Wall -Wextra -Werror -Isrc/ui/desktop -c $s -o $o
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    $monObjs += $o
+}
+& $clangxx -static @monObjs -o $monExe -lws2_32
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host "[DONE] Built $monExe cleanly (0 warnings)."

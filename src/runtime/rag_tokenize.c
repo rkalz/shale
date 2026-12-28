@@ -1,0 +1,412 @@
+#include "runtime/rag_internal.h"
+
+uint64_t rag_fnv1a(const char* s, size_t len) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint64_t)(unsigned char)s[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static int rag_is_stopword(const char* s, size_t len) {
+    static const char* const SW[] = {
+        "the", "and", "for", "that", "this", "with", "from", "are", "was", "were",
+        "have", "has", "had", "not", "but", "what", "which", "who", "when", "where",
+        "why", "how", "can", "into", "more", "also", "been", "they", "their", "about",
+        "its", "you", "your", "does", "did", "will", "would", "could", "should", "than",
+        "explain", "describe", "simple", "terms", "works", "work", "give", "tips",
+        "write", "short", "paragraph", "difference", "between", "important", "tell",
+        "define", "list", "example", "examples", "make", "makes", "help", "helps",
+        "good", "best", "way", "ways", "using", "used", "people", "things", "called",
+        "sentence", "sentences", "plain", "language", "words", "three", "two", "one",
+        "briefly", "summary", "summarize", "meaning", "mean", "means"
+    };
+    if (len < 2) return 1;
+    if (len > 10) return 0;
+    for (size_t i = 0; i < sizeof(SW) / sizeof(SW[0]); i++) {
+        if (strlen(SW[i]) == len && memcmp(s, SW[i], len) == 0) return 1;
+    }
+    return 0;
+}
+
+static int rag_is_query_stopword(const char* s, size_t len) {
+    static const char* const QSW[] = {
+        "differences", "versus", "vs", "compare", "comparing", "comparison",
+        "come", "came", "out", "some", "many", "much", "most", "very",
+        "really", "please", "actually", "exactly", "exact", "main", "major",
+        "basic", "general", "around", "during", "became", "become", "there",
+        "these", "those", "them", "then", "into", "onto", "upon", "such",
+        "like", "just", "know", "need", "want", "question", "answer",
+        "context", "based", "according", "regarding", "following", "provide",
+        "brief", "quickly"
+    };
+    if (rag_is_stopword(s, len)) return 1;
+    if (len > 12) return 0;
+    for (size_t i = 0; i < sizeof(QSW) / sizeof(QSW[0]); i++) {
+        if (strlen(QSW[i]) == len && memcmp(s, QSW[i], len) == 0) return 1;
+    }
+    return 0;
+}
+
+static int rag_eq_ci_literal(const char* s, size_t len, const char* lit) {
+    size_t l = strlen(lit);
+    if (len != l) return 0;
+    for (size_t i = 0; i < l; i++) {
+        unsigned char a = (unsigned char)s[i];
+        unsigned char b = (unsigned char)lit[i];
+        if (a >= 'A' && a <= 'Z') a = (unsigned char)(a + ('a' - 'A'));
+        if (b >= 'A' && b <= 'Z') b = (unsigned char)(b + ('a' - 'A'));
+        if (a != b) return 0;
+    }
+    return 1;
+}
+
+int rag_extract_title_span(const char* doc, size_t dlen, const char** out_ptr, size_t* out_len) {
+    *out_ptr = NULL;
+    *out_len = 0u;
+    if (!doc || dlen <= 4u || doc[0] != '[') return 0;
+    size_t lim = (dlen < 180u) ? dlen : 180u;
+    size_t close_pos = 0u;
+    for (size_t i = 1u; i < lim; i++) {
+        if (doc[i] == '\n') return 0;
+        if (doc[i] == ']') { close_pos = i; break; }
+    }
+    if (close_pos <= 2u) return 0;
+    const char* inner = doc + 1u;
+    size_t ilen = close_pos - 1u;
+
+    size_t sep = ilen;
+    for (size_t i = 0u; i < ilen; i++) {
+        if (inner[i] == '|') { sep = i; break; }
+    }
+    if (sep == ilen) {
+        for (size_t i = 0u; i < ilen; i++) {
+            if (inner[i] == ':') { sep = i; break; }
+        }
+    }
+    if (sep == ilen) return 0;
+
+    /* Skip generic pack prefix check is implicit because we only return text AFTER '|' or ':' */
+    const char* tp = inner + sep + 1u;
+    size_t tl = ilen - sep - 1u;
+    while (tl > 0u && (*tp == ' ' || *tp == '\t')) { tp++; tl--; }
+    while (tl > 0u && (tp[tl - 1u] == ' ' || tp[tl - 1u] == '\t')) tl--;
+    if (tl < 2u || tl > 100u) return 0;
+    /* Reject prose headers that merely repeat the opening sentence of the passage body */
+    if (tl >= 40u) {
+        const char* bp = doc + close_pos + 1u;
+        size_t blen = dlen - (close_pos + 1u);
+        while (blen > 0u && (*bp == ' ' || *bp == '\t' || *bp == '\n' || *bp == '\r')) {
+            bp++;
+            blen--;
+        }
+        if (blen >= 32u && memcmp(tp, bp, 32u) == 0) {
+            return 0;
+        }
+    }
+    /* Guard against empty/generic title suffixes */
+    if (rag_eq_ci_literal(tp, tl, "Wiki") ||
+        rag_eq_ci_literal(tp, tl, "Wiki2026") ||
+        rag_eq_ci_literal(tp, tl, "Retro-SDK") ||
+        rag_eq_ci_literal(tp, tl, "Python Stdlib")) {
+        return 0;
+    }
+    *out_ptr = tp;
+    *out_len = tl;
+    return 1;
+}
+
+int rag_cmp_key(const char* a, size_t alen, const char* b, size_t blen) {
+    size_t ml = (alen < blen) ? alen : blen;
+    if (ml > 0) {
+        int c = memcmp(a, b, ml);
+        if (c != 0) return c;
+    }
+    if (alen < blen) return -1;
+    if (alen > blen) return 1;
+    return 0;
+}
+
+static size_t rag_singularize(char* tok, size_t len) {
+    if (len < 4u) return len;
+    if (len >= 5u && tok[len - 3u] == 'i' && tok[len - 2u] == 'e' && tok[len - 1u] == 's') {
+        tok[len - 3u] = 'y';
+        len -= 2u;
+    } else if (len >= 5u && tok[len - 2u] == 'e' && tok[len - 1u] == 's' &&
+               (tok[len - 3u] == 's' || tok[len - 3u] == 'x' || tok[len - 3u] == 'z' ||
+                (len >= 6u && tok[len - 3u] == 'h' && (tok[len - 4u] == 'c' || tok[len - 4u] == 's')))) {
+        len -= 2u;
+    } else if (tok[len - 1u] == 's' &&
+               tok[len - 2u] != 's' && tok[len - 2u] != 'u' && tok[len - 2u] != 'i' &&
+               tok[len - 2u] != 'o' && tok[len - 2u] != 'a') {
+        len -= 1u;
+    }
+    tok[len] = '\0';
+    return len;
+}
+
+void rag_tokenize(const char* text, size_t len, RagTokCb cb, void* user) {
+    char tok[48];
+    size_t tlen = 0;
+    for (size_t i = 0; i <= len; i++) {
+        unsigned char c = (i < len) ? (unsigned char)text[i] : 0u;
+        int is_alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+        if (is_alnum) {
+            if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + ('a' - 'A'));
+            if (tlen + 1u < sizeof(tok)) tok[tlen++] = (char)c;
+        } else if (tlen > 0) {
+            tok[tlen] = '\0';
+            tlen = rag_singularize(tok, tlen);
+            if (!rag_is_stopword(tok, tlen)) cb(tok, tlen, user);
+            tlen = 0;
+        }
+    }
+}
+
+static void rag_tokenize_query_raw(const char* text, size_t len, RagTokCb cb, void* user) {
+    char tok[48];
+    size_t tlen = 0;
+    for (size_t i = 0; i <= len; i++) {
+        unsigned char c = (i < len) ? (unsigned char)text[i] : 0u;
+        int is_alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+        if (is_alnum) {
+            if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + ('a' - 'A'));
+            if (tlen + 1u < sizeof(tok)) tok[tlen++] = (char)c;
+        } else if (tlen > 0) {
+            tok[tlen] = '\0';
+            tlen = rag_singularize(tok, tlen);
+            if (!rag_is_query_stopword(tok, tlen)) cb(tok, tlen, user);
+            tlen = 0;
+        }
+    }
+}
+
+typedef struct {
+    RagTokCb cb;
+    void*    user;
+    int      count;
+} RagCountTokCtx;
+
+static void rag_count_tok_cb(const char* tok, size_t len, void* user) {
+    RagCountTokCtx* cc = (RagCountTokCtx*)user;
+    cc->count++;
+    cc->cb(tok, len, cc->user);
+}
+
+void rag_tokenize_query(const char* text, size_t len, RagTokCb cb, void* user) {
+    RagCountTokCtx cc = { cb, user, 0 };
+    rag_tokenize_query_raw(text, len, rag_count_tok_cb, &cc);
+    if (cc.count == 0) {
+        rag_tokenize(text, len, cb, user);
+    }
+}
+
+/* Digit-preserving tokenizer for title/version re-ranking (keeps single digits '0'-'9',
+ * drops single letters and stopwords). */
+void rag_tokenize_with_digits(const char* text, size_t len, int use_query_sw, RagTokCb cb, void* user) {
+    char tok[48];
+    size_t tlen = 0;
+    for (size_t i = 0; i <= len; i++) {
+        unsigned char c = (i < len) ? (unsigned char)text[i] : 0u;
+        int is_alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+        if (is_alnum) {
+            if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + ('a' - 'A'));
+            if (tlen + 1u < sizeof(tok)) tok[tlen++] = (char)c;
+        } else if (tlen > 0) {
+            tok[tlen] = '\0';
+            int is_single_digit = (tlen == 1u && tok[0] >= '0' && tok[0] <= '9');
+            if (!is_single_digit) tlen = rag_singularize(tok, tlen);
+            int skip = is_single_digit ? 0 : (use_query_sw ? rag_is_query_stopword(tok, tlen) : rag_is_stopword(tok, tlen));
+            if (!skip) cb(tok, tlen, user);
+            tlen = 0;
+        }
+    }
+}
+
+void rag_toklist_cb(const char* tok, size_t len, void* user) {
+    RagTokList* sc = (RagTokList*)user;
+    if (sc->n_toks >= 64 || len >= 48) return;
+    for (int i = 0; i < sc->n_toks; i++) {
+        if (sc->lens[i] == len && memcmp(sc->toks[i], tok, len) == 0) return;
+    }
+    memcpy(sc->toks[sc->n_toks], tok, len + 1u);
+    sc->lens[sc->n_toks] = len;
+    sc->n_toks++;
+}
+
+int rag_toklist_contains(const RagTokList* tl, const char* tok, size_t len) {
+    for (int i = 0; i < tl->n_toks; i++) {
+        if (tl->lens[i] == len && memcmp(tl->toks[i], tok, len) == 0) return i;
+    }
+    return -1;
+}
+
+
+static void rag_trim_span(char* s) {
+    size_t len = strlen(s);
+    while (len > 0u && (s[len - 1u] == ' ' || s[len - 1u] == '\t' || s[len - 1u] == '\r' ||
+                        s[len - 1u] == '\n' || s[len - 1u] == '?' || s[len - 1u] == '.' ||
+                        s[len - 1u] == '!' || s[len - 1u] == ',' || s[len - 1u] == ':' ||
+                        s[len - 1u] == ';')) {
+        s[--len] = '\0';
+    }
+    size_t start = 0u;
+    while (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n') start++;
+    if (start > 0u) memmove(s, s + start, len - start + 1u);
+}
+
+static void rag_strip_prefix(char* s, const char* const* prefs, size_t n_prefs) {
+    int changed = 1;
+    while (changed) {
+        changed = 0;
+        rag_trim_span(s);
+        size_t sl = strlen(s);
+        for (size_t i = 0u; i < n_prefs; i++) {
+            size_t pl = strlen(prefs[i]);
+            if (sl > pl && memcmp(s, prefs[i], pl) == 0) {
+                memmove(s, s + pl, sl - pl + 1u);
+                changed = 1;
+                break;
+            }
+        }
+    }
+    rag_trim_span(s);
+}
+
+static int rag_count_words(const char* s) {
+    int cnt = 0;
+    int in_w = 0;
+    for (size_t i = 0u; s[i]; i++) {
+        int is_sp = (s[i] == ' ' || s[i] == '\t');
+        if (!is_sp && !in_w) { cnt++; in_w = 1; }
+        else if (is_sp) in_w = 0;
+    }
+    return cnt;
+}
+
+static const char* rag_word_ptr(const char* s, int word_idx) {
+    int cnt = 0;
+    int in_w = 0;
+    for (size_t i = 0u; s[i]; i++) {
+        int is_sp = (s[i] == ' ' || s[i] == '\t');
+        if (!is_sp && !in_w) {
+            if (cnt == word_idx) return s + i;
+            cnt++;
+            in_w = 1;
+        } else if (is_sp) {
+            in_w = 0;
+        }
+    }
+    return NULL;
+}
+
+int rag_split_comparison(const char* query, char* qa, size_t qa_cap, char* qb, size_t qb_cap) {
+    char low[512];
+    size_t qlen = strlen(query);
+    if (qlen >= sizeof(low)) qlen = sizeof(low) - 1u;
+    for (size_t i = 0u; i < qlen; i++) {
+        unsigned char c = (unsigned char)query[i];
+        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + ('a' - 'A'));
+        low[i] = (char)c;
+    }
+    low[qlen] = '\0';
+    rag_trim_span(low);
+
+    char left[256] = {0};
+    char right[256] = {0};
+    int matched = 0;
+
+    static const char* const VS_SEPS[] = { " versus ", " vs. ", " vs " };
+    for (size_t i = 0u; i < sizeof(VS_SEPS) / sizeof(VS_SEPS[0]); i++) {
+        const char* p = strstr(low, VS_SEPS[i]);
+        if (p) {
+            size_t ll = (size_t)(p - low);
+            if (ll >= sizeof(left)) ll = sizeof(left) - 1u;
+            memcpy(left, low, ll);
+            left[ll] = '\0';
+            const char* rp = p + strlen(VS_SEPS[i]);
+            snprintf(right, sizeof(right), "%s", rp);
+            matched = 1;
+            break;
+        }
+    }
+    if (!matched) {
+        const char* bp = strstr(low, " between ");
+        if (bp) {
+            const char* a0 = bp + strlen(" between ");
+            const char* ap = strstr(a0, " and ");
+            if (ap && ap > a0) {
+                size_t ll = (size_t)(ap - a0);
+                if (ll >= sizeof(left)) ll = sizeof(left) - 1u;
+                memcpy(left, a0, ll);
+                left[ll] = '\0';
+                snprintf(right, sizeof(right), "%s", ap + strlen(" and "));
+                matched = 1;
+            }
+        }
+    }
+    if (!matched) {
+        const char* cp = strstr(low, "compare ");
+        if (cp) {
+            const char* a0 = cp + strlen("compare ");
+            const char* ap = strstr(a0, " and ");
+            size_t slen = 5u;
+            if (!ap) { ap = strstr(a0, " with "); slen = 6u; }
+            if (!ap) { ap = strstr(a0, " to "); slen = 4u; }
+            if (ap && ap > a0) {
+                size_t ll = (size_t)(ap - a0);
+                if (ll >= sizeof(left)) ll = sizeof(left) - 1u;
+                memcpy(left, a0, ll);
+                left[ll] = '\0';
+                snprintf(right, sizeof(right), "%s", ap + slen);
+                matched = 1;
+            }
+        }
+    }
+    if (!matched) return 0;
+
+    static const char* const PREAMBLES[] = {
+        "what are the main differences between ",
+        "what are the differences between ",
+        "what is the difference between ",
+        "differences between ",
+        "difference between ",
+        "what is the ",
+        "what are ",
+        "what is ",
+        "explain the ",
+        "explain ",
+        "describe the ",
+        "describe ",
+        "compare ",
+        "versus ",
+        "the ",
+        "a ",
+        "an "
+    };
+    static const char* const ARTICLES[] = { "the ", "a ", "an " };
+    rag_strip_prefix(left, PREAMBLES, sizeof(PREAMBLES) / sizeof(PREAMBLES[0]));
+    rag_strip_prefix(right, ARTICLES, sizeof(ARTICLES) / sizeof(ARTICLES[0]));
+    if (!left[0] || !right[0] || strcmp(left, right) == 0) return 0;
+
+    /* Shared trailing context propagation (e.g., "x86" + "arm microarchitectures",
+     * "type 1" + "type 2 diabetes") */
+    int nw_l = rag_count_words(left);
+    int nw_r = rag_count_words(right);
+    if (nw_l >= 1 && nw_l <= 3 && nw_r > nw_l && nw_r <= nw_l + 3) {
+        const char* tail = rag_word_ptr(right, nw_l);
+        if (tail && tail[0]) {
+            snprintf(qa, qa_cap, "%s %s", left, tail);
+        } else {
+            snprintf(qa, qa_cap, "%s", left);
+        }
+    } else {
+        snprintf(qa, qa_cap, "%s", left);
+    }
+    snprintf(qb, qb_cap, "%s", right);
+    rag_trim_span(qa);
+    rag_trim_span(qb);
+    return (qa[0] && qb[0] && strcmp(qa, qb) != 0) ? 1 : 0;
+}
+

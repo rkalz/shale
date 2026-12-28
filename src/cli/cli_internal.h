@@ -1,0 +1,82 @@
+#ifndef SIL_CLI_INTERNAL_H
+#define SIL_CLI_INTERNAL_H
+
+#include "core/silicon_format.h"
+#include "core/platform.h"
+#include "core/bpe.h"
+#include "compat/gguf.h"
+#include "bench/bench.h"
+#include "backends/backend.h"
+#include "runtime/speculative.h"
+#include "runtime/rag.h"
+#ifdef SIL_HAVE_SERVER
+#include "runtime/server.h"
+#endif
+#include "train/train.h"
+#include "train/crema.h"
+#include "eval/eval.h"
+#include "backends/d3d12_pc/d3d12_pc_engine.h"
+#include "backends/vulkan_wmma/vk_wmma_engine.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define SIL_TOK_MAGIC    0x4B544C53u /* "SLTK" */
+#define SIL_TOK_VERSION  1u
+#define SIL_LOSS_MAGIC   0x534C4C53u /* "SLLS" */
+#define SIL_LOSS_VERSION 1u
+
+typedef struct {
+    SilMmapFile     mf;
+    const uint16_t* u16;
+    const int32_t*  i32;
+    int32_t*        owned;
+    uint64_t        n_tok;
+    int             is_mmap;
+} SilTokMap;
+
+/* cli_sampling.c */
+double    wall_sec(void);
+int32_t   sample_logits(float* logits, int32_t V, float temp, float top_p, float min_p,
+                        float rep_pen, const int32_t* history, int hist_len, int no_rep_n,
+                        uint32_t* rng);
+void      sil_tok_map_close(SilTokMap* tm);
+int       load_tok_cache_mmap(const char* path, int32_t expect_vocab, SilTokMap* out);
+int       load_loss_cache_mmap(const char* path, int32_t expect_vocab, SilMmapFile* out_mf,
+                               const uint8_t** out_u8, uint64_t* out_n, float* out_scale);
+int       save_tok_cache(const char* path, int32_t vocab_size, const int32_t* ids, size_t n_tok);
+SilKvType parse_kv_type(const char* s);
+void      sanitize_content_toks(int32_t* toks, int32_t n);
+
+/* cli_sft.c */
+int         sft_is_jsonl(const char* path, const char* content);
+const char* sft_jws(const char* p);
+const char* sft_jparse_str(const char* p, char** out_str, size_t* out_len);
+const char* sft_jskip(const char* p);
+int         load_sft_dataset(const SilBpe* bpe, const char* path, int32_t S,
+                             int32_t** out_in, int32_t** out_tgt, size_t* out_n);
+
+/* cli_orpo_grpo.c */
+int load_orpo_dataset(const SilBpe* bpe, const char* path, int32_t S,
+                      int32_t** out_w_in, int32_t** out_w_tgt,
+                      int32_t** out_l_in, int32_t** out_l_tgt, size_t* out_n);
+int load_grpo_dataset(const SilBpe* bpe, const char* path, int32_t S,
+                      int32_t** out_in, int32_t** out_tgt,
+                      float** out_adv, float** out_tok_adv, size_t* out_n);
+
+/* cli_generate.c */
+void run_generate(const SilModel* m, const SilBpe* bpe, const char* backend_str,
+                  const char* draft_path, const SilRagIndex* rag, int rag_k, const char* prompt,
+                  int max_new, float temp, float top_p, float min_p, float rep_pen, int no_rep_n,
+                  int fast_int8, SilKvType kv_type, uint32_t seed, int chat_fmt);
+void run_chat_session(const SilModel* m, const SilBpe* bpe, const char* backend_str,
+                      const char* draft_path, const SilRagIndex* rag, int rag_k, int max_new,
+                      float temp, float top_p, float min_p, float rep_pen, int no_rep_n,
+                      int fast_int8, SilKvType kv_type, uint32_t seed, int chat_fmt);
+
+/* cli_train.c */
+int cli_cmd_train(int argc, char** argv);
+
+#endif /* SIL_CLI_INTERNAL_H */

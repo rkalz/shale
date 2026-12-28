@@ -48,20 +48,13 @@ COMMON_FLAGS=(
   -D_CRT_SECURE_NO_WARNINGS
 )
 
-C_SRCS=(
-  "$ROOT_DIR/src/core/silicon_format.c"
-  "$ROOT_DIR/src/core/bpe.c"
-  "$ROOT_DIR/src/compat/gguf.c"
-  "$ROOT_DIR/src/backends/cpu/cpu_scalar.c"
-  "$ROOT_DIR/src/backends/cpu/cpu_avx1.c"
+mapfile -t _SHALE_CORE_C < <(sed -n 's/^SHALE_CORE_C += //p' "$ROOT_DIR/scripts/sources.mk")
+C_SRCS=()
+for _s in "${_SHALE_CORE_C[@]}"; do
+  C_SRCS+=("$ROOT_DIR/$_s")
+done
+C_SRCS+=(
   "$ROOT_DIR/src/backends/cpu/cpu_jaguar.c"
-  "$ROOT_DIR/src/backends/backend.c"
-  "$ROOT_DIR/src/backends/opencl/gpu_engine.c"
-  "$ROOT_DIR/src/runtime/speculative.c"
-  "$ROOT_DIR/src/runtime/rag.c"
-  "$ROOT_DIR/src/eval/eval.c"
-  "$ROOT_DIR/src/bench/bench.c"
-  "$ROOT_DIR/src/train/train.c"
   "$ROOT_DIR/src/ui/xbox_uwp/xbox_log.c"
   "$ROOT_DIR/src/ui/xbox_uwp/xbox_runner.c"
   "$ROOT_DIR/src/ui/xbox_uwp/xbox_ui.c"

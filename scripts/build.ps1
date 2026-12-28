@@ -6,6 +6,8 @@ if (-not (Test-Path "build")) {
     New-Item -ItemType Directory -Force -Path "build" | Out-Null
 }
 
+$mkLines = Get-Content "scripts\sources.mk"
+$srcs = @($mkLines | ForEach-Object { if ($_ -match '^(SHALE_CORE_C|SHALE_CLI_C) \+= (.+)$') { $Matches[2].Trim() -replace '/', '\' } })
 $flags = @(
     "-O3",
     "-march=ivybridge",
@@ -14,20 +16,8 @@ $flags = @(
     "-msse4.2",
     "-Wall",
     "-Wextra",
-    "-Isrc",
-    "src\core\silicon_format.c",
-    "src\core\bpe.c",
-    "src\compat\gguf.c",
-    "src\backends\cpu\cpu_scalar.c",
-    "src\backends\cpu\cpu_avx1.c",
-    "src\backends\backend.c",
-    "src\backends\opencl\gpu_engine.c",
-    "src\runtime\speculative.c",
-    "src\runtime\rag.c",
-    "src\eval\eval.c",
-    "src\bench\bench.c",
-    "src\train\train.c",
-    "src\cli\main.c",
+    "-Isrc"
+) + $srcs + @(
     "-o", "build\shale.exe",
     "-lwinmm",
     "-lm"

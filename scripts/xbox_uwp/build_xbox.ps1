@@ -105,20 +105,10 @@ $CommonFlags = @(
     "-D_CRT_SECURE_NO_WARNINGS"
 )
 
-$CSrcs = @(
-    "src\core\silicon_format.c",
-    "src\core\bpe.c",
-    "src\compat\gguf.c",
-    "src\backends\cpu\cpu_scalar.c",
-    "src\backends\cpu\cpu_avx1.c",
+$mkLines = Get-Content (Join-Path $RootDir "scripts\sources.mk")
+$coreC   = @($mkLines | ForEach-Object { if ($_ -match '^SHALE_CORE_C \+= (.+)$') { $Matches[1].Trim() -replace '/', '\' } })
+$CSrcs   = $coreC + @(
     "src\backends\cpu\cpu_jaguar.c",
-    "src\backends\backend.c",
-    "src\backends\opencl\gpu_engine.c",
-    "src\runtime\speculative.c",
-    "src\runtime\rag.c",
-    "src\eval\eval.c",
-    "src\bench\bench.c",
-    "src\train\train.c",
     "src\ui\xbox_uwp\xbox_log.c",
     "src\ui\xbox_uwp\xbox_runner.c",
     "src\ui\xbox_uwp\xbox_ui.c",
