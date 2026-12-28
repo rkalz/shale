@@ -106,6 +106,25 @@ static int stream_chat_chunk(const SilBpe* bpe, char* hold, int* hold_len, int h
     return 0;
 }
 
+static int rag_has_noninitial_cap(const char* q) {
+    int word_idx = 0;
+    int in_word = 0;
+    for (size_t i = 0u; q[i]; i++) {
+        unsigned char c = (unsigned char)q[i];
+        int is_alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+        if (is_alnum) {
+            if (!in_word) {
+                if (word_idx > 0 && c >= 'A' && c <= 'Z') return 1;
+                in_word = 1;
+            }
+        } else {
+            if (in_word) { word_idx++; in_word = 0; }
+            if (c == '.' || c == '?' || c == '!' || c == '\n') word_idx = 0;
+        }
+    }
+    return 0;
+}
+
 static int rag_should_skip_query(const char* q) {
     if (!q) return 1;
     while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
@@ -123,25 +142,38 @@ static int rag_should_skip_query(const char* q) {
         len--;
     }
     low[len] = '\0';
-    static const char* const EXACT_SKIP[] = {
+
+    /* 1. Short greetings / acknowledgements */
+    static const char* const GREETINGS[] = {
         "hi", "hello", "hey", "thanks", "thank you", "ok", "okay", "bye",
-        "who are you", "what are you"
+        "good morning", "good night"
     };
-    for (size_t i = 0u; i < sizeof(EXACT_SKIP) / sizeof(EXACT_SKIP[0]); i++) {
-        if (strcmp(low, EXACT_SKIP[i]) == 0) return 1;
+    for (size_t i = 0u; i < sizeof(GREETINGS) / sizeof(GREETINGS[0]); i++) {
+        if (strcmp(low, GREETINGS[i]) == 0) return 1;
     }
-    static const char* const PHRASE_SKIP[] = {
-        "write me a poem", "write a poem", "write me a story", "write a story",
-        "write a haiku", "tell me a joke", "write a song",
-        "what have we talked about", "summarize our chat", "summarize our conversation",
-        "can you finish that thought", "finish that thought", "can you not fetch"
-    };
-    for (size_t i = 0u; i < sizeof(PHRASE_SKIP) / sizeof(PHRASE_SKIP[0]); i++) {
-        if (strstr(low, PHRASE_SKIP[i]) != NULL) return 1;
-    }
-    if (strncmp(low, "write ", 6u) == 0 &&
-        (strstr(low, "poem") || strstr(low, "story") || strstr(low, "haiku") || strstr(low, "song"))) {
+
+    /* 2. Assistant / conversation self-reference */
+    if (strcmp(low, "who are you") == 0 || strcmp(low, "what are you") == 0 ||
+        strstr(low, "our chat") || strstr(low, "this chat") ||
+        strstr(low, "our conversation") || strstr(low, "this conversation")) {
         return 1;
+    }
+
+    /* 3. Pure creative-generation imperative without a named topic entity */
+    static const char* const CREATIVE_VERBS[] = {
+        "write ", "compose ", "draft ", "make up ", "tell me a "
+    };
+    static const char* const CREATIVE_FORMS[] = {
+        "poem", "haiku", "sonnet", "limerick", "story", "song", "lyrics", "joke", "riddle"
+    };
+    int has_verb = 0;
+    for (size_t i = 0u; i < sizeof(CREATIVE_VERBS) / sizeof(CREATIVE_VERBS[0]); i++) {
+        if (strncmp(low, CREATIVE_VERBS[i], strlen(CREATIVE_VERBS[i])) == 0) { has_verb = 1; break; }
+    }
+    if (has_verb && !rag_has_noninitial_cap(q)) {
+        for (size_t i = 0u; i < sizeof(CREATIVE_FORMS) / sizeof(CREATIVE_FORMS[0]); i++) {
+            if (strstr(low, CREATIVE_FORMS[i]) != NULL) return 1;
+        }
     }
     return 0;
 }

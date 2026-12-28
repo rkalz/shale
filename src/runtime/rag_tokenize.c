@@ -40,8 +40,7 @@ static int rag_is_query_stopword(const char* s, size_t len) {
         "like", "just", "know", "need", "want", "question", "answer",
         "context", "based", "according", "regarding", "following", "provide",
         "brief", "quickly",
-        "great", "nice", "cool", "popular", "famous", "spot", "place",
-        "top", "recommend", "recommended", "favorite", "visit"
+        "nice", "cool", "recommend", "recommended", "favorite"
     };
     if (rag_is_stopword(s, len)) return 1;
     if (len > 12) return 0;

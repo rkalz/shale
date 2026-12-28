@@ -256,7 +256,7 @@ static int rag_score_candidates(const SilRagIndex* idx, const char* query,
         const char* tok = qtoks.toks[qi];
         size_t tlen = qtoks.lens[qi];
         int is_ent = (rag_toklist_contains(&q_ents, tok, tlen) >= 0) ? 1 : 0;
-        float term_w = is_ent ? 2.0f : 1.0f;
+        float term_w = is_ent ? 1.5f : 1.0f;
         qidf2[qi] = 0.0f;
         if (idx->fmt == RAG_FMT_STREAM) {
             float idf = 0.0f;
@@ -341,12 +341,12 @@ static int rag_score_candidates(const SilRagIndex* idx, const char* query,
 
     if (idx->n_docs >= 64 && n_ent_in_vocab > 0) {
         for (int32_t d = 0; d < idx->n_docs; d++) {
-            if (scores[d] > 0.0f && doc_ecnt[d] == 0u) scores[d] *= 0.25f;
+            if (scores[d] > 0.0f && doc_ecnt[d] == 0u) scores[d] *= 0.35f;
         }
     }
 
-    /* Select top 32 candidates by raw BM25 */
-    enum { CAND_K = 32 };
+    /* Select top 96 candidates by raw BM25 */
+    enum { CAND_K = 96 };
     RagHit cands[CAND_K];
     int n_cand = 0;
     for (int32_t d = 0; d < idx->n_docs; d++) {
