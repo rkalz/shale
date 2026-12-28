@@ -118,13 +118,14 @@ $cxxflags = @("-O3", "-std=c++17") + $isaFlags + @(
 
 $mkLines = Get-Content (Join-Path $root "scripts\sources.mk")
 $coreC   = @($mkLines | ForEach-Object { if ($_ -match '^SHALE_CORE_C \+= (.+)$') { $Matches[1].Trim() } })
+$avx2C   = @($mkLines | ForEach-Object { if ($_ -match '^SHALE_AVX2_C \+= (.+)$') { $Matches[1].Trim() } })
 $cliC    = @($mkLines | ForEach-Object { if ($_ -match '^SHALE_CLI_C \+= (.+)$') { $Matches[1].Trim() } })
 $srvC    = @($mkLines | ForEach-Object { if ($_ -match '^SHALE_SERVER_C \+= (.+)$') { $Matches[1].Trim() } })
 $monCxx  = @($mkLines | ForEach-Object { if ($_ -match '^SHALE_MONITOR_CXX \+= (.+)$') { $Matches[1].Trim() } })
 $d3d12PcCxx = @($mkLines | ForEach-Object { if ($_ -match '^SHALE_D3D12_PC_CXX \+= (.+)$') { $Matches[1].Trim() } })
 $vkEngineCxx = @($mkLines | ForEach-Object { if ($_ -match '^SHALE_VK_ENGINE_CXX \+= (.+)$') { $Matches[1].Trim() } })
 $vkTrainCxx = @($mkLines | ForEach-Object { if ($_ -match '^SHALE_VK_TRAIN_CXX \+= (.+)$') { $Matches[1].Trim() } })
-$cSrcs   = $coreC + @("src/backends/cpu/cpu_avx2.c") + $srvC + $cliC
+$cSrcs   = $coreC + $avx2C + $srvC + $cliC
 $cxxSrcs = $d3d12PcCxx + $vkEngineCxx + $vkTrainCxx
 
 Write-Host "[3/4] Compiling C/C++ objects (-O3 -march=raptorlake -Werror)..."

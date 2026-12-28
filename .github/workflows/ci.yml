@@ -255,8 +255,13 @@ jobs:
       - name: Compile-check AVX-VNNI codepath (raptorlake -Werror)
         run: |
           $clang = "toolchain\llvm-mingw-20261215-ucrt-x86_64\bin\clang.exe"
-          & $clang -O3 -march=raptorlake -mavx2 -mfma -mf16c -mavxvnni -Wall -Wextra -Werror -Isrc -DSIL_HAVE_X86_AVX2=1 -DSIL_HAVE_D3D12_PC=1 -DSIL_HAVE_VULKAN_WMMA=1 -DSIL_NO_OPENCL -c src/backends/cpu/cpu_avx2.c -o build/win/obj/cpu_avx2_vnni_check.o
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $mkLines = Get-Content "scripts\sources.mk"
+          $avx2C = @($mkLines | ForEach-Object { if ($_ -match '^SHALE_AVX2_C \+= (.+)$') { $Matches[1].Trim() } })
+          foreach ($s in $avx2C) {
+            $o = "build\win\obj\" + ($s -replace '/', '_') + "_vnni_check.o"
+            & $clang -O3 -march=raptorlake -mavx2 -mfma -mf16c -mavxvnni -Wall -Wextra -Werror -Isrc -DSIL_HAVE_X86_AVX2=1 -DSIL_HAVE_D3D12_PC=1 -DSIL_HAVE_VULKAN_WMMA=1 -DSIL_NO_OPENCL -c $s -o $o
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - name: Run Windows Desktop AVX2 + MoE + .silrag self-test
         run: |
           .\build\win\shale.exe --backends
@@ -302,10 +307,13 @@ jobs:
       - name: Build Linux AVX2 desktop binary (-Werror) & compile-check AVX-VNNI
         run: |
           CORE_C="$(sed -n 's/^SHALE_CORE_C += //p' scripts/sources.mk | tr '\n' ' ')"
+          AVX2_C="$(sed -n 's/^SHALE_AVX2_C += //p' scripts/sources.mk | tr '\n' ' ')"
           CLI_C="$(sed -n 's/^SHALE_CLI_C += //p' scripts/sources.mk | tr '\n' ' ')"
-          SRCS="$CORE_C src/backends/cpu/cpu_avx2.c $CLI_C"
+          SRCS="$CORE_C $AVX2_C $CLI_C"
           gcc -O3 -D_GNU_SOURCE -march=haswell -mavx2 -mfma -mf16c -Wall -Wextra -Werror -Isrc -DSIL_HAVE_X86_AVX2=1 -DSIL_HAVE_D3D12_PC=0 -DSIL_HAVE_VULKAN_WMMA=0 -DSIL_NO_OPENCL $SRCS -o build/shale_linux_avx2 -lpthread -ldl -lm
-          gcc -O3 -D_GNU_SOURCE -march=raptorlake -mavx2 -mfma -mf16c -mavxvnni -Wall -Wextra -Werror -Isrc -DSIL_HAVE_X86_AVX2=1 -DSIL_HAVE_D3D12_PC=0 -DSIL_HAVE_VULKAN_WMMA=0 -DSIL_NO_OPENCL -c src/backends/cpu/cpu_avx2.c -o build/cpu_avx2_vnni_check.o
+          for s in $AVX2_C; do
+            gcc -O3 -D_GNU_SOURCE -march=raptorlake -mavx2 -mfma -mf16c -mavxvnni -Wall -Wextra -Werror -Isrc -DSIL_HAVE_X86_AVX2=1 -DSIL_HAVE_D3D12_PC=0 -DSIL_HAVE_VULKAN_WMMA=0 -DSIL_NO_OPENCL -c "$s" -o "build/$(echo "$s" | tr '/' '_')_vnni_check.o"
+          done
       - name: Run Linux AVX2 + MoE + POSIX .silrag self-test
         run: |
           ./build/shale_linux_avx2 --backends
