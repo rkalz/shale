@@ -208,6 +208,51 @@ def think_format_bonus(
     return bonus
 
 
+def think_length_and_rep_penalty(
+    completion: str,
+    len_target_chars: int = 0,
+    len_penalty: float = 0.0,
+    rep_penalty: float = 0.0,
+) -> Tuple[float, str]:
+    """Soft penalty for overly verbose <think> traces and degenerate repetition loops."""
+    think_body, _vis, _wf = split_think_and_answer(completion)
+    if not think_body:
+        return 0.0, "ok"
+    total = 0.0
+    reasons: List[str] = []
+    if len_target_chars > 0 and len_penalty > 0.0 and len(think_body) > len_target_chars:
+        frac = min(1.0, (len(think_body) - len_target_chars) / float(len_target_chars))
+        total += len_penalty * frac
+        reasons.append(f"len={len(think_body)}>{len_target_chars}")
+    if rep_penalty > 0.0:
+        line_counts: dict = {}
+        loop_hit = False
+        for ln in think_body.splitlines():
+            s = ln.strip()
+            if len(s) >= 12:
+                c = line_counts.get(s, 0) + 1
+                line_counts[s] = c
+                if c >= 3:
+                    loop_hit = True
+                    reasons.append("rep_line>=3")
+                    break
+        if not loop_hit:
+            ws = re.findall(r"[a-z0-9]+", think_body.lower())
+            if len(ws) >= 6:
+                ng_counts: dict = {}
+                for i in range(len(ws) - 5):
+                    g = tuple(ws[i : i + 6])
+                    c = ng_counts.get(g, 0) + 1
+                    ng_counts[g] = c
+                    if c >= 4:
+                        loop_hit = True
+                        reasons.append("rep_6gram>=4")
+                        break
+        if loop_hit:
+            total += rep_penalty
+    return total, (";".join(reasons) if reasons else "ok")
+
+
 def verify_gsm8k(
     completion: str,
     gold_number: str,

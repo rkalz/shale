@@ -109,7 +109,7 @@ $isaFlags = @("-march=$march", "-mavx2", "-mfma", "-mf16c")
 if ($march -eq "raptorlake") { $isaFlags += "-mavxvnni" }
 $cflags = @("-O3") + $isaFlags + @(
     "-Wall", "-Wextra", "-Werror", "-Isrc",
-    "-DSIL_HAVE_X86_AVX2=1", "-DSIL_HAVE_D3D12_PC=1", "-DSIL_HAVE_VULKAN_WMMA=1", "-DSIL_NO_OPENCL"
+    "-DSIL_HAVE_X86_AVX2=1", "-DSIL_HAVE_D3D12_PC=1", "-DSIL_HAVE_VULKAN_WMMA=1", "-DSIL_HAVE_SERVER=1", "-DSIL_NO_OPENCL"
 )
 $cxxflags = @("-O3", "-std=c++17") + $isaFlags + @(
     "-Wall", "-Wextra", "-Werror", "-Isrc", "-I$dxinc", "-I$vkinc",
@@ -120,7 +120,7 @@ $cSrcs = @(
     "src/core/silicon_format.c", "src/core/bpe.c", "src/compat/gguf.c",
     "src/backends/cpu/cpu_scalar.c", "src/backends/cpu/cpu_avx1.c", "src/backends/cpu/cpu_avx2.c",
     "src/backends/backend.c", "src/backends/opencl/gpu_engine.c",
-    "src/runtime/speculative.c", "src/runtime/rag.c", "src/eval/eval.c", "src/bench/bench.c",
+    "src/runtime/speculative.c", "src/runtime/rag.c", "src/runtime/server.c", "src/eval/eval.c", "src/bench/bench.c",
     "src/train/train.c", "src/cli/main.c"
 )
 $cxxSrcs = @(
@@ -148,7 +148,7 @@ foreach ($s in $cxxSrcs) {
 
 # 4. Link (zero hard PE imports on d3d12.dll, dxcore.dll, vulkan-1.dll, libc++.dll, libunwind.dll)
 Write-Host "[4/4] Linking $outExe..."
-& $clangxx -static @objs -o $outExe -lwinmm -lm -lole32 -luuid
+& $clangxx -static @objs -o $outExe -lwinmm -lm -lole32 -luuid -lws2_32
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host "[DONE] Built $outExe cleanly (0 warnings)."
 

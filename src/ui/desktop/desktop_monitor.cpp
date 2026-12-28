@@ -304,6 +304,7 @@ struct ModelFile {
     std::string name;
     double size_mb = 0.0;
     std::string modified;
+    uint64_t mtime_unix = 0;
 };
 
 struct TrainerState {
@@ -584,15 +585,23 @@ static std::vector<ModelFile> scan_models_dir(const std::string& dir) {
         ULARGE_INTEGER sz;
         sz.HighPart = fd.nFileSizeHigh;
         sz.LowPart = fd.nFileSizeLow;
+        ULARGE_INTEGER ft;
+        ft.LowPart = fd.ftLastWriteTime.dwLowDateTime;
+        ft.HighPart = fd.ftLastWriteTime.dwHighDateTime;
+        uint64_t mtime_unix = (ft.QuadPart > 116444736000000000ULL)
+            ? ((ft.QuadPart - 116444736000000000ULL) / 10000000ULL)
+            : 0ULL;
         SYSTEMTIME st = {}, lt = {};
         FileTimeToSystemTime(&fd.ftLastWriteTime, &st);
         SystemTimeToTzSpecificLocalTime(nullptr, &st, &lt);
         char tbuf[32];
-        snprintf(tbuf, sizeof(tbuf), "%02d:%02d:%02d", lt.wHour, lt.wMinute, lt.wSecond);
-        out.push_back({ name, (double)sz.QuadPart / (1024.0 * 1024.0), tbuf });
+        snprintf(tbuf, sizeof(tbuf), "%04d-%02d-%02d %02d:%02d",
+                 lt.wYear, lt.wMonth, lt.wDay, lt.wHour, lt.wMinute);
+        out.push_back({ name, (double)sz.QuadPart / (1024.0 * 1024.0), tbuf, mtime_unix });
     } while (FindNextFileW(h, &fd));
     FindClose(h);
     std::sort(out.begin(), out.end(), [](const ModelFile& a, const ModelFile& b) {
+        if (a.mtime_unix != b.mtime_unix) return a.mtime_unix > b.mtime_unix;
         return a.name < b.name;
     });
     return out;
@@ -1149,8 +1158,9 @@ static DWORD WINAPI telemetry_thread(LPVOID) {
         j += "]},\"models\":[";
         for (size_t i = 0; i < cached_models.size(); i++) {
             const auto& m = cached_models[i];
-            snprintf(b, sizeof(b), "%s{\"name\":\"%s\",\"size_mb\":%.2f,\"modified\":\"%s\"}",
-                     i ? "," : "", json_esc(m.name).c_str(), m.size_mb, m.modified.c_str());
+            snprintf(b, sizeof(b), "%s{\"name\":\"%s\",\"size_mb\":%.2f,\"modified\":\"%s\",\"mtime\":%llu}",
+                     i ? "," : "", json_esc(m.name).c_str(), m.size_mb, m.modified.c_str(),
+                     (unsigned long long)m.mtime_unix);
             j += b;
         }
         j += "],\"bpes\":[";
@@ -1300,7 +1310,7 @@ static std::string run_chat_generate(const std::string& req_body) {
     std::string backend = json_get_str(req_body, "backend", "rdna3");
     std::string kv = json_get_str(req_body, "kv", "fp32");
     std::string prompt = json_get_str(req_body, "prompt");
-    int tokens = (int)std::max(8.0, std::min(512.0, json_get_num(req_body, "tokens", 160.0)));
+    int tokens = (int)std::max(8.0, std::min(1024.0, json_get_num(req_body, "tokens", 160.0)));
     double temp = std::max(0.0, std::min(2.0, json_get_num(req_body, "temp", 0.7)));
     double top_p = std::max(0.1, std::min(1.0, json_get_num(req_body, "top_p", 0.9)));
     double min_p = std::max(0.0, std::min(0.5, json_get_num(req_body, "min_p", 0.08)));
@@ -1446,8 +1456,10 @@ static std::string run_chat_generate(const std::string& req_body) {
     char buf[4096];
     DWORD nr = 0;
     while (ReadFile(h_rd, buf, sizeof(buf), &nr, nullptr) && nr > 0) {
-        raw.append(buf, nr);
-        if (raw.size() > 131072) break;
+        if (raw.size() < 262144) {
+            size_t avail = 262144 - raw.size();
+            raw.append(buf, std::min<size_t>(nr, avail));
+        }
     }
     WaitForSingleObject(pi.hProcess, 30000);
     CloseHandle(h_rd);
@@ -1465,7 +1477,13 @@ static std::string run_chat_generate(const std::string& req_body) {
     }
     std::string reply;
     size_t end_r = (st_pos != std::string::npos) ? st_pos : raw.size();
-    size_t as_pos = raw.rfind("Assistant:", end_r);
+    size_t as_pos = raw.find("\nAssistant:");
+    if (as_pos != std::string::npos && as_pos < end_r) {
+        as_pos += 1;
+    } else {
+        as_pos = raw.find("Assistant:");
+        if (as_pos >= end_r) as_pos = std::string::npos;
+    }
     if (as_pos != std::string::npos) {
         size_t s0 = as_pos + 10;
         if (s0 < end_r && raw[s0] == ' ') s0++;

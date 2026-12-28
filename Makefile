@@ -22,12 +22,13 @@ ifeq ($(PORTABLE),1)
 else
   OUT ?= build/shale
   ARCH_FLAGS ?= -march=ivybridge -mavx -mf16c -msse4.2
-  CFLAGS = $(CFLAGS_COMMON) $(ARCH_FLAGS) $(EXTRA_CFLAGS)
+  CFLAGS = $(CFLAGS_COMMON) $(ARCH_FLAGS) $(EXTRA_CFLAGS) -DSIL_HAVE_SERVER=1
+  SRCS += src/runtime/server.c
   ifeq ($(NO_OPENCL),1)
     CFLAGS += -DSIL_NO_OPENCL
   endif
   ifeq ($(OS),Windows_NT)
-    LDFLAGS = -lwinmm -lm
+    LDFLAGS = -lwinmm -lws2_32 -lm
   else
     LDFLAGS = -lpthread -ldl -lm
   endif

@@ -931,7 +931,7 @@ int eval_run_useful_ex(const char* model_path, const char* bpe_path,
             char qbuf[384], rdoc[384];
             extract_chat_question(REALUSE_HELP[i].ctx, qbuf, sizeof(qbuf));
             if (sil_rag_query(rag, qbuf, 1, rdoc, sizeof(rdoc)) > 0) {
-                snprintf(rag_ctx, sizeof(rag_ctx), "User: Context: %s\nQuestion: %s\nAssistant:", rdoc, qbuf);
+                snprintf(rag_ctx, sizeof(rag_ctx), "User: Context: %s\nQuestion: %s\nAssistant: ", rdoc, qbuf);
                 use_ctx = rag_ctx;
             }
         }
@@ -955,7 +955,7 @@ int eval_run_useful_ex(const char* model_path, const char* bpe_path,
             char qbuf[384], rdoc[384];
             extract_chat_question(pstr, qbuf, sizeof(qbuf));
             if (sil_rag_query(rag, qbuf, 1, rdoc, sizeof(rdoc)) > 0) {
-                snprintf(rag_prompt, sizeof(rag_prompt), "User: Context: %s\nQuestion: %s\nAssistant:", rdoc, qbuf);
+                snprintf(rag_prompt, sizeof(rag_prompt), "User: Context: %s\nQuestion: %s\nAssistant: ", rdoc, qbuf);
                 pstr = rag_prompt;
             }
         }
@@ -1262,7 +1262,7 @@ int eval_score_mc_tsv(const char* model_path, const char* bpe_path,
         if (m) sil_model_free(m);
         return 1;
     }
-    if (ctx_override >= 64 && ctx_override <= 4096) {
+    if (ctx_override >= 64 && ctx_override <= 8192) {
         m->cfg.max_seq_len = ctx_override;
     }
     const char* be = (backend_name && backend_name[0]) ? backend_name : "avx2_vnni";
@@ -1297,7 +1297,7 @@ int eval_score_mc_tsv(const char* model_path, const char* bpe_path,
     for (int c = 0; c < 8; c++) c_ftoks[c] = (int32_t*)malloc((size_t)tok_cap * sizeof(int32_t));
     char* line = NULL;
     size_t line_cap = 0, line_len = 0;
-    size_t txt_cap = 16384u;
+    size_t txt_cap = 65536u;
     char* prompt_buf = (char*)malloc(txt_cap);
     char* choice_buf = (char*)malloc(txt_cap);
     char* full_buf = (char*)malloc(txt_cap * 2u);
@@ -1484,7 +1484,7 @@ static int eval_gen_batch_run_file(const SilModel* m, const SilBpe* bpe, SilEngi
     int32_t* history = (int32_t*)malloc((size_t)tok_cap * sizeof(int32_t));
     char* line = NULL;
     size_t line_cap = 0, line_len = 0;
-    size_t txt_cap = 16384u;
+    size_t txt_cap = 65536u;
     size_t out_cap = 32768u;
     char* prompt_buf = (char*)malloc(txt_cap);
     char* out_buf = (char*)malloc(out_cap);
@@ -1519,13 +1519,24 @@ static int eval_gen_batch_run_file(const SilModel* m, const SilBpe* bpe, SilEngi
         *tab = '\0';
         const char* item_id = line;
         const char* p_esc = tab + 1;
-        size_t plen_raw = eval_unescape_tsv(p_esc, strlen(p_esc), prompt_buf, txt_cap);
+        size_t esc_len = strlen(p_esc);
+        if (esc_len + 1u > txt_cap) {
+            size_t new_cap = esc_len + 1024u;
+            char* nb = (char*)realloc(prompt_buf, new_cap);
+            if (!nb) {
+                fprintf(stderr, "[GEN-BATCH] OOM growing prompt_buf to %zu\n", new_cap);
+                break;
+            }
+            prompt_buf = nb;
+            txt_cap = new_cap;
+        }
+        size_t plen_raw = eval_unescape_tsv(p_esc, esc_len, prompt_buf, txt_cap);
 
         char* fmt = chat_fmt ? eval_format_chat_prompt(bpe, prompt_buf) : NULL;
         const char* use_p = fmt ? fmt : prompt_buf;
         size_t use_len = fmt ? strlen(fmt) : plen_raw;
 
-        int use_bos = (bpe->mode == BPE_MODE_SHALE || (bpe->add_bos && bpe->bos_id >= 0));
+        int use_bos = (bpe->add_bos && bpe->bos_id >= 0);
         int32_t off = use_bos ? 1 : 0;
         if (use_bos) ptoks[0] = bos;
         int32_t n_enc = bpe_encode(bpe, use_p, use_len, ptoks + off, tok_cap - off);
@@ -1802,7 +1813,7 @@ int eval_gen_batch_tsv(const char* model_path, const char* bpe_path,
         if (m) sil_model_free(m);
         return 1;
     }
-    if (ctx_override >= 64 && ctx_override <= 4096) {
+    if (ctx_override >= 64 && ctx_override <= 8192) {
         m->cfg.max_seq_len = ctx_override;
     }
     if (max_new < 1) max_new = 128;
@@ -1852,7 +1863,7 @@ int eval_gen_batch_server(const char* model_path, const char* bpe_path,
         if (m) sil_model_free(m);
         return 1;
     }
-    if (ctx_override >= 64 && ctx_override <= 4096) {
+    if (ctx_override >= 64 && ctx_override <= 8192) {
         m->cfg.max_seq_len = ctx_override;
     }
     if (max_new < 1) max_new = 128;
@@ -2098,7 +2109,7 @@ int eval_inspect_moe(const char* model_path, const char* bpe_path,
     int32_t n_cats = 0;
     char* line = NULL;
     size_t line_cap = 0, line_len = 0;
-    size_t txt_cap = 16384u;
+    size_t txt_cap = 65536u;
     char* txt_buf = (char*)malloc(txt_cap);
     int32_t* tok_tmp = (int32_t*)malloc((size_t)(win_max + 32) * sizeof(int32_t));
 

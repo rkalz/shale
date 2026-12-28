@@ -69,6 +69,7 @@ PACK_LICENSES: Dict[str, Tuple[str, str]] = {
     "rag_sports.txt": ("Public Domain / CC-BY-SA 4.0", "Curated rules/history cards & Wikipedia"),
     "rag_weather_meteorology.txt": ("Public Domain / CC-BY-SA 4.0", "NOAA/NWS meteorology refs, curated cards & Wikipedia"),
     "rag_world_religions.txt": ("Public Domain / CC-BY-SA 4.0", "Neutral comparative theology cards & Wikipedia"),
+    "rag_retro_sdks.txt": ("MIT / CC0 1.0 / CC-BY-SA 4.0", "Original legacy PC/Mac/console/handheld API, open homebrew SDK, period-native & cross-buildchain, and emulator/GDB reference cards + Wikipedia"),
     "rag_zoning_construction.txt": ("Public Domain / CC0 1.0 / CC-BY-SA 4.0", "U.S. zoning & construction cards (all 39 cities >500K), Strong Towns (CC-BY-SA 4.0), HUD PD&R (PD), arXiv abstracts (CC0) & Wikipedia"),
     "rag_urban_crime_homelessness.txt": ("Public Domain / CC0 1.0 / CC-BY-SA 4.0", "Federal/state/city crime, homelessness, judicial policy & recidivism cards, BJS/USSC/HUD PD refs, arXiv abstracts (CC0) & Wikipedia"),
 }
@@ -869,7 +870,7 @@ def main() -> int:
                "rag_frontier_blogs_local.txt", "rag_us_law.txt",
                "rag_medicine_biomed.txt", "rag_econ_finance.txt",
                "rag_sports.txt", "rag_weather_meteorology.txt",
-               "rag_world_religions.txt", "rag_zoning_construction.txt", "rag_urban_crime_homelessness.txt"):
+               "rag_world_religions.txt", "rag_retro_sdks.txt", "rag_zoning_construction.txt", "rag_urban_crime_homelessness.txt"):
         p = DATA_DIR / fn
         if p.exists() and (not partial or fn not in packs or int(packs[fn].get("bytes", -1)) != p.stat().st_size):
             txt = p.read_text(encoding="utf-8", errors="ignore")

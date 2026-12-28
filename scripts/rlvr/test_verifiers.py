@@ -239,6 +239,22 @@ class TestVerifiers(unittest.TestCase):
         self.assertFalse(oku)
         self.assertEqual(ru, -1.0)
 
+    def test_think_length_and_rep_penalty(self):
+        concise = "<think>6 * 7 = 42, so the answer is 42.</think>\n#### 42"
+        pen, rsn = V.think_length_and_rep_penalty(concise, len_target_chars=120, len_penalty=0.15, rep_penalty=0.25)
+        self.assertEqual(pen, 0.0)
+        self.assertEqual(rsn, "ok")
+
+        long_trace = "<think>" + ("Step A computes a value. " * 20) + "</think>\n#### 42"
+        pen_l, rsn_l = V.think_length_and_rep_penalty(long_trace, len_target_chars=200, len_penalty=0.15, rep_penalty=0.0)
+        self.assertGreater(pen_l, 0.0)
+        self.assertIn("len=", rsn_l)
+
+        loop_trace = "<think>\n4(x + 7)(2 - x) = 4(x + 7/2)\n4(x + 7)(2 - x) = 4(x + 7/2)\n4(x + 7)(2 - x) = 4(x + 7/2)\n</think>\n#### 0"
+        pen_r, rsn_r = V.think_length_and_rep_penalty(loop_trace, len_target_chars=600, len_penalty=0.15, rep_penalty=0.25)
+        self.assertGreaterEqual(pen_r, 0.25)
+        self.assertIn("rep_line>=3", rsn_r)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

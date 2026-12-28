@@ -13,6 +13,7 @@
 #include "backends/vulkan_wmma/vk_wmma_engine.h"
 #include "runtime/speculative.h"
 #include "runtime/rag.h"
+#include "runtime/grammar.h"
 #include "eval/eval.h"
 #include "train/crema.h"
 
@@ -2293,22 +2294,29 @@ int cmd_self_test(void) {
         SilRagIndex* idx = sil_rag_load_buffer(rag_docs, strlen(rag_docs));
         char hit[256] = {0};
         char hit_mmap[256] = {0};
+        char hit_stream[256] = {0};
         int n_hits = idx ? sil_rag_query(idx, q, 1, hit, sizeof(hit)) : 0;
         const char* tmp_rag = "shale_selftest_rag.silrag";
         int save_ok = idx ? (sil_rag_save(idx, tmp_rag) == 0) : 0;
         SilRagIndex* idx2 = save_ok ? sil_rag_load(tmp_rag) : NULL;
+        SilRagIndex* idx3 = save_ok ? sil_rag_open_stream(tmp_rag) : NULL;
         int n_hits2 = idx2 ? sil_rag_query(idx2, q, 1, hit_mmap, sizeof(hit_mmap)) : 0;
-        int rag_ok = (idx && idx2 &&
+        int n_hits3 = idx3 ? sil_rag_query(idx3, q, 1, hit_stream, sizeof(hit_stream)) : 0;
+        int rag_ok = (idx && idx2 && idx3 &&
                       sil_rag_doc_count(idx) == 3 &&
                       sil_rag_doc_count(idx2) == 3 &&
-                      n_hits == 1 && n_hits2 == 1 &&
+                      sil_rag_doc_count(idx3) == 3 &&
+                      n_hits == 1 && n_hits2 == 1 && n_hits3 == 1 &&
                       strstr(hit, "Photosynthesis") != NULL &&
-                      strcmp(hit, hit_mmap) == 0);
-        printf("  [%s] %-34s | docs=%d hits=%d mmap_parity=%d\n",
-               rag_ok ? "PASS" : "FAIL", "BM25 RAG & .silrag mmap query",
+                      strcmp(hit, hit_mmap) == 0 &&
+                      strcmp(hit, hit_stream) == 0);
+        printf("  [%s] %-34s | docs=%d hits=%d mmap_parity=%d stream_parity=%d\n",
+               rag_ok ? "PASS" : "FAIL", "BM25 RAG & .silrag v2 mmap/stream",
                idx ? sil_rag_doc_count(idx) : 0, n_hits,
-               (n_hits == n_hits2 && strcmp(hit, hit_mmap) == 0) ? 1 : 0);
+               (n_hits == n_hits2 && strcmp(hit, hit_mmap) == 0) ? 1 : 0,
+               (n_hits == n_hits3 && strcmp(hit, hit_stream) == 0) ? 1 : 0);
         if (!rag_ok) failures++;
+        sil_rag_free(idx3);
         sil_rag_free(idx2);
         sil_rag_free(idx);
         remove(tmp_rag);
@@ -2841,6 +2849,32 @@ int cmd_self_test(void) {
         int cfail = sil_crema_run_ablation_test(0);
         printf("  [%s] %-34s\n", cfail == 0 ? "PASS" : "FAIL", "CREMA Score-Centred KL-to-EMA");
         if (cfail != 0) failures++;
+    }
+
+    if (failures == 0) {
+        int gok = 1;
+        SilGrammarState gs;
+        const char* js_ok = "{\"a\":1,\"b\":[true,null,\"hi\\n\"]}";
+        sil_grammar_init(&gs, SIL_GRAMMAR_JSON);
+        if (!sil_grammar_step_bytes(&gs, js_ok, strlen(js_ok)) || !sil_grammar_can_stop(&gs)) gok = 0;
+        sil_grammar_init(&gs, SIL_GRAMMAR_JSON);
+        if (sil_grammar_step_bytes(&gs, "{a:1}", 5u)) gok = 0;
+        sil_grammar_init(&gs, SIL_GRAMMAR_JSON);
+        if (sil_grammar_step_bytes(&gs, "{\"a\":1,}", 8u)) gok = 0;
+
+        const char* sr_ok1 = "<think>plan</think>\nFile: src/a.c\n<<<<<<< SEARCH\nx = 1;\n=======\nx = 2;\n>>>>>>> REPLACE\n";
+        const char* sr_ok2 = "File: a.py\n<<<<<<< SEARCH\na\n=======\nb\n>>>>>>> REPLACE\n";
+        const char* sr_pre = "File: a.py\n<<<<<<< SEARCH\na\n=======\nb\n";
+        sil_grammar_init(&gs, SIL_GRAMMAR_SEARCH_REPLACE);
+        if (!sil_grammar_step_bytes(&gs, sr_ok1, strlen(sr_ok1)) || !sil_grammar_can_stop(&gs)) gok = 0;
+        sil_grammar_init(&gs, SIL_GRAMMAR_SEARCH_REPLACE);
+        if (!sil_grammar_step_bytes(&gs, sr_ok2, strlen(sr_ok2)) || !sil_grammar_can_stop(&gs)) gok = 0;
+        sil_grammar_init(&gs, SIL_GRAMMAR_SEARCH_REPLACE);
+        if (sil_grammar_step_bytes(&gs, "Here is the fix:", 16u)) gok = 0;
+        sil_grammar_init(&gs, SIL_GRAMMAR_SEARCH_REPLACE);
+        if (!sil_grammar_step_bytes(&gs, sr_pre, strlen(sr_pre)) || sil_grammar_can_stop(&gs)) gok = 0;
+        printf("  [%s] %-34s\n", gok ? "PASS" : "FAIL", "Constrained grammar (JSON + SEARCH/REPLACE)");
+        if (!gok) failures++;
     }
 
     if (failures == 0) {

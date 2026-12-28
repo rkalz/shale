@@ -223,7 +223,8 @@
       </div>
       <div class="chat-box">
         <div class="chat-ctl">
-          <select id="chModel" title="Model (.sil)"></select>
+          <select id="chModel" title="Model (.sil), newest first"></select>
+          <label class="sub" style="display:flex;align-items:center;gap:4px" title="Show superseded &amp; older checkpoints"><input type="checkbox" id="chShowAll"> All models</label>
           <select id="chBpe" title="Tokenizer (.silbpe)"></select>
           <select id="chBe" title="Backend">
             <option value="rdna3" selected>RX 7900 XTX (rdna3)</option>
@@ -645,23 +646,40 @@ async function poll() {
   setTimeout(poll, 1000);
 }
 
+function isSupersededModel(name) {
+  const n = (name || '').toLowerCase();
+  if (n.endsWith('_q4.sil')) return true;
+  if (n.includes('_chat') || n.includes('_grpo') || n.includes('_crema')) {
+    return n.includes('300m') || n.includes('_v6_') || n.includes('_v5_') || n.includes('_v4_') ||
+           n.includes('_v3_') || n.includes('_v2_') || n.includes('_v1_');
+  }
+  return n.includes('_base') || n.includes('_s1') || n.includes('_s2') || n.includes('_s3') ||
+         n.includes('_step') || n.includes('_anneal') || n.includes('_wsm') || n.includes('_p1') ||
+         n.includes('_sft') || n.includes('_rft') || n.includes('_orpo') || n.includes('_think') ||
+         n.includes('300m') || n.includes('_v6_') || n.includes('_v5_') || n.includes('_v4_') ||
+         n.includes('_v3_') || n.includes('_v2_') || n.includes('_v1_');
+}
 let chatBusy = false, chatInitDone = false;
-function syncChatDropdowns(d) {
-  const ms = (d.models || []).map(m => m.name).filter(n => n.endsWith('.sil') && !n.includes('_fp32.sil') && !n.includes('_ckpt_'));
+function syncChatDropdowns(d, force = false) {
+  const showAll = $('chShowAll') ? $('chShowAll').checked : false;
+  const allMs = (d.models || [])
+    .filter(m => m.name && m.name.endsWith('.sil') && !m.name.includes('_fp32.sil') && !m.name.includes('_ckpt_'))
+    .slice()
+    .sort((a, b) => ((b.mtime || 0) - (a.mtime || 0)) || a.name.localeCompare(b.name));
+  let ms = showAll ? allMs : allMs.filter(m => !isSupersededModel(m.name));
+  if (!showAll && ms.length < 2 && allMs.length > 0) ms = allMs.slice(0, Math.min(3, allMs.length));
   const bs = d.bpes || [];
-  const msKey = ms.join('|'), bsKey = bs.join('|');
+  const msKey = (showAll ? '1:' : '0:') + ms.map(m => `${m.name}@${m.mtime || 0}`).join('|'), bsKey = bs.join('|');
   const mSel = $('chModel'), bSel = $('chBpe');
-  if (mSel.dataset.k !== msKey) {
+  if (force || mSel.dataset.k !== msKey) {
     const prev = mSel.value;
     mSel.dataset.k = msKey;
-    mSel.innerHTML = ms.map(n => `<option value="${esc(n)}">${esc(n)}</option>`).join('');
-    if (ms.includes(prev)) mSel.value = prev;
-    else {
-      const pref = ms.find(n => n.includes('300m_v1_orpo_t158')) || ms.find(n => n.includes('v6_orpo_t158')) ||
-                   ms.find(n => n.includes('v6_sft2_t158')) || ms.find(n => n.includes('v6_sft_t158')) ||
-                   ms.find(n => n.includes('t158')) || ms[0];
-      if (pref) mSel.value = pref;
-    }
+    mSel.innerHTML = ms.map(m => {
+      const lbl = m.modified ? `${m.name} (${m.modified})` : m.name;
+      return `<option value="${esc(m.name)}" title="${esc(lbl)}">${esc(lbl)}</option>`;
+    }).join('');
+    if (ms.some(m => m.name === prev)) mSel.value = prev;
+    else if (ms.length > 0) mSel.value = ms[0].name;
     if (!chatInitDone) {
       const cf = $('chChatFmt'), mn = mSel.value || '';
       if (cf) cf.checked = !(mn.includes('_base') || mn.includes('_s1') || mn.includes('_s2') || mn.includes('_s3') || mn.includes('_step'));
@@ -699,6 +717,7 @@ function autoPickBpe() {
   if (cf) cf.checked = !(mn.includes('_base') || mn.includes('_s1') || mn.includes('_s2') || mn.includes('_s3') || mn.includes('_step'));
 }
 $('chModel').onchange = autoPickBpe;
+if ($('chShowAll')) $('chShowAll').onchange = () => { if (lastData) syncChatDropdowns(lastData, true); };
 function addChatMsg(cls, text, st) {
   const el = document.createElement('div');
   el.className = 'msg ' + cls;
