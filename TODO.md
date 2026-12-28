@@ -20,3 +20,11 @@
 
 - [ ] **Add shorthand aliases & core terms to `rag_retro_sdks.txt` cards** — Include standard abbreviations (`PlayStation 2 (PS2)`, `PlayStation 1 (PS1)`, `GameCube (GCN)`, `PS3`, `N64`) and core terms (`hardware`, `libraries`, `SDK`) so abbreviation queries hit the dedicated console card instead of off-topic docs.
 - [ ] **Split multi-console umbrella cards (`Open Console SDKs I/II`)** — Break them into per-console cards (or concise entries) so no console sits past the per-doc retrieval cutoff.
+
+## Held-Out QA / RAG Eval Suite (Strictly Eval-Only — NEVER Train On)
+
+- [x] **Stage 500-item held-out QA/RAG eval pack** in `F:\shale-data\evals\qa\` via `scripts/eval/prepare_qa_evals.py` (`strictly_eval_only: true` in `manifest_qa.json`):
+  - `nq_open_val_200.jsonl` (`200` items, `google-research-datasets/nq_open` validation)
+  - `hotpot_distractor_val_150.jsonl` (`150` items, `hotpotqa/hotpot_qa` distractor validation)
+  - `coqa_multiturn_val_150.jsonl` (`30` conversations × `5` turns = `150` turns, `stanfordnlp/coqa` validation)
+- [ ] **Track `EM / F1 / Contains` + `False-Refusal %` on Wave 15 checkpoints** via `scripts/eval/run_qa_eval.py` (with and without `--rag`).
