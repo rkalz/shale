@@ -25,6 +25,7 @@ typedef struct {
     int     dual_fp16;      /* 1 = compress dual-GPU weight/grad host sync via FP16 */
     int     grad_ckpt;      /* 1 = layer activation checkpointing (recompute in backward) */
     int     use_muon;       /* 0 = AdamW, 1 = Hybrid Muon (NS5) + AdamW, 2 = NorMuon */
+    float   muon_asm_scale; /* >0 enables Angle-Scheduled Muon (arXiv:2612.34357); 0 = off */
     int     lr_sched;       /* 0 = cosine, 1 = wsd, 2 = decay (linear cooldown), 3 = constant (plateau) */
     int     ckpt_every;     /* save .silckpt every N steps (0 = final only if out_prefix != NULL) */
     int     eval_every;     /* run intermediate CPU eval every N steps (0 = off) */

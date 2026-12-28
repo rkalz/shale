@@ -7,13 +7,14 @@ int main(int argc, char** argv) {
                "  --self-test\n"
                "  --self-test-kv                         (CPU-only .silkv prompt-prefix snapshot parity check)\n"
                "  --self-test-crema                      (CPU-only CREMA 4-way off-policy ablation + EMA check)\n"
+               "  --self-test-asm                        (CPU-only Angle-Scheduled Muon invariance + ablation check)\n"
                "  --train-bpe <corpus> <out_bpe> [vocab=4096] [max_mb=4]\n"
                "  --build-rag-index <in.txt[,...]> <out.silrag>\n"
                "  --train-check\n"
                "  --train-check-dual\n"
                "  --train <corpus> <bpe> <out_prefix> [--size 2m|13m|25m|50m|85m|125m|300m|moe1.3b|moe1.5b] [--steps N] [--batch N] [--seq-len N] [--max-seq N]\n"
                "          [--grad-accum K] [--dual-gpu] [--hd4000-ga M] [--dual-fp16] [--grad-ckpt] [--qat] [--qat-after N] [--sft] [--orpo] [--orpo-lambda F] [--grpo] [--grpo-clip F] [--crema-beta F] [--crema-ref fp32.sil] [--crema-kl-clip F] [--crema-no-center]\n"
-               "          [--subln] [--opt adamw|muon|normuon] [--qknorm] [--vres] [--softcap] [--attnres] [--seed U] [--lr-sched wsd|cosine|decay|constant] [--lr F] [--min-lr F]\n"
+               "          [--subln] [--opt adamw|muon|normuon] [--muon-asm] [--muon-asm-scale F] [--qknorm] [--vres] [--softcap] [--attnres] [--seed U] [--lr-sched wsd|cosine|decay|constant] [--lr F] [--min-lr F]\n"
                "          [--data-offset U64] [--data-len U64] [--rho-keep F] [--rho-after N] [--rho-ref-loss file.silloss] [--mtp] [--mtp-weight F] [--mtp-warmup N]\n"
                "          [--moe-experts N] [--moe-top-k N] [--moe-dff N] [--moe-shared-dff N] [--moe-first-layer N] [--moe-bias-lr F]\n"
                "          [--ckpt-every N] [--eval-every N] [--eval-corpus path] [--resume file.silckpt]\n"
@@ -90,6 +91,13 @@ int main(int argc, char** argv) {
         if (mb) sil_model_free(mb);
         if (!ema_ok) fail = 1;
         printf("[SELF-TEST-CREMA] %s\n", fail == 0 ? "ALL CHECKS PASSED" : "FAILED");
+        return fail;
+    }
+
+    if (strcmp(argv[1], "--self-test-asm") == 0) {
+        printf("[SELF-TEST-ASM] Running Angle-Scheduled Muon (arXiv:2612.34357) CPU ablation checks...\n");
+        int fail = sil_muon_asm_run_ablation_test(1);
+        printf("[SELF-TEST-ASM] %s\n", fail == 0 ? "ALL CHECKS PASSED" : "FAILED");
         return fail;
     }
 

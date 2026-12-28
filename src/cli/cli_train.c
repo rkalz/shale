@@ -28,6 +28,7 @@ int cli_cmd_train(int argc, char** argv) {
         int crema_no_center = 0;
         const char* crema_ref_path = NULL;
         int use_muon = 0;
+        float muon_asm_scale = 0.0f;
         int use_subln = 0;
         uint32_t arch_flags = 0;
         uint32_t custom_seed = 0;
@@ -125,6 +126,8 @@ int cli_cmd_train(int argc, char** argv) {
                 else if (strcmp(opt_s, "muon") == 0) use_muon = 1;
                 else use_muon = 0;
             }
+            else if (strcmp(argv[i], "--muon-asm") == 0) { if (muon_asm_scale <= 0.0f) muon_asm_scale = 10.0f; }
+            else if (strcmp(argv[i], "--muon-asm-scale") == 0 && i + 1 < argc) { muon_asm_scale = (float)atof(argv[++i]); }
             else if (strcmp(argv[i], "--ckpt-every") == 0 && i + 1 < argc) { ckpt_every = atoi(argv[++i]); }
             else if (strcmp(argv[i], "--ckpt-keep") == 0 && i + 1 < argc) { ckpt_keep = atoi(argv[++i]); }
             else if (strcmp(argv[i], "--eval-every") == 0 && i + 1 < argc) { eval_every = atoi(argv[++i]); }
@@ -292,6 +295,7 @@ int cli_cmd_train(int argc, char** argv) {
         opts.dual_fp16    = dual_fp16;
         opts.grad_ckpt    = grad_ckpt;
         opts.use_muon     = use_muon;
+        opts.muon_asm_scale = muon_asm_scale;
         opts.lr_sched     = lr_sched;
         opts.ckpt_every   = ckpt_every;
         opts.eval_every   = eval_every;

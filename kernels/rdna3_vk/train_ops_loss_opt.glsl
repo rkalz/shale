@@ -374,10 +374,12 @@ void main() {
 
 /* ============================================================================
  * 22. OP_NORMUON_APPLY: NorMuon (arXiv:2510.05491) row-wise variance normalization
- *     + Muon aspect-ratio scaling + decoupled weight decay
+ *     + Muon aspect-ratio scaling + optional ASM (arXiv:2612.34357) + decoupled weight decay
  *     p0 = M, p1 = N, p2 = asuint(lr), p3 = asuint(wd), p4 = asuint(beta2),
- *     p5 = use_normuon (0=raw Muon, 1=NorMuon), p6 = asuint(muon_scale)
- *     b0 = O[batch,M,N] (orthogonalized), b1 = W[batch,M,N], b2 = v_row[batch,M]
+ *     p5 = use_normuon (0=raw Muon, 1=NorMuon), p6 = asuint(muon_scale), p7 = asuint(bc2),
+ *     p8 = asuint(asm_scale), p9 = frob_idx, p10 = frob_stride
+ *     b0 = O[batch,M,N] (orthogonalized), b1 = W[batch,M,N], b2 = v_row[batch,M],
+ *     b3 = pe_frob[] ([0..fstr-1]=||W||_F^2, [fstr..2*fstr-1]=||O||_F^2)
  *     Dispatch: (M, batch, 1)
  * ============================================================================ */
 #elif defined(OP_NORMUON_APPLY)
@@ -396,7 +398,18 @@ void main() {
     uint tid = gl_LocalInvocationID.x;
     uint base = rg * N;
 
-    float scale_r = ms;
+    float asm_scale = uintBitsToFloat(pc.p8);
+    float ms_eff = ms;
+    if (asm_scale > 0.0) {
+        uint fidx = pc.p9 + gl_WorkGroupID.y;
+        uint fstr = pc.p10;
+        float w_norm = sqrt(max(LD_F(b3, fidx), 0.0));
+        float o_norm = sqrt(max(LD_F(b3, fstr + fidx), 0.0));
+        if (w_norm > 1e-8 && o_norm > 1e-8) {
+            ms_eff = asm_scale * (w_norm / o_norm);
+        }
+    }
+    float scale_r = ms_eff;
     if (use_nm != 0u) {
         float ss = 0.0;
         for (uint c = tid; c < N; c += 256u) {
@@ -410,7 +423,7 @@ void main() {
         /* Match expected semi-orthogonal row RMS: sqrt(1 / max(M, N)), clamped to prevent dead-row spikes */
         float rms_ref = inversesqrt(float(max(M, N)));
         float ratio = clamp(rms_ref / (sqrt(max(vr_hat, 0.0)) + 1e-6), 0.25, 2.0);
-        scale_r = ms * ratio;
+        scale_r = ms_eff * ratio;
     }
 
     float decay = 1.0 - lr * wd;

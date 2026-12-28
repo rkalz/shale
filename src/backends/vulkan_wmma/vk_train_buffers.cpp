@@ -117,8 +117,9 @@ void vk_train_alloc_buffers(VkTrainState& s) {
             s.pe_f16_B[i] = s.pe_blk_f16_B.sub((VkDeviceSize)i * f16b_slot_b, f16b_slot_b);
         }
         uint32_t pe_cnt_max = (s.pe_slots > E) ? s.pe_slots : E;
+        s.pe_frob_stride = pe_cnt_max;
         ctx.alloc_buf(&s.pe_part, (VkDeviceSize)pe_cnt_max * 256ULL * 4ULL);
-        ctx.alloc_buf(&s.pe_frob, (VkDeviceSize)pe_cnt_max * 4ULL);
+        ctx.alloc_buf(&s.pe_frob, (VkDeviceSize)pe_cnt_max * 2ULL * 4ULL);
         uint32_t aol_stride = (max_g > 1024u) ? max_g : 1024u;
         ctx.alloc_buf(&s.pe_aol_s, (VkDeviceSize)pe_cnt_max * aol_stride * 4ULL);
     }

@@ -440,6 +440,12 @@ int cmd_self_test(void) {
     }
 
     if (failures == 0) {
+        int afail = sil_muon_asm_run_ablation_test(0);
+        printf("  [%s] %-34s\n", afail == 0 ? "PASS" : "FAIL", "Angle-Scheduled Muon (ASM)");
+        if (afail != 0) failures++;
+    }
+
+    if (failures == 0) {
         int gok = 1;
         SilGrammarState gs;
         const char* js_ok = "{\"a\":1,\"b\":[true,null,\"hi\\n\"]}";

@@ -14,6 +14,7 @@
 #endif
 #include "train/train.h"
 #include "train/crema.h"
+#include "train/muon_asm.h"
 #include "eval/eval.h"
 #include "backends/d3d12_pc/d3d12_pc_engine.h"
 #include "backends/vulkan_wmma/vk_wmma_engine.h"

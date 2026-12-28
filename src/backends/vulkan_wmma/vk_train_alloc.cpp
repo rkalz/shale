@@ -196,6 +196,7 @@ bool vk_train_parse_and_init_weights(VkTrainState& s, const char* spv_dir) {
     s.mtp_weight = (opts->mtp_weight > 0.0f) ? opts->mtp_weight : 0.3f;
     s.ar_s_blk = (uint32_t)sil_attnres_block_size((int32_t)s.L);
     s.muon_mode = opts->use_muon;
+    s.muon_asm_scale = (opts->muon_asm_scale > 0.0f) ? opts->muon_asm_scale : 0.0f;
     s.persist_exp_w16 = (s.use_moe && s.n_moe_layers > 0u && s.muon_mode != 0);
 
     if ((s.BS & 15u) || (s.d & 15u) || (s.qdim & 15u) || (s.kvdim & 15u) || (s.dff & 15u) || s.hd > 128u ||
@@ -226,7 +227,8 @@ bool vk_train_parse_and_init_weights(VkTrainState& s, const char* spv_dir) {
 
     printf("[VK-TRAIN] %s | WMMA 128x128 FP16->FP32 | Wave32 FlashAttn | opt=%s | qat=%d (warmup=%d) | grad_ckpt=%d(sac_full=%u) | ce_chunk=%u | doc=%d | rho=%.2f(drop=%.2f)%s | mtp=%d(w=%.2f) | flags=0x%x\n",
            s.ctx.dev_props.deviceName,
-           (s.muon_mode == 2) ? "normuon(polar-express)" : ((s.muon_mode == 1) ? "muon(polar-express)" : "adamw"),
+           (s.muon_mode == 2) ? (s.muon_asm_scale > 0.0f ? "normuon+asm(polar-express)" : "normuon(polar-express)") :
+                                ((s.muon_mode == 1) ? (s.muon_asm_scale > 0.0f ? "muon+asm(polar-express)" : "muon(polar-express)") : "adamw"),
            opts->qat_t158, opts->qat_warmup, s.use_grad_ckpt ? 1 : 0, s.sac_full_n, s.ce_chunk,
            s.use_doc_mask ? 1 : 0,
            s.use_rho ? opts->rho_keep : 1.0f, s.use_rho ? s.rho_drop_top : 0.0f, s.use_rho_ref ? "(ref)" : "",
