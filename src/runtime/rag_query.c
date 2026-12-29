@@ -48,6 +48,7 @@ static float rag_title_boost(const RagTokList* raw_q,
     int t_tot = 0;
     int t_hit = 0;
     float title_idf2 = 0.0f;
+    float sec_idf2 = 0.0f;
     int digit_mismatch = 0;
 
     int q_has_digit = 0;
@@ -59,9 +60,14 @@ static float rag_title_boost(const RagTokList* raw_q,
     }
 
     if (has_title) {
+        const char* pptr = NULL;
+        const char* sptr = NULL;
+        size_t plen = 0u, slen = 0u;
+        rag_split_title_section(tptr, tlen, &pptr, &plen, &sptr, &slen);
+
         RagTokList ttoks;
         ttoks.n_toks = 0;
-        rag_tokenize_with_digits(tptr, tlen, 0, rag_toklist_cb, &ttoks);
+        rag_tokenize_with_digits(pptr, plen, 0, rag_toklist_cb, &ttoks);
         t_tot = ttoks.n_toks;
         for (int i = 0; i < ttoks.n_toks; i++) {
             const char* tk = ttoks.toks[i];
@@ -74,6 +80,17 @@ static float rag_title_boost(const RagTokList* raw_q,
             int qi = rag_toklist_contains(qtoks, tk, tl);
             if (qi >= 0 && qidf2[qi] > 0.0f) {
                 title_idf2 += qidf2[qi];
+            }
+        }
+        if (slen > 0u) {
+            RagTokList sectoks;
+            sectoks.n_toks = 0;
+            rag_tokenize(sptr, slen, rag_toklist_cb, &sectoks);
+            for (int i = 0; i < sectoks.n_toks; i++) {
+                int qi = rag_toklist_contains(qtoks, sectoks.toks[i], sectoks.lens[i]);
+                if (qi >= 0 && qidf2[qi] > 0.0f) {
+                    sec_idf2 += qidf2[qi];
+                }
             }
         }
     }
@@ -110,9 +127,11 @@ static float rag_title_boost(const RagTokList* raw_q,
     }
 
     float title_cov = (tot_idf2 > 0.0f) ? (title_idf2 / tot_idf2) : 0.0f;
+    float sec_cov = (tot_idf2 > 0.0f) ? (sec_idf2 / tot_idf2) : 0.0f;
     float title_prec = (t_tot > 0) ? ((float)t_hit / (float)t_tot) : 0.0f;
     float subj_cov = (tot_idf2 > 0.0f) ? (subj_idf2 / tot_idf2) : 0.0f;
     if (title_cov > 1.0f) title_cov = 1.0f;
+    if (sec_cov > 1.0f) sec_cov = 1.0f;
     if (subj_cov > 1.0f) subj_cov = 1.0f;
     *out_title_prec = title_prec;
 
@@ -121,7 +140,9 @@ static float rag_title_boost(const RagTokList* raw_q,
         prec_w *= 0.30f;
         title_cov *= 0.45f;
     }
-    float mult = 1.0f + 1.6f * title_cov + 1.4f * prec_w * (t_hit > 0 ? 1.0f : 0.0f) + 0.5f * subj_cov;
+    float title_cov_w = (0.35f + 0.65f * title_prec) * title_cov;
+    float sec_boost = 0.45f * (0.25f + 0.75f * title_prec) * sec_cov;
+    float mult = 1.0f + 1.6f * title_cov_w + 1.4f * prec_w * (t_hit > 0 ? 1.0f : 0.0f) + 0.5f * subj_cov + sec_boost;
     if (digit_mismatch) mult *= 0.45f;
     return mult;
 }
@@ -245,7 +266,7 @@ static int rag_score_candidates(const SilRagIndex* idx, const char* query,
 
     const float k1 = 1.2f;
     const float b  = 0.75f;
-    const float idf_max = (float)log(1.0 + ((double)idx->n_docs + 0.5) / 0.5);
+    const float idf_max = (float)log(1.0 + ((double)idx->n_docs + 0.5) / 1.5);
     float qidf2[64];
     float tot_idf2 = 0.0f;
     int n_in_vocab = 0;
@@ -451,7 +472,8 @@ static int rag_score_candidates(const SilRagIndex* idx, const char* query,
                 cov_ok = (ch->cov >= 0.55f || (ch->title_prec >= 0.90f && n_oov == 0));
             } else {
                 cov_ok = ((ch->cov >= 0.42f && ch->matched_cnt >= 2) ||
-                          (ch->title_prec >= 0.75f && ch->cov >= 0.35f && n_oov == 0 && ch->matched_cnt >= 2));
+                          (ch->title_prec >= 0.75f && ch->cov >= 0.35f && n_oov == 0 && ch->matched_cnt >= 2) ||
+                          (ch->title_prec >= 0.90f && ch->cov >= 0.45f && ch->matched_cnt >= 1));
             }
             if (!cov_ok) continue;
             if (kept > 0 && ch->score < 0.32f * best_score) continue;
@@ -468,6 +490,152 @@ static int rag_contains_doc(const int32_t* ids, int n, int32_t d) {
         if (ids[i] == d) return 1;
     }
     return 0;
+}
+
+static uint64_t rag_fnv1a_ci(const char* s, size_t len) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0u; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + ('a' - 'A'));
+        h ^= (uint64_t)c;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static size_t rag_read_doc_prefix(const SilRagIndex* idx, int32_t doc_id, char* out, size_t cap) {
+    if (!out || cap <= 1u || doc_id < 0 || doc_id >= idx->n_docs) return 0u;
+    size_t max_take = cap - 1u;
+    if (idx->fmt == RAG_FMT_STREAM) {
+        FILE* f = idx->fp;
+        const SilRagHeader* h = &idx->shdr;
+        uint64_t off = 0ULL;
+        uint32_t dl = 0u;
+        if (rag_fseek64(f, h->off_doc_off + (uint64_t)doc_id * sizeof(uint64_t)) != 0 ||
+            fread(&off, sizeof(uint64_t), 1, f) != 1 ||
+            rag_fseek64(f, h->off_doc_len + (uint64_t)doc_id * sizeof(uint32_t)) != 0 ||
+            fread(&dl, sizeof(uint32_t), 1, f) != 1) {
+            out[0] = '\0';
+            return 0u;
+        }
+        size_t take = ((size_t)dl < max_take) ? (size_t)dl : max_take;
+        if (take > 0u && off + take <= h->arena_len &&
+            rag_fseek64(f, h->off_arena + off) == 0 &&
+            fread(out, 1, take, f) == take) {
+            out[take] = '\0';
+            return take;
+        }
+        out[0] = '\0';
+        return 0u;
+    }
+    const char* doc = idx->arena + idx->doc_off[doc_id];
+    size_t dlen = (size_t)idx->doc_len[doc_id];
+    size_t take = (dlen < max_take) ? dlen : max_take;
+    if (take > 0u) memcpy(out, doc, take);
+    out[take] = '\0';
+    return take;
+}
+
+static void rag_doc_header_info(const SilRagIndex* idx, int32_t doc_id, const RagTokList* qtoks,
+                                uint64_t* out_full_hash, uint64_t* out_prim_hash, int* out_sec_hit) {
+    char hbuf[201];
+    size_t hlen = rag_read_doc_prefix(idx, doc_id, hbuf, sizeof(hbuf));
+    *out_full_hash = 0ULL;
+    *out_prim_hash = 0ULL;
+    *out_sec_hit = 0;
+    if (hlen == 0u) return;
+
+    size_t fspan = (hlen < 96u) ? hlen : 96u;
+    if (hbuf[0] == '[') {
+        size_t lim = (hlen < 190u) ? hlen : 190u;
+        for (size_t i = 1u; i < lim; i++) {
+            if (hbuf[i] == '\n') break;
+            if (hbuf[i] == ']') { fspan = i + 1u; break; }
+        }
+    }
+    *out_full_hash = rag_fnv1a_ci(hbuf, fspan);
+
+    const char* tptr = NULL;
+    size_t tlen = 0u;
+    if (rag_extract_title_span(hbuf, hlen, &tptr, &tlen)) {
+        const char* pptr = NULL;
+        const char* sptr = NULL;
+        size_t plen = 0u, slen = 0u;
+        rag_split_title_section(tptr, tlen, &pptr, &plen, &sptr, &slen);
+        *out_prim_hash = rag_fnv1a_ci(pptr, plen);
+        if (slen > 0u && qtoks && qtoks->n_toks > 0) {
+            RagTokList stoks;
+            stoks.n_toks = 0;
+            rag_tokenize(sptr, slen, rag_toklist_cb, &stoks);
+            for (int i = 0; i < stoks.n_toks; i++) {
+                if (rag_toklist_contains(qtoks, stoks.toks[i], stoks.lens[i]) >= 0) {
+                    *out_sec_hit = 1;
+                    break;
+                }
+            }
+        }
+    } else {
+        *out_prim_hash = *out_full_hash;
+    }
+}
+
+static int rag_doc_matches_any(const SilRagIndex* idx, int32_t doc_id, const RagTokList* req) {
+    if (!req || req->n_toks <= 0) return 1;
+    char dbuf[1025];
+    size_t dlen = rag_read_doc_prefix(idx, doc_id, dbuf, sizeof(dbuf));
+    if (dlen == 0u) return 0;
+    RagTokList dtoks;
+    dtoks.n_toks = 0;
+    rag_tokenize(dbuf, dlen, rag_toklist_cb, &dtoks);
+    for (int i = 0; i < req->n_toks; i++) {
+        if (rag_toklist_contains(&dtoks, req->toks[i], req->lens[i]) >= 0) return 1;
+    }
+    return 0;
+}
+
+static void rag_select_diverse(const SilRagIndex* idx, const RagHit* pool, int np,
+                               const RagTokList* qtoks, int top_k,
+                               int32_t* best_ids, int* n_win_io) {
+    uint64_t full_hashes[8] = {0};
+    uint64_t prim_hashes[8] = {0};
+    int sec_hits[8] = {0};
+    int n_win = *n_win_io;
+    for (int k = 0; k < n_win && k < 8; k++) {
+        rag_doc_header_info(idx, best_ids[k], qtoks, &full_hashes[k], &prim_hashes[k], &sec_hits[k]);
+    }
+    float top_score = (np > 0) ? pool[0].score : 0.0f;
+
+    /* Pass 1: unique full header, max 1 chunk per primary title (or 2 complementary chunks if top_k >= 3) */
+    for (int i = 0; i < np && n_win < top_k; i++) {
+        int32_t did = pool[i].doc_id;
+        if (rag_contains_doc(best_ids, n_win, did)) continue;
+        uint64_t fh = 0ULL, ph = 0ULL;
+        int sh = 0;
+        rag_doc_header_info(idx, did, qtoks, &fh, &ph, &sh);
+        int dup_full = 0;
+        int prim_cnt = 0;
+        int prev_sh = 0;
+        for (int k = 0; k < n_win; k++) {
+            if (fh != 0ULL && full_hashes[k] == fh) { dup_full = 1; break; }
+            if (ph != 0ULL && prim_hashes[k] == ph) { prim_cnt++; prev_sh |= sec_hits[k]; }
+        }
+        if (dup_full) continue;
+        if (prim_cnt == 0 ||
+            (prim_cnt == 1 && top_k >= 3 && (sh || prev_sh) && pool[i].score >= 0.75f * top_score)) {
+            best_ids[n_win] = did;
+            full_hashes[n_win] = fh;
+            prim_hashes[n_win] = ph;
+            sec_hits[n_win] = sh;
+            n_win++;
+        }
+    }
+    /* Pass 2: backfill remaining slots from gated hits if fewer than top_k distinct titles passed */
+    for (int i = 0; i < np && n_win < top_k; i++) {
+        if (!rag_contains_doc(best_ids, n_win, pool[i].doc_id)) {
+            best_ids[n_win++] = pool[i].doc_id;
+        }
+    }
+    *n_win_io = n_win;
 }
 
 static size_t rag_trim_doc_take(const char* doc, size_t dlen, size_t budget, int already_written) {
@@ -588,6 +756,9 @@ int sil_rag_query(const SilRagIndex* idx, const char* query, int top_k, char* ou
     int32_t best_ids[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
     int n_win = 0;
     char qa[256], qb[256];
+    RagTokList qtoks;
+    qtoks.n_toks = 0;
+    rag_tokenize_query(query, strlen(query), rag_toklist_cb, &qtoks);
 
     if (top_k >= 2 && rag_split_comparison(query, qa, sizeof(qa), qb, sizeof(qb))) {
         RagHit hf[8], ha[8], hb[8];
@@ -595,6 +766,19 @@ int sil_rag_query(const SilRagIndex* idx, const char* query, int top_k, char* ou
         rag_score_candidates(idx, query, hf, 8, &nf);
         rag_score_candidates(idx, qa, ha, 8, &na);
         rag_score_candidates(idx, qb, hb, 8, &nb);
+
+        RagTokList ta, tb, diff_a, diff_b;
+        ta.n_toks = 0; tb.n_toks = 0; diff_a.n_toks = 0; diff_b.n_toks = 0;
+        rag_tokenize_query(qa, strlen(qa), rag_toklist_cb, &ta);
+        rag_tokenize_query(qb, strlen(qb), rag_toklist_cb, &tb);
+        for (int i = 0; i < ta.n_toks; i++) {
+            if (rag_toklist_contains(&tb, ta.toks[i], ta.lens[i]) < 0)
+                rag_toklist_cb(ta.toks[i], ta.lens[i], &diff_a);
+        }
+        for (int i = 0; i < tb.n_toks; i++) {
+            if (rag_toklist_contains(&ta, tb.toks[i], tb.lens[i]) < 0)
+                rag_toklist_cb(tb.toks[i], tb.lens[i], &diff_b);
+        }
 
         /* Check if full[0] is a true joint comparison doc (in both qa top-3 and qb top-3) */
         if (nf > 0) {
@@ -605,32 +789,46 @@ int sil_rag_query(const SilRagIndex* idx, const char* query, int top_k, char* ou
                 best_ids[n_win++] = hf[0].doc_id;
             }
         }
-        /* Guarantee representation for Side A and Side B */
-        if (n_win < top_k && na > 0 && !rag_contains_doc(best_ids, n_win, ha[0].doc_id)) {
-            best_ids[n_win++] = ha[0].doc_id;
+        /* Guarantee head-anchored representation for Side A and Side B */
+        if (n_win < top_k && na > 0) {
+            int pick_a = 0;
+            for (int i = 0; i < na; i++) {
+                if (!rag_contains_doc(best_ids, n_win, ha[i].doc_id) &&
+                    rag_doc_matches_any(idx, ha[i].doc_id, &diff_a)) {
+                    pick_a = i;
+                    break;
+                }
+            }
+            if (!rag_contains_doc(best_ids, n_win, ha[pick_a].doc_id)) {
+                best_ids[n_win++] = ha[pick_a].doc_id;
+            }
         }
-        if (n_win < top_k && nb > 0 && !rag_contains_doc(best_ids, n_win, hb[0].doc_id)) {
-            best_ids[n_win++] = hb[0].doc_id;
+        if (n_win < top_k && nb > 0) {
+            int pick_b = 0;
+            for (int i = 0; i < nb; i++) {
+                if (!rag_contains_doc(best_ids, n_win, hb[i].doc_id) &&
+                    rag_doc_matches_any(idx, hb[i].doc_id, &diff_b)) {
+                    pick_b = i;
+                    break;
+                }
+            }
+            if (!rag_contains_doc(best_ids, n_win, hb[pick_b].doc_id)) {
+                best_ids[n_win++] = hb[pick_b].doc_id;
+            }
         }
-        /* Fill remaining slots from full, qa, qb in descending score order */
+        /* Fill remaining slots from full, qa, qb with per-title diversity */
         RagHit pool[24];
         int np = 0;
         for (int i = 0; i < nf && np < 24; i++) pool[np++] = hf[i];
         for (int i = 0; i < na && np < 24; i++) pool[np++] = ha[i];
         for (int i = 0; i < nb && np < 24; i++) pool[np++] = hb[i];
         if (np > 1) qsort(pool, (size_t)np, sizeof(RagHit), rag_hit_cmp_desc);
-        for (int i = 0; i < np && n_win < top_k; i++) {
-            if (!rag_contains_doc(best_ids, n_win, pool[i].doc_id)) {
-                best_ids[n_win++] = pool[i].doc_id;
-            }
-        }
+        rag_select_diverse(idx, pool, np, &qtoks, top_k, best_ids, &n_win);
     } else {
-        RagHit hf[8];
+        RagHit hf[24];
         int nf = 0;
-        rag_score_candidates(idx, query, hf, top_k, &nf);
-        for (int i = 0; i < nf && n_win < top_k; i++) {
-            best_ids[n_win++] = hf[i].doc_id;
-        }
+        rag_score_candidates(idx, query, hf, 24, &nf);
+        rag_select_diverse(idx, hf, nf, &qtoks, top_k, best_ids, &n_win);
     }
 
     return rag_render_docs(idx, best_ids, n_win, out_buf, out_cap);

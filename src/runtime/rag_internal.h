@@ -136,6 +136,9 @@ typedef struct {
 /* rag_tokenize.c */
 uint64_t rag_fnv1a(const char* s, size_t len);
 int      rag_extract_title_span(const char* doc, size_t dlen, const char** out_ptr, size_t* out_len);
+void     rag_split_title_section(const char* tptr, size_t tlen,
+                                 const char** prim_ptr, size_t* prim_len,
+                                 const char** sec_ptr, size_t* sec_len);
 int      rag_cmp_key(const char* a, size_t alen, const char* b, size_t blen);
 void     rag_tokenize(const char* text, size_t len, RagTokCb cb, void* user);
 void     rag_tokenize_query(const char* text, size_t len, RagTokCb cb, void* user);
