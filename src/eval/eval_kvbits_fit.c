@@ -137,6 +137,24 @@ void kvb_build_sector_rows(const KvBitsCapture* cap, int l0, int l1,
     }
 }
 
+void kvb_apply_rope_pos(float* vec, int n_heads, int hd, int pos, float theta, int inverse) {
+    int half = hd / 2;
+    float sgn = inverse ? -1.0f : 1.0f;
+    for (int i = 0; i < half; i++) {
+        float freq = 1.0f / powf(theta, (float)(2 * i) / (float)hd);
+        float ang = (float)pos * freq;
+        float c = cosf(ang);
+        float s = sgn * sinf(ang);
+        for (int h = 0; h < n_heads; h++) {
+            float* vh = vec + (size_t)h * (size_t)hd;
+            float v0 = vh[i];
+            float v1 = vh[i + half];
+            vh[i]        = v0 * c - v1 * s;
+            vh[i + half] = v0 * s + v1 * c;
+        }
+    }
+}
+
 double kvb_cos(const float* a, const float* b, int n) {
     double dot = 0.0, na = 0.0, nb = 0.0;
     for (int i = 0; i < n; i++) {

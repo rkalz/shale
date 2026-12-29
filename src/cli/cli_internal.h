@@ -88,6 +88,7 @@ int  cli_cmd_self_test_crema(void);
 int  cli_cmd_self_test_asm(void);
 int  cli_cmd_self_test_sieve(void);
 int  cli_cmd_self_test_kvbits(void);
+int  cli_cmd_self_test_fs_opsd(void);
 int  cli_cmd_build_rag_index(const char* src_spec, const char* out_path);
 int  cli_cmd_bench_sieve(int argc, char** argv);
 int  cli_cmd_bench_kvbits(int argc, char** argv);

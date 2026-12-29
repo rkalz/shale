@@ -1,6 +1,7 @@
 #include "cli/cli_internal.h"
 #include "runtime/sieve_attn.h"
 #include "runtime/kvbits_cache.h"
+#include "train/fs_opsd.h"
 
 void cli_print_usage(void) {
     printf("Shale CLI (2013 Ivy Bridge + Kepler GK208 + HD 4000 LLM Engine):\n"
@@ -11,10 +12,11 @@ void cli_print_usage(void) {
            "  --self-test-asm                        (CPU-only Angle-Scheduled Muon invariance + ablation check)\n"
            "  --self-test-sieve                      (CPU-only SIEVE query-induced sparse attention ablation)\n"
            "  --self-test-kvbits                     (CPU-only KVBits cross-layer INT4 code-space attn check)\n"
+           "  --self-test-fs-opsd                    (CPU-only FS-OPSD fork/lock self-distillation ablation)\n"
            "  --bench-sieve <model.sil> <bpe> <corpus> [--backend avx2_vnni|avx2|scalar] [--threads 8]\n"
            "                [--tokens 512] [--clusters 32] [--budget 64] [--recent 16] [--imp-temp 1.0] [--layers 0,6,12,18,23]\n"
            "  --bench-kvbits <model.sil> <bpe> <corpus> [--backend avx2_vnni|avx2|scalar] [--threads 8]\n"
-           "                 [--tokens 896] [--fit-tokens 512] [--ctx-tokens 256] [--code-dim 768] [--sectors 8] [--span 3] [--ridge 1e-2]\n"
+           "                 [--tokens 896] [--fit-tokens 512] [--ctx-tokens 256] [--code-dim 768] [--sectors 8] [--span 3] [--ridge 1e-2] [--pre-rope]\n"
            "  --train-bpe <corpus> <out_bpe> [vocab=4096] [max_mb=4]\n"
            "  --build-rag-index <in.txt[,...]> <out.silrag>\n"
            "  --rag-query-tsv <index.silrag> <in.tsv> <out.tsv> [--rag-k K]\n"
@@ -109,6 +111,13 @@ int cli_cmd_self_test_kvbits(void) {
     return fail;
 }
 
+int cli_cmd_self_test_fs_opsd(void) {
+    printf("[SELF-TEST-FS-OPSD] Running FS-OPSD (arXiv:2612.42611) entropy-gated fork/lock ablation...\n");
+    int fail = sil_fs_opsd_run_ablation_test(1);
+    printf("[SELF-TEST-FS-OPSD] %s\n", fail == 0 ? "ALL CHECKS PASSED" : "FAILED");
+    return fail;
+}
+
 int cli_cmd_build_rag_index(const char* src_spec, const char* out_path) {
     double t0 = wall_sec();
     SilRagIndex* idx = sil_rag_load(src_spec);
@@ -177,6 +186,7 @@ int cli_cmd_bench_kvbits(int argc, char** argv) {
     int code_dim = 768;
     int n_sectors = 8;
     int span = 3;
+    int pre_rope = 0;
     float ridge = 1e-2f;
     for (int i = 5; i < argc; i++) {
         if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) backend = argv[++i];
@@ -188,8 +198,9 @@ int cli_cmd_bench_kvbits(int argc, char** argv) {
         else if (strcmp(argv[i], "--sectors") == 0 && i + 1 < argc) n_sectors = atoi(argv[++i]);
         else if (strcmp(argv[i], "--span") == 0 && i + 1 < argc) span = atoi(argv[++i]);
         else if (strcmp(argv[i], "--ridge") == 0 && i + 1 < argc) ridge = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--pre-rope") == 0) pre_rope = 1;
     }
     return eval_bench_kvbits(argv[2], argv[3], argv[4], backend, threads,
                              tokens, fit_tokens, ctx_tokens,
-                             code_dim, n_sectors, span, ridge);
+                             code_dim, n_sectors, span, ridge, pre_rope);
 }

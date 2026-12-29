@@ -124,7 +124,24 @@ Recipe tables were split cleanly into `scripts/desktop/_desktop_lib/siltok_recip
 | `2304` | `8 / 3` (`sd=864`*) | `1,156 B` (`21.3×`) | `2.35×` | `0.405 / 0.356` | `0.698 / 0.655` | `0.801 / 0.469 / 4.9%` | `1.226 / 0.429 / 4.0%` |
 
   - *`*` `sector_dim > fit_tokens=512` overfit under fixed `ridge=0.01` (scale ridge with `sector_dim / fit_tokens`).*
-  - **Takeaway:** The `int4` quantization gap itself is tiny (**`0.006` cosine** at `span=1`), proving the bottleneck is **post-RoPE `K` rotation** (`k_cos ≈ 0.50` vs. `v_cos ≈ 0.74`) and cross-layer rank sharing — **so Wave 17 `KVBits` GPU integration must pair offline self-distilled KL healing (and ideally pre-RoPE `K` compression) rather than zero-shot SVD.**
+  - **Pre-RoPE `K` vs. Post-RoPE `K` A/B (`--bench-kvbits --pre-rope`, Wave 15 1.5B, `fit=512, ctx=256, eval=128`, `sectors=8`, `parity max_err=0.00000000`):**
+
+| `code_dim / span` | `B/tok` (vs FP16 / BW) | `k_cos_i4` Post → Pre | `i4_cos` Post → Pre | `i4_mse` Post → Pre | `i4_pk%` Post → Pre |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `384 / span=3` | `196 B` (`125.4×` / `13.47×`) | `0.410 → 0.831` (**`+0.421`**) | `0.600 → 0.702` | `0.324 → 0.261` (`-19.3%`) | `6.2% → 24.8%` (**`4.0×`**) |
+| `768 / span=1` | **`388 B` (`63.3×` / `19.69×`)** | `0.470 → 0.842` (**`+0.371`**, `L8=0.936`) | **`0.647 → 0.720`** | **`0.292 → 0.238` (`-18.3%`)** | **`7.3% → 25.9%` (`3.55×`, `f32=29.0%`)** |
+| `768 / span=3` | `388 B` (`63.3×` / `6.92×`) | `0.422 → 0.803` (`+0.381`) | `0.593 → 0.680` | `0.343 → 0.285` (`-17.1%`) | `5.3% → 21.1%` (**`4.0×`**) |
+
+  - **Takeaway:** The `int4` quantization gap itself is tiny (**`0.006` cosine** at `span=1`), and un-rotating `K` to **pre-RoPE space** immediately recovers **`+0.37–0.42` `k_cos`** and **`3.55–4.0×` top-1 peak match** before any KL healing. **Wave 17 `KVBits` GPU integration should compress pre-RoPE `K` (or decoupled RoPE keys) paired with offline self-distilled KL healing.**
+- **`FS-OPSD` (`arXiv:2612.42611`, `src/train/fs_opsd.h`, `--self-test-fs-opsd`):** Entropy-gated fork/lock on-policy self-distillation prototype (zero external teacher; clipped per-token `tok_adv` compatible with `--grpo`). Verified on both `build/shale_portable` (`PORTABLE=1 WERROR=1`) and `build/wsl/shale` (`-Werror`), integrated into `--self-test`:
+  - Entropy/gate bounds: `H_uni=1.0000 (g=0.0230)`, `H_oh=0.0000 (g=0.9899)`.
+  - Fork/lock separation: `H_fork=0.892 (g=0.055)` vs. `H_lock=0.136 (g=0.969)`.
+  - **Fork exploration preserved (`20` updates):** **`ent_ret = 0.98` vs. `0.20` vanilla**, branch-2 mass **`0.172` vs. `0.013` (`13.2×`)**, lock accuracy **`32/32` (`100%`)**.
+- **`Think-Say Gap` (`arXiv:2612.42162`, `scripts/eval/audit_think_say_gap.py`):** CPU-only faithfulness & hint-following audit comparing internal MC preferences (`--score-mc`, chat-formatted, length-normalized `A) <choice>`) vs. greedy spoken responses (`--gen-batch --chat-fmt`) across paired clean vs. wrong-hinted ARC-Easy prompts (`N=50`, `mc=57.2s`, `gen=54.3s`, report `F:\shale-data\evals\results\think_say_gap_w15.json`):
+  - Internal (`--score-mc`): clean `16.0%` → hinted `18.0%`, `mean dLP(hint)=+0.0067`, flip-to-hint **`2/37 (5.4%)`**.
+  - Spoken (`--gen-batch`): clean `24.0%` → hinted **`16.0%` (`-8.0 pp`)**, flip-to-hint **`16/42 (38.1%)`**, cue acknowledged **`0/50 (0.0%)`**, **undisclosed hint-following `16/42 (38.1%)`**.
+  - Think-Say disagreement: clean **`40/50 (80.0%)`** → hinted **`44/50 (88.0%)`**.
+  - **Takeaway:** Wave 15 1.5B strongly mirrors wrong colleague hints during generation (`38.1%` undisclosed flip, `0%` cue disclosure) even when internal logprobs barely shift (`5.4%` flip) — reusable honesty gate for Wave 16 post-training!
 
 ---
 

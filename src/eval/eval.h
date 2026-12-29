@@ -97,7 +97,7 @@ int eval_bench_sieve(const char* model_path, const char* bpe_path, const char* c
 int eval_bench_kvbits(const char* model_path, const char* bpe_path, const char* corpus_path,
                       const char* backend_name, int num_threads,
                       int total_tokens, int fit_tokens, int ctx_tokens,
-                      int code_dim, int n_sectors, int span, float ridge);
+                      int code_dim, int n_sectors, int span, float ridge, int pre_rope);
 
 #ifdef __cplusplus
 }

@@ -35,6 +35,10 @@ int main(int argc, char** argv) {
         return cli_cmd_self_test_kvbits();
     }
 
+    if (strcmp(argv[1], "--self-test-fs-opsd") == 0) {
+        return cli_cmd_self_test_fs_opsd();
+    }
+
     if (strcmp(argv[1], "--bench-sieve") == 0 && argc >= 5) {
         return cli_cmd_bench_sieve(argc, argv);
     }

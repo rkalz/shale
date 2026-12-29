@@ -20,6 +20,7 @@ void   kvb_cholesky(const double* G, int n, double* L);
 void   kvb_chol_solve(const double* L, int n, const double* rhs, double* sol, double* tmp);
 void   kvb_build_sector_rows(const KvBitsCapture* cap, int l0, int l1,
                              int t_start, int n_tok, float* X_out);
+void   kvb_apply_rope_pos(float* vec, int n_heads, int hd, int pos, float theta, int inverse);
 double kvb_cos(const float* a, const float* b, int n);
 char*  kvb_read_prefix(const char* path, size_t max_bytes, size_t* out_len);
 

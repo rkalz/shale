@@ -19,7 +19,7 @@ static void kvbits_capture_cb(int32_t layer, int32_t pos,
 int eval_bench_kvbits(const char* model_path, const char* bpe_path, const char* corpus_path,
                       const char* backend_name, int num_threads,
                       int total_tokens, int fit_tokens, int ctx_tokens,
-                      int code_dim, int n_sectors, int span, float ridge) {
+                      int code_dim, int n_sectors, int span, float ridge, int pre_rope) {
     double t0 = sil_now_sec();
     (void)backend_name;
     (void)num_threads;
@@ -127,6 +127,27 @@ int eval_bench_kvbits(const char* model_path, const char* bpe_path, const char* 
     free(toks);
     double t_fwd = sil_now_sec() - t0;
 
+    /* For pre-RoPE K mode, keep post-RoPE K for ground-truth attention and un-rotate cap.k_all. */
+    float* k_post = cap.k_all;
+    float rope_theta = m->cfg.rope_theta;
+    if (pre_rope) {
+        size_t kv_tot = (size_t)L * (size_t)total_tokens * (size_t)kv_dim;
+        k_post = (float*)malloc(kv_tot * sizeof(float));
+        if (!k_post) {
+            fprintf(stderr, "[BENCH-KVBITS] OOM allocating k_post buffer.\n");
+            free(cap.k_all); free(cap.v_all); free(cap.q_all);
+            bpe_free(bpe); sil_model_free(m);
+            return 1;
+        }
+        memcpy(k_post, cap.k_all, kv_tot * sizeof(float));
+        for (int l = 0; l < L; l++) {
+            for (int p = 0; p < total_tokens; p++) {
+                kvb_apply_rope_pos(cap.k_all + ((size_t)l * (size_t)total_tokens + (size_t)p) * (size_t)kv_dim,
+                                   nkvh, hd, p, rope_theta, 1);
+            }
+        }
+    }
+
     /* Encode fit & ctx tokens into shared cross-layer latent codes and pack INT4 caches. */
     int lps = L / n_sectors;
     int D_s = lps * 2 * kv_dim;
@@ -185,8 +206,8 @@ int eval_bench_kvbits(const char* model_path, const char* bpe_path, const char* 
     double comp32 = (double)fp32_b / (double)i4_b;
     double bw_ratio = (double)(2u * (size_t)kv_dim * 2u) / (double)((size_t)(sector_dim / 2) + sizeof(float));
 
-    printf("[BENCH-KVBITS] model=%s | L=%d | fit=%d ctx=%d eval=%d | code_dim=%d sectors=%d span=%d (sector_dim=%d stride=%d) | ridge=%.3g | fwd=%.2fs\n",
-           model_path, L, fit_tokens, ctx_tokens, t_eval, code_dim, n_sectors, span, sector_dim, sector_stride, ridge, t_fwd);
+    printf("[BENCH-KVBITS] mode=%s | model=%s | L=%d | fit=%d ctx=%d eval=%d | code_dim=%d sectors=%d span=%d (sector_dim=%d stride=%d) | ridge=%.3g | fwd=%.2fs\n",
+           pre_rope ? "pre-rope" : "post-rope", model_path, L, fit_tokens, ctx_tokens, t_eval, code_dim, n_sectors, span, sector_dim, sector_stride, ridge, t_fwd);
     printf("  mem: %zu B/tok (vs %zu B FP16 = %.1fx | vs %zu B FP32 = %.1fx) | per-layer BW vs FP16 = %.2fx\n",
            i4_b, fp16_b, comp16, fp32_b, comp32, bw_ratio);
     printf("  layer  k_cos_f  k_cos_i4  v_cos_f  v_cos_i4  |  f32_mse   f32_cos  f32_pk%%  |  i4_mse    i4_cos   i4_pk%%\n");
@@ -207,6 +228,10 @@ int eval_bench_kvbits(const char* model_path, const char* bpe_path, const char* 
     float* o_f32  = (float*)malloc((size_t)hd * sizeof(float));
     float* o_i4   = (float*)malloc((size_t)hd * sizeof(float));
     float* o_mat  = (float*)malloc((size_t)hd * sizeof(float));
+    float* kh_f32 = pre_rope ? (float*)malloc((size_t)ctx_tokens * (size_t)hd * sizeof(float)) : NULL;
+    float* kh_i4  = pre_rope ? (float*)malloc((size_t)ctx_tokens * (size_t)hd * sizeof(float)) : NULL;
+    float* vh_f32 = pre_rope ? (float*)malloc((size_t)ctx_tokens * (size_t)hd * sizeof(float)) : NULL;
+    float* vh_i4  = pre_rope ? (float*)malloc((size_t)ctx_tokens * (size_t)hd * sizeof(float)) : NULL;
     float inv_sq = 1.0f / sqrtf((float)hd);
 
     double tot_kf = 0.0, tot_ki = 0.0, tot_vf = 0.0, tot_vi = 0.0;
@@ -259,7 +284,7 @@ int eval_bench_kvbits(const char* model_path, const char* bpe_path, const char* 
                 for (int r = 0; r < sector_dim; r++) D_v[(size_t)j * (size_t)sector_dim + (size_t)r] = (float)sol[r];
             }
 
-            /* Unseen T_ctx K/V reconstruction cosine */
+            /* Unseen T_ctx K/V reconstruction cosine (+ precomputed rotated K_hat when pre_rope). */
             for (int t = 0; t < ctx_tokens; t++) {
                 const float* kt = cap.k_all + ((size_t)l * (size_t)total_tokens + (size_t)(fit_tokens + t)) * (size_t)kv_dim + (size_t)kvh * (size_t)hd;
                 const float* vt = cap.v_all + ((size_t)l * (size_t)total_tokens + (size_t)(fit_tokens + t)) * (size_t)kv_dim + (size_t)kvh * (size_t)hd;
@@ -267,14 +292,18 @@ int eval_bench_kvbits(const char* model_path, const char* bpe_path, const char* 
                 for (int s = 0; s < sector_dim; s++) z_tmp[s] = zr[(off + s) % code_dim];
                 for (int j = 0; j < hd; j++) { double a = 0.0; for (int s = 0; s < sector_dim; s++) a += (double)D_k[(size_t)j * sector_dim + s] * z_tmp[s]; rec[j] = (float)a; }
                 l_kf += kvb_cos(rec, kt, hd);
+                if (pre_rope) { memcpy(kh_f32 + (size_t)t * hd, rec, (size_t)hd * sizeof(float)); kvb_apply_rope_pos(kh_f32 + (size_t)t * hd, 1, hd, fit_tokens + t, rope_theta, 0); }
                 for (int j = 0; j < hd; j++) { double a = 0.0; for (int s = 0; s < sector_dim; s++) a += (double)D_v[(size_t)j * sector_dim + s] * z_tmp[s]; rec[j] = (float)a; }
                 l_vf += kvb_cos(rec, vt, hd);
+                if (pre_rope) memcpy(vh_f32 + (size_t)t * hd, rec, (size_t)hd * sizeof(float));
 
                 sil_kvbits_unpack_sector(&cache_ctx, t, l, z_tmp);
                 for (int j = 0; j < hd; j++) { double a = 0.0; for (int s = 0; s < sector_dim; s++) a += (double)D_k[(size_t)j * sector_dim + s] * z_tmp[s]; rec[j] = (float)a; }
                 l_ki += kvb_cos(rec, kt, hd);
+                if (pre_rope) { memcpy(kh_i4 + (size_t)t * hd, rec, (size_t)hd * sizeof(float)); kvb_apply_rope_pos(kh_i4 + (size_t)t * hd, 1, hd, fit_tokens + t, rope_theta, 0); }
                 for (int j = 0; j < hd; j++) { double a = 0.0; for (int s = 0; s < sector_dim; s++) a += (double)D_v[(size_t)j * sector_dim + s] * z_tmp[s]; rec[j] = (float)a; }
                 l_vi += kvb_cos(rec, vt, hd);
+                if (pre_rope) memcpy(vh_i4 + (size_t)t * hd, rec, (size_t)hd * sizeof(float));
                 l_kv_n++;
             }
 
@@ -287,7 +316,7 @@ int eval_bench_kvbits(const char* model_path, const char* bpe_path, const char* 
                     float mx = -1e30f;
                     int pk_full = 0;
                     for (int t = 0; t < ctx_tokens; t++) {
-                        const float* kt = cap.k_all + ((size_t)l * (size_t)total_tokens + (size_t)(fit_tokens + t)) * (size_t)kv_dim + (size_t)kvh * (size_t)hd;
+                        const float* kt = k_post + ((size_t)l * (size_t)total_tokens + (size_t)(fit_tokens + t)) * (size_t)kv_dim + (size_t)kvh * (size_t)hd;
                         double d0 = 0.0;
                         for (int j = 0; j < hd; j++) d0 += (double)q[j] * (double)kt[j];
                         float v = (float)d0 * inv_sq;
@@ -304,50 +333,87 @@ int eval_bench_kvbits(const char* model_path, const char* bpe_path, const char* 
                         for (int j = 0; j < hd; j++) o_full[j] += p * vt[j];
                     }
 
-                    /* Folded FP32 latent attention (exact equivalent of materialized Z_ctx_raw). */
-                    for (int s = 0; s < sector_dim; s++) {
-                        double acc = 0.0;
-                        for (int j = 0; j < hd; j++) {
-                            acc += (double)q[j] * (double)D_k[(size_t)j * (size_t)sector_dim + (size_t)s];
-                        }
-                        q_til[s] = (float)acc;
-                    }
                     int pk_f = 0, pk_i = 0;
-                    float mx_f = -1e30f, mx_i = -1e30f;
-                    for (int t = 0; t < ctx_tokens; t++) {
-                        const float* zr = Z_ctx_raw + (size_t)t * (size_t)code_dim;
-                        sil_kvbits_unpack_sector(&cache_ctx, t, l, z_tmp);
-                        double df = 0.0, di = 0.0;
-                        for (int s = 0; s < sector_dim; s++) {
-                            double qt = (double)q_til[s];
-                            df += qt * (double)zr[(off + s) % code_dim];
-                            di += qt * (double)z_tmp[s];
+                    if (pre_rope) {
+                        float mx_f = -1e30f, mx_i = -1e30f;
+                        for (int t = 0; t < ctx_tokens; t++) {
+                            double df = 0.0;
+                            const float* kf = kh_f32 + (size_t)t * hd;
+                            for (int j = 0; j < hd; j++) df += (double)q[j] * (double)kf[j];
+                            float v = (float)df * inv_sq;
+                            sc[t] = v;
+                            if (v > mx_f) { mx_f = v; pk_f = t; }
                         }
-                        sc[t] = (float)df * inv_sq;
-                        if ((float)df > mx_f) { mx_f = (float)df; pk_f = t; }
-                        if ((float)di > mx_i) { mx_i = (float)di; pk_i = t; }
-                    }
-                    double fden = 0.0;
-                    for (int t = 0; t < ctx_tokens; t++) { float e = expf(sc[t] - mx_f * inv_sq); sc[t] = e; fden += (double)e; }
-                    float inv_fd = (fden > 0.0) ? (float)(1.0 / fden) : 0.0f;
-                    memset(z_tmp, 0, (size_t)sector_dim * sizeof(float));
-                    for (int t = 0; t < ctx_tokens; t++) {
-                        float p = sc[t] * inv_fd;
-                        const float* zr = Z_ctx_raw + (size_t)t * (size_t)code_dim;
-                        for (int s = 0; s < sector_dim; s++) z_tmp[s] += p * zr[(off + s) % code_dim];
-                    }
-                    for (int j = 0; j < hd; j++) {
-                        double acc = 0.0;
-                        for (int s = 0; s < sector_dim; s++) acc += (double)D_v[(size_t)j * (size_t)sector_dim + (size_t)s] * (double)z_tmp[s];
-                        o_f32[j] = (float)acc;
-                    }
-
-                    sil_kvbits_attend_codespace(&cache_ctx, l, q, D_k, D_v, o_i4);
-                    if (et == 0 && g == 0) {
-                        sil_kvbits_attend_materialized(&cache_ctx, l, q, D_k, D_v, NULL, o_mat);
+                        double fd = 0.0;
+                        for (int t = 0; t < ctx_tokens; t++) { float e = expf(sc[t] - mx_f); sc[t] = e; fd += (double)e; }
+                        float inv_fd = (fd > 0.0) ? (float)(1.0 / fd) : 0.0f;
+                        memset(o_f32, 0, (size_t)hd * sizeof(float));
+                        for (int t = 0; t < ctx_tokens; t++) {
+                            float p = sc[t] * inv_fd;
+                            const float* vf = vh_f32 + (size_t)t * hd;
+                            for (int j = 0; j < hd; j++) o_f32[j] += p * vf[j];
+                        }
+                        for (int t = 0; t < ctx_tokens; t++) {
+                            double di = 0.0;
+                            const float* ki = kh_i4 + (size_t)t * hd;
+                            for (int j = 0; j < hd; j++) di += (double)q[j] * (double)ki[j];
+                            float v = (float)di * inv_sq;
+                            sc[t] = v;
+                            if (v > mx_i) { mx_i = v; pk_i = t; }
+                        }
+                        double id = 0.0;
+                        for (int t = 0; t < ctx_tokens; t++) { float e = expf(sc[t] - mx_i); sc[t] = e; id += (double)e; }
+                        float inv_id = (id > 0.0) ? (float)(1.0 / id) : 0.0f;
+                        memset(o_i4, 0, (size_t)hd * sizeof(float));
+                        for (int t = 0; t < ctx_tokens; t++) {
+                            float p = sc[t] * inv_id;
+                            const float* vi = vh_i4 + (size_t)t * hd;
+                            for (int j = 0; j < hd; j++) o_i4[j] += p * vi[j];
+                        }
+                    } else {
+                        /* Folded FP32 latent attention (exact equivalent of materialized Z_ctx_raw). */
+                        for (int s = 0; s < sector_dim; s++) {
+                            double acc = 0.0;
+                            for (int j = 0; j < hd; j++) {
+                                acc += (double)q[j] * (double)D_k[(size_t)j * (size_t)sector_dim + (size_t)s];
+                            }
+                            q_til[s] = (float)acc;
+                        }
+                        float mx_f = -1e30f, mx_i = -1e30f;
+                        for (int t = 0; t < ctx_tokens; t++) {
+                            const float* zr = Z_ctx_raw + (size_t)t * (size_t)code_dim;
+                            sil_kvbits_unpack_sector(&cache_ctx, t, l, z_tmp);
+                            double df = 0.0, di = 0.0;
+                            for (int s = 0; s < sector_dim; s++) {
+                                double qt = (double)q_til[s];
+                                df += qt * (double)zr[(off + s) % code_dim];
+                                di += qt * (double)z_tmp[s];
+                            }
+                            sc[t] = (float)df * inv_sq;
+                            if ((float)df > mx_f) { mx_f = (float)df; pk_f = t; }
+                            if ((float)di > mx_i) { mx_i = (float)di; pk_i = t; }
+                        }
+                        double fden = 0.0;
+                        for (int t = 0; t < ctx_tokens; t++) { float e = expf(sc[t] - mx_f * inv_sq); sc[t] = e; fden += (double)e; }
+                        float inv_fd = (fden > 0.0) ? (float)(1.0 / fden) : 0.0f;
+                        memset(z_tmp, 0, (size_t)sector_dim * sizeof(float));
+                        for (int t = 0; t < ctx_tokens; t++) {
+                            float p = sc[t] * inv_fd;
+                            const float* zr = Z_ctx_raw + (size_t)t * (size_t)code_dim;
+                            for (int s = 0; s < sector_dim; s++) z_tmp[s] += p * zr[(off + s) % code_dim];
+                        }
                         for (int j = 0; j < hd; j++) {
-                            double pe = fabs((double)o_i4[j] - (double)o_mat[j]);
-                            if (pe > max_parity_err) max_parity_err = pe;
+                            double acc = 0.0;
+                            for (int s = 0; s < sector_dim; s++) acc += (double)D_v[(size_t)j * (size_t)sector_dim + (size_t)s] * (double)z_tmp[s];
+                            o_f32[j] = (float)acc;
+                        }
+                        sil_kvbits_attend_codespace(&cache_ctx, l, q, D_k, D_v, o_i4);
+                        if (et == 0 && g == 0) {
+                            sil_kvbits_attend_materialized(&cache_ctx, l, q, D_k, D_v, NULL, o_mat);
+                            for (int j = 0; j < hd; j++) {
+                                double pe = fabs((double)o_i4[j] - (double)o_mat[j]);
+                                if (pe > max_parity_err) max_parity_err = pe;
+                            }
                         }
                     }
                     double fse = 0.0, ise = 0.0;
@@ -391,6 +457,8 @@ int eval_bench_kvbits(const char* model_path, const char* bpe_path, const char* 
     free(Z_fit); free(G); free(Lc); free(rhs); free(sol); free(tmp);
     free(D_k); free(D_v); free(z_tmp); free(q_til); free(rec); free(sc);
     free(o_full); free(o_f32); free(o_i4); free(o_mat);
+    free(kh_f32); free(kh_i4); free(vh_f32); free(vh_i4);
+    if (pre_rope) free(k_post);
     sil_kvbits_free(&cache_fit); sil_kvbits_free(&cache_ctx);
     free(Z_fit_raw); free(Z_ctx_raw);
     free(cap.k_all); free(cap.v_all); free(cap.q_all);
