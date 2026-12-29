@@ -157,6 +157,7 @@ def main() -> int:
     ap.add_argument("--cooldown-steps", type=int, default=2250)
     ap.add_argument("--cooldown-seq-len", type=int, default=4096)
     ap.add_argument("--cooldown-rope-theta", type=float, default=150000.0)
+    ap.add_argument("--posttrain-rope-theta", type=float, default=0.0, help="0 = inherit --cooldown-rope-theta")
     ap.add_argument("--sft-steps", type=int, default=650)
     ap.add_argument("--think-sft-steps", type=int, default=160)
     ap.add_argument("--orpo-steps", type=int, default=380)
@@ -265,6 +266,7 @@ def main() -> int:
     full_audit = args.full_stage_audit
     use_srv = not args.no_spawn_server
     fr_flag = [] if args.no_freeze_router else ["--freeze-router"]
+    pt_theta = f"{(args.posttrain_rope_theta if args.posttrain_rope_theta > 0 else args.cooldown_rope_theta):g}"
 
     if "win_rebuild" in stages:
         _run_cmd(
@@ -307,7 +309,7 @@ def main() -> int:
             [
                 shale, "--train", w(str(sft_data)), w(str(bpe)), w(str(sft_pfx)),
                 "--sft", "--size", "moe1.5b", "--batch", "2", "--seq-len", "2048", "--grad-accum", "16",
-                "--rope-theta", "50000", "--steps", str(args.sft_steps),
+                "--rope-theta", pt_theta, "--steps", str(args.sft_steps),
                 "--eval-every", "200", "--ckpt-every", "0", "--eval-corpus", w(str(val_bal)),
                 "--grad-ckpt", "--sac-full", "2", "--opt", "normuon",
                 "--moe-pe-steps", "3", "--moe-bias-lr", "0", *fr_flag,
@@ -328,7 +330,7 @@ def main() -> int:
                 shale, "--train", w(str(orpo_data)), w(str(bpe)), w(str(chat_pfx)),
                 "--orpo", "--orpo-lambda", "0.1",
                 "--size", "moe1.5b", "--batch", "2", "--seq-len", "2048", "--grad-accum", "16",
-                "--rope-theta", "50000", "--steps", str(args.orpo_steps),
+                "--rope-theta", pt_theta, "--steps", str(args.orpo_steps),
                 "--eval-every", "200", "--ckpt-every", "0", "--eval-corpus", w(str(val_bal)),
                 "--grad-ckpt", "--sac-full", "2", "--opt", "normuon",
                 "--moe-pe-steps", "3", "--moe-bias-lr", "0", *fr_flag,
@@ -348,7 +350,7 @@ def main() -> int:
             [
                 shale, "--train", w(str(think_data)), w(str(bpe)), w(str(think_sft_pfx)),
                 "--sft", "--size", "moe1.5b", "--batch", "2", "--seq-len", "2048", "--grad-accum", "16",
-                "--rope-theta", "50000", "--steps", str(args.think_sft_steps),
+                "--rope-theta", pt_theta, "--steps", str(args.think_sft_steps),
                 "--eval-every", "100", "--ckpt-every", "0", "--eval-corpus", w(str(val_bal)),
                 "--grad-ckpt", "--sac-full", "2", "--opt", "normuon",
                 "--moe-pe-steps", "3", "--moe-bias-lr", "0", *fr_flag,
@@ -371,7 +373,7 @@ def main() -> int:
                 "--rounds", str(args.grpo_rounds),
                 "--prompts-per-round", "48", "--group-size", "8",
                 "--steps-per-round", str(args.grpo_steps_per_round),
-                "--batch", "2", "--seq-len", "2048", "--grad-accum", "8", "--rope-theta", "50000",
+                "--batch", "2", "--seq-len", "2048", "--grad-accum", "8", "--rope-theta", pt_theta,
                 "--rollout-backend", "rdna3_burst", "--include-expanded",
                 "--rag-frac", "0.20", "--rag-rlvr-file", str(abstain_rlvr),
                 "--edit-repair-frac", "0.10", "--honeypot-frac", "0.08", "--claim-pair-frac", "0.08",
@@ -406,7 +408,7 @@ def main() -> int:
             [
                 shale, "--train", w(str(hybrid_data)), w(str(bpe)), w(str(hybrid_pfx)),
                 "--sft", "--size", "moe1.5b", "--batch", "2", "--seq-len", "2048", "--grad-accum", "16",
-                "--rope-theta", "50000", "--steps", str(args.hybrid_steps),
+                "--rope-theta", pt_theta, "--steps", str(args.hybrid_steps),
                 "--eval-every", "25", "--ckpt-every", "0", "--eval-corpus", w(str(val_bal)),
                 "--grad-ckpt", "--sac-full", "2", "--opt", "normuon",
                 "--moe-pe-steps", "3", "--moe-bias-lr", "0", *fr_flag,
@@ -486,7 +488,8 @@ def main() -> int:
         run_posttrain_extra_gates(
             shale=shale, final_t158=final_t158, bpe=bpe, data=data, eval_res_dir=eval_res_dir,
             tag=tag, eval_backend=args.eval_backend, eval_kv=args.eval_kv, repo=repo,
-            dry_run=args.dry_run, run_think_say=not args.no_think_say_gate, run_cmd=_run_cmd,
+            dry_run=args.dry_run, run_think_say=not args.no_think_say_gate,
+            run_niah4096=(args.cooldown_seq_len >= 4096), use_srv=use_srv, run_cmd=_run_cmd,
         )
 
     print("\n[POSTTRAIN-PIPE] DONE.")

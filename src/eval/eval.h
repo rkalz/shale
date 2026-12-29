@@ -90,7 +90,7 @@ int eval_clone_split_moe(const char* in_model_path, const char* out_model_path,
 int eval_sieve_ppl(const char* model_path, const char* bpe_path, const char* corpus_path,
                    const char* backend_name, int num_threads, int ctx_override,
                    int prefill_tokens, int eval_tokens, int budget, int recent_win,
-                   int n_clusters, float imp_temp, int dense_layers);
+                   int n_clusters, float imp_temp, int dense_layers, int n_windows);
 int eval_bench_sieve(const char* model_path, const char* bpe_path, const char* corpus_path,
                      const char* backend_name, int num_threads,
                      int seq_tokens, int n_clusters, int budget, int recent_win,

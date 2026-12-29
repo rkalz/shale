@@ -82,8 +82,10 @@ def main() -> int:
                     help="Per-token log-ratio clamp [-clip, +clip] for CREMA")
     ap.add_argument("--fs-opsd", action="store_true",
                     help="Score per-token fork/lock advantages via shale --score-fs-opsd (arXiv:2612.42611)")
-    ap.add_argument("--fs-opsd-tau", type=float, default=0.55)
-    ap.add_argument("--fs-opsd-sharp", type=float, default=0.12)
+    ap.add_argument("--fs-opsd-tau", type=float, default=0.0,
+                    help="Normalized entropy gate midpoint (0 = quantile auto-tau at p75)")
+    ap.add_argument("--fs-opsd-sharp", type=float, default=0.0,
+                    help="Entropy gate sigmoid width (0 = auto 0.25*(p90-p10))")
     ap.add_argument("--fs-opsd-blend", type=float, default=0.25)
     ap.add_argument("--freeze-router", action="store_true",
                     help="Pass --freeze-router to shale --train to prevent MoE load drift during RLVR")

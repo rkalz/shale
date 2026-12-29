@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import mmap
 import re
+import struct
 import subprocess
 import tempfile
 import time
@@ -76,6 +78,64 @@ def run_rag_tsv(shale: str, rag: str, items: List[Dict[str, Any]], k: int) -> Tu
         return res, dt
 
 
+def audit_corpus_ceiling(rag_path: str, miss_items: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Scan a SILRAG v1 arena to separate corpus-absent vs BM25-retrieval misses."""
+    if not miss_items:
+        return {"checked": 0, "corpus_present_bm25_miss": 0, "corpus_absent": 0}
+    stop_len = 3
+    p = Path(rag_path)
+    if not p.exists() and len(rag_path) >= 3 and rag_path[1] == ":":
+        p = Path(f"/mnt/{rag_path[0].lower()}/{rag_path[2:].lstrip('/\\\\').replace(chr(92), '/')}")
+    with p.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+        hdr = mm[:128]
+        magic, ver, _fs, _nf, n_docs, _nt = struct.unpack_from("<IIIIii", hdr, 0)
+        if magic != 0x47524C53 or ver != 1:
+            return {"error": f"unsupported silrag header magic={hex(magic)} ver={ver}"}
+        _avgdl, _res, _pb, arena_len, _kp, off_do, off_dl = struct.unpack_from("<fIQQQQQ", hdr, 24)
+        off_arena = struct.unpack_from("<Q", hdr, 112)[0]
+        # Build lowercase anchor/alias lookup pairs per miss
+        pending: List[Tuple[int, List[bytes], List[bytes]]] = []
+        for idx, it in enumerate(miss_items):
+            q_words = [w for w in normalize_text(it["question"]).split() if len(w) > stop_len]
+            q_words.sort(key=len, reverse=True)
+            anchors = [w.encode("utf-8") for w in q_words[:2]]
+            aliases = [normalize_text(a).encode("utf-8") for a in it["aliases"] if len(normalize_text(a)) >= 2]
+            if aliases:
+                pending.append((idx, anchors, aliases))
+        found_bm25: set = set()
+        # Scan docs sequentially in arena order using fast bytes lowercase search
+        doc_offs = struct.unpack_from(f"<{n_docs}Q", mm, off_do)
+        doc_lens = struct.unpack_from(f"<{n_docs}I", mm, off_dl)
+        arena_end = off_arena + arena_len
+        for did in range(n_docs):
+            if len(found_bm25) == len(pending):
+                break
+            do = off_arena + doc_offs[did]
+            dl = doc_lens[did]
+            if dl == 0 or do + dl > arena_end:
+                continue
+            raw_low = mm[do:do + dl].lower()
+            for idx, anchors, aliases in pending:
+                if idx in found_bm25:
+                    continue
+                hit_a = any(a in raw_low for a in aliases)
+                if not hit_a:
+                    continue
+                if not anchors or any(q in raw_low for q in anchors):
+                    found_bm25.add(idx)
+    n_present = len(found_bm25)
+    n_absent = len(miss_items) - n_present
+    return {
+        "checked": len(miss_items),
+        "n_docs": n_docs,
+        "corpus_present_bm25_miss": n_present,
+        "corpus_absent": n_absent,
+        "corpus_present_pct": round(100.0 * n_present / max(1, len(miss_items)), 1),
+        "corpus_absent_pct": round(100.0 * n_absent / max(1, len(miss_items)), 1),
+        "theoretical_corpus_ceiling_pct": round(100.0 * (200 - n_absent) / 200.0, 1),
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Audit .silrag recall@2/@3/@8 and miss modes")
     ap.add_argument("--shale", required=True)
@@ -83,6 +143,8 @@ def main() -> int:
     ap.add_argument("--eval-jsonl", default=r"F:\shale-data\evals\qa\nq_open_val_200.jsonl")
     ap.add_argument("--out-json", default="")
     ap.add_argument("--show-misses", type=int, default=10)
+    ap.add_argument("--corpus-ceiling", action="store_true",
+                    help="Scan .silrag arena to split not_in_top_8 misses into BM25-miss vs corpus-absent")
     args = ap.parse_args()
 
     items: List[Dict[str, Any]] = []
@@ -104,6 +166,7 @@ def main() -> int:
     ranked_3_only = ranked_4_to_8 = not_in_top_8 = 0
     miss_toks = 0
     miss_cap = miss_consec = 0
+    miss_items: List[Dict[str, Any]] = []
     rank_headroom_examples: List[Dict[str, Any]] = []
     gated_examples: List[Dict[str, Any]] = []
 
@@ -133,6 +196,7 @@ def main() -> int:
                 rank_headroom_examples.append({"id": iid, "q": it["question"], "ans": it["aliases"][:2]})
         if not ok8:
             not_in_top_8 += 1
+            miss_items.append(it)
             miss_toks += len(it["question"].split())
             hc, hcon = has_cap_entity(it["question"])
             if hc:
@@ -179,6 +243,17 @@ def main() -> int:
         print("  Gated-empty examples (returned 0 chars at k=8):")
         for ex in gated_examples[:5]:
             print(f"    - {ex['q']}  [ans={ex['ans']}]")
+    if args.corpus_ceiling:
+        ceil = audit_corpus_ceiling(args.rag, miss_items)
+        report["corpus_ceiling"] = ceil
+        if "error" in ceil:
+            print(f"  [CEILING-ERR] {ceil['error']}")
+        else:
+            tot_pct = 100.0 * (h8 + ceil["corpus_present_bm25_miss"]) / max(1, n)
+            print(f"  Corpus ceiling ({ceil['n_docs']} docs): "
+                  f"BM25-miss={ceil['corpus_present_bm25_miss']}/{ceil['checked']} ({ceil['corpus_present_pct']}%) | "
+                  f"corpus-absent={ceil['corpus_absent']}/{ceil['checked']} ({ceil['corpus_absent_pct']}%) | "
+                  f"max_possible_recall={tot_pct:.1f}%")
     if args.out_json:
         out_p = Path(args.out_json)
         out_p.parent.mkdir(parents=True, exist_ok=True)

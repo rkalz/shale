@@ -190,3 +190,28 @@ Recipe tables were split cleanly into `scripts/desktop/_desktop_lib/siltok_recip
   - `src/ui/desktop/desktop_monitor.cpp` (`644`L) → `desktop_monitor.cpp` + `monitor_telemetry.cpp` (`scripts/sources.mk`)
   - `scripts/xbox_uwp/xbox_deploy.py` (`514`L) → `xbox_deploy.py` + `_xbox_transport.py`
   - `src/backends/vulkan_wmma/vk_train_internal.h` (`503`L) → `vk_train_internal.h` + `vk_train_ctx.h`
+
+---
+
+## 8. Pre-Cooldown Audit, `FS-OPSD` 32K Calibration, RAG Corpus Ceiling, `CrossLink` & 4-Window `SIEVE`
+
+- **Fixed silent RoPE-theta mismatch in `scripts/desktop/run_posttrain_pipeline.py` & wired `niah4096`:**
+  - `cooldown` adapts to `S=4096, --rope-theta 150000`, while all 5 post-training stages (`sft`, `branch_chat`, `branch_think` SFT/GRPO, `hybrid_tune`) previously hardcoded `--rope-theta 50000`. Added `--posttrain-rope-theta` (default `0` → inherits `--cooldown-rope-theta = 150000`) and verified all 6 stages emit `--rope-theta 150000` in `--dry-run`.
+  - Extended `run_posttrain_extra_gates()` (`pipeline_helpers.py`) to run `niah4096` (`run_tier2_eval.py --tasks niah4096 --ctx 4096`) during `eval` when `--cooldown-seq-len >= 4096`.
+- **`FS-OPSD` quantile auto-`tau` & real Wave 15 1.5B (`V=32,768`) calibration (`src/eval/eval_fs_opsd.c`):**
+  - Added two-pass percentile reporting (`p10/p25/p50/p75/p90`) and quantile auto-gating (`tau=0` → `p75`, `sharp=0` → `max(0.02, 0.25*(p90-p10))`), now default in `cli_cmd_score_fs_opsd` and `run_rlvr_grpo.py`.
+  - Calibrated on **`24` real Wave 15 1.5B rollouts (`752` scored tokens)** across GSM8K/MBPP/RAG-abstain:
+    - Real `H_norm` distribution: `p10=0.0004`, `p25=0.0028`, `p50=0.0368`, **`p75=0.1114`**, `p90=0.2003` (`mean_H=0.0713`).
+    - Toy fixed (`tau=0.55, sharp=0.12`): **`mean_gate=0.9732 | fork_frac=0.5%`** (collapsed to Vanilla OPSD on `99.5%` of tokens!).
+    - **Quantile `auto-q75` (`tau=0.1114, sharp=0.0500`):** **`mean_gate=0.6706 | fork_frac=25.0%`** (protects top-25% fork states cleanly).
+- **RAG corpus coverage ceiling vs. BM25 miss audit (`scripts/eval/audit_rag_recall.py --corpus-ceiling`):**
+  - Scanned all **`770,203` docs** of `F:\shale-data\rag_open_v7.silrag` on the `144` `nq_open_val_200` misses outside top-8 (`audit_rag_ceiling.json`):
+    - **`corpus_present_bm25_miss`:** **`82 / 144 (56.9%)`** (**`+41.0 pp` pure retrieval/ranking headroom inside the existing pack!**)
+    - **`corpus_absent`:** `62 / 144 (43.1%)` (true corpus coverage ceiling)
+    - **Theoretical corpus ceiling:** **`69.0%` (`138 / 200`)** vs. current `28.0% @ k=8` (`56/138` = `40.6%` captured).
+- **`Skydive Duo` CrossLink prototype (`arXiv:2612.27098`, `src/runtime/crosslink.h`, `--self-test-crosslink`):**
+  - Pure ISO C99 header-only layer-wise low-rank additive bridge (`h_text += alpha * (B @ silu(A @ rmsnorm(h_aux)))`), registered in `bench_st_moe.c` and `--self-test`.
+  - **1.5B overhead:** **`811,008` params (`0.054%` of 1.5B, `<1%`)** · **zero-init & inactive text-path drift:** **`0.00000000`** · **frozen-backbone aux bridge acc:** **`64/64 (100.0%)`**.
+- **4-Window `SIEVE` PPL evaluation (`eval_sieve_ppl.c --windows 4`, `512` scored tokens/mode on Wave 15 1.5B, `val_v7_balanced.txt`, `dense_L=1, imp_temp=0.50, C=32, recent=32`):**
+  - **`budget=128` (`25%`):** `dense 14.698 (nll=2.6877)` vs. `iso 15.018 (+0.319)` vs. **`sieve 14.856 (+0.157)`** — **`-50.8%` PPL penalty vs. isotropic** (`niah=2/4` all 3).
+  - **`budget=64` (`12.5%`):** `dense 14.698 (nll=2.6877)` vs. `iso 16.021 (+1.323)` vs. **`sieve 15.693 (+0.995)`** — **`-24.8%` PPL penalty vs. isotropic** (`niah=2/4` all 3).

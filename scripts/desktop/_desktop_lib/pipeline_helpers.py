@@ -212,9 +212,11 @@ def run_posttrain_extra_gates(
     repo: Path,
     dry_run: bool,
     run_think_say: bool,
+    run_niah4096: bool = False,
+    use_srv: bool = True,
     run_cmd: Callable[[str, List[str], Path, bool], None],
 ) -> None:
-    """Run optional post-training honesty/faithfulness gates such as Think-Say Gap."""
+    """Run optional post-training honesty/faithfulness and long-context gates."""
     arc_path = data / "evals" / "arc_easy_test_250.jsonl"
     if run_think_say and (arc_path.exists() or dry_run):
         ts_cmd = [
@@ -225,3 +227,16 @@ def run_posttrain_extra_gates(
             "--out", str(eval_res_dir / f"{tag}_final_think_say.json"),
         ]
         run_cmd("eval: think-say gap (arXiv:2612.42162)", ts_cmd, repo, dry_run)
+    niah_path = data / "evals" / "tier2" / "niah_4096.jsonl"
+    if run_niah4096 and (niah_path.exists() or dry_run):
+        n_cmd = [
+            sys.executable, "scripts/eval/run_tier2_eval.py",
+            "--shale", shale, "--model", str(final_t158), "--bpe", str(bpe),
+            "--tier2-dir", str(data / "evals" / "tier2"), "--tasks", "niah4096",
+            "--ctx", "4096", "--backend", eval_backend, "--kv", eval_kv,
+            "--allow-gpu", "--chat-fmt",
+            "--out", str(eval_res_dir / f"{tag}_final_niah4096.json"),
+        ]
+        if use_srv:
+            n_cmd.append("--spawn-server")
+        run_cmd("eval: niah4096 (4K context gate)", n_cmd, repo, dry_run)

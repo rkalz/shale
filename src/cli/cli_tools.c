@@ -1,6 +1,7 @@
 #include "cli/cli_internal.h"
 #include "runtime/sieve_attn.h"
 #include "runtime/kvbits_cache.h"
+#include "runtime/crosslink.h"
 #include "train/fs_opsd.h"
 
 void cli_print_usage(void) {
@@ -13,9 +14,10 @@ void cli_print_usage(void) {
            "  --self-test-sieve                      (CPU-only SIEVE query-induced sparse attention ablation)\n"
            "  --self-test-kvbits                     (CPU-only KVBits cross-layer INT4 code-space attn check)\n"
            "  --self-test-fs-opsd                    (CPU-only FS-OPSD fork/lock self-distillation ablation)\n"
+           "  --self-test-crosslink                  (CPU-only Skydive Duo CrossLink frozen-backbone test)\n"
            "  --bench-sieve <model.sil> <bpe> <corpus> [--backend avx2_vnni|avx2|scalar] [--threads 8]\n"
            "                [--tokens 512] [--clusters 32] [--budget 64] [--recent 16] [--imp-temp 1.0] [--layers 0,6,12,18,23]\n"
-           "  --eval-sieve-ppl <model.sil> <bpe> <corpus> [--backend B] [--threads 8] [--ctx 1024] [--prefill 512] [--eval-tokens 128]\n"
+           "  --eval-sieve-ppl <model.sil> <bpe> <corpus> [--backend B] [--threads 8] [--ctx 1024] [--prefill 512] [--eval-tokens 128] [--windows 1]\n"
            "                   [--budget 128] [--recent 32] [--clusters 32] [--imp-temp 0.5] [--dense-layers 1]\n"
            "  --bench-kvbits <model.sil> <bpe> <corpus> [--backend avx2_vnni|avx2|scalar] [--threads 8]\n"
            "                 [--tokens 896] [--fit-tokens 512] [--ctx-tokens 256] [--code-dim 768] [--sectors 8] [--span 3] [--ridge 1e-2] [--pre-rope]\n"
@@ -135,7 +137,7 @@ int cli_cmd_self_test_sieve(void) {
 int cli_cmd_eval_sieve_ppl(int argc, char** argv) {
     const char* backend = "avx2_vnni";
     int threads = 8, ctx = 1024, prefill = 512, eval_toks = 128;
-    int budget = 128, recent = 32, clusters = 32, dense_layers = 1;
+    int budget = 128, recent = 32, clusters = 32, dense_layers = 1, windows = 1;
     float imp_temp = 0.50f;
     for (int i = 5; i < argc; i++) {
         if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) backend = argv[++i];
@@ -148,9 +150,10 @@ int cli_cmd_eval_sieve_ppl(int argc, char** argv) {
         else if (strcmp(argv[i], "--clusters") == 0 && i + 1 < argc) clusters = atoi(argv[++i]);
         else if (strcmp(argv[i], "--imp-temp") == 0 && i + 1 < argc) imp_temp = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "--dense-layers") == 0 && i + 1 < argc) dense_layers = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--windows") == 0 && i + 1 < argc) windows = atoi(argv[++i]);
     }
     return eval_sieve_ppl(argv[2], argv[3], argv[4], backend, threads, ctx,
-                          prefill, eval_toks, budget, recent, clusters, imp_temp, dense_layers);
+                          prefill, eval_toks, budget, recent, clusters, imp_temp, dense_layers, windows);
 }
 
 int cli_cmd_self_test_kvbits(void) {
@@ -189,7 +192,9 @@ int cli_cmd_self_test_fs_opsd(void) {
             fclose(fi);
         }
         if (eval_score_fs_opsd_tsv(p_mod, p_bpe, p_in, p_out, "scalar", 1, 128, SIL_KV_FP32,
-                                   0.55f, 0.12f, 2.0f, 0.25f, 1.0f) == 0) {
+                                   0.55f, 0.12f, 2.0f, 0.25f, 1.0f) == 0 &&
+            eval_score_fs_opsd_tsv(p_mod, p_bpe, p_in, p_out, "scalar", 1, 128, SIL_KV_FP32,
+                                   0.0f, 0.0f, 2.0f, 0.25f, 1.0f) == 0) {
             int32_t *gi = NULL, *gt = NULL; float *ga = NULL, *gta = NULL; size_t gn = 0;
             if (load_grpo_dataset(bpe, p_out, 64, &gi, &gt, &ga, &gta, &gn) == 0 && gn >= 1u) {
                 int nonzero = 0;
@@ -210,11 +215,18 @@ int cli_cmd_self_test_fs_opsd(void) {
     return fail;
 }
 
+int cli_cmd_self_test_crosslink(void) {
+    printf("[SELF-TEST-CROSSLINK] Running Skydive Duo CrossLink (arXiv:2612.27098) bridge checks...\n");
+    int fail = sil_crosslink_run_ablation_test(1);
+    printf("[SELF-TEST-CROSSLINK] %s\n", fail == 0 ? "ALL CHECKS PASSED" : "FAILED");
+    return fail;
+}
+
 int cli_cmd_score_fs_opsd(int argc, char** argv) {
     const char* backend = "avx2_vnni";
     int threads = 8, ctx_override = 0;
     SilKvType kv_type = SIL_KV_FP32;
-    float tau = 0.55f, sharp = 0.12f, clip = 2.0f, blend = 0.25f, unpriv_scale = 1.0f;
+    float tau = 0.0f, sharp = 0.0f, clip = 2.0f, blend = 0.25f, unpriv_scale = 1.0f;
     for (int i = 6; i < argc; i++) {
         if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) backend = argv[++i];
         else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) threads = atoi(argv[++i]);
