@@ -56,6 +56,7 @@ int         sft_is_jsonl(const char* path, const char* content);
 const char* sft_jws(const char* p);
 const char* sft_jparse_str(const char* p, char** out_str, size_t* out_len);
 const char* sft_jskip(const char* p);
+int         sft_jbuf_push(char** buf, size_t* len, size_t* cap, const char* s, size_t n);
 int         load_sft_dataset(const SilBpe* bpe, const char* path, int32_t S,
                              int32_t** out_in, int32_t** out_tgt, size_t* out_n);
 
@@ -89,5 +90,6 @@ int  cli_cmd_self_test_sieve(void);
 int  cli_cmd_self_test_kvbits(void);
 int  cli_cmd_build_rag_index(const char* src_spec, const char* out_path);
 int  cli_cmd_bench_sieve(int argc, char** argv);
+int  cli_cmd_bench_kvbits(int argc, char** argv);
 
 #endif /* SIL_CLI_INTERNAL_H */

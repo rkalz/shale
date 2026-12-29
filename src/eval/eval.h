@@ -93,6 +93,12 @@ int eval_bench_sieve(const char* model_path, const char* bpe_path, const char* c
                      float imp_temp, float reg,
                      const int* req_layers, int n_req_layers);
 
+/* Real-weight CPU cross-layer INT4 KVBits compression & code-space attention benchmark. */
+int eval_bench_kvbits(const char* model_path, const char* bpe_path, const char* corpus_path,
+                      const char* backend_name, int num_threads,
+                      int total_tokens, int fit_tokens, int ctx_tokens,
+                      int code_dim, int n_sectors, int span, float ridge);
+
 #ifdef __cplusplus
 }
 #endif

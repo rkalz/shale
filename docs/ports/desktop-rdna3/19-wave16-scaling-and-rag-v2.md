@@ -104,16 +104,42 @@ Recipe tables were split cleanly into `scripts/desktop/_desktop_lib/siltok_recip
 | `T=1024, B=96` **Mean** (`12.5%`) | *5L* | `0.404` | `0.1381` | `80.66%` | `0.1343` | `81.88%` | **`0.1327`** | **`0.4012`** | **`83.27%`** | **`+2.61 pp`** |
 | `T=1024, B=128` **Mean** (`16.7%`) | *5L* | `0.404` | `0.0926` | `86.56%` | **`0.0903`** | `87.43%` | `0.0920` | **`0.4706`** | **`87.65%`** | `+1.09 pp` |
 
-  - **Takeaway:** Query anisotropy strengthens monotonically with depth (`r_eff/d`: `L0 0.55–0.63 → L23 0.22–0.28`), and SIEVE's gain tracks it directly: **`+10.06 pp` (`T=512`) / `+7.81 pp` (`T=1024`) non-recent top-1 peak recall on `L23`** and `-3.9%` to `-6.5%` MSE on deep/mid layers. Conversely, early `L0` is nearly isotropic, where importance weighting hurts peak recall at `T=1024` (`-4.64 pp`) — **if deployed on GPU for `8K–32K`, keep `L0` dense (or whitening-only) and apply full SIEVE selectively to anisotropic mid/deep layers (`L6+`).**
-- **`KVBits` (`arXiv:2612.40502`, `src/runtime/kvbits_cache.h`, `340`L, `--self-test-kvbits`):** Shared cross-layer packed `int4` KV cache with cyclic sector sharding (`3/8`th slice per layer) + direct folded code-space attention (`D_k` folded into `Q`, `D_v` applied once to weighted code; zero K/V materialization). Verified on both `build/shale_portable` and `build/wsl/shale`: code-space vs. materialized parity **`max_err=0.00000024`** (`0.00000027` portable), **`90.4×` memory compression** (`68 B` vs. `6,144 B/tok`), **`10.7×` lower per-layer bandwidth**, and **`int4` vs. `fp32` latent attention `mse=0.000449` / `cos=0.993804`**.
+  - **24-layer sweep (`L0..L23`) & hyperparameter tuning (`val_v7_balanced.txt`):**
+    - `T=512, C=32, B=64 (16.7%), imp=1.0`: Mean `r_eff/d=0.288`, peak recall Iso **`80.05%`** → Whiten **`83.01%`** → SIEVE **`84.18%` (`+4.13 pp`)**, mass `0.4284 → 0.4434` (peak gains on `L2` `+9.18`, `L3` `+8.45`, `L20` `+6.34`, `L23` `+10.06 pp`; only `L9`/`L19` dipped).
+    - `T=1024, C=48, B=96 (12.5%), imp=1.0`: Mean `r_eff/d=0.353`, peak recall Iso **`82.46%`** → Whiten **`83.92%`** → SIEVE **`85.98%` (`+3.52 pp`)**, MSE **`0.1872 → 0.1828` (`-2.3%`)**, mass `0.3968 → 0.4110`; **22/24 layers improved** (`L0` dropped `-4.64 pp`).
+    - `imp_temp` sweep (`T=1024, C=48, B=96, L={0,3,6,12,18,23}`): **`0.50`** gave best MSE/cos balance (`0.1450 / 0.8674` vs. Iso `0.1517 / 0.8651`, `84.99%` vs. `82.66%` peak; `0.00`: `0.1495 / 83.24%`, `0.25`: `0.1501 / 85.06%`, `1.00`: `0.1484 / 85.07%`).
+    - `C` sweep (`T=1024, B=96, imp=0.50, L={0,3,6,12,18,23}`): `C=16` `71.67%` (`+2.79 pp` vs Iso) → `C=32` `80.51%` (`+3.46 pp`) → `C=48` `84.99%` (`+2.33 pp`) → **`C=64` `88.83%`** vs. Iso `86.67%` (**`mse=0.1368` `-4.1%`, `cos=0.8738`, `L3=96.22%`, `L23=95.19%`**).
+  - **Takeaway:** Query anisotropy strengthens with depth (`r_eff/d`: `L0 0.55–0.63 → L20–L23 0.19–0.28`), and SIEVE's gain tracks it directly. **For `8K–32K` GPU integration, keep `L0` dense (or whitening-only), use `imp_temp=0.50`, and target fine clusters (`C >= 64`, `~T_ctx/12`) across `L1–L23`.**
+- **`KVBits` (`arXiv:2612.40502`, `src/runtime/kvbits_cache.h`, `src/eval/eval_kvbits.c`, `eval_kvbits_fit.c`, `--self-test-kvbits`, `--bench-kvbits`):** Shared cross-layer packed `int4` KV cache with cyclic sector sharding + direct folded code-space attention (zero K/V materialization).
+  - Synthetic check (`build/shale_portable` & `build/wsl/shale`): parity `max_err=0.00000024` (`0.00000027` portable), `90.4×` memory (`68 B` vs `6,144 B/tok`), `10.7×` layer BW, `int4` vs `fp32` `mse=0.000449 / cos=0.993804`.
+  - **Real Wave 15 1.5B pre-healing cross-layer benchmark** (`fit=512, ctx=256, eval=128` strictly disjoint, `L=24`, folded `q_tilde` eval, `max_parity_err = 1.55e-6..1.14e-5`):
+
+| `code_dim` | `sectors / span` | `B/tok` (vs FP16) | Layer BW | `k_cos` (`f32`/`i4`) | `v_cos` (`f32`/`i4`) | `f32` MSE / Cos / Peak | `i4` MSE / Cos / Peak |
+| ---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `384` | `8 / 3` (`sd=144`) | `196 B` (`125.4×`) | `13.47×` | `0.440 / 0.410` | `0.705 / 0.669` | `0.319 / 0.607 / 7.5%` | `0.324 / 0.600 / 6.2%` |
+| `768` | `8 / 1` (`sd=96`) | **`388 B` (`63.3×`)** | **`19.69×`** | **`0.502 / 0.470`** | **`0.737 / 0.705`** | **`0.289 / 0.653 / 8.6%`** | **`0.292 / 0.647 / 7.3%`** |
+| `768` | `8 / 3` (`sd=288`) | `388 B` (`63.3×`) | `6.92×` | `0.475 / 0.422` | `0.735 / 0.685` | `0.327 / 0.604 / 6.8%` | `0.343 / 0.593 / 5.3%` |
+| `768` | `8 / 8` (`sd=768`) | `388 B` (`63.3×`) | `2.64×` | `0.495 / 0.444` | `0.751 / 0.709` | `0.345 / 0.599 / 8.1%` | `0.369 / 0.583 / 6.6%` |
+| `1536` | `8 / 3` (`sd=576`*) | `772 B` (`31.8×`) | `3.51×` | `0.309 / 0.260` | `0.581 / 0.525` | `2.051 / 0.301 / 3.3%` | `4.183 / 0.245 / 2.6%` |
+| `2304` | `8 / 3` (`sd=864`*) | `1,156 B` (`21.3×`) | `2.35×` | `0.405 / 0.356` | `0.698 / 0.655` | `0.801 / 0.469 / 4.9%` | `1.226 / 0.429 / 4.0%` |
+
+  - *`*` `sector_dim > fit_tokens=512` overfit under fixed `ridge=0.01` (scale ridge with `sector_dim / fit_tokens`).*
+  - **Takeaway:** The `int4` quantization gap itself is tiny (**`0.006` cosine** at `span=1`), proving the bottleneck is **post-RoPE `K` rotation** (`k_cos ≈ 0.50` vs. `v_cos ≈ 0.74`) and cross-layer rank sharing — **so Wave 17 `KVBits` GPU integration must pair offline self-distilled KL healing (and ideally pre-RoPE `K` compression) rather than zero-shot SVD.**
 
 ---
 
-## 6. C Module Refactor (`<= 500`L Soft Cap) & Verification
+## 6. C & Python Module Refactor (`<= 500`L Soft Cap) & Verification
 
-- Split the 4 C files that exceeded 500L (all registered in `scripts/sources.mk`):
-  - `src/runtime/rag_query.c` (`835`L) → `rag_query.c` (`427`L) + `rag_rerank.c` (`397`L)
-  - `src/runtime/rag_tokenize.c` (`658`L) → `rag_tokenize.c` (`278`L) + `rag_parse.c` (`383`L)
-  - `src/runtime/rag_io.c` (`603`L) → `rag_io.c` (`375`L) + `rag_stream.c` (`230`L)
-  - `src/cli/main.c` (`554`L) → `main.c` (`453`L) + `cli_tools.c` (`167`L)
-- Verified `0` warnings under `-Werror` on both `build/shale_portable` (`PORTABLE=1 WERROR=1`) and `build/wsl/shale` (`AVX2-VNNI`, D3D12-PC stubs), full `--self-test` PASS on both, and **100% byte-for-byte identical `--rag-query-tsv` output** vs. pre-refactor `HEAD` on `nq_open_val_200` (`k=2`: `244,088`B `4.45s`; `k=3`: `358,194`B `4.56s`).
+- **RAG & CLI split (commit `a06708a`):** `rag_query.c` (`427`L) + `rag_rerank.c` (`397`L), `rag_tokenize.c` (`278`L) + `rag_parse.c` (`383`L), `rag_io.c` (`375`L) + `rag_stream.c` (`230`L), `main.c` (`453`L) + `cli_tools.c` (`167`L). **100% byte-for-byte identical `--rag-query-tsv` output** vs. pre-refactor `HEAD` on `nq_open_val_200` (`k=2`: `244,088`B `4.45s`; `k=3`: `358,194`B `4.56s`).
+- **Remaining CPU-safe C splits (all registered in `scripts/sources.mk`):**
+  - `eval_moe.c` (`562`L) → `eval_moe.c` (`391`L) + `eval_moe_json.c` (`139`L) + `eval_moe_internal.h` (`56`L)
+  - `cpu_scalar.c` (`555`L) → `cpu_scalar.c` (`326`L) + `cpu_scalar_ops.c` (`188`L) + `cpu_scalar_internal.h` (`57`L)
+  - `cli_sft.c` (`518`L) → `cli_sft.c` (`356`L) + `cli_json.c` (`164`L)
+  - `speculative.c` (`515`L) → `speculative.c` (`291`L) + `speculative_d3d12.c` (`233`L)
+  - New `eval_kvbits.c` (`398`L) + `eval_kvbits_fit.c` (`161`L) + `eval_kvbits_internal.h` (`26`L)
+- **Remaining CPU-safe Python splits (100% re-export compatible):**
+  - `scripts/rlvr/verifiers.py` (`410`L) + `_verifier_sandbox.py` (`185`L)
+  - `scripts/eval/tier2_verifiers.py` (`316`L) + `_eval_lib/tier2_ifeval.py` (`245`L)
+  - `scripts/harness/context_packer.py` (`340`L) + `_symbol_index.py` (`215`L)
+  - `scripts/desktop/prepare_sft_and_honesty.py` (`264`L) + `_desktop_lib/honesty_probes.py` (`265`L)
+- Verified `0` warnings under `-Werror` on both `build/shale_portable` and `build/wsl/shale`, full `--self-test` PASS on both, `py_compile` + unit checks PASS on all 4 Python pairs, and `run_tier2_eval.py --dry-run` PASS (`6/6`).

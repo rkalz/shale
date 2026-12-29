@@ -39,6 +39,10 @@ int main(int argc, char** argv) {
         return cli_cmd_bench_sieve(argc, argv);
     }
 
+    if (strcmp(argv[1], "--bench-kvbits") == 0 && argc >= 5) {
+        return cli_cmd_bench_kvbits(argc, argv);
+    }
+
     if (strcmp(argv[1], "--train-bpe") == 0 && argc >= 4) {
         int vocab = (argc >= 5) ? atoi(argv[4]) : 4096;
         size_t max_b = (size_t)((argc >= 6) ? atoi(argv[5]) : 4) * 1024u * 1024u;

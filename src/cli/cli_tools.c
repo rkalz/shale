@@ -13,6 +13,8 @@ void cli_print_usage(void) {
            "  --self-test-kvbits                     (CPU-only KVBits cross-layer INT4 code-space attn check)\n"
            "  --bench-sieve <model.sil> <bpe> <corpus> [--backend avx2_vnni|avx2|scalar] [--threads 8]\n"
            "                [--tokens 512] [--clusters 32] [--budget 64] [--recent 16] [--imp-temp 1.0] [--layers 0,6,12,18,23]\n"
+           "  --bench-kvbits <model.sil> <bpe> <corpus> [--backend avx2_vnni|avx2|scalar] [--threads 8]\n"
+           "                 [--tokens 896] [--fit-tokens 512] [--ctx-tokens 256] [--code-dim 768] [--sectors 8] [--span 3] [--ridge 1e-2]\n"
            "  --train-bpe <corpus> <out_bpe> [vocab=4096] [max_mb=4]\n"
            "  --build-rag-index <in.txt[,...]> <out.silrag>\n"
            "  --rag-query-tsv <index.silrag> <in.tsv> <out.tsv> [--rag-k K]\n"
@@ -164,4 +166,30 @@ int cli_cmd_bench_sieve(int argc, char** argv) {
     return eval_bench_sieve(argv[2], argv[3], argv[4], backend, threads,
                             tokens, n_clusters, budget, recent, imp_temp, reg,
                             layers, n_layers);
+}
+
+int cli_cmd_bench_kvbits(int argc, char** argv) {
+    const char* backend = "avx2_vnni";
+    int threads = 8;
+    int tokens = 896;
+    int fit_tokens = 512;
+    int ctx_tokens = 256;
+    int code_dim = 768;
+    int n_sectors = 8;
+    int span = 3;
+    float ridge = 1e-2f;
+    for (int i = 5; i < argc; i++) {
+        if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) backend = argv[++i];
+        else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) threads = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--tokens") == 0 && i + 1 < argc) tokens = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--fit-tokens") == 0 && i + 1 < argc) fit_tokens = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--ctx-tokens") == 0 && i + 1 < argc) ctx_tokens = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--code-dim") == 0 && i + 1 < argc) code_dim = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--sectors") == 0 && i + 1 < argc) n_sectors = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--span") == 0 && i + 1 < argc) span = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--ridge") == 0 && i + 1 < argc) ridge = (float)atof(argv[++i]);
+    }
+    return eval_bench_kvbits(argv[2], argv[3], argv[4], backend, threads,
+                             tokens, fit_tokens, ctx_tokens,
+                             code_dim, n_sectors, span, ridge);
 }
