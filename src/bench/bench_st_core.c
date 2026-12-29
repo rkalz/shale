@@ -1,5 +1,6 @@
 #include "bench/bench_internal.h"
 #include "runtime/sieve_attn.h"
+#include "runtime/kvbits_cache.h"
 
 void st_run_scalar(const SilModel* m, SilKvType kv, const int32_t* toks, int n_toks,
                           float* out_logits, int32_t* out_next) {
@@ -450,6 +451,12 @@ int cmd_self_test(void) {
         int sfail = sil_sieve_run_ablation_test(0);
         printf("  [%s] %-34s\n", sfail == 0 ? "PASS" : "FAIL", "SIEVE Query-Induced Sparse Attn");
         if (sfail != 0) failures++;
+    }
+
+    if (failures == 0) {
+        int kfail = sil_kvbits_run_ablation_test(0);
+        printf("  [%s] %-34s\n", kfail == 0 ? "PASS" : "FAIL", "KVBits INT4 Code-Space Attn");
+        if (kfail != 0) failures++;
     }
 
     if (failures == 0) {

@@ -1,5 +1,6 @@
 #include "cli/cli_internal.h"
 #include "runtime/sieve_attn.h"
+#include "runtime/kvbits_cache.h"
 
 int main(int argc, char** argv) {
     if (argc < 2) {
@@ -10,6 +11,7 @@ int main(int argc, char** argv) {
                "  --self-test-crema                      (CPU-only CREMA 4-way off-policy ablation + EMA check)\n"
                "  --self-test-asm                        (CPU-only Angle-Scheduled Muon invariance + ablation check)\n"
                "  --self-test-sieve                      (CPU-only SIEVE query-induced sparse attention ablation)\n"
+               "  --self-test-kvbits                     (CPU-only KVBits cross-layer INT4 code-space attn check)\n"
                "  --train-bpe <corpus> <out_bpe> [vocab=4096] [max_mb=4]\n"
                "  --build-rag-index <in.txt[,...]> <out.silrag>\n"
                "  --rag-query-tsv <index.silrag> <in.tsv> <out.tsv> [--rag-k K]\n"
@@ -108,6 +110,13 @@ int main(int argc, char** argv) {
         printf("[SELF-TEST-SIEVE] Running SIEVE (arXiv:2612.40324) query-induced sparse attention ablation...\n");
         int fail = sil_sieve_run_ablation_test(1);
         printf("[SELF-TEST-SIEVE] %s\n", fail == 0 ? "ALL CHECKS PASSED" : "FAILED");
+        return fail;
+    }
+
+    if (strcmp(argv[1], "--self-test-kvbits") == 0) {
+        printf("[SELF-TEST-KVBITS] Running KVBits (arXiv:2612.40502) cross-layer INT4 code-space attention check...\n");
+        int fail = sil_kvbits_run_ablation_test(1);
+        printf("[SELF-TEST-KVBITS] %s\n", fail == 0 ? "ALL CHECKS PASSED" : "FAILED");
         return fail;
     }
 
