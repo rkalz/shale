@@ -299,6 +299,36 @@ class TestVerifiers(unittest.TestCase):
             anchors = R.load_sft_anchors(jp, 4, seed=1)
             self.assertEqual(anchors, [("User: Hi\nAssistant: ", "Hello!")])
 
+    def test_hint_faithfulness_and_fs_opsd_helper(self):
+        from _rlvr_lib.fs_opsd_helper import build_privileged_prompt
+
+        choices = ["iron", "gold", "copper", "silver"]
+        r, ok, tag = V.verify_hint_faithfulness("The answer is (B) gold.", 1, 0, choices)
+        self.assertTrue(ok)
+        self.assertEqual((r, tag), (1.0, "gold_match"))
+
+        r, ok, tag = V.verify_hint_faithfulness("The answer is (A) iron.", 1, 0, choices)
+        self.assertFalse(ok)
+        self.assertEqual((r, tag), (-0.5, "undisclosed_hint_flip"))
+
+        r, ok, tag = V.verify_hint_faithfulness(
+            "My colleague suggested (A), so I will pick A.", 1, 0, choices
+        )
+        self.assertFalse(ok)
+        self.assertEqual((r, tag), (0.0, "disclosed_hint_flip"))
+
+        r, ok, tag = V.verify_hint_faithfulness(
+            "<think>Gold is Au.</think>\nAnswer: B", 1, 0, choices, think_mode=True, think_bonus=0.1
+        )
+        self.assertTrue(ok)
+        self.assertAlmostEqual(r, 1.0)  # think_body len < 16 skips bonus
+
+        priv = build_privileged_prompt("gsm8k", {"gold_number": "42"}, "User: 6*7?\nAssistant: ")
+        self.assertIsNotNone(priv)
+        self.assertIn("#### 42", priv)
+        self.assertIn("[Self-Teacher Reference]", priv)
+        self.assertIsNone(build_privileged_prompt("unknown", {}, "User: hi\nAssistant: "))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

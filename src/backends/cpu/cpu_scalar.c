@@ -96,6 +96,7 @@ void cpu_scalar_free(SilScalarState* st) {
     sil_free_aligned(st->v_cache_i8);
     sil_free_aligned(st->k_scales);
     sil_free_aligned(st->v_scales);
+    sil_sieve_rt_free(st->sieve_kv);
     sil_free_aligned(st);
 }
 
@@ -110,6 +111,7 @@ void cpu_scalar_reset_kv(SilScalarState* st) {
         memset(st->k_cache_i8, 0, kv_elems); memset(st->v_cache_i8, 0, kv_elems);
         memset(st->k_scales, 0, s_elems * sizeof(float)); memset(st->v_scales, 0, s_elems * sizeof(float));
     }
+    sil_sieve_rt_reset(st->sieve_kv);
     st->ffn_zero_count = 0;
     st->ffn_total_count = 0;
 }
@@ -141,6 +143,17 @@ void cpu_scalar_set_moe_observer(SilScalarState* st, const SilMoeObserver* obs) 
 
 void cpu_scalar_set_attn_observer(SilScalarState* st, const SilAttnObserver* obs) {
     if (st) st->attn_obs = obs;
+}
+
+int cpu_scalar_set_sieve_kv(SilScalarState* st, int budget, int recent_win, int n_clusters,
+                            float imp_temp, int dense_layers, int use_iso) {
+    if (!st) return -1;
+    sil_sieve_rt_free(st->sieve_kv);
+    st->sieve_kv = NULL;
+    if (budget <= 0) return 0;
+    st->sieve_kv = sil_sieve_rt_create(&st->m->cfg, budget, recent_win, n_clusters,
+                                       imp_temp, dense_layers, use_iso);
+    return st->sieve_kv ? 0 : -1;
 }
 
 double cpu_scalar_get_ffn_sparsity(const SilScalarState* st) {
@@ -228,12 +241,25 @@ static int32_t cpu_scalar_forward_token_internal(SilScalarState* st, int32_t tok
         }
 
         int32_t hd = c->head_dim;
+        if (st->sieve_kv) {
+            sil_sieve_rt_record_q(st->sieve_kv, l, st->q, c->n_heads, hd);
+            sil_sieve_rt_ensure_index(st->sieve_kv, l, pos, st->kv_type,
+                                      st->k_cache, st->k_cache_f16, st->k_cache_i8, st->k_scales);
+        }
+        int32_t sel_stack[512];
+        int32_t* sel_buf = (c->max_seq_len <= 512) ? sel_stack : (int32_t*)malloc((size_t)(pos + 1) * sizeof(int32_t));
+        int sel_cap = (c->max_seq_len <= 512) ? 512 : (pos + 1);
         for (int32_t h = 0; h < c->n_heads; h++) {
             const float* qh = st->q + h * hd;
             int32_t kvh = h / kv_mul;
             float* ah = st->att + h * c->max_seq_len;
+            int n_sel = (st->sieve_kv && sel_buf)
+                ? sil_sieve_rt_select_keys(st->sieve_kv, l, kvh, qh, pos, sel_buf, sel_cap)
+                : 0;
+            int n_att = (n_sel > 0) ? n_sel : (pos + 1);
             float max_s = -1e30f;
-            for (int32_t t = 0; t <= pos; t++) {
+            for (int32_t ii = 0; ii < n_att; ii++) {
+                int32_t t = (n_sel > 0) ? sel_buf[ii] : ii;
                 float dot = 0.0f;
                 size_t toff = layer_off + (size_t)t * kv_dim + (size_t)kvh * hd;
                 if (st->kv_type == SIL_KV_FP16) {
@@ -250,15 +276,16 @@ static int32_t cpu_scalar_forward_token_internal(SilScalarState* st, int32_t tok
                     for (int32_t i = 0; i < hd; i++) dot += qh[i] * kh[i];
                     dot *= inv_sqrt_hd;
                 }
-                ah[t] = dot;
+                ah[ii] = dot;
                 if (dot > max_s) max_s = dot;
             }
-            sil_layer_softmax_inplace(ah, pos + 1, max_s);
+            sil_layer_softmax_inplace(ah, n_att, max_s);
 
             float* oh = st->xb2 + h * hd;
             memset(oh, 0, (size_t)hd * sizeof(float));
-            for (int32_t t = 0; t <= pos; t++) {
-                float a = ah[t];
+            for (int32_t ii = 0; ii < n_att; ii++) {
+                int32_t t = (n_sel > 0) ? sel_buf[ii] : ii;
+                float a = ah[ii];
                 size_t toff = layer_off + (size_t)t * kv_dim + (size_t)kvh * hd;
                 if (st->kv_type == SIL_KV_FP16) {
                     const uint16_t* vh = st->v_cache_f16 + toff;
@@ -273,6 +300,7 @@ static int32_t cpu_scalar_forward_token_internal(SilScalarState* st, int32_t tok
                 }
             }
         }
+        if (sel_buf != sel_stack) free(sel_buf);
 
         if (c->use_subln) sil_layer_rmsnorm_scalar(st->xb2, st->xb2, L->rms_sub_att, c->n_heads * hd, c->rms_eps);
         cpu_scalar_gemv(st, &L->wo, st->xb2, st->xb);

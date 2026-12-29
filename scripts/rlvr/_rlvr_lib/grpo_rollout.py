@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 _RLVR_DIR = str(Path(__file__).resolve().parents[1])
 if _RLVR_DIR not in sys.path:
@@ -20,6 +20,7 @@ if _RLVR_DIR not in sys.path:
 import verifiers as V  # noqa: E402
 import edit_repair_rlvr as ER  # noqa: E402
 import rag_verifier as RV  # noqa: E402
+from _rlvr_lib.fs_opsd_helper import build_privileged_prompt  # noqa: E402
 
 
 def _to_bin_path(path: Path, is_win_exe: bool) -> str:
@@ -266,6 +267,7 @@ def rollout_and_verify_batch(
     rnd: int,
     wave: int,
     gen_server: Any = None,
+    fs_out: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[List[str], int, int, int, int, List[Dict[str, Any]]]:
     by_id = {str(item["id"]): (domain, item) for domain, item in batch}
     if args.dry_run:
@@ -435,9 +437,12 @@ def rollout_and_verify_batch(
             continue
         kept_groups += 1
         prompt = make_prompt(domain, item, think_mode=args.think_mode)
+        priv_prompt = build_privileged_prompt(domain, item, prompt) if fs_out is not None else None
         p_esc = V.escape_tsv(prompt)
         for (comp, _rew, _ok, _rsn), adv in zip(graded, advs):
             if abs(adv) < 1e-6 or not comp.strip():
                 continue
             tsv_rows.append(f"{adv:.6f}\t{p_esc}\t{V.escape_tsv(comp)}\n")
+            if fs_out is not None:
+                fs_out.append({"adv": adv, "prompt": prompt, "priv_prompt": priv_prompt, "resp": comp})
     return tsv_rows, kept_groups, total_pass, total_comp, total_violations, audit_rows

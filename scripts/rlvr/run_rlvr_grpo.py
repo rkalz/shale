@@ -30,6 +30,7 @@ if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
 
 import verifiers as V  # noqa: E402
+from _rlvr_lib.fs_opsd_helper import score_rows_fs_opsd  # noqa: E402
 from _rlvr_lib.grpo_rollout import (  # noqa: E402, F401
     _DEFAULT_HONEYPOTS,
     _to_bin_path,
@@ -79,6 +80,11 @@ def main() -> int:
                     help="EMA update factor theta_ema <- (1-a)*theta_ema + a*theta per round")
     ap.add_argument("--crema-kl-clip", type=float, default=10.0,
                     help="Per-token log-ratio clamp [-clip, +clip] for CREMA")
+    ap.add_argument("--fs-opsd", action="store_true",
+                    help="Score per-token fork/lock advantages via shale --score-fs-opsd (arXiv:2612.42611)")
+    ap.add_argument("--fs-opsd-tau", type=float, default=0.55)
+    ap.add_argument("--fs-opsd-sharp", type=float, default=0.12)
+    ap.add_argument("--fs-opsd-blend", type=float, default=0.25)
     ap.add_argument("--freeze-router", action="store_true",
                     help="Pass --freeze-router to shale --train to prevent MoE load drift during RLVR")
     ap.add_argument("--include-expanded", action="store_true",
@@ -211,6 +217,7 @@ def main() -> int:
         tf_cursor = 0
 
         tsv_rows: List[str] = []
+        fs_entries: List[Dict[str, Any]] = []
         audit_rows: List[Dict[str, Any]] = []
         kept_groups = 0
         total_pass = 0
@@ -302,7 +309,8 @@ def main() -> int:
                     print(f"  [DAPO] wave={wave} top-up sampling {len(batch)} prompts (math={take_g}, py={take_m})")
 
                 w_rows, w_kept, w_pass, w_comp, w_viol, w_audit = rollout_and_verify_batch(
-                    batch, args, cur_rollout, rnd, wave, gen_server=gen_server
+                    batch, args, cur_rollout, rnd, wave, gen_server=gen_server,
+                    fs_out=fs_entries if args.fs_opsd else None,
                 )
                 tsv_rows.extend(w_rows)
                 audit_rows.extend(w_audit)
@@ -329,6 +337,16 @@ def main() -> int:
             with audit_path.open("a", encoding="utf-8") as af:
                 for ar in audit_rows:
                     af.write(json.dumps(ar) + "\n")
+
+        if args.fs_opsd and fs_entries:
+            tsv_rows = score_rows_fs_opsd(
+                shale=args.shale, model_path=cur_rollout, bpe_path=args.bpe,
+                out_dir=out_dir, rnd=rnd, entries=fs_entries,
+                backend=args.rollout_backend, threads=args.threads, ctx=args.seq_len,
+                tau=args.fs_opsd_tau, sharp=args.fs_opsd_sharp,
+                clip=args.grpo_clip, blend=args.fs_opsd_blend,
+                to_bin_path=_to_bin_path, dry_run=args.dry_run,
+            )
 
         anchor_added = 0
         if args.sft_anchor_file and args.sft_anchor_count > 0:

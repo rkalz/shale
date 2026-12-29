@@ -28,6 +28,8 @@ typedef struct {
     int       (*save_kv)(const void* ctx, const char* path, int32_t n_tokens, uint64_t prefix_hash);
     int       (*load_kv)(void* ctx, const char* path, int32_t* out_n_tokens, uint64_t* out_prefix_hash);
     double    (*get_ffn_sparsity)(const void* ctx);
+    int       (*set_sieve_kv)(void* ctx, int budget, int recent_win, int n_clusters,
+                              float imp_temp, int dense_layers, int use_iso);
 } SilBackendOps;
 
 typedef struct SilEngine SilEngine;
@@ -50,6 +52,8 @@ int         sil_engine_forward_burst_batch(SilEngine* e, const int32_t* first_to
 int         sil_engine_can_kv_snapshot(const SilEngine* e);
 int         sil_engine_save_kv(const SilEngine* e, const char* path, int32_t n_tokens, uint64_t prefix_hash);
 int         sil_engine_load_kv(SilEngine* e, const char* path, int32_t* out_n_tokens, uint64_t* out_prefix_hash);
+int         sil_engine_set_sieve_kv(SilEngine* e, int budget, int recent_win, int n_clusters,
+                                    float imp_temp, int dense_layers, int use_iso);
 const char* sil_engine_name(const SilEngine* e);
 double      sil_engine_ffn_sparsity(const SilEngine* e);
 

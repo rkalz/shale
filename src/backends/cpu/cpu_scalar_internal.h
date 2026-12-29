@@ -9,6 +9,7 @@
 #include "layers/activation.h"
 #include "layers/attnres.h"
 #include "layers/moe.h"
+#include "runtime/sieve_kv_runtime.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -44,6 +45,7 @@ struct SilScalarState {
     float*    moe_obs_prev;
     const SilMoeObserver*  moe_obs;
     const SilAttnObserver* attn_obs;
+    SilSieveKvRt*          sieve_kv;
     uint64_t ffn_zero_count;
     uint64_t ffn_total_count;
 };

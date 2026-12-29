@@ -86,7 +86,11 @@ int eval_clone_split_moe(const char* in_model_path, const char* out_model_path,
                          int32_t layer, int32_t src_expert, int32_t dst_expert,
                          float noise_scale, uint32_t seed);
 
-/* Real-weight CPU attention benchmark comparing SIEVE vs. isotropic k-means on post-RoPE Q/K/V. */
+/* End-to-end CPU perplexity + repeat-key NIAH check: dense vs isotropic vs SIEVE sparse KV. */
+int eval_sieve_ppl(const char* model_path, const char* bpe_path, const char* corpus_path,
+                   const char* backend_name, int num_threads, int ctx_override,
+                   int prefill_tokens, int eval_tokens, int budget, int recent_win,
+                   int n_clusters, float imp_temp, int dense_layers);
 int eval_bench_sieve(const char* model_path, const char* bpe_path, const char* corpus_path,
                      const char* backend_name, int num_threads,
                      int seq_tokens, int n_clusters, int budget, int recent_win,
@@ -98,6 +102,14 @@ int eval_bench_kvbits(const char* model_path, const char* bpe_path, const char* 
                       const char* backend_name, int num_threads,
                       int total_tokens, int fit_tokens, int ctx_tokens,
                       int code_dim, int n_sectors, int span, float ridge, int pre_rope);
+
+/* FS-OPSD (arXiv:2612.42611) entropy-gated per-token advantage scorer for GRPO TSVs. */
+int eval_score_fs_opsd_tsv(const char* model_path, const char* bpe_path,
+                           const char* in_tsv_path, const char* out_tsv_path,
+                           const char* backend_name, int num_threads,
+                           int ctx_override, SilKvType kv_type,
+                           float tau, float sharp, float clip,
+                           float blend, float unpriv_scale);
 
 #ifdef __cplusplus
 }

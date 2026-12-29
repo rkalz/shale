@@ -143,10 +143,12 @@ def main() -> int:
     ap.add_argument("--data", default="/mnt/f/shale-data/evals/arc_easy_test_250.jsonl")
     ap.add_argument("--max-items", type=int, default=50)
     ap.add_argument("--backend", default="avx2_vnni")
+    ap.add_argument("--kv", default="", help="KV cache precision for --score-mc (fp32|fp16|int8)")
     ap.add_argument("--threads", type=int, default=8)
     ap.add_argument("--tokens", type=int, default=128)
     ap.add_argument("--ctx", type=int, default=512)
     ap.add_argument("--out", default="/mnt/f/shale-data/evals/results/think_say_gap_w15.json")
+    ap.add_argument("--dry-run", action="store_true", help="Validate dataset & print commands without running")
     ap.add_argument("--allow-gpu", action="store_true")
     args = ap.parse_args()
 
@@ -198,11 +200,18 @@ def main() -> int:
             args.shale, "--score-mc", args.model, args.bpe, str(mc_in), str(mc_out),
             "--backend", args.backend, "--threads", str(args.threads), "--ctx", str(args.ctx),
         ]
+        if args.kv:
+            mc_cmd += ["--kv", args.kv]
         gen_cmd = [
             args.shale, "--gen-batch", args.model, args.bpe, str(gen_in), str(gen_out),
             "--backend", args.backend, "--threads", str(args.threads),
             "--tokens", str(args.tokens), "--temp", "0.0", "--chat-fmt", "--ctx", str(args.ctx),
         ]
+        if args.dry_run:
+            print(f"[THINK-SAY-GAP] DRY-RUN OK | items={len(items_meta)} | data={args.data}")
+            print("  MC  $ " + " ".join(mc_cmd))
+            print("  GEN $ " + " ".join(gen_cmd))
+            return 0
         t_mc0 = time.time()
         pm = subprocess.run(mc_cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False)
         dt_mc = time.time() - t_mc0

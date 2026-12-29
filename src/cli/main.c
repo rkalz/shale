@@ -182,6 +182,14 @@ int main(int argc, char** argv) {
         return eval_score_mc_tsv_ex(argv[2], argv[3], argv[4], argv[5], backend, threads, max_items, ctx_override, kv_type);
     }
 
+    if (strcmp(argv[1], "--score-fs-opsd") == 0 && argc >= 6) {
+        return cli_cmd_score_fs_opsd(argc, argv);
+    }
+
+    if (strcmp(argv[1], "--eval-sieve-ppl") == 0 && argc >= 5) {
+        return cli_cmd_eval_sieve_ppl(argc, argv);
+    }
+
     if ((strcmp(argv[1], "--gen-batch") == 0 && argc >= 6) ||
         (strcmp(argv[1], "--gen-batch-server") == 0 && argc >= 4)) {
         int is_server = (strcmp(argv[1], "--gen-batch-server") == 0);
@@ -414,6 +422,8 @@ int main(int argc, char** argv) {
         int ctx_override = 0;
         uint32_t custom_seed = 0;
         int chat_fmt = is_chat;
+        int kv_budget = 0, kv_recent = 32, kv_clusters = 32;
+        float kv_imp_temp = 0.50f;
         for (int i = 4; i < argc; i++) {
             if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) backend = argv[++i];
             else if (strcmp(argv[i], "--draft") == 0 && i + 1 < argc) draft = argv[++i];
@@ -429,6 +439,10 @@ int main(int argc, char** argv) {
             else if (strcmp(argv[i], "--no-repeat-ngram") == 0 && i + 1 < argc) no_rep_n = atoi(argv[++i]);
             else if (strcmp(argv[i], "--fast-int8") == 0) fast_int8 = 1;
             else if (strcmp(argv[i], "--kv") == 0 && i + 1 < argc) kv_type = parse_kv_type(argv[++i]);
+            else if (strcmp(argv[i], "--kv-budget") == 0 && i + 1 < argc) kv_budget = atoi(argv[++i]);
+            else if (strcmp(argv[i], "--kv-recent") == 0 && i + 1 < argc) kv_recent = atoi(argv[++i]);
+            else if (strcmp(argv[i], "--kv-clusters") == 0 && i + 1 < argc) kv_clusters = atoi(argv[++i]);
+            else if (strcmp(argv[i], "--kv-imp-temp") == 0 && i + 1 < argc) kv_imp_temp = (float)atof(argv[++i]);
             else if (strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) ctx_override = atoi(argv[++i]);
             else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) custom_seed = (uint32_t)strtoul(argv[++i], NULL, 10);
             else if (strcmp(argv[i], "--chat-fmt") == 0) chat_fmt = 1;
@@ -445,6 +459,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         if (rag) printf("[RAG] Loaded %d organic passages from %s (top-k=%d)\n", sil_rag_doc_count(rag), rag_path, rag_k);
+        cli_set_generate_sieve_kv(kv_budget, kv_recent, kv_clusters, kv_imp_temp);
         if (!is_chat) {
             run_generate(m, bpe, backend, draft, rag, rag_k, rag_query, prompt, tokens, temp, top_p, min_p, rep_pen, no_rep_n, fast_int8, kv_type, custom_seed, chat_fmt);
         } else {

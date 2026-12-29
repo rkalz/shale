@@ -197,3 +197,31 @@ def select_best_candidate(
         return {"name": "hybrid", "model": hybrid_t158, "qa": hybrid_qa, "audit": hybrid_audit}
     print(f"[PROMOTE] Winner -> {merged_t158.name}", flush=True)
     return {"name": "merged", "model": merged_t158, "qa": merged_qa, "audit": merged_audit}
+
+
+def run_posttrain_extra_gates(
+    *,
+    shale: str,
+    final_t158: Path,
+    bpe: Path,
+    data: Path,
+    eval_res_dir: Path,
+    tag: str,
+    eval_backend: str,
+    eval_kv: str,
+    repo: Path,
+    dry_run: bool,
+    run_think_say: bool,
+    run_cmd: Callable[[str, List[str], Path, bool], None],
+) -> None:
+    """Run optional post-training honesty/faithfulness gates such as Think-Say Gap."""
+    arc_path = data / "evals" / "arc_easy_test_250.jsonl"
+    if run_think_say and (arc_path.exists() or dry_run):
+        ts_cmd = [
+            sys.executable, "scripts/eval/audit_think_say_gap.py",
+            "--shale", shale, "--model", str(final_t158), "--bpe", str(bpe),
+            "--data", str(arc_path), "--max-items", "50",
+            "--backend", eval_backend, "--kv", eval_kv, "--allow-gpu",
+            "--out", str(eval_res_dir / f"{tag}_final_think_say.json"),
+        ]
+        run_cmd("eval: think-say gap (arXiv:2612.42162)", ts_cmd, repo, dry_run)

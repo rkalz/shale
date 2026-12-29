@@ -160,3 +160,33 @@ Recipe tables were split cleanly into `scripts/desktop/_desktop_lib/siltok_recip
   - `scripts/harness/context_packer.py` (`340`L) + `_symbol_index.py` (`215`L)
   - `scripts/desktop/prepare_sft_and_honesty.py` (`264`L) + `_desktop_lib/honesty_probes.py` (`265`L)
 - Verified `0` warnings under `-Werror` on both `build/shale_portable` and `build/wsl/shale`, full `--self-test` PASS on both, `py_compile` + unit checks PASS on all 4 Python pairs, and `run_tier2_eval.py --dry-run` PASS (`6/6`).
+
+---
+
+## 7. CPU Sprint: Live `FS-OPSD`, `Think-Say Gap` Gate, RAG Bigram Boost, `SIEVE` Runtime & Final `<= 500`L Cleanup
+
+- **CI fixes (commit `17c9ce4`, run `52603805148` — `13/13` GREEN):** Replaced leftover `now_sec()` with `sil_now_sec()` in `src/runtime/speculative_d3d12.c`, and added `src/backends/cpu/cpu_scalar_ops.c` to `gen_reference` in `Makefile` and `.github/workflows/ci.yml`.
+- **Live `FS-OPSD` (`arXiv:2612.42611`) wired into RLVR/GRPO:**
+  - `src/cli/cli_orpo_grpo.c`: `load_grpo_dataset` now parses an optional 4th CSV per-token advantage column (`<adv>\t<prompt>\t<resp>[\t<csv_tok_advs>]`), preserving exact scalar behavior when absent and reporting `tok_weighted=%zu`.
+  - `src/eval/eval_fs_opsd.c` + `--score-fs-opsd` CLI command: forward-scores student vs. privileged self-teacher prompts on `SilEngine`, computes entropy-gated clipped `tok_adv` via `src/train/fs_opsd.h`, and writes 4-column GRPO TSVs. Extended `--self-test-fs-opsd` with an end-to-end synthetic `--score-fs-opsd` + 4-col loader check (PASS: `rows=1 | toks=14 | tok_weighted=1`).
+  - `scripts/rlvr/_rlvr_lib/fs_opsd_helper.py` + opt-in `--fs-opsd` wired into `grpo_rollout.py`, `run_rlvr_grpo.py`, and `run_posttrain_pipeline.py` (zero external teachers; constructs privileged context strictly from each task's own verified gold solution/reference). Verified via `--dry-run`.
+- **`Think-Say Gap` (`arXiv:2612.42162`) gate & verifier:**
+  - Added `--kv` and `--dry-run` to `scripts/eval/audit_think_say_gap.py` and wired it into `run_posttrain_pipeline.py`'s `eval` stage via `run_posttrain_extra_gates()` (`pipeline_helpers.py`).
+  - Added generalized `verify_hint_faithfulness()` to `scripts/rlvr/verifiers.py` (+1.0 gold, -0.5 undisclosed wrong-hint flip, 0.0 disclosed/other) with unit tests (`11/11` in `test_verifiers.py`).
+- **RAG recall miss-mode audit & generalized contiguous-bigram boost (`src/runtime/rag_rerank.c`):**
+  - Added `scripts/eval/audit_rag_recall.py` and audited `F:\shale-data\rag_open_v7.silrag` (`770,203` docs) on `nq_open_val_200.jsonl`: baseline `k=2: 20.0% (40/200)`, `k=3: 24.0% (48/200)`, `k=8: 26.5% (53/200)` (`gated_empty=3/3/3`, `cap_ent=0.0%` since NQ-open queries are lowercase).
+  - Added a generalized contiguous normalized-bigram match boost in `rag_title_boost()` (`+0.85 * t_bg_frac + 0.35 * b_bg_frac`, zero hardcoded word tables). Verified strictly positive across all cutoffs with 0 self-test regressions:
+    - **`recall@2`:** `20.0% (40/200)` → **`21.5% (43/200)`** (**`+1.5 pp`**)
+    - **`recall@3`:** `24.0% (48/200)` → **`24.5% (49/200)`** (**`+0.5 pp`**)
+    - **`recall@8`:** `26.5% (53/200)` → **`28.0% (56/200)`** (**`+1.5 pp`**; `not_in_top_8` `147 → 144`, `gated_empty` unchanged `3/3/3`, warm `k=3` `2.22s → 2.37s`).
+- **End-to-end CPU `SIEVE` sparse KV decode prototype (`--kv-budget`, `--eval-sieve-ppl`):**
+  - Added header-only `src/runtime/sieve_kv_runtime.h` (zero extra `.c` link deps for `gen_reference`), wired into `cpu_scalar`, `cpu_avx2`, `SilEngine` (`sil_engine_set_sieve_kv`), `--generate` (`--kv-budget/--kv-recent/--kv-clusters/--kv-imp-temp`), and `src/eval/eval_sieve_ppl.c`.
+  - Extended `--self-test-sieve` with full-budget dense parity check (`max_err=0.00e+00`, PASS).
+  - Real Wave 15 1.5B (`w15_merged_t158.sil`, `val_v7_balanced.txt`, `avx2_vnni`, `dense_L=1, imp_temp=0.50, C=32, recent=32`):
+    - `prefill=512, eval=128, budget=128`: `dense 2.229` vs `iso 2.348 (+0.119)` vs **`sieve 2.305 (+0.076)`** — **`36.1%` smaller PPL gap vs. isotropic** (`niah=0/1` all 3).
+    - `prefill=768, eval=128, budget=64`: `dense 2.491` vs `iso 2.403 (-0.087)` vs `sieve 2.566 (+0.076)` (`niah=1/1` all 3; single-window 128-tok variance — multi-window 4K–8K evaluation queued for Wave 17).
+- **Final `<= 500`L codebase cap (`0` violations across all of `src/` + `scripts/`):**
+  - `src/core/platform.h` (`761`L) → `platform.h` + `platform_threads.h`
+  - `src/ui/desktop/desktop_monitor.cpp` (`644`L) → `desktop_monitor.cpp` + `monitor_telemetry.cpp` (`scripts/sources.mk`)
+  - `scripts/xbox_uwp/xbox_deploy.py` (`514`L) → `xbox_deploy.py` + `_xbox_transport.py`
+  - `src/backends/vulkan_wmma/vk_train_internal.h` (`503`L) → `vk_train_internal.h` + `vk_train_ctx.h`

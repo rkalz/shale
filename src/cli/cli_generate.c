@@ -106,6 +106,18 @@ static int stream_chat_chunk(const SilBpe* bpe, char* hold, int* hold_len, int h
     return 0;
 }
 
+static int   g_gen_kv_budget = 0;
+static int   g_gen_kv_recent = 32;
+static int   g_gen_kv_clusters = 32;
+static float g_gen_kv_imp_temp = 0.50f;
+
+void cli_set_generate_sieve_kv(int budget, int recent_win, int n_clusters, float imp_temp) {
+    g_gen_kv_budget = budget;
+    g_gen_kv_recent = recent_win;
+    g_gen_kv_clusters = n_clusters;
+    g_gen_kv_imp_temp = imp_temp;
+}
+
 void run_generate(const SilModel* m, const SilBpe* bpe, const char* backend_str,
                          const char* draft_path, const SilRagIndex* rag, int rag_k,
                          const char* rag_query, const char* prompt, int max_new,
@@ -195,6 +207,13 @@ void run_generate(const SilModel* m, const SilBpe* bpe, const char* backend_str,
         fprintf(stderr, "\n[GEN] Failed to initialize backend '%s'.\n", backend_str);
         free(ptoks);
         return;
+    }
+    if (g_gen_kv_budget > 0) {
+        if (sil_engine_set_sieve_kv(eng, g_gen_kv_budget, g_gen_kv_recent,
+                                    g_gen_kv_clusters, g_gen_kv_imp_temp, 1, 0) != 0) {
+            fprintf(stderr, "\n[GEN] Note: --kv-budget ignored (backend '%s' has no CPU SIEVE hook).\n",
+                    sil_engine_name(eng));
+        }
     }
 
     int need_logits = (temp > 1e-5f || rep_pen > 1.0001f || no_rep_n >= 2);

@@ -28,6 +28,7 @@ if _THIS_DIR not in sys.path:
 
 from _desktop_lib.pipeline_helpers import (  # noqa: E402
     parse_weight_grid,
+    run_posttrain_extra_gates,
     run_ties_merge_sweep,
     select_best_candidate,
 )
@@ -173,6 +174,9 @@ def main() -> int:
                     help="Always run final eval on hybrid instead of auto-comparing merged vs hybrid")
     ap.add_argument("--no-spawn-server", action="store_true")
     ap.add_argument("--no-qa-eval-gate", action="store_true")
+    ap.add_argument("--no-think-say-gate", action="store_true")
+    ap.add_argument("--fs-opsd", action="store_true",
+                    help="Enable FS-OPSD (arXiv:2612.42611) entropy-gated token advantages in branch_think RLVR")
     ap.add_argument("--full-stage-audit", action="store_true",
                     help="Run audit_chat_behavior.py after each stage gate in addition to run_qa_eval.py")
     ap.add_argument("--eval-backend", default="rdna3")
@@ -244,6 +248,7 @@ def main() -> int:
         ("evals/qa/manifest_qa.json", eval_qa_dir / "manifest_qa.json", True),
         ("shale_honesty_24.jsonl", honesty24, True),
         ("shale_claim_pairs_12.jsonl", claim12, True),
+        ("arc_easy_test_250.jsonl", data / "evals" / "arc_easy_test_250.jsonl", False),
         ("base_fp32 (from pretraining)", base_fp32, False),
         ("wsm_fp32 (from cooldown/wsm)", wsm_fp32, False),
     ]
@@ -372,7 +377,7 @@ def main() -> int:
                 "--edit-repair-frac", "0.10", "--honeypot-frac", "0.08", "--claim-pair-frac", "0.08",
                 "--sft-anchor-file", str(sft_data), "--sft-anchor-count", "32",
                 "--think-mode", "--tokens", "512", "--crema", "--crema-beta", str(args.crema_beta),
-                "--lr", "1e-5", *fr_flag,
+                "--lr", "1e-5", *fr_flag, *(["--fs-opsd"] if args.fs_opsd else []),
             ],
             repo, args.dry_run,
         )
@@ -477,6 +482,11 @@ def main() -> int:
              "--backend", args.eval_backend, "--kv", args.eval_kv, "--allow-gpu",
              "--out", str(eval_res_dir / f"{tag}_final_fuzz.json")],
             repo, args.dry_run,
+        )
+        run_posttrain_extra_gates(
+            shale=shale, final_t158=final_t158, bpe=bpe, data=data, eval_res_dir=eval_res_dir,
+            tag=tag, eval_backend=args.eval_backend, eval_kv=args.eval_kv, repo=repo,
+            dry_run=args.dry_run, run_think_say=not args.no_think_say_gate, run_cmd=_run_cmd,
         )
 
     print("\n[POSTTRAIN-PIPE] DONE.")

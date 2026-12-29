@@ -32,6 +32,8 @@ float rag_title_boost(const RagTokList* raw_q,
 
     int t_tot = 0;
     int t_hit = 0;
+    int t_bg_hit = 0;
+    int b_bg_hit = 0;
     float title_idf2 = 0.0f;
     float sec_idf2 = 0.0f;
     int digit_mismatch = 0;
@@ -66,6 +68,16 @@ float rag_title_boost(const RagTokList* raw_q,
             if (qi >= 0 && qidf2[qi] > 0.0f) {
                 title_idf2 += qidf2[qi];
             }
+            if (i + 1 < ttoks.n_toks) {
+                for (int qj = 0; qj + 1 < qtoks->n_toks; qj++) {
+                    if (rag_cmp_key(tk, tl, qtoks->toks[qj], qtoks->lens[qj]) == 0 &&
+                        rag_cmp_key(ttoks.toks[i + 1], ttoks.lens[i + 1],
+                                    qtoks->toks[qj + 1], qtoks->lens[qj + 1]) == 0) {
+                        t_bg_hit++;
+                        break;
+                    }
+                }
+            }
         }
         if (slen > 0u) {
             RagTokList sectoks;
@@ -97,7 +109,7 @@ float rag_title_boost(const RagTokList* raw_q,
         bptr++;
         blen--;
     }
-    if (blen > 96u) blen = 96u;
+    if (blen > 160u) blen = 160u;
     float subj_idf2 = 0.0f;
     if (blen > 0u) {
         RagTokList stoks;
@@ -107,6 +119,16 @@ float rag_title_boost(const RagTokList* raw_q,
             int qi = rag_toklist_contains(qtoks, stoks.toks[i], stoks.lens[i]);
             if (qi >= 0 && qidf2[qi] > 0.0f) {
                 subj_idf2 += qidf2[qi];
+            }
+            if (i + 1 < stoks.n_toks) {
+                for (int qj = 0; qj + 1 < qtoks->n_toks; qj++) {
+                    if (rag_cmp_key(stoks.toks[i], stoks.lens[i], qtoks->toks[qj], qtoks->lens[qj]) == 0 &&
+                        rag_cmp_key(stoks.toks[i + 1], stoks.lens[i + 1],
+                                    qtoks->toks[qj + 1], qtoks->lens[qj + 1]) == 0) {
+                        b_bg_hit++;
+                        break;
+                    }
+                }
             }
         }
     }
@@ -127,7 +149,14 @@ float rag_title_boost(const RagTokList* raw_q,
     }
     float title_cov_w = (0.35f + 0.65f * title_prec) * title_cov;
     float sec_boost = 0.45f * (0.25f + 0.75f * title_prec) * sec_cov;
-    float mult = 1.0f + 1.6f * title_cov_w + 1.4f * prec_w * (t_hit > 0 ? 1.0f : 0.0f) + 0.5f * subj_cov + sec_boost;
+    float bg_denom = (qtoks->n_toks >= 2) ? (float)(qtoks->n_toks - 1) : 1.0f;
+    float t_bg_frac = (qtoks->n_toks >= 2) ? ((float)t_bg_hit / bg_denom) : 0.0f;
+    float b_bg_frac = (qtoks->n_toks >= 2) ? ((float)b_bg_hit / bg_denom) : 0.0f;
+    if (t_bg_frac > 1.0f) t_bg_frac = 1.0f;
+    if (b_bg_frac > 1.0f) b_bg_frac = 1.0f;
+    float mult = 1.0f + 1.6f * title_cov_w + 1.4f * prec_w * (t_hit > 0 ? 1.0f : 0.0f)
+                 + 0.5f * subj_cov + sec_boost
+                 + 0.85f * t_bg_frac + 0.35f * b_bg_frac;
     if (digit_mismatch) mult *= 0.45f;
     return mult;
 }

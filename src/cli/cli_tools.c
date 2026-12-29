@@ -15,6 +15,8 @@ void cli_print_usage(void) {
            "  --self-test-fs-opsd                    (CPU-only FS-OPSD fork/lock self-distillation ablation)\n"
            "  --bench-sieve <model.sil> <bpe> <corpus> [--backend avx2_vnni|avx2|scalar] [--threads 8]\n"
            "                [--tokens 512] [--clusters 32] [--budget 64] [--recent 16] [--imp-temp 1.0] [--layers 0,6,12,18,23]\n"
+           "  --eval-sieve-ppl <model.sil> <bpe> <corpus> [--backend B] [--threads 8] [--ctx 1024] [--prefill 512] [--eval-tokens 128]\n"
+           "                   [--budget 128] [--recent 32] [--clusters 32] [--imp-temp 0.5] [--dense-layers 1]\n"
            "  --bench-kvbits <model.sil> <bpe> <corpus> [--backend avx2_vnni|avx2|scalar] [--threads 8]\n"
            "                 [--tokens 896] [--fit-tokens 512] [--ctx-tokens 256] [--code-dim 768] [--sectors 8] [--span 3] [--ridge 1e-2] [--pre-rope]\n"
            "  --train-bpe <corpus> <out_bpe> [vocab=4096] [max_mb=4]\n"
@@ -35,6 +37,7 @@ void cli_print_usage(void) {
            "  --eval <model.sil> <bpe> <corpus> [--fast-int8]\n"
            "  --eval-useful <model.sil> <bpe> <in_valid> <ood_valid> [--chat-fmt] [--rag file.txt]\n"
            "  --score-mc <model.sil> <bpe> <in.tsv> <out.tsv> [--backend B] [--threads N] [--kv fp32|fp16|int8] [--max-items N] [--ctx N]\n"
+           "  --score-fs-opsd <model.sil> <bpe> <in.tsv> <out.tsv> [--backend B] [--threads N] [--kv fp32|fp16|int8] [--ctx N] [--tau F] [--sharp F] [--clip F] [--blend F]\n"
            "  --gen-batch <model.sil> <bpe> <in.tsv> <out.tsv> [--backend B] [--threads N] [--tokens N] [--n-samples G] [--temp T] [--top-p P] [--min-p F] [--rep-pen R] [--seed U] [--chat-fmt] [--ctx N]\n"
            "  --gen-batch-server <model.sil> <bpe> [same optional flags as --gen-batch; reads in.tsv\\tout.tsv[\\tseed] or QUIT on stdin]\n"
            "  --serve <model.sil> <bpe> [--host 127.0.0.1] [--port 8080] [--backend B] [--threads N] [--kv fp16|int8|fp32] [--ctx N] [--rag path] [--rag-k K] [--fast-int8] [--model-id ID]\n"
@@ -100,8 +103,54 @@ int cli_cmd_self_test_asm(void) {
 int cli_cmd_self_test_sieve(void) {
     printf("[SELF-TEST-SIEVE] Running SIEVE (arXiv:2612.40324) query-induced sparse attention ablation...\n");
     int fail = sil_sieve_run_ablation_test(1);
+    SilConfig cc = {0};
+    cc.vocab_size = 64; cc.d_model = 32; cc.n_layers = 2; cc.n_heads = 2; cc.n_kv_heads = 1;
+    cc.head_dim = 16; cc.d_ff = 64; cc.max_seq_len = 64; cc.rope_theta = 10000.0f;
+    cc.rms_eps = 1e-5f; cc.quant_type = SIL_QUANT_FP32; cc.tied_embeddings = 1;
+    SilModel* sm = sil_model_create_synthetic(&cc, 313u);
+    SilEngine* eng = sm ? sil_engine_create_ex(sm, "scalar", 1, 0, SIL_KV_FP32, "kernels") : NULL;
+    float ld[64] = {0}, ls[64] = {0};
+    int parity_ok = 0;
+    if (eng) {
+        for (int t = 0; t < 32; t++) sil_engine_forward_token(eng, (t * 7 + 3) % 64, t, (t == 31) ? ld : NULL);
+        sil_engine_set_sieve_kv(eng, 64, 8, 8, 0.50f, 1, 0);
+        sil_engine_reset_kv(eng);
+        for (int t = 0; t < 32; t++) sil_engine_forward_token(eng, (t * 7 + 3) % 64, t, (t == 31) ? ls : NULL);
+        float max_e = 0.0f;
+        for (int i = 0; i < 64; i++) {
+            float d = fabsf(ld[i] - ls[i]);
+            if (d > max_e) max_e = d;
+        }
+        parity_ok = (max_e < 1e-5f);
+        printf("  [%s] SIEVE runtime full-budget parity vs dense | max_err=%.2e\n",
+               parity_ok ? "PASS" : "FAIL", max_e);
+        sil_engine_free(eng);
+    }
+    if (sm) sil_model_free(sm);
+    if (!parity_ok) fail = 1;
     printf("[SELF-TEST-SIEVE] %s\n", fail == 0 ? "ALL CHECKS PASSED" : "FAILED");
     return fail;
+}
+
+int cli_cmd_eval_sieve_ppl(int argc, char** argv) {
+    const char* backend = "avx2_vnni";
+    int threads = 8, ctx = 1024, prefill = 512, eval_toks = 128;
+    int budget = 128, recent = 32, clusters = 32, dense_layers = 1;
+    float imp_temp = 0.50f;
+    for (int i = 5; i < argc; i++) {
+        if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) backend = argv[++i];
+        else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) threads = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) ctx = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--prefill") == 0 && i + 1 < argc) prefill = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--eval-tokens") == 0 && i + 1 < argc) eval_toks = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--budget") == 0 && i + 1 < argc) budget = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--recent") == 0 && i + 1 < argc) recent = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--clusters") == 0 && i + 1 < argc) clusters = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--imp-temp") == 0 && i + 1 < argc) imp_temp = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--dense-layers") == 0 && i + 1 < argc) dense_layers = atoi(argv[++i]);
+    }
+    return eval_sieve_ppl(argv[2], argv[3], argv[4], backend, threads, ctx,
+                          prefill, eval_toks, budget, recent, clusters, imp_temp, dense_layers);
 }
 
 int cli_cmd_self_test_kvbits(void) {
@@ -114,8 +163,71 @@ int cli_cmd_self_test_kvbits(void) {
 int cli_cmd_self_test_fs_opsd(void) {
     printf("[SELF-TEST-FS-OPSD] Running FS-OPSD (arXiv:2612.42611) entropy-gated fork/lock ablation...\n");
     int fail = sil_fs_opsd_run_ablation_test(1);
+    const char* p_corp = "shale_fs_opsd_tmp.txt";
+    const char* p_bpe  = "shale_fs_opsd_tmp.silbpe";
+    const char* p_mod  = "shale_fs_opsd_tmp.sil";
+    const char* p_in   = "shale_fs_opsd_in.tsv";
+    const char* p_out  = "shale_fs_opsd_out.tsv";
+    int e2e_ok = 0;
+    FILE* fc = fopen(p_corp, "wb");
+    if (fc) {
+        const char* txt = "User: solve x\nAssistant: alpha beta gamma delta\n";
+        for (int r = 0; r < 16; r++) fwrite(txt, 1, strlen(txt), fc);
+        fclose(fc);
+    }
+    SilBpe* bpe = bpe_train(p_corp, 280, 4096);
+    SilConfig cc = {0};
+    cc.vocab_size = bpe ? bpe->vocab_size : 280; cc.d_model = 32; cc.n_layers = 1;
+    cc.n_heads = 2; cc.n_kv_heads = 1; cc.head_dim = 16; cc.d_ff = 64;
+    cc.max_seq_len = 128; cc.rope_theta = 10000.0f; cc.rms_eps = 1e-5f;
+    cc.quant_type = SIL_QUANT_FP32; cc.tied_embeddings = 1;
+    SilModel* mm = bpe ? sil_model_create_synthetic(&cc, 707u) : NULL;
+    if (bpe && mm && bpe_save(bpe, p_bpe) == 0 && sil_model_save(mm, p_mod) == 0) {
+        FILE* fi = fopen(p_in, "wb");
+        if (fi) {
+            fprintf(fi, "1.0\tUser: solve x\\nAssistant: \tUser: solve x [hint: alpha]\\nAssistant: \talpha beta gamma\n");
+            fclose(fi);
+        }
+        if (eval_score_fs_opsd_tsv(p_mod, p_bpe, p_in, p_out, "scalar", 1, 128, SIL_KV_FP32,
+                                   0.55f, 0.12f, 2.0f, 0.25f, 1.0f) == 0) {
+            int32_t *gi = NULL, *gt = NULL; float *ga = NULL, *gta = NULL; size_t gn = 0;
+            if (load_grpo_dataset(bpe, p_out, 64, &gi, &gt, &ga, &gta, &gn) == 0 && gn >= 1u) {
+                int nonzero = 0;
+                for (int32_t k = 0; k < 64; k++) {
+                    if (gt[k] >= 0 && isfinite(gta[k]) && fabsf(gta[k]) > 1e-6f) nonzero++;
+                }
+                e2e_ok = (nonzero >= 2);
+            }
+            free(gi); free(gt); free(ga); free(gta);
+        }
+    }
+    remove(p_corp); remove(p_bpe); remove(p_mod); remove(p_in); remove(p_out);
+    if (mm) sil_model_free(mm);
+    if (bpe) bpe_free(bpe);
+    printf("  [%s] end-to-end --score-fs-opsd + 4-col GRPO loader\n", e2e_ok ? "PASS" : "FAIL");
+    if (!e2e_ok) fail = 1;
     printf("[SELF-TEST-FS-OPSD] %s\n", fail == 0 ? "ALL CHECKS PASSED" : "FAILED");
     return fail;
+}
+
+int cli_cmd_score_fs_opsd(int argc, char** argv) {
+    const char* backend = "avx2_vnni";
+    int threads = 8, ctx_override = 0;
+    SilKvType kv_type = SIL_KV_FP32;
+    float tau = 0.55f, sharp = 0.12f, clip = 2.0f, blend = 0.25f, unpriv_scale = 1.0f;
+    for (int i = 6; i < argc; i++) {
+        if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) backend = argv[++i];
+        else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) threads = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--kv") == 0 && i + 1 < argc) kv_type = parse_kv_type(argv[++i]);
+        else if (strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) ctx_override = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--tau") == 0 && i + 1 < argc) tau = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--sharp") == 0 && i + 1 < argc) sharp = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--clip") == 0 && i + 1 < argc) clip = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--blend") == 0 && i + 1 < argc) blend = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--unpriv-scale") == 0 && i + 1 < argc) unpriv_scale = (float)atof(argv[++i]);
+    }
+    return eval_score_fs_opsd_tsv(argv[2], argv[3], argv[4], argv[5], backend, threads,
+                                  ctx_override, kv_type, tau, sharp, clip, blend, unpriv_scale);
 }
 
 int cli_cmd_build_rag_index(const char* src_spec, const char* out_path) {

@@ -226,6 +226,9 @@ extern CRITICAL_SECTION g_chat_cs;
 extern std::string g_json_snapshot;
 extern ULONGLONG g_start_tick;
 
+/* monitor_telemetry.cpp */
+DWORD WINAPI telemetry_thread(LPVOID);
+
 /* monitor_log.cpp */
 std::string utf16_to_utf8(const std::wstring& ws);
 std::wstring utf8_to_utf16(const std::string& s);
