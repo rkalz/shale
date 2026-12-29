@@ -12,6 +12,7 @@ function isSupersededModel(name) {
          n.includes('_v3_') || n.includes('_v2_') || n.includes('_v1_');
 }
 let chatBusy = false, chatInitDone = false;
+let chatHistory = [];
 function syncChatDropdowns(d, force = false) {
   const showAll = $('chShowAll') ? $('chShowAll').checked : false;
   const allMs = (d.models || [])
@@ -113,6 +114,26 @@ if ($('chThink')) {
     if ($('chThink').checked && Number($('chTok').value) <= 160) $('chTok').value = '384';
   };
 }
+function stripThinkText(text) {
+  if (typeof text !== 'string') return '';
+  const cleaned = text.replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/<think>[\s\S]*$/i, '').trim();
+  return cleaned || text.replace(/<\/?think>/gi, '').trim();
+}
+function buildHistoryPayload(maxChars = 4800) {
+  const kept = [];
+  let total = 0;
+  for (let i = chatHistory.length - 1; i >= 0; i--) {
+    const m = chatHistory[i];
+    if (!m || !m.content || (m.role !== 'user' && m.role !== 'assistant')) continue;
+    const len = m.content.length;
+    if (total + len > maxChars) break;
+    kept.push({ role: m.role, content: m.content });
+    total += len;
+  }
+  kept.reverse();
+  while (kept.length > 0 && kept[0].role !== 'user') kept.shift();
+  return kept;
+}
 async function sendChat() {
   if (chatBusy) return;
   const prompt = $('chPrompt').value.trim();
@@ -137,11 +158,14 @@ async function sendChat() {
         no_repeat_ngram: 4, use_rag: $('chRag').checked,
         rag_pack: $('chRagPack') ? $('chRagPack').value : 'all_v7',
         rag_k: Number($('chRagK') ? $('chRagK').value : 1) || 1,
-        chat_fmt: $('chChatFmt') ? $('chChatFmt').checked : true
+        chat_fmt: $('chChatFmt') ? $('chChatFmt').checked : true,
+        history: buildHistoryPayload()
       })
     });
     const j = await r.json();
     if (j.ok) {
+      chatHistory.push({ role: 'user', content: prompt });
+      chatHistory.push({ role: 'assistant', content: stripThinkText(j.reply || '') });
       addChatMsg('a', j.reply || '(empty reply)', `${model} • ${j.stats || (j.elapsed_ms + ' ms')}`);
       $('chatStatus').textContent = `Done in ${j.elapsed_ms} ms`;
     } else {
@@ -156,7 +180,11 @@ async function sendChat() {
   }
 }
 $('btnSend').onclick = sendChat;
-$('btnChatClr').onclick = () => { $('chatMsgs').innerHTML = ''; };
+$('btnChatClr').onclick = () => {
+  chatHistory = [];
+  $('chatMsgs').innerHTML = '';
+  $('chatStatus').textContent = 'Ready';
+};
 $('chPrompt').onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendChat(); } };
 
 let moeData = null;

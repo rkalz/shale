@@ -82,6 +82,7 @@ int srv_format_chat_prompt(const SilBpe* bpe, SilRagIndex* rag, SrvReq* req, Srv
         }
         sbuf_puts(out, "Assistant: ");
         srv_add_stop(req, "\nUser:", 6u);
+        srv_add_stop(req, "\nQuestion:", 10u);
         srv_add_stop(req, "<|endoftext|>", 13u);
     }
     sbuf_free(&sys_buf);

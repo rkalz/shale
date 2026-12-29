@@ -69,6 +69,7 @@ SHALE_SERVER_C += src/runtime/server.c
 
 SHALE_MONITOR_CXX += src/ui/desktop/monitor_log.cpp
 SHALE_MONITOR_CXX += src/ui/desktop/monitor_models.cpp
+SHALE_MONITOR_CXX += src/ui/desktop/monitor_serve_proxy.cpp
 SHALE_MONITOR_CXX += src/ui/desktop/monitor_chat.cpp
 SHALE_MONITOR_CXX += src/ui/desktop/desktop_monitor.cpp
 

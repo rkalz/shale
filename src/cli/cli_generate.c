@@ -106,8 +106,81 @@ static int stream_chat_chunk(const SilBpe* bpe, char* hold, int* hold_len, int h
     return 0;
 }
 
+static int rag_has_noninitial_cap(const char* q) {
+    int word_idx = 0;
+    int in_word = 0;
+    for (size_t i = 0u; q[i]; i++) {
+        unsigned char c = (unsigned char)q[i];
+        int is_alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+        if (is_alnum) {
+            if (!in_word) {
+                if (word_idx > 0 && c >= 'A' && c <= 'Z') return 1;
+                in_word = 1;
+            }
+        } else {
+            if (in_word) { word_idx++; in_word = 0; }
+            if (c == '.' || c == '?' || c == '!' || c == '\n') word_idx = 0;
+        }
+    }
+    return 0;
+}
+
+static int rag_should_skip_query(const char* q) {
+    if (!q) return 1;
+    while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+    if (!*q) return 1;
+    char low[256];
+    size_t len = 0u;
+    while (q[len] && len + 1u < sizeof(low)) {
+        unsigned char c = (unsigned char)q[len];
+        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + ('a' - 'A'));
+        low[len++] = (char)c;
+    }
+    while (len > 0u && (low[len - 1u] == ' ' || low[len - 1u] == '\t' ||
+                        low[len - 1u] == '\r' || low[len - 1u] == '\n' ||
+                        low[len - 1u] == '?' || low[len - 1u] == '!' || low[len - 1u] == '.')) {
+        len--;
+    }
+    low[len] = '\0';
+
+    /* 1. Short greetings / acknowledgements */
+    static const char* const GREETINGS[] = {
+        "hi", "hello", "hey", "thanks", "thank you", "ok", "okay", "bye",
+        "good morning", "good night"
+    };
+    for (size_t i = 0u; i < sizeof(GREETINGS) / sizeof(GREETINGS[0]); i++) {
+        if (strcmp(low, GREETINGS[i]) == 0) return 1;
+    }
+
+    /* 2. Assistant / conversation self-reference */
+    if (strcmp(low, "who are you") == 0 || strcmp(low, "what are you") == 0 ||
+        strstr(low, "our chat") || strstr(low, "this chat") ||
+        strstr(low, "our conversation") || strstr(low, "this conversation")) {
+        return 1;
+    }
+
+    /* 3. Pure creative-generation imperative without a named topic entity */
+    static const char* const CREATIVE_VERBS[] = {
+        "write ", "compose ", "draft ", "make up ", "tell me a "
+    };
+    static const char* const CREATIVE_FORMS[] = {
+        "poem", "haiku", "sonnet", "limerick", "story", "song", "lyrics", "joke", "riddle"
+    };
+    int has_verb = 0;
+    for (size_t i = 0u; i < sizeof(CREATIVE_VERBS) / sizeof(CREATIVE_VERBS[0]); i++) {
+        if (strncmp(low, CREATIVE_VERBS[i], strlen(CREATIVE_VERBS[i])) == 0) { has_verb = 1; break; }
+    }
+    if (has_verb && !rag_has_noninitial_cap(q)) {
+        for (size_t i = 0u; i < sizeof(CREATIVE_FORMS) / sizeof(CREATIVE_FORMS[0]); i++) {
+            if (strstr(low, CREATIVE_FORMS[i]) != NULL) return 1;
+        }
+    }
+    return 0;
+}
+
 void run_generate(const SilModel* m, const SilBpe* bpe, const char* backend_str,
-                         const char* draft_path, const SilRagIndex* rag, int rag_k, const char* prompt, int max_new,
+                         const char* draft_path, const SilRagIndex* rag, int rag_k,
+                         const char* rag_query, const char* prompt, int max_new,
                          float temp, float top_p, float min_p, float rep_pen, int no_rep_n, int fast_int8,
                          SilKvType kv_type, uint32_t seed, int chat_fmt) {
     int32_t cap = m->cfg.max_seq_len > 512 ? m->cfg.max_seq_len : 512;
@@ -115,18 +188,33 @@ void run_generate(const SilModel* m, const SilBpe* bpe, const char* backend_str,
     char* rag_comb = NULL;
     const char* eff_prompt = prompt;
     if (rag) {
-        size_t rcap = (rag_k <= 1) ? 560u : ((size_t)rag_k * 480u);
+        size_t rcap = (rag_k <= 1) ? 800u : ((size_t)rag_k * 768u);
         size_t rmax = (size_t)cap * 2u;
         if (rmax > 3200u) rmax = 3200u;
         if (rcap > rmax) rcap = rmax;
         if (rcap < 440u) rcap = 440u;
         char* rdoc = (char*)malloc(rcap);
         if (rdoc) {
-            if (sil_rag_query(rag, prompt, rag_k, rdoc, rcap) > 0) {
+            const char* last_u = NULL;
+            if (chat_fmt) {
+                const char* scan = prompt;
+                while ((scan = strstr(scan, "\nUser: ")) != NULL) {
+                    last_u = scan;
+                    scan += 7;
+                }
+            }
+            const char* rq = (rag_query && rag_query[0]) ? rag_query : (last_u ? (last_u + 7) : prompt);
+            if (!rag_should_skip_query(rq) && sil_rag_query(rag, rq, rag_k, rdoc, rcap) > 0) {
                 size_t rl = strlen(rdoc) + strlen(prompt) + 32u;
                 rag_comb = (char*)malloc(rl);
                 if (rag_comb) {
-                    snprintf(rag_comb, rl, "Context: %s\nQuestion: %s", rdoc, prompt);
+                    if (chat_fmt && last_u != NULL) {
+                        size_t pre_len = (size_t)((last_u + 7) - prompt);
+                        snprintf(rag_comb, rl, "%.*sContext: %s\nQuestion: %s",
+                                 (int)pre_len, prompt, rdoc, last_u + 7);
+                    } else {
+                        snprintf(rag_comb, rl, "Context: %s\nQuestion: %s", rdoc, prompt);
+                    }
                     eff_prompt = rag_comb;
                 }
             }
@@ -185,7 +273,6 @@ void run_generate(const SilModel* m, const SilBpe* bpe, const char* backend_str,
     float* logits = need_logits ? (float*)malloc((size_t)m->cfg.vocab_size * sizeof(float)) : NULL;
     int32_t* history = (int32_t*)malloc((size_t)cap * sizeof(int32_t));
     int hist_len = 0;
-    for (int i = 0; i < plen && hist_len < cap; i++) history[hist_len++] = ptoks[i];
     uint32_t rng = seed ? seed : sil_seed_from_clock();
     int32_t pos = 0, tok = ptoks[0];
     int n_pre = plen - 1;
@@ -246,7 +333,7 @@ void run_chat_session(const SilModel* m, const SilBpe* bpe, const char* backend_
             size_t l = strlen(line);
             while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r')) line[--l] = '\0';
             if (l == 0 || strcmp(line, "/quit") == 0) break;
-            run_generate(m, bpe, backend_str, draft_path, rag, rag_k, line, max_new, temp, top_p, min_p, rep_pen, no_rep_n, fast_int8, kv_type, seed, chat_fmt);
+            run_generate(m, bpe, backend_str, draft_path, rag, rag_k, NULL, line, max_new, temp, top_p, min_p, rep_pen, no_rep_n, fast_int8, kv_type, seed, chat_fmt);
         }
         return;
     }
@@ -296,14 +383,14 @@ void run_chat_session(const SilModel* m, const SilBpe* bpe, const char* backend_
         char* rag_comb = NULL;
         const char* eff_line = line;
         if (rag) {
-            size_t rcap = (rag_k <= 1) ? 560u : ((size_t)rag_k * 480u);
+            size_t rcap = (rag_k <= 1) ? 800u : ((size_t)rag_k * 768u);
             size_t rmax = (size_t)cap * 2u;
             if (rmax > 3200u) rmax = 3200u;
             if (rcap > rmax) rcap = rmax;
             if (rcap < 440u) rcap = 440u;
             char* rdoc = (char*)malloc(rcap);
             if (rdoc) {
-                if (sil_rag_query(rag, line, rag_k, rdoc, rcap) > 0) {
+                if (!rag_should_skip_query(line) && sil_rag_query(rag, line, rag_k, rdoc, rcap) > 0) {
                     size_t rl = strlen(rdoc) + l + 32u;
                     rag_comb = (char*)malloc(rl);
                     if (rag_comb) {
@@ -343,7 +430,7 @@ void run_chat_session(const SilModel* m, const SilBpe* bpe, const char* backend_
         free(fmt_buf);
         free(rag_comb);
 
-        for (int i = 0; i < plen && hist_len < cap; i++) history[hist_len++] = ptoks[i];
+        hist_len = 0;
         int n_pre = plen - 1;
         if (n_pre > m->cfg.max_seq_len - 1 - pos) n_pre = m->cfg.max_seq_len - 1 - pos;
         if (n_pre < 0) n_pre = 0;

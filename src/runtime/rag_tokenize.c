@@ -39,7 +39,8 @@ static int rag_is_query_stopword(const char* s, size_t len) {
         "these", "those", "them", "then", "into", "onto", "upon", "such",
         "like", "just", "know", "need", "want", "question", "answer",
         "context", "based", "according", "regarding", "following", "provide",
-        "brief", "quickly"
+        "brief", "quickly",
+        "nice", "cool", "recommend", "recommended", "favorite"
     };
     if (rag_is_stopword(s, len)) return 1;
     if (len > 12) return 0;
@@ -199,6 +200,47 @@ void rag_tokenize_query(const char* text, size_t len, RagTokCb cb, void* user) {
     rag_tokenize_query_raw(text, len, rag_count_tok_cb, &cc);
     if (cc.count == 0) {
         rag_tokenize(text, len, cb, user);
+    }
+}
+
+void rag_extract_query_entities(const char* query, size_t len, RagTokList* out) {
+    if (!query || !out) return;
+    char raw[48];
+    char low[48];
+    size_t tlen = 0u;
+    int word_idx = 0;
+    for (size_t i = 0u; i <= len; i++) {
+        unsigned char c = (i < len) ? (unsigned char)query[i] : 0u;
+        int is_alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+        if (is_alnum) {
+            if (tlen + 1u < sizeof(raw)) {
+                raw[tlen] = (char)c;
+                low[tlen] = (c >= 'A' && c <= 'Z') ? (char)(c + ('a' - 'A')) : (char)c;
+                tlen++;
+            }
+        } else {
+            if (tlen > 0u) {
+                raw[tlen] = '\0';
+                low[tlen] = '\0';
+                int starts_upper = (raw[0] >= 'A' && raw[0] <= 'Z');
+                int internal_cap_or_num = 0;
+                for (size_t k = 1u; k < tlen; k++) {
+                    if ((raw[k] >= 'A' && raw[k] <= 'Z') || (raw[k] >= '0' && raw[k] <= '9')) {
+                        internal_cap_or_num = 1;
+                        break;
+                    }
+                }
+                if (starts_upper && (word_idx > 0 || internal_cap_or_num)) {
+                    size_t slen = rag_singularize(low, tlen);
+                    if (slen >= 3u && !rag_is_query_stopword(low, slen)) {
+                        rag_toklist_cb(low, slen, out);
+                    }
+                }
+                word_idx++;
+                tlen = 0u;
+            }
+            if (c == '.' || c == '?' || c == '!' || c == '\n') word_idx = 0;
+        }
     }
 }
 

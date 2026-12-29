@@ -117,7 +117,7 @@ static float rag_title_boost(const RagTokList* raw_q,
     *out_title_prec = title_prec;
 
     float prec_w = title_prec * (0.45f * title_cov + 0.55f * doc_cov);
-    if (t_tot == 1 && n_q_terms >= 2 && doc_cov < 0.70f) {
+    if (t_tot == 1 && n_q_terms >= 2 && doc_cov < 0.70f && title_cov < 0.45f) {
         prec_w *= 0.30f;
         title_cov *= 0.45f;
     }
@@ -127,8 +127,8 @@ static float rag_title_boost(const RagTokList* raw_q,
 }
 
 static int rag_score_stream_term(const SilRagIndex* idx, const char* tok, size_t tlen,
-                                 float* scores, float* doc_midf2, uint8_t* doc_mcnt,
-                                 float* out_idf) {
+                                 float term_w, float* scores, float* doc_midf2,
+                                 uint8_t* doc_mcnt, uint8_t* doc_ecnt, float* out_idf) {
     FILE* f = idx->fp;
     const SilRagHeader* h = &idx->shdr;
     int32_t flo = 0, fhi = (int32_t)idx->n_fences - 1, fbest = -1;
@@ -201,9 +201,11 @@ static int rag_score_stream_term(const SilRagIndex* idx, const char* tok, size_t
         if (doc_id >= 0 && doc_id < idx->n_docs) {
             float tf = (float)(tf_m1 + 1u);
             float norm = (float)idx->doc_dl16[doc_id] / idx->avgdl;
-            scores[doc_id] += idf2 * ((tf * (k1 + 1.0f)) / (tf + k1 * (1.0f - b + b * norm)));
+            if (idx->n_docs >= 64 && norm < 0.55f) norm = 0.55f;
+            scores[doc_id] += term_w * idf2 * ((tf * (k1 + 1.0f)) / (tf + k1 * (1.0f - b + b * norm)));
             doc_midf2[doc_id] += idf2;
             if (doc_mcnt[doc_id] < 255u) doc_mcnt[doc_id]++;
+            if (doc_ecnt && doc_ecnt[doc_id] < 255u) doc_ecnt[doc_id]++;
         }
     }
     free(rbuf);
@@ -228,11 +230,16 @@ static int rag_score_candidates(const SilRagIndex* idx, const char* query,
     raw_q.n_toks = 0;
     rag_tokenize_with_digits(query, qlen, 1, rag_toklist_cb, &raw_q);
 
+    RagTokList q_ents;
+    q_ents.n_toks = 0;
+    rag_extract_query_entities(query, qlen, &q_ents);
+
     float* scores = (float*)calloc((size_t)idx->n_docs, sizeof(float));
     float* doc_midf2 = (float*)calloc((size_t)idx->n_docs, sizeof(float));
     uint8_t* doc_mcnt = (uint8_t*)calloc((size_t)idx->n_docs, sizeof(uint8_t));
-    if (!scores || !doc_midf2 || !doc_mcnt) {
-        free(scores); free(doc_midf2); free(doc_mcnt);
+    uint8_t* doc_ecnt = (uint8_t*)calloc((size_t)idx->n_docs, sizeof(uint8_t));
+    if (!scores || !doc_midf2 || !doc_mcnt || !doc_ecnt) {
+        free(scores); free(doc_midf2); free(doc_mcnt); free(doc_ecnt);
         return 0;
     }
 
@@ -242,18 +249,23 @@ static int rag_score_candidates(const SilRagIndex* idx, const char* query,
     float qidf2[64];
     float tot_idf2 = 0.0f;
     int n_in_vocab = 0;
+    int n_ent_in_vocab = 0;
     int n_oov = 0;
 
     for (int qi = 0; qi < qtoks.n_toks; qi++) {
         const char* tok = qtoks.toks[qi];
         size_t tlen = qtoks.lens[qi];
+        int is_ent = (rag_toklist_contains(&q_ents, tok, tlen) >= 0) ? 1 : 0;
+        float term_w = is_ent ? 1.5f : 1.0f;
         qidf2[qi] = 0.0f;
         if (idx->fmt == RAG_FMT_STREAM) {
             float idf = 0.0f;
-            if (rag_score_stream_term(idx, tok, tlen, scores, doc_midf2, doc_mcnt, &idf)) {
+            if (rag_score_stream_term(idx, tok, tlen, term_w, scores, doc_midf2, doc_mcnt,
+                                      is_ent ? doc_ecnt : NULL, &idf)) {
                 qidf2[qi] = idf * idf;
                 tot_idf2 += qidf2[qi];
                 n_in_vocab++;
+                if (is_ent) n_ent_in_vocab++;
             } else {
                 tot_idf2 += idf_max * idf_max;
                 n_oov++;
@@ -278,6 +290,7 @@ static int rag_score_candidates(const SilRagIndex* idx, const char* query,
             qidf2[qi] = idf2;
             tot_idf2 += idf2;
             n_in_vocab++;
+            if (is_ent) n_ent_in_vocab++;
             size_t ppos = 0u;
             int32_t doc_id = 0;
             for (uint32_t j = 0u; j < rt->df; j++) {
@@ -287,9 +300,11 @@ static int rag_score_candidates(const SilRagIndex* idx, const char* query,
                 if (doc_id >= 0 && doc_id < idx->n_docs) {
                     float tf = (float)(tf_m1 + 1u);
                     float norm = (float)idx->doc_dl16[doc_id] / idx->avgdl;
-                    scores[doc_id] += idf2 * ((tf * (k1 + 1.0f)) / (tf + k1 * (1.0f - b + b * norm)));
+                    if (idx->n_docs >= 64 && norm < 0.55f) norm = 0.55f;
+                    scores[doc_id] += term_w * idf2 * ((tf * (k1 + 1.0f)) / (tf + k1 * (1.0f - b + b * norm)));
                     doc_midf2[doc_id] += idf2;
                     if (doc_mcnt[doc_id] < 255u) doc_mcnt[doc_id]++;
+                    if (is_ent && doc_ecnt[doc_id] < 255u) doc_ecnt[doc_id]++;
                 }
             }
         } else {
@@ -305,24 +320,33 @@ static int rag_score_candidates(const SilRagIndex* idx, const char* query,
             qidf2[qi] = idf2;
             tot_idf2 += idf2;
             n_in_vocab++;
+            if (is_ent) n_ent_in_vocab++;
             for (int32_t pi = rt->head_post; pi >= 0; pi = idx->posts[pi].next) {
                 const RagPosting* p = &idx->posts[pi];
                 float tf = (float)p->tf;
                 float norm = (float)idx->doc_dl[p->doc_id] / idx->avgdl;
-                scores[p->doc_id] += idf2 * ((tf * (k1 + 1.0f)) / (tf + k1 * (1.0f - b + b * norm)));
+                if (idx->n_docs >= 64 && norm < 0.55f) norm = 0.55f;
+                scores[p->doc_id] += term_w * idf2 * ((tf * (k1 + 1.0f)) / (tf + k1 * (1.0f - b + b * norm)));
                 doc_midf2[p->doc_id] += idf2;
                 if (doc_mcnt[p->doc_id] < 255u) doc_mcnt[p->doc_id]++;
+                if (is_ent && doc_ecnt[p->doc_id] < 255u) doc_ecnt[p->doc_id]++;
             }
         }
     }
 
     if (n_in_vocab == 0) {
-        free(scores); free(doc_midf2); free(doc_mcnt);
+        free(scores); free(doc_midf2); free(doc_mcnt); free(doc_ecnt);
         return 0;
     }
 
-    /* Select top 32 candidates by raw BM25 */
-    enum { CAND_K = 32 };
+    if (idx->n_docs >= 64 && n_ent_in_vocab > 0) {
+        for (int32_t d = 0; d < idx->n_docs; d++) {
+            if (scores[d] > 0.0f && doc_ecnt[d] == 0u) scores[d] *= 0.35f;
+        }
+    }
+
+    /* Select top 96 candidates by raw BM25 */
+    enum { CAND_K = 96 };
     RagHit cands[CAND_K];
     int n_cand = 0;
     for (int32_t d = 0; d < idx->n_docs; d++) {
@@ -356,6 +380,7 @@ static int rag_score_candidates(const SilRagIndex* idx, const char* query,
     free(scores);
     free(doc_midf2);
     free(doc_mcnt);
+    free(doc_ecnt);
     if (n_cand == 0) return 0;
 
     /* Apply title/subject boost re-ranking on <=32 candidates */
@@ -445,6 +470,28 @@ static int rag_contains_doc(const int32_t* ids, int n, int32_t d) {
     return 0;
 }
 
+static size_t rag_trim_doc_take(const char* doc, size_t dlen, size_t budget, int already_written) {
+    if (already_written && budget < 80u) return 0u;
+    if (budget == 0u || dlen == 0u) return 0u;
+    size_t take = (dlen <= budget) ? dlen : budget;
+    if (take < dlen) {
+        size_t cut = take;
+        while (cut > take / 2u && doc[cut] != ' ' && doc[cut] != '.') cut--;
+        if (cut > take / 2u) take = cut;
+    }
+    if (doc[0] == '[') {
+        size_t lim = (dlen < 180u) ? dlen : 180u;
+        for (size_t i = 1u; i < lim; i++) {
+            if (doc[i] == ']') {
+                size_t hdr_end = i + 1u;
+                if (already_written && take < hdr_end + 24u) return 0u;
+                break;
+            }
+        }
+    }
+    return take;
+}
+
 static int rag_render_docs(const SilRagIndex* idx, const int32_t* best_ids, int n_win,
                            char* out_buf, size_t out_cap) {
     if (n_win <= 0) return 0;
@@ -489,16 +536,18 @@ static int rag_render_docs(const SilRagIndex* idx, const int32_t* best_ids, int 
         size_t pos = 0u;
         for (int r = 0; r < n_win; r++) {
             if (!docs_txt[r]) continue;
-            if (written > 0 && pos + 2u < out_cap) out_buf[pos++] = '\n';
-            size_t avail = (out_cap > pos + 1u) ? (out_cap - pos - 1u) : 0u;
-            if (avail == 0u) { free(docs_txt[r]); continue; }
-            size_t dlen = (size_t)docs_len[r];
-            size_t take = (dlen <= avail) ? dlen : avail;
-            if (take < dlen) {
-                size_t cut = take;
-                while (cut > take / 2u && docs_txt[r][cut] != ' ' && docs_txt[r][cut] != '.') cut--;
-                if (cut > take / 2u) take = cut;
+            int rem_docs = 0;
+            for (int rr = r; rr < n_win; rr++) {
+                if (docs_txt[rr]) rem_docs++;
             }
+            if (rem_docs < 1) rem_docs = 1;
+            size_t sep = (written > 0) ? 1u : 0u;
+            size_t avail = (out_cap > pos + 1u + sep) ? (out_cap - pos - 1u - sep) : 0u;
+            size_t budget = (rem_docs > 1) ? (avail / (size_t)rem_docs) : avail;
+            size_t dlen = (size_t)docs_len[r];
+            size_t take = rag_trim_doc_take(docs_txt[r], dlen, budget, written);
+            if (take == 0u) { free(docs_txt[r]); continue; }
+            if (written > 0) out_buf[pos++] = '\n';
             memcpy(out_buf + pos, docs_txt[r], take);
             pos += take;
             out_buf[pos] = '\0';
@@ -514,15 +563,14 @@ static int rag_render_docs(const SilRagIndex* idx, const int32_t* best_ids, int 
         int32_t bd = best_ids[k];
         const char* doc = idx->arena + idx->doc_off[bd];
         size_t dlen = (size_t)idx->doc_len[bd];
-        if (written > 0 && pos + 2u < out_cap) out_buf[pos++] = '\n';
-        size_t avail = (out_cap > pos + 1u) ? (out_cap - pos - 1u) : 0u;
-        if (avail == 0u) break;
-        size_t take = (dlen <= avail) ? dlen : avail;
-        if (take < dlen) {
-            size_t cut = take;
-            while (cut > take / 2u && doc[cut] != ' ' && doc[cut] != '.') cut--;
-            if (cut > take / 2u) take = cut;
-        }
+        int rem_docs = n_win - k;
+        if (rem_docs < 1) rem_docs = 1;
+        size_t sep = (written > 0) ? 1u : 0u;
+        size_t avail = (out_cap > pos + 1u + sep) ? (out_cap - pos - 1u - sep) : 0u;
+        size_t budget = (rem_docs > 1) ? (avail / (size_t)rem_docs) : avail;
+        size_t take = rag_trim_doc_take(doc, dlen, budget, written);
+        if (take == 0u) continue;
+        if (written > 0) out_buf[pos++] = '\n';
         memcpy(out_buf + pos, doc, take);
         pos += take;
         out_buf[pos] = '\0';

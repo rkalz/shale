@@ -167,7 +167,8 @@ bool vk_train_parse_and_init_weights(VkTrainState& s, const char* spv_dir) {
     s.d_ff_e = s.use_moe ? (uint32_t)s.moe_cfg.d_ff_expert : 0u;
     s.d_ff_s = s.use_moe ? (uint32_t)s.moe_cfg.d_ff_shared : 0u;
     s.first_moe = s.use_moe ? (uint32_t)s.moe_cfg.first_moe_layer : s.L;
-    s.moe_bias_lr = (opts->moe_bias_lr >= 0.0f) ? opts->moe_bias_lr : 1e-3f;
+    s.freeze_router = (opts->moe_freeze_router != 0);
+    s.moe_bias_lr = s.freeze_router ? 0.0f : ((opts->moe_bias_lr >= 0.0f) ? opts->moe_bias_lr : 1e-3f);
     s.moe_pe_steps = (opts->moe_pe_steps >= 3 && opts->moe_pe_steps <= 5) ? (uint32_t)opts->moe_pe_steps : 5u;
     s.n_moe_layers = 0u;
     s.moe_layer_idx.assign((size_t)s.L, -1);
@@ -196,6 +197,7 @@ bool vk_train_parse_and_init_weights(VkTrainState& s, const char* spv_dir) {
     s.mtp_weight = (opts->mtp_weight > 0.0f) ? opts->mtp_weight : 0.3f;
     s.ar_s_blk = (uint32_t)sil_attnres_block_size((int32_t)s.L);
     s.muon_mode = opts->use_muon;
+    s.muon_asm_scale = (opts->muon_asm_scale > 0.0f) ? opts->muon_asm_scale : 0.0f;
     s.persist_exp_w16 = (s.use_moe && s.n_moe_layers > 0u && s.muon_mode != 0);
 
     if ((s.BS & 15u) || (s.d & 15u) || (s.qdim & 15u) || (s.kvdim & 15u) || (s.dff & 15u) || s.hd > 128u ||
@@ -226,15 +228,17 @@ bool vk_train_parse_and_init_weights(VkTrainState& s, const char* spv_dir) {
 
     printf("[VK-TRAIN] %s | WMMA 128x128 FP16->FP32 | Wave32 FlashAttn | opt=%s | qat=%d (warmup=%d) | grad_ckpt=%d(sac_full=%u) | ce_chunk=%u | doc=%d | rho=%.2f(drop=%.2f)%s | mtp=%d(w=%.2f) | flags=0x%x\n",
            s.ctx.dev_props.deviceName,
-           (s.muon_mode == 2) ? "normuon(polar-express)" : ((s.muon_mode == 1) ? "muon(polar-express)" : "adamw"),
+           (s.muon_mode == 2) ? (s.muon_asm_scale > 0.0f ? "normuon+asm(polar-express)" : "normuon(polar-express)") :
+                                ((s.muon_mode == 1) ? (s.muon_asm_scale > 0.0f ? "muon+asm(polar-express)" : "muon(polar-express)") : "adamw"),
            opts->qat_t158, opts->qat_warmup, s.use_grad_ckpt ? 1 : 0, s.sac_full_n, s.ce_chunk,
            s.use_doc_mask ? 1 : 0,
            s.use_rho ? opts->rho_keep : 1.0f, s.use_rho ? s.rho_drop_top : 0.0f, s.use_rho_ref ? "(ref)" : "",
            s.use_mtp ? 1 : 0, s.use_mtp ? s.mtp_weight : 0.0f, cfg->arch_flags);
     if (s.use_moe) {
-        printf("[VK-TRAIN] MoE: %u/%u layers routed | E=%u top_k=%u C_cap=%u(cap=%.2f) | d_ff_e=%u d_ff_s=%u | bias_lr=%.4g | pe=%u%s\n",
+        printf("[VK-TRAIN] MoE: %u/%u layers routed | E=%u top_k=%u C_cap=%u(cap=%.2f) | d_ff_e=%u d_ff_s=%u | bias_lr=%.4g | pe=%u%s%s\n",
                s.n_moe_layers, s.L, s.E, s.K_moe, s.C_cap, s.moe_cap_fac, s.d_ff_e, s.d_ff_s, s.moe_bias_lr, s.moe_pe_steps,
-               s.persist_exp_w16 ? " | persist_w16+m_bf16" : "");
+               s.persist_exp_w16 ? " | persist_w16+m_bf16" : "",
+               s.freeze_router ? " | freeze_router=1" : "");
     }
     if (s.grpo_ok) {
         printf("[VK-TRAIN] GRPO RLVR mode: seqs=%zu | adv_clip=%.2f%s\n",

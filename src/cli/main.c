@@ -7,15 +7,16 @@ int main(int argc, char** argv) {
                "  --self-test\n"
                "  --self-test-kv                         (CPU-only .silkv prompt-prefix snapshot parity check)\n"
                "  --self-test-crema                      (CPU-only CREMA 4-way off-policy ablation + EMA check)\n"
+               "  --self-test-asm                        (CPU-only Angle-Scheduled Muon invariance + ablation check)\n"
                "  --train-bpe <corpus> <out_bpe> [vocab=4096] [max_mb=4]\n"
                "  --build-rag-index <in.txt[,...]> <out.silrag>\n"
                "  --train-check\n"
                "  --train-check-dual\n"
                "  --train <corpus> <bpe> <out_prefix> [--size 2m|13m|25m|50m|85m|125m|300m|moe1.3b|moe1.5b] [--steps N] [--batch N] [--seq-len N] [--max-seq N]\n"
                "          [--grad-accum K] [--dual-gpu] [--hd4000-ga M] [--dual-fp16] [--grad-ckpt] [--qat] [--qat-after N] [--sft] [--orpo] [--orpo-lambda F] [--grpo] [--grpo-clip F] [--crema-beta F] [--crema-ref fp32.sil] [--crema-kl-clip F] [--crema-no-center]\n"
-               "          [--subln] [--opt adamw|muon|normuon] [--qknorm] [--vres] [--softcap] [--attnres] [--seed U] [--lr-sched wsd|cosine|decay|constant] [--lr F] [--min-lr F]\n"
+               "          [--subln] [--opt adamw|muon|normuon] [--muon-asm] [--muon-asm-scale F] [--qknorm] [--vres] [--softcap] [--attnres] [--seed U] [--lr-sched wsd|cosine|decay|constant] [--lr F] [--min-lr F]\n"
                "          [--data-offset U64] [--data-len U64] [--rho-keep F] [--rho-after N] [--rho-ref-loss file.silloss] [--mtp] [--mtp-weight F] [--mtp-warmup N]\n"
-               "          [--moe-experts N] [--moe-top-k N] [--moe-dff N] [--moe-shared-dff N] [--moe-first-layer N] [--moe-bias-lr F]\n"
+               "          [--moe-experts N] [--moe-top-k N] [--moe-dff N] [--moe-shared-dff N] [--moe-first-layer N] [--moe-bias-lr F] [--freeze-router]\n"
                "          [--ckpt-every N] [--eval-every N] [--eval-corpus path] [--resume file.silckpt]\n"
                "          [--init-from file_fp32.sil] [--tok-cache file.siltok] [--max-train-mb N] [--profile]\n"
                "  --quantize <in_fp32.sil> <out.sil> <q4|t158> [--fp16-head|--fp32-head|--quant-head]\n"
@@ -33,7 +34,7 @@ int main(int argc, char** argv) {
                "  --bench-power <model.sil> [seconds=2]\n"
                "  --bench-shapes\n"
                "  --generate <model.sil> <bpe> [--backend scalar|cpu|cpu_int8|gt740m|mega|hd4000|hd4000_mega|spec_cpu|spec_hd4000|spec_3way]\n"
-               "             [--fast-int8] [--kv fp32|fp16|int8] [--ctx N] [--chat-fmt] [--draft d.sil] [--rag file.txt] [--rag-k K] [--prompt \"...\"]\n"
+               "             [--fast-int8] [--kv fp32|fp16|int8] [--ctx N] [--chat-fmt] [--draft d.sil] [--rag file.txt] [--rag-k K] [--rag-query \"...\"] [--prompt \"...\"]\n"
                "             [--tokens N] [--temp T] [--top-p P] [--min-p F] [--rep-pen R] [--no-repeat-ngram N] [--seed U]\n"
                "  --chat <model.sil> <bpe> [--backend ...] [--fast-int8] [--kv ...] [--ctx N] [--chat-fmt|--no-chat-fmt] [--draft d.sil] [--rag file.txt] [--rag-k K] [--temp T] [--top-p P] [--min-p F] [--rep-pen R] [--no-repeat-ngram N] [--seed U]\n");
         return 0;
@@ -90,6 +91,13 @@ int main(int argc, char** argv) {
         if (mb) sil_model_free(mb);
         if (!ema_ok) fail = 1;
         printf("[SELF-TEST-CREMA] %s\n", fail == 0 ? "ALL CHECKS PASSED" : "FAILED");
+        return fail;
+    }
+
+    if (strcmp(argv[1], "--self-test-asm") == 0) {
+        printf("[SELF-TEST-ASM] Running Angle-Scheduled Muon (arXiv:2612.34357) CPU ablation checks...\n");
+        int fail = sil_muon_asm_run_ablation_test(1);
+        printf("[SELF-TEST-ASM] %s\n", fail == 0 ? "ALL CHECKS PASSED" : "FAILED");
         return fail;
     }
 
@@ -374,6 +382,30 @@ int main(int argc, char** argv) {
         return eval_avg_sil(out_p, in_ps, has_w ? wts : NULL, n_in);
     }
 
+    if (strcmp(argv[1], "--ties-merge") == 0 && argc >= 5) {
+        const char* out_p = argv[2];
+        const char* anc_p = argv[3];
+        const char* br_ps[8];
+        double wts[8] = {0};
+        int n_br = 0, has_w = 0;
+        float density = 0.2f, scale = 1.0f;
+        for (int i = 4; i < argc; i++) {
+            if (strcmp(argv[i], "--weights") == 0 && i + 1 < argc) {
+                has_w = 1;
+                const char* ws = argv[++i];
+                for (int wi = 0; *ws && wi < 8; wi++) {
+                    wts[wi] = atof(ws);
+                    const char* cm = strchr(ws, ',');
+                    if (!cm) break;
+                    ws = cm + 1;
+                }
+            } else if (strcmp(argv[i], "--density") == 0 && i + 1 < argc) { density = (float)atof(argv[++i]); }
+            else if (strcmp(argv[i], "--scale") == 0 && i + 1 < argc) { scale = (float)atof(argv[++i]); }
+            else if (n_br < 8) { br_ps[n_br++] = argv[i]; }
+        }
+        return eval_ties_merge_sil(out_p, anc_p, br_ps, has_w ? wts : NULL, n_br, density, scale);
+    }
+
     if (strcmp(argv[1], "--reseed-moe") == 0 && argc >= 4) {
 #if SIL_HAVE_VULKAN_WMMA && defined(_WIN32)
         const char* out_fp32 = NULL;
@@ -430,6 +462,7 @@ int main(int argc, char** argv) {
         const char* draft = NULL;
         const char* rag_path = NULL;
         int rag_k = 1;
+        const char* rag_query = NULL;
         const char* prompt = "Once upon a time, there was a little ";
         int tokens = 100;
         float temp = is_chat ? 0.7f : 0.0f;
@@ -447,6 +480,7 @@ int main(int argc, char** argv) {
             else if (strcmp(argv[i], "--draft") == 0 && i + 1 < argc) draft = argv[++i];
             else if (strcmp(argv[i], "--rag") == 0 && i + 1 < argc) rag_path = argv[++i];
             else if (strcmp(argv[i], "--rag-k") == 0 && i + 1 < argc) { rag_k = atoi(argv[++i]); if (rag_k < 1) rag_k = 1; }
+            else if (strcmp(argv[i], "--rag-query") == 0 && i + 1 < argc) rag_query = argv[++i];
             else if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) prompt = argv[++i];
             else if (strcmp(argv[i], "--tokens") == 0 && i + 1 < argc) tokens = atoi(argv[++i]);
             else if (strcmp(argv[i], "--temp") == 0 && i + 1 < argc) temp = (float)atof(argv[++i]);
@@ -473,7 +507,7 @@ int main(int argc, char** argv) {
         }
         if (rag) printf("[RAG] Loaded %d organic passages from %s (top-k=%d)\n", sil_rag_doc_count(rag), rag_path, rag_k);
         if (!is_chat) {
-            run_generate(m, bpe, backend, draft, rag, rag_k, prompt, tokens, temp, top_p, min_p, rep_pen, no_rep_n, fast_int8, kv_type, custom_seed, chat_fmt);
+            run_generate(m, bpe, backend, draft, rag, rag_k, rag_query, prompt, tokens, temp, top_p, min_p, rep_pen, no_rep_n, fast_int8, kv_type, custom_seed, chat_fmt);
         } else {
             run_chat_session(m, bpe, backend, draft, rag, rag_k, tokens, temp, top_p, min_p, rep_pen, no_rep_n, fast_int8, kv_type, custom_seed, chat_fmt);
         }

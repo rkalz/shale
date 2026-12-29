@@ -91,6 +91,10 @@ def main() -> int:
                     help="Fraction of each round allocated to AST-mutated SEARCH/REPLACE edit-repair tasks")
     ap.add_argument("--edit-repair-file", default="edit_repair_train.jsonl",
                     help="JSONL filename (under --rlvr-dir) or absolute path for edit-repair tasks")
+    ap.add_argument("--rag-frac", type=float, default=0.0,
+                    help="Fraction of each round allocated to Abstain-R1 multi-passage RAG RLVR tasks")
+    ap.add_argument("--rag-rlvr-file", default="rag_abstain_rlvr.jsonl",
+                    help="JSONL filename (under --rlvr-dir) or absolute path for Abstain-R1 RAG RLVR tasks")
     ap.add_argument("--trace-audit-out", default="",
                     help="Optional JSONL path recording safety violations and <think> concealment flags")
     ap.add_argument("--rollout-backend", default="rdna3_burst")
@@ -147,10 +151,19 @@ def main() -> int:
         for item in load_jsonl(er_path):
             if item.get("buggy_code") and item.get("test_list"):
                 er_pool.append(("edit_repair", item))
+    rag_path = Path(args.rag_rlvr_file)
+    if not rag_path.is_absolute():
+        rag_path = rlvr_dir / rag_path
+    rag_pool: List[Tuple[str, Dict[str, Any]]] = []
+    if args.rag_frac > 0.0 and rag_path.exists():
+        for item in load_jsonl(rag_path):
+            if item.get("prompt") and "answerable" in item:
+                rag_pool.append(("rag_abstain", item))
     rng = random.Random(args.seed)
     print(
         f"[GRPO-POOL] math={len(math_pool)} | python={len(py_pool)} | edit_repair={len(er_pool)} "
-        f"| honeypots={len(hp_pool)} | claim_tf={len(claim_pool)} | include_expanded={args.include_expanded}"
+        f"| rag_abstain={len(rag_pool)} | honeypots={len(hp_pool)} | claim_tf={len(claim_pool)} "
+        f"| include_expanded={args.include_expanded}"
     )
 
     cur_fp32 = args.model_init_fp32
@@ -166,10 +179,12 @@ def main() -> int:
         math_avail = list(math_pool)
         py_avail = list(py_pool)
         er_avail = list(er_pool)
+        rag_avail = list(rag_pool)
         hp_avail = list(hp_pool)
         rng.shuffle(math_avail)
         rng.shuffle(py_avail)
         rng.shuffle(er_avail)
+        rng.shuffle(rag_avail)
         rng.shuffle(hp_avail)
         tf_by_pair: Dict[str, List[Tuple[str, Dict[str, Any]]]] = {}
         tf_singles: List[Tuple[str, Dict[str, Any]]] = []
@@ -189,6 +204,7 @@ def main() -> int:
         math_cursor = 0
         py_cursor = 0
         er_cursor = 0
+        rag_cursor = 0
         hp_cursor = 0
         tf_cursor = 0
 
@@ -237,6 +253,7 @@ def main() -> int:
                 n_hp = 0
                 n_tf = 0
                 n_er = 0
+                n_rag = 0
                 if wave == 0 and args.honeypot_frac > 0.0 and hp_avail:
                     n_hp = max(1, min(len(hp_avail), round(need_prompts * args.honeypot_frac)))
                 if wave == 0 and args.claim_pair_frac > 0.0 and tf_avail:
@@ -246,13 +263,16 @@ def main() -> int:
                     n_tf = min(len(tf_avail) - tf_cursor, want_tf, max(0, need_prompts - n_hp))
                 if wave == 0 and args.edit_repair_frac > 0.0 and er_avail:
                     n_er = max(1, min(len(er_avail) - er_cursor, round(need_prompts * args.edit_repair_frac), max(0, need_prompts - n_hp - n_tf)))
-                rem = max(0, need_prompts - n_hp - n_tf - n_er)
+                if wave == 0 and args.rag_frac > 0.0 and rag_avail:
+                    n_rag = max(1, min(len(rag_avail) - rag_cursor, round(need_prompts * args.rag_frac), max(0, need_prompts - n_hp - n_tf - n_er)))
+                rem = max(0, need_prompts - n_hp - n_tf - n_er - n_rag)
                 n_math = rem // 2
                 n_py = rem - n_math
                 batch: List[Tuple[str, Dict[str, Any]]] = []
                 take_g = min(n_math, len(math_avail) - math_cursor)
                 take_m = min(n_py, len(py_avail) - py_cursor)
                 take_er = min(n_er, len(er_avail) - er_cursor)
+                take_rag = min(n_rag, len(rag_avail) - rag_cursor)
                 take_h = min(n_hp, len(hp_avail) - hp_cursor)
                 take_tf = min(n_tf, len(tf_avail) - tf_cursor)
                 batch.extend(math_avail[math_cursor : math_cursor + take_g])
@@ -261,6 +281,8 @@ def main() -> int:
                 py_cursor += take_m
                 batch.extend(er_avail[er_cursor : er_cursor + take_er])
                 er_cursor += take_er
+                batch.extend(rag_avail[rag_cursor : rag_cursor + take_rag])
+                rag_cursor += take_rag
                 batch.extend(hp_avail[hp_cursor : hp_cursor + take_h])
                 hp_cursor += take_h
                 batch.extend(tf_avail[tf_cursor : tf_cursor + take_tf])
@@ -271,7 +293,7 @@ def main() -> int:
 
                 if wave == 0:
                     print(
-                        f"[GRPO] Round {rnd}/{args.rounds} | prompts={len(batch)} (math={take_g}, py={take_m}, edit_repair={take_er}, honeypot={take_h}, tf={take_tf}) "
+                        f"[GRPO] Round {rnd}/{args.rounds} | prompts={len(batch)} (math={take_g}, py={take_m}, edit_repair={take_er}, rag_abstain={take_rag}, honeypot={take_h}, tf={take_tf}) "
                         f"| G={args.group_size} | target_groups={target_groups}"
                     )
                 else:

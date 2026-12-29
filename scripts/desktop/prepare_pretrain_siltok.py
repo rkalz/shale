@@ -31,9 +31,14 @@ import prepare_corpus_expansion as P  # noqa: E402
 
 PLATEAU_OUT_SILTOK = P.V7_DIR / "pretrain_v7_wave14_p1_32k.siltok"
 PLATEAU_OUT_MANIFEST = P.V7_DIR / "wave14_p1_manifest.json"
+NEXT_PLATEAU_OUT_SILTOK = P.V7_DIR / "pretrain_v7_wave15_p1_32k.siltok"
+NEXT_PLATEAU_OUT_MANIFEST = P.V7_DIR / "wave15_p1_manifest.json"
 ANNEAL_OUT_SILTOK = P.V7_DIR / "pretrain_v7_wave14_anneal_32k.siltok"
 ANNEAL_OUT_MANIFEST = P.V7_DIR / "wave14_anneal_manifest.json"
+NEXT_ANNEAL_OUT_SILTOK = P.V7_DIR / "pretrain_v7_wave15_anneal_32k.siltok"
+NEXT_ANNEAL_OUT_MANIFEST = P.V7_DIR / "wave15_anneal_manifest.json"
 SFT_V5_PATH = P.SFT_DIR / "sft_v7_balanced_v5.txt"
+SFT_V8_PATH = P.SFT_DIR / "sft_v7_balanced_v8.jsonl"
 
 # Strictly fresh unseen byte slices across domains 01-22:
 #   Code+SE:   1.45 GB (~22.6%)  [hard >=10% floor easily cleared]
@@ -82,6 +87,52 @@ PLATEAU_START_FRAC: Dict[str, float] = {
     "25_sports.txt": 0.0,
 }
 
+NEXT_PLATEAU_MIX_GB: Dict[str, float] = {
+    "01_web_edu.txt": 0.95,
+    "02_code.txt": 0.90,
+    "03_stackexchange.txt": 0.55,
+    "04_math_stem.txt": 0.38,
+    "05_textbooks_oer.txt": 0.50,
+    "06_wikipedia_2026.txt": 0.40,
+    "07_papers.txt": 0.32,
+    "08_books.txt": 0.11,
+    "09_everyday_howto.txt": 0.45,
+    "10_math_high_density.txt": 0.85,
+    "11_commonsense_science_howto.txt": 0.35,
+    "12_js_ts_clean.txt": 0.25,
+    "13_llm_research.txt": 0.06,
+    "14_earth_space_science.txt": 0.26,
+    "15_humanities_phil_religion.txt": 0.04,
+    "16_systems_hw_net_crypto.txt": 0.07,
+    "22_law_governance_urban.txt": 0.10,
+    "23_medicine_biomed.txt": 0.15,
+    "24_econ_finance_stem.txt": 0.16,
+    "25_sports.txt": 0.02,
+}
+
+NEXT_PLATEAU_START_FRAC: Dict[str, float] = {
+    "01_web_edu.txt": 0.56,
+    "02_code.txt": 0.46,
+    "03_stackexchange.txt": 0.53,
+    "04_math_stem.txt": 0.84,
+    "05_textbooks_oer.txt": 0.65,
+    "06_wikipedia_2026.txt": 0.73,
+    "07_papers.txt": 0.58,
+    "08_books.txt": 0.74,
+    "09_everyday_howto.txt": 0.79,
+    "10_math_high_density.txt": 0.0,
+    "11_commonsense_science_howto.txt": 0.0,
+    "12_js_ts_clean.txt": 0.0,
+    "13_llm_research.txt": 0.0,
+    "14_earth_space_science.txt": 0.0,
+    "15_humanities_phil_religion.txt": 0.0,
+    "16_systems_hw_net_crypto.txt": 0.0,
+    "22_law_governance_urban.txt": 0.0,
+    "23_medicine_biomed.txt": 0.0,
+    "24_econ_finance_stem.txt": 0.0,
+    "25_sports.txt": 0.0,
+}
+
 ANNEAL_MIX_GB: Dict[str, float] = {
     "05_textbooks_oer.txt": 0.45,
     "06_wikipedia_2026.txt": 0.35,
@@ -106,6 +157,34 @@ ANNEAL_MIX_GB: Dict[str, float] = {
 ANNEAL_START_FRAC: Dict[str, float] = {
     k: (0.0 if (k[:2].isdigit() and int(k[:2]) >= 13) else 0.74)
     for k in ANNEAL_MIX_GB
+}
+
+NEXT_ANNEAL_MIX_GB: Dict[str, float] = {
+    "01_web_edu.txt": 0.35,
+    "02_code.txt": 0.35,
+    "03_stackexchange.txt": 0.22,
+    "04_math_stem.txt": 0.25,
+    "05_textbooks_oer.txt": 0.45,
+    "06_wikipedia_2026.txt": 0.35,
+    "07_papers.txt": 0.15,
+    "08_books.txt": 0.08,
+    "09_everyday_howto.txt": 0.18,
+    "10_math_high_density.txt": 0.50,
+    "11_commonsense_science_howto.txt": 0.20,
+    "12_js_ts_clean.txt": 0.12,
+    "13_llm_research.txt": 0.04,
+    "14_earth_space_science.txt": 0.16,
+    "15_humanities_phil_religion.txt": 0.06,
+    "16_systems_hw_net_crypto.txt": 0.07,
+    "22_law_governance_urban.txt": 0.16,
+    "23_medicine_biomed.txt": 0.12,
+    "24_econ_finance_stem.txt": 0.12,
+    "25_sports.txt": 0.06,
+}
+
+NEXT_ANNEAL_START_FRAC: Dict[str, float] = {
+    k: (0.0 if (k[:2].isdigit() and int(k[:2]) >= 13) else 0.78)
+    for k in NEXT_ANNEAL_MIX_GB
 }
 
 
@@ -160,7 +239,7 @@ def preflight_audit(siltok_path: Path, val_grams: Set[Tuple[str, ...]], n_window
     return {"tokens": int(n_tok), "vocab_size": vocab_size, "val_overlaps": overlaps, "checked_windows": n_windows}
 
 
-def build_siltok(mode: str, n_windows: int = 200) -> int:
+def build_siltok(mode: str, n_windows: int = 200, audit_only: bool = False) -> int:
     t0 = time.time()
     val_grams = P.build_val_16grams(step=4)
 
@@ -172,6 +251,18 @@ def build_siltok(mode: str, n_windows: int = 200) -> int:
         sft_path: Optional[Path] = None
         sft_target_frac = 0.0
         seed = 20261401
+        resume_from = "/mnt/f/shale-data/models/shale_moe15b_v7_s2.silckpt"
+        scrub_forum = False
+    elif mode == "plateau_next":
+        mix_cfg = NEXT_PLATEAU_MIX_GB
+        start_cfg = NEXT_PLATEAU_START_FRAC
+        out_siltok = NEXT_PLATEAU_OUT_SILTOK
+        out_manifest = NEXT_PLATEAU_OUT_MANIFEST
+        sft_path = None
+        sft_target_frac = 0.0
+        seed = 20261501
+        resume_from = "/mnt/f/shale-data/models/shale_moe15b_v7_w14_p1.silckpt"
+        scrub_forum = False
     elif mode == "anneal":
         mix_cfg = ANNEAL_MIX_GB
         start_cfg = ANNEAL_START_FRAC
@@ -180,6 +271,18 @@ def build_siltok(mode: str, n_windows: int = 200) -> int:
         sft_path = SFT_V5_PATH
         sft_target_frac = 0.07
         seed = 20261403
+        resume_from = ""
+        scrub_forum = False
+    elif mode == "anneal_next":
+        mix_cfg = NEXT_ANNEAL_MIX_GB
+        start_cfg = NEXT_ANNEAL_START_FRAC
+        out_siltok = NEXT_ANNEAL_OUT_SILTOK
+        out_manifest = NEXT_ANNEAL_OUT_MANIFEST
+        sft_path = SFT_V8_PATH
+        sft_target_frac = 0.07
+        seed = 20261503
+        resume_from = ""
+        scrub_forum = True
     else:
         raise ValueError(f"Unsupported mode: {mode}")
 
@@ -187,6 +290,25 @@ def build_siltok(mode: str, n_windows: int = 200) -> int:
     missing = [k for k in mix_cfg if k not in mix_use]
     if missing:
         print(f"[WARN] Missing optional domains (skipped): {missing}", flush=True)
+
+    if audit_only:
+        if not out_siltok.exists():
+            raise FileNotFoundError(f"Missing .siltok for --audit-only: {out_siltok}")
+        audit_info = preflight_audit(out_siltok, val_grams, n_windows=n_windows)
+        manifest = {
+            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "mode": mode,
+            "siltok_path": str(out_siltok),
+            "bytes": out_siltok.stat().st_size,
+            "sha256": P.sha256_file(out_siltok),
+            "sft_blend": str(sft_path) if sft_path else "",
+            "forum_meta_scrubbed": scrub_forum,
+            "audit": audit_info,
+            "elapsed_sec": round(time.time() - t0, 1),
+        }
+        out_manifest.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        print(f"[DONE] Audit-only manifest -> {out_manifest}", flush=True)
+        return 0
 
     enc_info = P.encode_siltok_interleaved(
         out_siltok,
@@ -196,6 +318,7 @@ def build_siltok(mode: str, n_windows: int = 200) -> int:
         sft_target_frac=sft_target_frac,
         seed=seed,
         val_grams=val_grams,
+        scrub_forum_meta=scrub_forum,
     )
     audit_info = preflight_audit(out_siltok, val_grams, n_windows=n_windows)
 
@@ -206,33 +329,36 @@ def build_siltok(mode: str, n_windows: int = 200) -> int:
     new_pct = 100.0 * sum(dom_b.get(k, 0) for k in mix_use if k[:2].isdigit() and int(k[:2]) >= 13) / tot_b
     enc_tok_s = enc_info["tokens"] / max(1e-6, enc_info["elapsed_sec"])
 
-    if mode == "plateau":
-        print(f"[MIX] total={tot_b/P.GB:.2f} GB | Code+SE={code_se_pct:.1f}% | Math+STEM={math_pct:.1f}% | New(13-22)={new_pct:.1f}%", flush=True)
+    if mode in ("plateau", "plateau_next"):
+        label = "New(13-25)" if mode == "plateau_next" else "New(13-22)"
+        print(f"[MIX] total={tot_b/P.GB:.2f} GB | Code+SE={code_se_pct:.1f}% | Math+STEM={math_pct:.1f}% | {label}={new_pct:.1f}%", flush=True)
         manifest = {
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "resume_from": "/mnt/f/shale-data/models/shale_moe15b_v7_s2.silckpt",
+            "resume_from": resume_from,
             "code_se_pct": round(code_se_pct, 2),
             "math_stem_pct": round(math_pct, 2),
-            "new_domains_13_22_pct": round(new_pct, 2),
+            "new_domains_pct": round(new_pct, 2),
             "encode": enc_info,
             "audit": audit_info,
             "elapsed_sec": round(time.time() - t0, 1),
         }
-        out_manifest.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        out_manifest.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     else:
         sft_pct = 100.0 * dom_b.get("sft_v3", 0) / tot_b
+        sft_label = sft_path.name if sft_path else "none"
         print(
             f"[ANNEAL-MIX] total={tot_b/P.GB:.2f} GB | Code+SE={code_se_pct:.1f}% | Math+STEM={math_pct:.1f}% | "
-            f"New(13-22)={new_pct:.1f}% | SFT_v5={sft_pct:.1f}% | enc_speed={enc_tok_s/1e6:.2f}M tok/s",
+            f"New(13-25)={new_pct:.1f}% | SFT={sft_pct:.1f}% ({sft_label}) | forum_scrub={scrub_forum} | enc_speed={enc_tok_s/1e6:.2f}M tok/s",
             flush=True,
         )
         manifest = {
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "sft_blend": str(SFT_V5_PATH),
+            "sft_blend": str(sft_path) if sft_path else "",
+            "forum_meta_scrubbed": scrub_forum,
             "code_se_pct": round(code_se_pct, 2),
             "math_stem_pct": round(math_pct, 2),
-            "new_domains_13_22_pct": round(new_pct, 2),
-            "sft_v5_pct": round(sft_pct, 2),
+            "new_domains_pct": round(new_pct, 2),
+            "sft_pct": round(sft_pct, 2),
             "encode_tok_per_sec": round(enc_tok_s, 1),
             "encode": enc_info,
             "audit": audit_info,
@@ -248,13 +374,14 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Build disjoint, val-scrubbed pretraining .siltok shards.")
     ap.add_argument(
         "--mode",
-        choices=("plateau", "anneal"),
+        choices=("plateau", "plateau_next", "anneal", "anneal_next"),
         default="anneal",
-        help="Shard recipe to build: 'plateau' (unseen mid-run mix) or 'anneal' (tail cooldown + 7%% SFT v5).",
+        help="Shard recipe to build: 'plateau', 'plateau_next', 'anneal', or 'anneal_next' (20-domain + clean SFT v8 + forum scrub).",
     )
     ap.add_argument("--audit-windows", type=int, default=200, help="Number of random 256-token overlap checks.")
+    ap.add_argument("--audit-only", action="store_true", help="Run pre-flight audit & write manifest on an existing .siltok shard.")
     args = ap.parse_args()
-    return build_siltok(args.mode, n_windows=args.audit_windows)
+    return build_siltok(args.mode, n_windows=args.audit_windows, audit_only=args.audit_only)
 
 
 if __name__ == "__main__":

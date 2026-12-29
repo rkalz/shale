@@ -28,6 +28,7 @@ int cli_cmd_train(int argc, char** argv) {
         int crema_no_center = 0;
         const char* crema_ref_path = NULL;
         int use_muon = 0;
+        float muon_asm_scale = 0.0f;
         int use_subln = 0;
         uint32_t arch_flags = 0;
         uint32_t custom_seed = 0;
@@ -59,6 +60,7 @@ int cli_cmd_train(int argc, char** argv) {
         int32_t moe_shared_dff = -1;
         int32_t moe_first_layer = 1;
         float moe_bias_lr = 1e-3f;
+        int moe_freeze_router = 0;
         float moe_cap_factor = 0.0f;
         int32_t moe_pe_steps = 0;
         float custom_lr = -1.0f;
@@ -125,6 +127,8 @@ int cli_cmd_train(int argc, char** argv) {
                 else if (strcmp(opt_s, "muon") == 0) use_muon = 1;
                 else use_muon = 0;
             }
+            else if (strcmp(argv[i], "--muon-asm") == 0) { if (muon_asm_scale <= 0.0f) muon_asm_scale = 10.0f; }
+            else if (strcmp(argv[i], "--muon-asm-scale") == 0 && i + 1 < argc) { muon_asm_scale = (float)atof(argv[++i]); }
             else if (strcmp(argv[i], "--ckpt-every") == 0 && i + 1 < argc) { ckpt_every = atoi(argv[++i]); }
             else if (strcmp(argv[i], "--ckpt-keep") == 0 && i + 1 < argc) { ckpt_keep = atoi(argv[++i]); }
             else if (strcmp(argv[i], "--eval-every") == 0 && i + 1 < argc) { eval_every = atoi(argv[++i]); }
@@ -155,6 +159,7 @@ int cli_cmd_train(int argc, char** argv) {
             else if (strcmp(argv[i], "--moe-shared-dff") == 0 && i + 1 < argc) { moe_shared_dff = atoi(argv[++i]); }
             else if (strcmp(argv[i], "--moe-first-layer") == 0 && i + 1 < argc) { moe_first_layer = atoi(argv[++i]); }
             else if (strcmp(argv[i], "--moe-bias-lr") == 0 && i + 1 < argc) { moe_bias_lr = (float)atof(argv[++i]); }
+            else if (strcmp(argv[i], "--freeze-router") == 0) { moe_freeze_router = 1; moe_bias_lr = 0.0f; }
             else if (strcmp(argv[i], "--moe-cap-factor") == 0 && i + 1 < argc) { moe_cap_factor = (float)atof(argv[++i]); }
             else if (strcmp(argv[i], "--moe-pe-steps") == 0 && i + 1 < argc) { moe_pe_steps = atoi(argv[++i]); }
             else if (strcmp(argv[i], "--profile") == 0) { profile_gpu = 1; }
@@ -292,6 +297,7 @@ int cli_cmd_train(int argc, char** argv) {
         opts.dual_fp16    = dual_fp16;
         opts.grad_ckpt    = grad_ckpt;
         opts.use_muon     = use_muon;
+        opts.muon_asm_scale = muon_asm_scale;
         opts.lr_sched     = lr_sched;
         opts.ckpt_every   = ckpt_every;
         opts.eval_every   = eval_every;
@@ -347,6 +353,7 @@ int cli_cmd_train(int argc, char** argv) {
         opts.moe_d_ff_shared = (moe_shared_dff >= 0) ? moe_shared_dff : 0;
         opts.moe_first_layer = moe_first_layer;
         opts.moe_bias_lr     = moe_bias_lr;
+        opts.moe_freeze_router = moe_freeze_router;
         opts.moe_cap_factor  = moe_cap_factor;
         opts.moe_pe_steps    = moe_pe_steps;
 

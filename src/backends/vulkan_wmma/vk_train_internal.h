@@ -308,13 +308,15 @@ struct VkTrCtx {
                                   float lr, float wd, float beta2, uint32_t use_nm, float bc2, float gscale,
                                   VkTBuf* pe_X, VkTBuf* pe_X2, VkTBuf* pe_A, VkTBuf* pe_A2,
                                   VkTBuf* pe_f16_A, VkTBuf* pe_f16_B, VkTBuf* pe_part, VkTBuf* pe_frob,
-                                  VkTBuf* pe_aol_s = nullptr, uint32_t pe_steps = 5u);
+                                  VkTBuf* pe_aol_s = nullptr, uint32_t pe_steps = 5u,
+                                  float asm_scale = 0.0f, uint32_t frob_stride = 0u);
     void polar_express_wmma_stacked(VkParam* param, uint32_t E, uint32_t M, uint32_t N,
                                     uint32_t pe_steps,
                                     float lr, float wd, float beta2, uint32_t use_nm, float bc2, float gscale,
                                     VkTBuf* blk_X, VkTBuf* blk_X2, VkTBuf* blk_A, VkTBuf* blk_A2,
                                     VkTBuf* blk_f16_A, VkTBuf* blk_f16_B, VkTBuf* pe_part, VkTBuf* pe_frob,
-                                    VkTBuf* pe_aol_s = nullptr);
+                                    VkTBuf* pe_aol_s = nullptr,
+                                    float asm_scale = 0.0f, uint32_t frob_stride = 0u);
 };
 
 struct VkParam {
@@ -400,6 +402,7 @@ struct VkTrainState {
     SilMoeConfig moe_cfg = {};
     uint32_t E = 0, K_moe = 0, d_ff_e = 0, d_ff_s = 0, first_moe = 0;
     float moe_bias_lr = 1e-3f, moe_cap_fac = 1.25f;
+    bool freeze_router = false;
     uint32_t moe_pe_steps = 5u, n_moe_layers = 0, C_cap = 0, EC = 0;
     std::vector<int32_t> moe_layer_idx;
     bool use_grad_ckpt = false;
@@ -410,6 +413,8 @@ struct VkTrainState {
     float mtp_weight = 0.3f;
     uint32_t ar_s_blk = 0;
     int muon_mode = 0;
+    float muon_asm_scale = 0.0f;
+    uint32_t pe_frob_stride = 0u;
     bool persist_exp_w16 = false;
 
     uint32_t ar_nc_att[64] = {}, ar_hp_att[64] = {}, ar_commit_slot[64] = {};

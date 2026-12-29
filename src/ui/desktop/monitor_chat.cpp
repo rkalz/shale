@@ -49,29 +49,89 @@ static bool json_get_raw(const std::string& j, const char* key, size_t& out_pos)
     return false;
 }
 
-static std::string json_get_str(const std::string& j, const char* key, const std::string& def = "") {
-    size_t p = 0;
-    if (!json_get_raw(j, key, p) || p >= j.size() || j[p] != '"') return def;
-    p++;
+static std::string normalize_lf(const std::string& s) {
     std::string out;
-    while (p < j.size() && j[p] != '"') {
-        if (j[p] == '\\' && p + 1 < j.size()) {
-            char n = j[++p];
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); i++) {
+        if (s[i] == '\r' && i + 1 < s.size() && s[i + 1] == '\n') continue;
+        out.push_back(s[i]);
+    }
+    return out;
+}
+
+static bool json_read_string_at(const std::string& j, size_t& pos, std::string& out) {
+    if (pos >= j.size() || j[pos] != '"') return false;
+    pos++;
+    out.clear();
+    while (pos < j.size() && j[pos] != '"') {
+        if (j[pos] == '\\' && pos + 1 < j.size()) {
+            char n = j[++pos];
             if (n == 'n') out.push_back('\n');
             else if (n == 'r') out.push_back('\r');
             else if (n == 't') out.push_back('\t');
             else if (n == '"' || n == '\\' || n == '/') out.push_back(n);
-            else if (n == 'u' && p + 4 < j.size()) {
+            else if (n == 'u' && pos + 4 < j.size()) {
                 unsigned cp = 0;
-                if (sscanf(j.c_str() + p + 1, "%4x", &cp) == 1 && cp < 128) out.push_back((char)cp);
-                p += 4;
+                if (sscanf(j.c_str() + pos + 1, "%4x", &cp) == 1 && cp < 128) out.push_back((char)cp);
+                pos += 4;
             }
         } else {
-            out.push_back(j[p]);
+            out.push_back(j[pos]);
         }
-        p++;
+        pos++;
     }
+    if (pos >= j.size() || j[pos] != '"') return false;
+    pos++;
+    return true;
+}
+
+static void json_skip_ws(const std::string& j, size_t& p) {
+    while (p < j.size() && (j[p] == ' ' || j[p] == '\t' || j[p] == '\r' || j[p] == '\n')) p++;
+}
+
+static std::string json_get_str(const std::string& j, const char* key, const std::string& def = "") {
+    size_t p = 0;
+    std::string out;
+    if (!json_get_raw(j, key, p) || !json_read_string_at(j, p, out)) return def;
     return out;
+}
+
+static std::vector<std::pair<std::string, std::string>> json_get_history(const std::string& j) {
+    std::vector<std::pair<std::string, std::string>> turns;
+    size_t p = 0;
+    if (!json_get_raw(j, "history", p) || p >= j.size() || j[p] != '[') return turns;
+    p++;
+    while (p < j.size()) {
+        json_skip_ws(j, p);
+        if (p >= j.size() || j[p] == ']') break;
+        if (j[p] == ',') { p++; continue; }
+        if (j[p] != '{') break;
+        p++;
+        std::string role, content;
+        while (p < j.size()) {
+            json_skip_ws(j, p);
+            if (p >= j.size() || j[p] == '}') { if (p < j.size()) p++; break; }
+            if (j[p] == ',') { p++; continue; }
+            std::string k;
+            if (!json_read_string_at(j, p, k)) break;
+            json_skip_ws(j, p);
+            if (p >= j.size() || j[p] != ':') break;
+            p++;
+            json_skip_ws(j, p);
+            if (p < j.size() && j[p] == '"') {
+                std::string v;
+                if (!json_read_string_at(j, p, v)) break;
+                if (k == "role") role = v;
+                else if (k == "content") content = normalize_lf(v);
+            } else {
+                while (p < j.size() && j[p] != ',' && j[p] != '}') p++;
+            }
+        }
+        if ((role == "user" || role == "assistant") && !content.empty()) {
+            turns.emplace_back(std::move(role), std::move(content));
+        }
+    }
+    return turns;
 }
 
 static double json_get_num(const std::string& j, const char* key, double def) {
@@ -90,12 +150,35 @@ static bool json_get_bool(const std::string& j, const char* key, bool def) {
     return def;
 }
 
+static std::string build_rag_query(const std::string& prompt,
+                                   const std::vector<std::pair<std::string, std::string>>& history) {
+    if (history.empty()) return prompt;
+    size_t words = 0;
+    bool in_w = false;
+    for (char c : prompt) {
+        bool sp = (c == ' ' || c == '\t' || c == '\r' || c == '\n');
+        if (!sp && !in_w) { words++; in_w = true; }
+        else if (sp) { in_w = false; }
+    }
+    if (words <= 3 || prompt.size() < 24) {
+        for (size_t i = history.size(); i > 0; i--) {
+            if (history[i - 1].first == "user" && !history[i - 1].second.empty()) {
+                std::string q = history[i - 1].second + " " + prompt;
+                if (q.size() > 512) q.resize(512);
+                return q;
+            }
+        }
+    }
+    return prompt;
+}
+
 std::string run_chat_generate(const std::string& req_body) {
     std::string model = json_get_str(req_body, "model");
     std::string bpe = json_get_str(req_body, "bpe");
     std::string backend = json_get_str(req_body, "backend", "rdna3");
     std::string kv = json_get_str(req_body, "kv", "fp32");
-    std::string prompt = json_get_str(req_body, "prompt");
+    std::string prompt = normalize_lf(json_get_str(req_body, "prompt"));
+    auto history = json_get_history(req_body);
     int tokens = (int)std::max(8.0, std::min(1024.0, json_get_num(req_body, "tokens", 160.0)));
     double temp = std::max(0.0, std::min(2.0, json_get_num(req_body, "temp", 0.7)));
     double top_p = std::max(0.1, std::min(1.0, json_get_num(req_body, "top_p", 0.9)));
@@ -110,6 +193,41 @@ std::string run_chat_generate(const std::string& req_body) {
     if (!is_safe_filename(bpe, ".silbpe")) return "{\"ok\":false,\"error\":\"Invalid BPE filename\"}";
     if (prompt.empty()) return "{\"ok\":false,\"error\":\"Empty prompt\"}";
     if (prompt.size() > 4096) prompt.resize(4096);
+
+    std::string eff_prompt;
+    if (history.empty()) {
+        eff_prompt = prompt;
+    } else {
+        const size_t max_combined = 7000;
+        size_t start_idx = history.size();
+        size_t used = prompt.size();
+        for (size_t i = history.size(); i > 0; i--) {
+            size_t add = history[i - 1].second.size() + 14;
+            if (used + add > max_combined) break;
+            used += add;
+            start_idx = i - 1;
+        }
+        while (start_idx < history.size() && history[start_idx].first != "user") start_idx++;
+        if (start_idx >= history.size()) {
+            eff_prompt = prompt;
+        } else if (chat_fmt) {
+            eff_prompt = history[start_idx].second;
+            for (size_t i = start_idx + 1; i < history.size(); i++) {
+                eff_prompt += (history[i].first == "assistant") ? "\nAssistant: " : "\nUser: ";
+                eff_prompt += history[i].second;
+            }
+            eff_prompt += "\nUser: ";
+            eff_prompt += prompt;
+        } else {
+            for (size_t i = start_idx; i < history.size(); i++) {
+                if (!eff_prompt.empty()) eff_prompt.push_back('\n');
+                eff_prompt += history[i].second;
+            }
+            eff_prompt.push_back('\n');
+            eff_prompt += prompt;
+        }
+    }
+    if (eff_prompt.size() > 8192) eff_prompt.resize(8192);
 
     const char* allowed_be[] = { "rdna3", "rdna3_burst", "avx2_vnni", "avx2", "xe", "cpu" };
     bool be_ok = false;
@@ -189,8 +307,11 @@ std::string run_chat_generate(const std::string& req_body) {
     if (use_rag && rag_ok) {
         snprintf(num, sizeof(num), " --rag-k %d", rag_k);
         cmd += " --rag " + win_quote_arg(rpath) + num;
+        if (!history.empty()) {
+            cmd += " --rag-query " + win_quote_arg(build_rag_query(prompt, history));
+        }
     }
-    cmd += " --prompt " + win_quote_arg(prompt);
+    cmd += " --prompt " + win_quote_arg(eff_prompt);
 
     /* Ensure Working Directory is repo root so kernels/ dxil path resolves cleanly */
     std::string cwd;
@@ -205,6 +326,15 @@ std::string run_chat_generate(const std::string& req_body) {
                 if (s3 != std::string::npos) cwd = build_dir.substr(0, s3);
             }
         }
+    }
+
+    std::string resident_json;
+    if (try_chat_via_resident_server(exe, cwd, mpath, bpath, backend, kv,
+                                     prompt, eff_prompt, history,
+                                     tokens, temp, top_p, min_p, no_rep,
+                                     use_rag && rag_ok, rpath, rag_k, chat_fmt,
+                                     resident_json)) {
+        return resident_json;
     }
 
     EnterCriticalSection(&g_chat_cs);
@@ -255,28 +385,54 @@ std::string run_chat_generate(const std::string& req_body) {
     ULONGLONG elapsed_ms = GetTickCount64() - t0;
     LeaveCriticalSection(&g_chat_cs);
 
+    std::string raw_norm = normalize_lf(raw);
     std::string stats;
-    size_t st_pos = raw.rfind("[STATS]");
+    size_t st_pos = raw_norm.rfind("[STATS]");
     if (st_pos != std::string::npos) {
-        size_t st_end = raw.find('\n', st_pos);
-        stats = raw.substr(st_pos, st_end == std::string::npos ? std::string::npos : (st_end - st_pos));
+        size_t st_end = raw_norm.find('\n', st_pos);
+        stats = raw_norm.substr(st_pos, st_end == std::string::npos ? std::string::npos : (st_end - st_pos));
         while (!stats.empty() && (stats.back() == '\r' || stats.back() == '\n' || stats.back() == ' ')) stats.pop_back();
     }
     std::string reply;
-    size_t end_r = (st_pos != std::string::npos) ? st_pos : raw.size();
-    size_t as_pos = raw.find("\nAssistant:");
-    if (as_pos != std::string::npos && as_pos < end_r) {
-        as_pos += 1;
-    } else {
-        as_pos = raw.find("Assistant:");
-        if (as_pos >= end_r) as_pos = std::string::npos;
+    size_t end_r = (st_pos != std::string::npos) ? st_pos : raw_norm.size();
+    size_t match_end = std::string::npos;
+    size_t p_pos = raw_norm.find(eff_prompt);
+    if (p_pos != std::string::npos && p_pos + eff_prompt.size() <= end_r) {
+        match_end = p_pos + eff_prompt.size();
+    } else if (use_rag) {
+        std::string q_tail = "\nQuestion: " + prompt;
+        size_t q_pos = raw_norm.rfind(q_tail, end_r);
+        if (q_pos != std::string::npos && q_pos + q_tail.size() <= end_r) {
+            match_end = q_pos + q_tail.size();
+        }
     }
-    if (as_pos != std::string::npos) {
-        size_t s0 = as_pos + 10;
-        if (s0 < end_r && raw[s0] == ' ') s0++;
-        reply = raw.substr(s0, end_r - s0);
+    if (match_end != std::string::npos) {
+        size_t s0 = match_end;
+        if (chat_fmt) {
+            const char* suffixes[] = {
+                "\nAssistant:",
+                "<|im_end|>\n<|im_start|>assistant\n",
+                "</s>\n<|assistant|>\n"
+            };
+            for (const char* sfx : suffixes) {
+                size_t slen = strlen(sfx);
+                if (s0 + slen <= end_r && raw_norm.compare(s0, slen, sfx) == 0) {
+                    s0 += slen;
+                    if (sfx[0] == '\n' && s0 < end_r && raw_norm[s0] == ' ') s0++;
+                    break;
+                }
+            }
+        }
+        reply = raw_norm.substr(s0, end_r - s0);
     } else {
-        reply = raw.substr(0, end_r);
+        size_t as_pos = raw_norm.rfind("\nAssistant:", end_r);
+        if (as_pos != std::string::npos && as_pos < end_r) {
+            size_t s0 = as_pos + 11;
+            if (s0 < end_r && raw_norm[s0] == ' ') s0++;
+            reply = raw_norm.substr(s0, end_r - s0);
+        } else {
+            reply = raw_norm.substr(0, end_r);
+        }
     }
     while (!reply.empty() && (reply.back() == '\r' || reply.back() == '\n' || reply.back() == ' ')) reply.pop_back();
     while (!reply.empty() && (reply.front() == '\r' || reply.front() == '\n')) reply.erase(reply.begin());

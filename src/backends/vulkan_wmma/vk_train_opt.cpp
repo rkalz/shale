@@ -48,7 +48,8 @@ void VkTrCtx::polar_express_wmma_batch(VkParam* const* params, uint32_t count,
                               float lr, float wd, float beta2, uint32_t use_nm, float bc2, float gscale,
                               VkTBuf* pe_X, VkTBuf* pe_X2, VkTBuf* pe_A, VkTBuf* pe_A2,
                               VkTBuf* pe_f16_A, VkTBuf* pe_f16_B, VkTBuf* pe_part, VkTBuf* pe_frob,
-                              VkTBuf* pe_aol_s, uint32_t pe_steps) {
+                              VkTBuf* pe_aol_s, uint32_t pe_steps,
+                              float asm_scale, uint32_t frob_stride) {
     if (count == 0u) return;
     static const float pe_c[5][3] = {
         { 8.2872120f / 1.01f, -23.5958865f / 1.030301f, 17.3003873f / 1.05101005f },
@@ -172,10 +173,20 @@ void VkTrCtx::polar_express_wmma_batch(VkParam* const* params, uint32_t count,
         bar();
     }
 
-    /* Stage 4: Batched NorMuon row-norm apply */
+    /* Stage 4: Optional ASM Frobenius norms + Batched NorMuon row-norm apply */
+    bool use_asm = (asm_scale > 0.0f && frob_stride >= count);
+    if (use_asm) {
+        for (uint32_t s = 0; s < count; s++) gnorm_part(&params[s]->w, pe_part, n, s * 256u, false);
+        bar();
+        reduce_sum(pe_part, pe_frob, gx, 0u, 256u, 0u, count, true);
+        for (uint32_t s = 0; s < count; s++) gnorm_part(&pe_X[s], pe_part, n, s * 256u, false);
+        bar();
+        reduce_sum(pe_part, pe_frob, gx, 0u, 256u, frob_stride, count, true);
+    }
     for (uint32_t s = 0; s < count; s++) {
-        uint32_t p[16] = { M, N, vk_as_u32(lr), vk_as_u32(wd), vk_as_u32(beta2), use_nm, vk_as_u32(ms), vk_as_u32(bc2) };
-        const VkTBuf* b[8] = { &pe_X[s], &params[s]->w, &params[s]->v_row };
+        uint32_t p[16] = { M, N, vk_as_u32(lr), vk_as_u32(wd), vk_as_u32(beta2), use_nm, vk_as_u32(ms), vk_as_u32(bc2),
+                           vk_as_u32(use_asm ? asm_scale : 0.0f), s, frob_stride };
+        const VkTBuf* b[8] = { &pe_X[s], &params[s]->w, &params[s]->v_row, pe_frob };
         dispatch_op(p_normuon_apply, p, b, M, 1u, 1u, false);
     }
     bar();
@@ -187,7 +198,7 @@ void VkTrCtx::polar_express_wmma_stacked(VkParam* param, uint32_t E, uint32_t M,
                                 float lr, float wd, float beta2, uint32_t use_nm, float bc2, float gscale,
                                 VkTBuf* blk_X, VkTBuf* blk_X2, VkTBuf* blk_A, VkTBuf* blk_A2,
                                 VkTBuf* blk_f16_A, VkTBuf* blk_f16_B, VkTBuf* pe_part, VkTBuf* pe_frob,
-                                VkTBuf* pe_aol_s) {
+                                VkTBuf* pe_aol_s, float asm_scale, uint32_t frob_stride) {
     if (E == 0u) return;
     static const float pe_c[5][3] = {
         { 8.2872120f / 1.01f, -23.5958865f / 1.030301f, 17.3003873f / 1.05101005f },
@@ -285,10 +296,21 @@ void VkTrCtx::polar_express_wmma_stacked(VkParam* param, uint32_t E, uint32_t M,
         axpby(blk_X, blk_X, blk_X2, En, a, 1.0f, true, (k + 1u < pe_steps) ? blk_f16_A : nullptr, (k + 1u < pe_steps) ? 1u : 0u);
     }
 
-    /* Stage 4: Batched NorMuon row-norm apply */
+    /* Stage 4: Optional ASM Frobenius norms + Batched NorMuon row-norm apply */
+    bool use_asm = (asm_scale > 0.0f && frob_stride >= E);
+    if (use_asm) {
+        uint32_t pg[16] = { n, 0u, gx };
+        const VkTBuf* bw[8] = { &param->w, pe_part };
+        dispatch_op(p_gnorm, pg, bw, gx, E, 1u, true);
+        reduce_sum(pe_part, pe_frob, gx, 0u, 256u, 0u, E, true);
+        const VkTBuf* bo[8] = { blk_X, pe_part };
+        dispatch_op(p_gnorm, pg, bo, gx, E, 1u, true);
+        reduce_sum(pe_part, pe_frob, gx, 0u, 256u, frob_stride, E, true);
+    }
     {
-        uint32_t p[16] = { M, N, vk_as_u32(lr), vk_as_u32(wd), vk_as_u32(beta2), use_nm, vk_as_u32(ms), vk_as_u32(bc2) };
-        const VkTBuf* b[8] = { blk_X, &param->w, &param->v_row };
+        uint32_t p[16] = { M, N, vk_as_u32(lr), vk_as_u32(wd), vk_as_u32(beta2), use_nm, vk_as_u32(ms), vk_as_u32(bc2),
+                           vk_as_u32(use_asm ? asm_scale : 0.0f), 0u, frob_stride };
+        const VkTBuf* b[8] = { blk_X, &param->w, &param->v_row, pe_frob };
         dispatch_op(p_normuon_apply, p, b, M, E, 1u, true);
     }
 }
@@ -301,7 +323,7 @@ void vk_train_optimizer_step(VkTrainState& s, int step, float lr, float bc1, flo
     ctx.prof_active = (opts->profile_gpu != 0 && step == 2);
     ctx.begin();
     if (ctx.prof_active) ctx.prof_begin_cb();
-    if (update_moe_bias) {
+    if (update_moe_bias && !s.freeze_router) {
         uint8_t* up_b = (uint8_t*)ctx.stage_up_ring_ptr[0];
         memcpy(up_b, s.h_b_gate.data(), (size_t)s.n_moe_layers * s.E * 4u);
         for (uint32_t l = 0; l < s.L; l++) {
@@ -331,7 +353,7 @@ void vk_train_optimizer_step(VkTrainState& s, int step, float lr, float bc1, flo
             ctx.adamw(&ly.ar_att.w, &ly.ar_att.m, &ly.ar_att.v, &ly.ar_att.g, ly.ar_att.n, lr, 0.0f, bc1, bc2, gscale, false);
             ctx.adamw(&ly.ar_ffn.w, &ly.ar_ffn.m, &ly.ar_ffn.v, &ly.ar_ffn.g, ly.ar_ffn.n, lr, 0.0f, bc1, bc2, gscale, false);
         }
-        if (ly.is_moe) {
+        if (ly.is_moe && !s.freeze_router) {
             uint32_t pgc[16] = { s.E, s.d };
             const VkTBuf* bgc[8] = { &ly.w_gate.g };
             ctx.dispatch_op(ctx.p_moe_gate_center, pgc, bgc, (s.d + 255u) / 256u, 1u, 1u, true);
@@ -365,7 +387,7 @@ void vk_train_optimizer_step(VkTrainState& s, int step, float lr, float bc1, flo
                                              (s.muon_mode == 2) ? 1u : 0u, bc2, gscale,
                                              s.pe_X, s.pe_X2, s.pe_A, s.pe_A2,
                                              s.pe_f16_A, s.pe_f16_B, &s.pe_part, &s.pe_frob,
-                                             &s.pe_aol_s, 5u);
+                                             &s.pe_aol_s, 5u, s.muon_asm_scale, s.pe_frob_stride);
             }
         };
         std::vector<VkParam*> l_wq, l_wk, l_wv, l_wo, d_w1, d_w3, d_w2, s_w1, s_w3, s_w2;
@@ -385,13 +407,16 @@ void vk_train_optimizer_step(VkTrainState& s, int step, float lr, float bc1, flo
                 VkLayer& ly = s.layers[l];
                 ctx.polar_express_wmma_stacked(&ly.ew1_all, s.E, s.d_ff_e, s.d, s.moe_pe_steps, lr, opts->weight_decay, 0.95f,
                                                nm_flag, bc2, gscale, &s.pe_blk_X, &s.pe_blk_X2, &s.pe_blk_A, &s.pe_blk_A2,
-                                               &s.pe_blk_f16_A, &s.pe_blk_f16_B, &s.pe_part, &s.pe_frob, &s.pe_aol_s);
+                                               &s.pe_blk_f16_A, &s.pe_blk_f16_B, &s.pe_part, &s.pe_frob, &s.pe_aol_s,
+                                               s.muon_asm_scale, s.pe_frob_stride);
                 ctx.polar_express_wmma_stacked(&ly.ew3_all, s.E, s.d_ff_e, s.d, s.moe_pe_steps, lr, opts->weight_decay, 0.95f,
                                                nm_flag, bc2, gscale, &s.pe_blk_X, &s.pe_blk_X2, &s.pe_blk_A, &s.pe_blk_A2,
-                                               &s.pe_blk_f16_A, &s.pe_blk_f16_B, &s.pe_part, &s.pe_frob, &s.pe_aol_s);
+                                               &s.pe_blk_f16_A, &s.pe_blk_f16_B, &s.pe_part, &s.pe_frob, &s.pe_aol_s,
+                                               s.muon_asm_scale, s.pe_frob_stride);
                 ctx.polar_express_wmma_stacked(&ly.ew2_all, s.E, s.d, s.d_ff_e, s.moe_pe_steps, lr, opts->weight_decay, 0.95f,
                                                nm_flag, bc2, gscale, &s.pe_blk_X, &s.pe_blk_X2, &s.pe_blk_A, &s.pe_blk_A2,
-                                               &s.pe_blk_f16_A, &s.pe_blk_f16_B, &s.pe_part, &s.pe_frob, &s.pe_aol_s);
+                                               &s.pe_blk_f16_A, &s.pe_blk_f16_B, &s.pe_part, &s.pe_frob, &s.pe_aol_s,
+                                               s.muon_asm_scale, s.pe_frob_stride);
             }
         }
     } else {

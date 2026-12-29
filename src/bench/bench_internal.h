@@ -19,6 +19,7 @@
 #include "runtime/grammar.h"
 #include "eval/eval.h"
 #include "train/crema.h"
+#include "train/muon_asm.h"
 
 #include <math.h>
 #include <stdio.h>

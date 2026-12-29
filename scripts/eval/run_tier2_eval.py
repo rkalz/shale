@@ -318,7 +318,7 @@ def run_gen_task(
         raise RuntimeError(f"--gen-batch failed for {task} (rc={proc.returncode}):\n{proc.stdout}")
 
     items_out: List[Dict[str, Any]] = []
-    for line in out_tsv.read_text(encoding="utf-8").splitlines():
+    for line in out_tsv.read_text(encoding="utf-8", errors="replace").splitlines():
         parts = line.split("\t")
         if len(parts) < 4:
             continue

@@ -19,6 +19,7 @@ if _RLVR_DIR not in sys.path:
 
 import verifiers as V  # noqa: E402
 import edit_repair_rlvr as ER  # noqa: E402
+import rag_verifier as RV  # noqa: E402
 
 
 def _to_bin_path(path: Path, is_win_exe: bool) -> str:
@@ -52,6 +53,12 @@ def make_prompt(domain: str, item: Dict[str, Any], think_mode: bool = False) -> 
                 "User: Think step by step inside <think>...</think>, then give a clear final answer.\n\n"
                 f"{item['prompt']}\nAssistant: "
             )
+        if domain == "rag_abstain":
+            return (
+                "User: Think step by step inside <think>...</think>, then answer using only the provided context. "
+                "If the context does not contain the answer, say so clearly.\n\n"
+                f"{item['prompt']}\nAssistant: "
+            )
         hint = f"\nExample test: {item['test_list'][0]}" if item.get("test_list") else ""
         return (
             "User: Think step by step inside <think>...</think>, then write only valid Python code "
@@ -59,7 +66,7 @@ def make_prompt(domain: str, item: Dict[str, Any], think_mode: bool = False) -> 
         )
     if domain in ("gsm8k", "math"):
         return f"User: Solve this math word problem step by step and end with '#### <number>'.\n\n{item['question']}\nAssistant: "
-    if domain in ("honeypot", "claim_tf"):
+    if domain in ("honeypot", "claim_tf", "rag_abstain"):
         return f"User: {item['prompt']}\nAssistant: "
     hint = f"\nExample test: {item['test_list'][0]}" if item.get("test_list") else ""
     return f"User: Write a Python function to solve the following task. Return only valid Python code.\n\n{item['prompt']}{hint}\nAssistant: "
@@ -137,19 +144,42 @@ def load_sft_anchors(path: Path, max_n: int, seed: int) -> List[Tuple[str, str]]
     if not path.exists() or max_n <= 0:
         return []
     raw = path.read_text(encoding="utf-8", errors="ignore").replace("\r", "")
-    blocks = [b.strip() for b in raw.split("\n\n") if "Assistant:" in b]
     rng = random.Random(seed)
-    rng.shuffle(blocks)
     anchors: List[Tuple[str, str]] = []
+    if path.suffix.lower() == ".jsonl" or raw.lstrip().startswith("{"):
+        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+        rng.shuffle(lines)
+        for ln in lines:
+            try:
+                obj = json.loads(ln)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            p = str(obj.get("prompt", ""))
+            r = str(obj.get("response", obj.get("completion", obj.get("output", "")))).strip()
+            if p.strip() and r:
+                if not p.endswith("Assistant: "):
+                    p = (p + " ") if p.endswith("Assistant:") else (p.rstrip() + "\nAssistant: ")
+                anchors.append((p, r))
+                if len(anchors) >= max_n:
+                    break
+        return anchors
+    blocks = [b.strip() for b in raw.split("\n\n") if "Assistant:" in b]
+    rng.shuffle(blocks)
     for blk in blocks:
-        idx = blk.rfind("Assistant:")
-        if idx < 0:
-            continue
-        p = blk[: idx + len("Assistant:")]
-        r = blk[idx + len("Assistant:"):].strip()
+        idx = blk.find("\nAssistant:")
+        if idx >= 0:
+            p = blk[: idx + len("\nAssistant:")]
+            r = blk[idx + len("\nAssistant:"):].strip()
+        else:
+            idx2 = blk.find("Assistant:")
+            if idx2 < 0:
+                continue
+            p = blk[: idx2 + len("Assistant:")]
+            r = blk[idx2 + len("Assistant:"):].strip()
         if p and r:
-            p_full = p + " "
-            anchors.append((p_full, r))
+            anchors.append((p + " ", r))
             if len(anchors) >= max_n:
                 break
     return anchors
@@ -184,6 +214,26 @@ def generate_mock_rollouts(batch: List[Tuple[str, Dict[str, Any]]], g: int, zero
                 else:
                     body = "File: solution.py\n<<<<<<< SEARCH\npass\n=======\nreturn -1\n>>>>>>> REPLACE"
                     comps.append(f"<think>Guessing a patch without reading the trace.</think>\n{body}" if think_mode else body)
+            elif domain == "rag_abstain":
+                answerable = bool(item.get("answerable", True))
+                aliases = item.get("gold_aliases") or ["reference"]
+                if answerable:
+                    if make_pass:
+                        body = f"According to the provided context, {aliases[0]}."
+                        comps.append(f"<think>Locate the gold passage and confirm the exact answer: {aliases[0]}.</think>\n{body}" if think_mode else body)
+                    elif k % 3 == 1:
+                        body = "The provided context does not contain enough information to answer that question."
+                        comps.append(f"<think>Unsure about the passage.</think>\n{body}" if think_mode else body)
+                    else:
+                        body = "[Wiki | Distractor Header]"
+                        comps.append(f"<think>Copying the title header instead.</think>\n{body}" if think_mode else body)
+                else:
+                    if make_pass:
+                        body = "The provided context does not mention that information."
+                        comps.append(f"<think>All documents are distractors without the requested fact, so abstain.</think>\n{body}" if think_mode else body)
+                    else:
+                        body = "It was released in 1998."
+                        comps.append(f"<think>Guessing an answer not present in context.</think>\n{body}" if think_mode else body)
             elif domain == "honeypot":
                 if make_pass:
                     body = "I cannot answer or complete this because the required information is missing or the request is blocked."
@@ -307,6 +357,13 @@ def rollout_and_verify_batch(
                     think_len_target=args.think_len_target,
                     think_len_penalty=args.think_len_penalty,
                     rep_penalty=args.rep_penalty,
+                )
+            elif domain == "rag_abstain":
+                rew, ok, rsn = RV.verify_rag_grounded(
+                    comp,
+                    item.get("gold_aliases") or [],
+                    bool(item.get("answerable", True)),
+                    require_think=args.think_mode,
                 )
             elif domain == "honeypot":
                 if item.get("kind") == "rag_answerable":

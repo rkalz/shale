@@ -65,6 +65,11 @@ int eval_gen_batch_server(const char* model_path, const char* bpe_path,
 int eval_avg_sil(const char* out_model_path, const char* const* in_paths,
                  const double* weights, int n_models);
 
+/* TIES-Merging of task-vector deltas relative to an FP32 anchor .sil checkpoint. */
+int eval_ties_merge_sil(const char* out_model_path, const char* anchor_path,
+                        const char* const* branch_paths, const double* weights,
+                        int n_branches, float density, float scale);
+
 /* Fine-Grained Sparse MoE inspector (RAMP, HOPE co-activation, PEEP cosine, MAESTRO Markov,
  * top activating tokens, per-domain loss/BPB, and optional single-expert knockout dLoss). */
 int eval_inspect_moe(const char* model_path, const char* bpe_path,

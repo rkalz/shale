@@ -2,10 +2,12 @@
 """Unit tests for RLVR/GRPO verifiers, AST safety, group advantages, and TSV escaping."""
 
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import rag_verifier as RV  # noqa: E402
 import verifiers as V  # noqa: E402
 
 
@@ -254,6 +256,48 @@ class TestVerifiers(unittest.TestCase):
         pen_r, rsn_r = V.think_length_and_rep_penalty(loop_trace, len_target_chars=600, len_penalty=0.15, rep_penalty=0.25)
         self.assertGreaterEqual(pen_r, 0.25)
         self.assertIn("rep_line>=3", rsn_r)
+
+    def test_rag_abstain_verifier_and_rollout(self):
+        import run_rlvr_grpo as R
+
+        r, ok, tag = RV.verify_rag_grounded("PlayStation 2 launched in 2000.", ["2000"], True)
+        self.assertTrue(ok)
+        self.assertEqual(r, 1.0)
+        self.assertEqual(tag, "grounded_match")
+
+        r, ok, tag = RV.verify_rag_grounded("The provided context does not contain enough information.", ["2000"], True)
+        self.assertFalse(ok)
+        self.assertEqual(r, -1.0)
+        self.assertEqual(tag, "false_refusal")
+
+        r, ok, tag = RV.verify_rag_grounded("[Wiki | PlayStation 2]", ["2000"], True)
+        self.assertFalse(ok)
+        self.assertEqual(r, -0.75)
+        self.assertEqual(tag, "header_echo")
+
+        r, ok, tag = RV.verify_rag_grounded("The provided context does not mention that detail.", [], False)
+        self.assertTrue(ok)
+        self.assertEqual(r, 0.25)
+        self.assertEqual(tag, "calibrated_abstain")
+
+        item = {
+            "id": "rag_test_1",
+            "prompt": "Context: [Doc 1] Water boils at 100 C.\nQuestion: At what temperature does water boil?",
+            "gold_aliases": ["100 C"],
+            "answerable": True,
+        }
+        p = R.make_prompt("rag_abstain", item, think_mode=True)
+        self.assertIn("<think>", p)
+        mock = R.generate_mock_rollouts([("rag_abstain", item)], g=4, zero_var_frac=0.0, think_mode=True)
+        rews = [RV.verify_rag_grounded(c, item["gold_aliases"], True, require_think=True)[0] for c in mock["rag_test_1"]]
+        _, has_var = V.compute_group_advantages(rews)
+        self.assertTrue(has_var)
+
+        with tempfile.TemporaryDirectory() as td:
+            jp = Path(td) / "anchors.jsonl"
+            jp.write_text('{"prompt": "User: Hi\\nAssistant: ", "response": "Hello!"}\n', encoding="utf-8")
+            anchors = R.load_sft_anchors(jp, 4, seed=1)
+            self.assertEqual(anchors, [("User: Hi\nAssistant: ", "Hello!")])
 
 
 if __name__ == "__main__":

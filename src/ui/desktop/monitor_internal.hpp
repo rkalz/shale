@@ -253,4 +253,16 @@ std::string build_telemetry_json(
 bool is_safe_filename(const std::string& s, const char* suffix);
 std::string run_chat_generate(const std::string& req_body);
 
+/* monitor_serve_proxy.cpp */
+bool try_chat_via_resident_server(
+    const std::string& exe, const std::string& cwd,
+    const std::string& mpath, const std::string& bpath,
+    const std::string& backend, const std::string& kv,
+    const std::string& prompt, const std::string& eff_prompt,
+    const std::vector<std::pair<std::string, std::string>>& history,
+    int tokens, double temp, double top_p, double min_p, int no_rep,
+    bool use_rag, const std::string& rpath, int rag_k, bool chat_fmt,
+    std::string& out_json);
+void shutdown_chat_server();
+
 #endif /* SHALE_MONITOR_INTERNAL_HPP */
