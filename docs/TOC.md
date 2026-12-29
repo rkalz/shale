@@ -13,6 +13,7 @@
 - [`BENCHMARKS-ARCHIVE.md`](BENCHMARKS-ARCHIVE.md) — Historical training throughput, `--profile`, speculative decoding, `--bench-power`, & Waves 1–16 benchmark archive
 - [`QUALITY-ARCHIVE.md`](QUALITY-ARCHIVE.md) — Superseded quality checkpoints (`Waves 1–13`) & controlled `2M` ablations archive
 - [`MODEL-ARCHITECTURE.md`](MODEL-ARCHITECTURE.md) — Human-readable layer definitions, presets (`2M`, `13M`, `25M`, `110M`), math, and code map
+- [`POST-TRAINING.md`](POST-TRAINING.md) — End-to-end guide to Shale's single-workstation post-training pipeline (Cooldown, WSM, SFT anchor, parallel ORPO & CREMA RLVR branches, TIES-Merge, Hybrid Thinking tune, and stage gates)
 - [`SIL-FORMAT.md`](SIL-FORMAT.md) — Binary `.sil`, `.silckpt`, and `.silbpe` (`BPE1`/`BPE2`) file format specification
 - [`PORTING-PLAYBOOK.md`](PORTING-PLAYBOOK.md) — Hardware-first lessons from implemented backends + future target porting matrix (`AVX2/VNNI`, `ARM64 NEON`, Apple `Metal`, `GCN/RDNA`, `Intel Xe`, `RVV 1.0`)
 - [`DEAD-ENDS.md`](DEAD-ENDS.md) — Rejected, reverted, and non-default experiments with measured root causes
