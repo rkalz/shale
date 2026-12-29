@@ -2,8 +2,9 @@
 
 #ifdef SIL_HAVE_SERVER
 
-int srv_format_chat_prompt(const SilBpe* bpe, SilRagIndex* rag, SrvReq* req, SrvBuf* out) {
+int srv_format_chat_prompt(const SilBpe* bpe, SilRagIndex* rag, SrvReq* req, SrvBuf* out, SrvBuf* rag_ctx_out) {
     sbuf_clear(out);
+    if (rag_ctx_out) sbuf_clear(rag_ctx_out);
     int last_user = -1;
     for (int i = req->n_msgs - 1; i >= 0; i--) {
         if (strcmp(req->msgs[i].role, "user") == 0) { last_user = i; break; }
@@ -18,11 +19,12 @@ int srv_format_chat_prompt(const SilBpe* bpe, SilRagIndex* rag, SrvReq* req, Srv
         }
     }
 
-    int use_rag_now = (req->use_rag && rag && last_user >= 0);
+    int use_rag_now = (req->use_rag && rag && last_user >= 0 && !sil_rag_should_skip_query(req->msgs[last_user].content));
     if (use_rag_now) {
         char rdoc[4096];
         int nr = sil_rag_query(rag, req->msgs[last_user].content, req->rag_k, rdoc, sizeof(rdoc));
         if (nr > 0) {
+            if (rag_ctx_out) sbuf_puts(rag_ctx_out, rdoc);
             sbuf_puts(&rag_user, "Context: ");
             sbuf_puts(&rag_user, rdoc);
             sbuf_puts(&rag_user, "\nQuestion: ");

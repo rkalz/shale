@@ -217,8 +217,13 @@ def _extract_enwiki_lead_text(ab: object, sc_raw: object) -> str:
     return "\n\n".join(paras) if paras else str(ab or "").strip()
 
 
-def build_rag_wiki_2026_v2(wiki_mb: float = 0.0) -> Dict[str, object]:
-    """Build clean Top ~85K-95K Wikipedia lead-paragraph pack formatted as `[Wiki | <Title>] <lead>`."""
+def build_rag_wiki_2026_v2(
+    wiki_mb: float = 0.0,
+    t2_cap: int = 280_000,
+    t3_cap: int = 100_000,
+    lead_max_chars: int = 768,
+) -> Dict[str, object]:
+    """Build clean Wikipedia lead-paragraph pack formatted as `[Wiki | <Title>] <lead>`."""
     import pyarrow.parquet as pq  # type: ignore
 
     _ = wiki_mb  # retained for CLI compatibility
@@ -233,14 +238,13 @@ def build_rag_wiki_2026_v2(wiki_mb: float = 0.0) -> Dict[str, object]:
         tl = ti.lower()
         if tl in seen_titles:
             continue
-        rec = _clean_wiki_lead(ti, ex, max_chars=1050)
+        rec = _clean_wiki_lead(ti, ex, max_chars=lead_max_chars)
         if rec:
             seen_titles.add(tl)
             passages.append(rec)
             t1_kept += 1
     log(f"  [WIKI] Tier 1 kept: {t1_kept:,} vital English Wikipedia leads")
 
-    t2_cap = 40_000
     t2_heap: List[Tuple[int, str, str]] = []
     t2_seen: Set[str] = set()
     en_shards = sorted((V7_DIR / "raw").glob("enwiki26_*.parquet"))
@@ -281,7 +285,7 @@ def build_rag_wiki_2026_v2(wiki_mb: float = 0.0) -> Dict[str, object]:
                         score = len(lead_raw)
                     if len(t2_heap) >= t2_cap and score <= t2_heap[0][0]:
                         continue
-                    rec = _clean_wiki_lead(ti, lead_raw, max_chars=1050)
+                    rec = _clean_wiki_lead(ti, lead_raw, max_chars=lead_max_chars)
                     if not rec:
                         continue
                     t2_seen.add(tl)
@@ -298,7 +302,6 @@ def build_rag_wiki_2026_v2(wiki_mb: float = 0.0) -> Dict[str, object]:
             passages.append(rec)
     log(f"  [WIKI] Tier 2 kept: {len(t2_heap):,} enwiki26 leads")
 
-    t3_cap = 55_000
     t3_heap: List[Tuple[int, str, str]] = []
     t3_seen: Set[str] = set()
     ws_path = RAW_ADDON / "wiki_simple.parquet"
@@ -321,7 +324,7 @@ def build_rag_wiki_2026_v2(wiki_mb: float = 0.0) -> Dict[str, object]:
                 score = len(tx)
                 if len(t3_heap) >= t3_cap and score <= t3_heap[0][0]:
                     continue
-                rec = _clean_wiki_lead(ti, tx, max_chars=1050)
+                rec = _clean_wiki_lead(ti, tx, max_chars=lead_max_chars)
                 if not rec:
                     continue
                 t3_seen.add(tl)

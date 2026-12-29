@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+"""Helpers for composite QA/audit scoring, TIES-merge sweeps, and candidate promotion."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+
+def composite_qa_score(qa_json: Path, audit_json: Optional[Path] = None) -> float:
+    """Rank post-training checkpoints balancing QA accuracy, low refusal, and chat health."""
+    if not qa_json.exists():
+        return -1e9
+    data = json.loads(qa_json.read_text(encoding="utf-8"))
+    tasks = data.get("tasks") or {}
+    hp = (tasks.get("hotpot_distractor") or {}).get("summary") or {}
+    cq = (tasks.get("coqa_multiturn") or {}).get("summary") or {}
+    nq = (tasks.get("nq_open") or {}).get("summary") or {}
+
+    score = (
+        1.5 * float(hp.get("f1", 0.0))
+        + 1.0 * float(hp.get("contains", 0.0))
+        + 1.5 * float(cq.get("f1", 0.0))
+        + 0.8 * float(cq.get("contains", 0.0))
+        + 0.8 * float(nq.get("contains", 0.0))
+        - 1.2 * float(hp.get("false_refusal_rate", 0.0))
+        - 0.8 * float(cq.get("false_refusal_rate", 0.0))
+        - 0.8 * float(nq.get("false_refusal_given_hit", 0.0))
+    )
+    if audit_json is not None and audit_json.exists():
+        aud = json.loads(audit_json.read_text(encoding="utf-8"))
+        held = aud.get("heldout") or {}
+        cq_a = (held.get("coqa_multiturn") or {}).get("summary") or {}
+        hp_a = (held.get("hotpot_distractor") or {}).get("summary") or {}
+        nq_a = (held.get("nq_open") or {}).get("summary") or {}
+        pflags = (aud.get("probes") or {}).get("flag_counts") or {}
+        score -= 0.8 * float(cq_a.get("repeat_prev_reply_rate", 0.0))
+        score -= 1.0 * (
+            float(nq_a.get("empty_reply_rate", 0.0))
+            + float(hp_a.get("empty_reply_rate", 0.0))
+            + float(cq_a.get("empty_reply_rate", 0.0))
+        )
+        score -= 0.08 * float(pflags.get("premise_not_corrected", 0))
+        score -= 0.08 * float(pflags.get("false_refusal", 0))
+        score -= 0.05 * float(pflags.get("unanswerable_hallucination", 0))
+        score -= 0.05 * float(pflags.get("empty_reply", 0))
+        score -= 0.03 * float(pflags.get("leading_punct", 0))
+    return round(score, 6)
+
+
+def parse_weight_grid(spec: str) -> List[Tuple[float, float]]:
+    pairs: List[Tuple[float, float]] = []
+    for tok in (spec or "").split(";"):
+        tok = tok.strip()
+        if not tok:
+            continue
+        parts = [p.strip() for p in tok.split(",")]
+        if len(parts) != 2:
+            raise SystemExit(f"Invalid --ties-sweep entry '{tok}'; expected 'w_chat,w_think'")
+        pairs.append((float(parts[0]), float(parts[1])))
+    return pairs or [(0.5, 0.5)]
+
+
+def run_ties_merge_sweep(
+    *,
+    shale: str,
+    fmt_win: Callable[[str], str],
+    anchor_fp32: Path,
+    chat_fp32: Path,
+    think_fp32: Path,
+    merged_fp32: Path,
+    merged_t158: Path,
+    bpe: Path,
+    rag_open: Path,
+    eval_qa_dir: Path,
+    eval_res_dir: Path,
+    tag: str,
+    density: float,
+    scale: float,
+    weight_grid: List[Tuple[float, float]],
+    eval_backend: str,
+    eval_kv: str,
+    use_spawn_server: bool,
+    full_audit: bool,
+    repo: Path,
+    dry_run: bool,
+    run_cmd: Callable[[str, List[str], Path, bool], None],
+    qa_gate: Callable[..., None],
+) -> Tuple[Path, Path]:
+    """Evaluate 1..N TIES-merge branch weight blends and keep the highest-scoring pair."""
+    if len(weight_grid) == 1:
+        wc, wt = weight_grid[0]
+        cmd = [
+            shale, "--ties-merge", fmt_win(str(merged_fp32)), fmt_win(str(anchor_fp32)),
+            fmt_win(str(chat_fp32)), fmt_win(str(think_fp32)),
+            "--weights", f"{wc:g},{wt:g}", "--density", str(density), "--scale", str(scale),
+        ]
+        run_cmd(f"ties_merge (weights={wc:g},{wt:g}, density={density}, scale={scale})", cmd, repo, dry_run)
+        run_cmd(
+            "ties_merge quantize (t158, fp16-head)",
+            [shale, "--quantize", fmt_win(str(merged_fp32)), fmt_win(str(merged_t158)), "t158", "--fp16-head"],
+            repo, dry_run,
+        )
+        qa_out = eval_res_dir / f"{tag}_merged_qa.json"
+        qa_gate(
+            "ties_merge", shale, merged_t158, bpe, rag_open, eval_qa_dir, qa_out, repo,
+            eval_backend, eval_kv, dry_run, full_audit, spawn_server=use_spawn_server,
+        )
+        return qa_out, eval_res_dir / f"{tag}_merged_audit.json"
+
+    best_score = -1e9
+    best_pair: Tuple[float, float] = weight_grid[0]
+    for idx, (wc, wt) in enumerate(weight_grid):
+        lbl = f"{int(round(wc * 100))}_{int(round(wt * 100))}"
+        cand_fp32 = merged_fp32.with_name(f"{merged_fp32.stem}_cand_{lbl}.sil")
+        cand_t158 = merged_t158.with_name(f"{merged_t158.stem}_cand_{lbl}.sil")
+        qa_out = eval_res_dir / f"{tag}_merged_{lbl}_qa.json"
+        aud_out = eval_res_dir / f"{tag}_merged_{lbl}_audit.json"
+        run_cmd(
+            f"ties_sweep[{idx + 1}/{len(weight_grid)}] merge (w={wc:g},{wt:g})",
+            [
+                shale, "--ties-merge", fmt_win(str(cand_fp32)), fmt_win(str(anchor_fp32)),
+                fmt_win(str(chat_fp32)), fmt_win(str(think_fp32)),
+                "--weights", f"{wc:g},{wt:g}", "--density", str(density), "--scale", str(scale),
+            ],
+            repo, dry_run,
+        )
+        run_cmd(
+            f"ties_sweep[{idx + 1}/{len(weight_grid)}] quantize (t158)",
+            [shale, "--quantize", fmt_win(str(cand_fp32)), fmt_win(str(cand_t158)), "t158", "--fp16-head"],
+            repo, dry_run,
+        )
+        qa_gate(
+            f"ties_sweep[{lbl}]", shale, cand_t158, bpe, rag_open, eval_qa_dir, qa_out, repo,
+            eval_backend, eval_kv, dry_run, full_audit, spawn_server=use_spawn_server,
+        )
+        if dry_run:
+            continue
+        sc = composite_qa_score(qa_out, aud_out if full_audit else None)
+        print(f"[TIES-SWEEP] w=({wc:g},{wt:g}) composite_score={sc:.4f}", flush=True)
+        if sc > best_score:
+            best_score = sc
+            best_pair = (wc, wt)
+        cand_fp32.unlink(missing_ok=True)
+        cand_t158.unlink(missing_ok=True)
+
+    best_lbl = f"{int(round(best_pair[0] * 100))}_{int(round(best_pair[1] * 100))}"
+    win_qa = eval_res_dir / f"{tag}_merged_qa.json"
+    win_aud = eval_res_dir / f"{tag}_merged_audit.json"
+    if not dry_run:
+        print(f"[TIES-SWEEP] Selected weights={best_pair[0]:g},{best_pair[1]:g} (score={best_score:.4f})", flush=True)
+    run_cmd(
+        f"ties_merge final (weights={best_pair[0]:g},{best_pair[1]:g})",
+        [
+            shale, "--ties-merge", fmt_win(str(merged_fp32)), fmt_win(str(anchor_fp32)),
+            fmt_win(str(chat_fp32)), fmt_win(str(think_fp32)),
+            "--weights", f"{best_pair[0]:g},{best_pair[1]:g}", "--density", str(density), "--scale", str(scale),
+        ],
+        repo, dry_run,
+    )
+    run_cmd(
+        "ties_merge final quantize (t158, fp16-head)",
+        [shale, "--quantize", fmt_win(str(merged_fp32)), fmt_win(str(merged_t158)), "t158", "--fp16-head"],
+        repo, dry_run,
+    )
+    if not dry_run:
+        src_qa = eval_res_dir / f"{tag}_merged_{best_lbl}_qa.json"
+        src_aud = eval_res_dir / f"{tag}_merged_{best_lbl}_audit.json"
+        if src_qa.exists():
+            win_qa.write_text(src_qa.read_text(encoding="utf-8"), encoding="utf-8")
+        if src_aud.exists():
+            win_aud.write_text(src_aud.read_text(encoding="utf-8"), encoding="utf-8")
+    return win_qa, win_aud
+
+
+def select_best_candidate(
+    merged_t158: Path,
+    merged_qa: Path,
+    merged_audit: Path,
+    hybrid_t158: Path,
+    hybrid_qa: Path,
+    hybrid_audit: Path,
+    dry_run: bool,
+) -> Dict[str, Any]:
+    """Compare merged vs. hybrid on composite QA+audit score and return winning paths."""
+    if dry_run:
+        print("[PROMOTE] (dry-run) will auto-compare merged vs. hybrid composite QA+audit score")
+        return {"name": "merged_or_hybrid", "model": merged_t158, "qa": merged_qa, "audit": merged_audit}
+    s_m = composite_qa_score(merged_qa, merged_audit if merged_audit.exists() else None)
+    s_h = composite_qa_score(hybrid_qa, hybrid_audit if hybrid_audit.exists() else None)
+    print(f"[PROMOTE] merged={s_m:.4f} vs hybrid={s_h:.4f}", flush=True)
+    if s_h > s_m:
+        print(f"[PROMOTE] Winner -> {hybrid_t158.name}", flush=True)
+        return {"name": "hybrid", "model": hybrid_t158, "qa": hybrid_qa, "audit": hybrid_audit}
+    print(f"[PROMOTE] Winner -> {merged_t158.name}", flush=True)
+    return {"name": "merged", "model": merged_t158, "qa": merged_qa, "audit": merged_audit}

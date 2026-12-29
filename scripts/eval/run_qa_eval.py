@@ -13,12 +13,19 @@ import json
 import re
 import string
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+_EVAL_LIB_DIR = str(Path(__file__).resolve().parent)
+if _EVAL_LIB_DIR not in sys.path:
+    sys.path.insert(0, _EVAL_LIB_DIR)
+from _eval_lib.serve_client import ShaleServeClient  # noqa: E402
+
 GPU_BACKENDS = {"rdna3", "rdna3_burst", "vulkan", "d3d12", "gpu", "gt740m", "mega", "hd4000", "hd4000_mega"}
+THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", re.IGNORECASE | re.DOTALL)
 REFUSAL_RE = re.compile(
     r"(provided context does not|not enough information|cannot answer|"
     r"does not mention|not mentioned in the|context doesn'?t contain)",
@@ -67,8 +74,25 @@ def contains_alias(haystack: str, alias: str) -> bool:
     return f" {na} " in f" {nh} "
 
 
-def grade_answer(pred: str, gold_aliases: List[str]) -> Dict[str, Any]:
-    np = norm_ans(pred)
+def strip_think(text: str) -> Tuple[str, bool, bool]:
+    """Return (answer_text, think_present, well_formed_think)."""
+    raw = text or ""
+    if "<think>" not in raw.lower():
+        return raw.strip(), False, False
+    m = THINK_BLOCK_RE.search(raw)
+    if not m:
+        idx = raw.lower().find("<think>")
+        return raw[:idx].strip(), True, False
+    return THINK_BLOCK_RE.sub("", raw).strip(), True, True
+
+
+def grade_answer(pred: str, gold_aliases: List[str], *, think_eval: bool = False) -> Dict[str, Any]:
+    ans = pred or ""
+    think_present = False
+    wf_think = False
+    if think_eval:
+        ans, think_present, wf_think = strip_think(ans)
+    np = norm_ans(ans)
     em = 0.0
     best_f1 = 0.0
     cont = 0.0
@@ -76,17 +100,21 @@ def grade_answer(pred: str, gold_aliases: List[str]) -> Dict[str, Any]:
         ng = norm_ans(g)
         if ng and np == ng:
             em = 1.0
-        f1 = token_f1(pred, g)
+        f1 = token_f1(ans, g)
         if f1 > best_f1:
             best_f1 = f1
-        if ng and contains_alias(pred, g):
+        if ng and contains_alias(ans, g):
             cont = 1.0
-    return {
+    out: Dict[str, Any] = {
         "em": em,
         "f1": round(best_f1, 4),
         "contains": cont,
-        "is_refusal": bool(REFUSAL_RE.search(pred or "")),
+        "is_refusal": bool(REFUSAL_RE.search(ans)),
     }
+    if think_eval:
+        out["think_present"] = think_present
+        out["wf_think"] = wf_think
+    return out
 
 
 def load_jsonl(path: Path) -> List[Dict[str, Any]]:
@@ -178,6 +206,10 @@ def invoke_generate(
 def invoke_gen_batch(args: argparse.Namespace, is_win_exe: bool, prompts: List[str], eval_dir: Path) -> List[str]:
     clean_p = [p.replace("\t", " ").replace("\r", "").replace("\n", "\\n") for p in prompts]
     tmp_parent = str(eval_dir) if (is_win_exe and str(eval_dir).startswith("/mnt/")) else None
+    gen_be = args.backend
+    if gen_be == "rdna3" and args.temp <= 1e-6 and not getattr(args, "no_burst", False):
+        gen_be = "rdna3_burst"
+    repo_cwd = str(Path(__file__).resolve().parents[2]) if is_win_exe else None
     with tempfile.TemporaryDirectory(prefix="shale_qa_", dir=tmp_parent) as td:
         in_p = Path(td) / "in.tsv"
         out_p = Path(td) / "out.tsv"
@@ -189,13 +221,13 @@ def invoke_gen_batch(args: argparse.Namespace, is_win_exe: bool, prompts: List[s
             to_bin_path(args.bpe, is_win_exe),
             to_bin_path(str(in_p), is_win_exe),
             to_bin_path(str(out_p), is_win_exe),
-            "--backend", args.backend,
+            "--backend", gen_be,
             "--tokens", str(args.tokens),
             "--temp", str(args.temp),
         ]
         if args.chat_fmt:
             cmd.append("--chat-fmt")
-        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
+        proc = subprocess.run(cmd, cwd=repo_cwd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600)
         if proc.returncode != 0 or not out_p.exists():
             raise RuntimeError(f"shale --gen-batch failed (rc={proc.returncode}): {proc.stderr[:300]}")
         preds = [""] * len(prompts)
@@ -219,6 +251,9 @@ def summarize_grades(records: List[Dict[str, Any]], grounded: bool) -> Dict[str,
         "contains": round(sum(r["contains"] for r in records) / n, 4),
         "refusal_rate": round(sum(1.0 for r in records if r["is_refusal"]) / n, 4),
     }
+    if any("think_present" in r for r in records):
+        out["think_rate"] = round(sum(1.0 for r in records if r.get("think_present")) / n, 4)
+        out["wf_think_rate"] = round(sum(1.0 for r in records if r.get("wf_think")) / n, 4)
     if grounded:
         out["false_refusal_rate"] = out["refusal_rate"]
     else:
@@ -231,7 +266,7 @@ def summarize_grades(records: List[Dict[str, Any]], grounded: bool) -> Dict[str,
     return out
 
 
-def eval_nq_open(args: argparse.Namespace, is_win_exe: bool, eval_dir: Path) -> Dict[str, Any]:
+def eval_nq_open(args: argparse.Namespace, is_win_exe: bool, eval_dir: Path, srv: Optional[ShaleServeClient] = None) -> Dict[str, Any]:
     rows = load_jsonl(eval_dir / "nq_open_val_200.jsonl")
     if args.max_items > 0:
         rows = rows[: args.max_items]
@@ -239,52 +274,73 @@ def eval_nq_open(args: argparse.Namespace, is_win_exe: bool, eval_dir: Path) -> 
     records: List[Dict[str, Any]] = []
     if use_rag:
         for row in rows:
-            pred, ctx = invoke_generate(args, is_win_exe, row["question"], use_rag=True)
-            g = grade_answer(pred, row["answers"])
+            if srv is not None:
+                pred, ctx = srv.chat_complete(
+                    [{"role": "user", "content": row["question"]}],
+                    max_tokens=args.tokens, temperature=args.temp,
+                    no_repeat_ngram=args.no_repeat_ngram, use_rag=True, rag_k=args.rag_k,
+                )
+            else:
+                pred, ctx = invoke_generate(args, is_win_exe, row["question"], use_rag=True)
+            g = grade_answer(pred, row["answers"], think_eval=args.think_eval)
             rag_hit = any(contains_alias(ctx, a) for a in row["answers"]) if ctx else False
             records.append({"id": row["id"], "question": row["question"], "pred": pred, "answers": row["answers"], "rag_hit": rag_hit, **g})
     else:
         preds = invoke_gen_batch(args, is_win_exe, [r["question"] for r in rows], eval_dir)
         for row, pred in zip(rows, preds):
-            g = grade_answer(pred, row["answers"])
+            g = grade_answer(pred, row["answers"], think_eval=args.think_eval)
             records.append({"id": row["id"], "question": row["question"], "pred": pred, "answers": row["answers"], **g})
     return {"summary": summarize_grades(records, grounded=False), "records": records}
 
 
-def eval_hotpot(args: argparse.Namespace, is_win_exe: bool, eval_dir: Path) -> Dict[str, Any]:
+def eval_hotpot(args: argparse.Namespace, is_win_exe: bool, eval_dir: Path, srv: Optional[ShaleServeClient] = None) -> Dict[str, Any]:
     rows = load_jsonl(eval_dir / "hotpot_distractor_val_150.jsonl")
     if args.max_items > 0:
         rows = rows[: args.max_items]
     prompts = [f"Context: {r['context']}\nQuestion: {r['question']}" for r in rows]
-    preds = invoke_gen_batch(args, is_win_exe, prompts, eval_dir)
+    if srv is not None:
+        preds = [
+            srv.chat_complete(
+                [{"role": "user", "content": p}],
+                max_tokens=args.tokens, temperature=args.temp,
+                no_repeat_ngram=args.no_repeat_ngram, use_rag=False,
+            )[0]
+            for p in prompts
+        ]
+    else:
+        preds = invoke_gen_batch(args, is_win_exe, prompts, eval_dir)
     records: List[Dict[str, Any]] = []
     for row, pred in zip(rows, preds):
-        g = grade_answer(pred, row["answers"])
+        g = grade_answer(pred, row["answers"], think_eval=args.think_eval)
         records.append({"id": row["id"], "question": row["question"], "pred": pred, "answers": row["answers"], **g})
     return {"summary": summarize_grades(records, grounded=True), "records": records}
 
 
-def eval_coqa(args: argparse.Namespace, is_win_exe: bool, eval_dir: Path) -> Dict[str, Any]:
+def eval_coqa(args: argparse.Namespace, is_win_exe: bool, eval_dir: Path, srv: Optional[ShaleServeClient] = None) -> Dict[str, Any]:
     convs = load_jsonl(eval_dir / "coqa_multiturn_val_150.jsonl")
     if args.max_convs > 0:
         convs = convs[: args.max_convs]
     records: List[Dict[str, Any]] = []
     for conv in convs:
         history_parts: List[str] = []
+        messages: List[Dict[str, str]] = []
         for idx, turn in enumerate(conv["turns"]):
             q = turn["question"]
-            if idx == 0:
-                prompt = f"Context: {conv['story']}\nQuestion: {q}"
+            u_text = f"Context: {conv['story']}\nQuestion: {q}" if idx == 0 else q
+            if srv is not None:
+                messages.append({"role": "user", "content": u_text})
+                pred, _ = srv.chat_complete(
+                    messages, max_tokens=args.tokens, temperature=args.temp,
+                    no_repeat_ngram=args.no_repeat_ngram, use_rag=False,
+                )
+                messages.append({"role": "assistant", "content": pred})
             else:
-                prompt = "\n".join(history_parts) + f"\nUser: {q}"
-            pred, _ = invoke_generate(args, is_win_exe, prompt, use_rag=False)
-            g = grade_answer(pred, turn["answers"])
+                prompt = u_text if idx == 0 else "\n".join(history_parts) + f"\nUser: {q}"
+                pred, _ = invoke_generate(args, is_win_exe, prompt, use_rag=False)
+                history_parts.append(f"Context: {conv['story']}\nQuestion: {q}" if idx == 0 else f"User: {q}")
+                history_parts.append(f"Assistant: {pred}")
+            g = grade_answer(pred, turn["answers"], think_eval=args.think_eval)
             records.append({"id": conv["id"], "turn": turn["turn"], "question": q, "pred": pred, "answers": turn["answers"], **g})
-            if idx == 0:
-                history_parts.append(f"Context: {conv['story']}\nQuestion: {q}")
-            else:
-                history_parts.append(f"User: {q}")
-            history_parts.append(f"Assistant: {pred}")
     t1 = [r for r in records if r["turn"] == 1]
     follow = [r for r in records if r["turn"] > 1]
     summary = summarize_grades(records, grounded=True)
@@ -323,12 +379,18 @@ def main() -> int:
     ap.add_argument("--rag", default="")
     ap.add_argument("--rag-k", type=int, default=2)
     ap.add_argument("--backend", default="avx2_vnni")
+    ap.add_argument("--no-burst", action="store_true")
     ap.add_argument("--allow-gpu", action="store_true")
     ap.add_argument("--kv", default="fp32")
+    ap.add_argument("--threads", type=int, default=8)
     ap.add_argument("--tokens", type=int, default=48)
     ap.add_argument("--temp", type=float, default=0.0)
     ap.add_argument("--no-repeat-ngram", type=int, default=4)
     ap.add_argument("--chat-fmt", action="store_true", default=True)
+    ap.add_argument("--think-eval", action="store_true")
+    ap.add_argument("--spawn-server", action="store_true")
+    ap.add_argument("--server-url", default="")
+    ap.add_argument("--port", type=int, default=8149)
     ap.add_argument("--max-items", type=int, default=0)
     ap.add_argument("--max-convs", type=int, default=0)
     ap.add_argument("--out", default="")
@@ -342,26 +404,41 @@ def main() -> int:
         raise SystemExit(f"Refusing GPU backend '{args.backend}' without --allow-gpu.")
     if not (args.shale and args.model and args.bpe):
         raise SystemExit("--shale, --model, and --bpe are required unless --dry-run is set.")
+    if args.think_eval and args.tokens <= 48:
+        args.tokens = 320
 
     is_win_exe = args.shale.lower().endswith(".exe")
     t0 = time.time()
     results: Dict[str, Any] = {}
-    for task in [t.strip() for t in args.tasks.split(",") if t.strip()]:
-        if task == "nq_open":
-            results[task] = eval_nq_open(args, is_win_exe, eval_dir)
-        elif task == "hotpot_distractor":
-            results[task] = eval_hotpot(args, is_win_exe, eval_dir)
-        elif task == "coqa_multiturn":
-            results[task] = eval_coqa(args, is_win_exe, eval_dir)
-        else:
-            raise SystemExit(f"Unknown task: {task}")
-        print(f"[{task}] {json.dumps(results[task]['summary'])}", flush=True)
+    use_srv = bool(args.spawn_server or args.server_url)
+    srv_ctx = ShaleServeClient(
+        server_url=args.server_url, spawn_server=args.spawn_server,
+        shale=args.shale, model=args.model, bpe=args.bpe, rag=args.rag, rag_k=args.rag_k,
+        backend=args.backend, threads=args.threads, kv=args.kv, port=args.port, to_bin_path=to_bin_path,
+    ) if use_srv else None
+    def _run_all(srv: Optional[ShaleServeClient]) -> None:
+        for task in [t.strip() for t in args.tasks.split(",") if t.strip()]:
+            if task == "nq_open":
+                results[task] = eval_nq_open(args, is_win_exe, eval_dir, srv=srv)
+            elif task == "hotpot_distractor":
+                results[task] = eval_hotpot(args, is_win_exe, eval_dir, srv=srv)
+            elif task == "coqa_multiturn":
+                results[task] = eval_coqa(args, is_win_exe, eval_dir, srv=srv)
+            else:
+                raise SystemExit(f"Unknown task: {task}")
+            print(f"[{task}] {json.dumps(results[task]['summary'])}", flush=True)
+    if srv_ctx is not None:
+        with srv_ctx as active_srv:
+            _run_all(active_srv)
+    else:
+        _run_all(None)
 
     payload = {
         "model": args.model,
         "backend": args.backend,
         "rag": args.rag or None,
         "rag_k": args.rag_k if args.rag else 0,
+        "think_eval": bool(args.think_eval),
         "elapsed_sec": round(time.time() - t0, 2),
         "tasks": results,
     }

@@ -37,6 +37,8 @@ ANNEAL_OUT_SILTOK = P.V7_DIR / "pretrain_v7_wave14_anneal_32k.siltok"
 ANNEAL_OUT_MANIFEST = P.V7_DIR / "wave14_anneal_manifest.json"
 NEXT_ANNEAL_OUT_SILTOK = P.V7_DIR / "pretrain_v7_wave15_anneal_32k.siltok"
 NEXT_ANNEAL_OUT_MANIFEST = P.V7_DIR / "wave15_anneal_manifest.json"
+CLEAN_PLATEAU_OUT_SILTOK = P.V7_DIR / "pretrain_v7_wave16_p2_32k.siltok"
+CLEAN_PLATEAU_OUT_MANIFEST = P.V7_DIR / "wave16_p2_manifest.json"
 SFT_V5_PATH = P.SFT_DIR / "sft_v7_balanced_v5.txt"
 SFT_V8_PATH = P.SFT_DIR / "sft_v7_balanced_v8.jsonl"
 
@@ -187,6 +189,53 @@ NEXT_ANNEAL_START_FRAC: Dict[str, float] = {
     for k in NEXT_ANNEAL_MIX_GB
 }
 
+# Knowledge + reasoning tilted, forum-scrubbed mix (~6.8 GB raw -> ~1.9B tokens).
+CLEAN_PLATEAU_MIX_GB: Dict[str, float] = {
+    "01_web_edu.txt": 0.90,
+    "02_code.txt": 0.90,
+    "03_stackexchange.txt": 0.38,
+    "04_math_stem.txt": 0.65,
+    "05_textbooks_oer.txt": 0.75,
+    "06_wikipedia_2026.txt": 0.65,
+    "07_papers.txt": 0.45,
+    "08_books.txt": 0.15,
+    "09_everyday_howto.txt": 0.35,
+    "10_math_high_density.txt": 0.85,
+    "11_commonsense_science_howto.txt": 0.28,
+    "12_js_ts_clean.txt": 0.25,
+    "13_llm_research.txt": 0.057,
+    "14_earth_space_science.txt": 0.252,
+    "15_humanities_phil_religion.txt": 0.035,
+    "16_systems_hw_net_crypto.txt": 0.067,
+    "22_law_governance_urban.txt": 0.090,
+    "23_medicine_biomed.txt": 0.146,
+    "24_econ_finance_stem.txt": 0.157,
+    "25_sports.txt": 0.014,
+}
+
+CLEAN_PLATEAU_START_FRAC: Dict[str, float] = {
+    "01_web_edu.txt": 0.84,
+    "02_code.txt": 0.66,
+    "03_stackexchange.txt": 0.86,
+    "04_math_stem.txt": 0.15,
+    "05_textbooks_oer.txt": 0.05,
+    "06_wikipedia_2026.txt": 0.10,
+    "07_papers.txt": 0.74,
+    "08_books.txt": 0.05,
+    "09_everyday_howto.txt": 0.25,
+    "10_math_high_density.txt": 0.50,
+    "11_commonsense_science_howto.txt": 0.55,
+    "12_js_ts_clean.txt": 0.35,
+    "13_llm_research.txt": 0.0,
+    "14_earth_space_science.txt": 0.0,
+    "15_humanities_phil_religion.txt": 0.0,
+    "16_systems_hw_net_crypto.txt": 0.0,
+    "22_law_governance_urban.txt": 0.0,
+    "23_medicine_biomed.txt": 0.0,
+    "24_econ_finance_stem.txt": 0.0,
+    "25_sports.txt": 0.0,
+}
+
 
 def load_silbpe_vocab(path: Path) -> List[bytes]:
     with path.open("rb") as f:
@@ -239,7 +288,13 @@ def preflight_audit(siltok_path: Path, val_grams: Set[Tuple[str, ...]], n_window
     return {"tokens": int(n_tok), "vocab_size": vocab_size, "val_overlaps": overlaps, "checked_windows": n_windows}
 
 
-def build_siltok(mode: str, n_windows: int = 200, audit_only: bool = False) -> int:
+def build_siltok(
+    mode: str,
+    n_windows: int = 200,
+    audit_only: bool = False,
+    out_override: str = "",
+    manifest_override: str = "",
+) -> int:
     t0 = time.time()
     val_grams = P.build_val_16grams(step=4)
 
@@ -263,6 +318,16 @@ def build_siltok(mode: str, n_windows: int = 200, audit_only: bool = False) -> i
         seed = 20261501
         resume_from = "/mnt/f/shale-data/models/shale_moe15b_v7_w14_p1.silckpt"
         scrub_forum = False
+    elif mode == "plateau_clean":
+        mix_cfg = CLEAN_PLATEAU_MIX_GB
+        start_cfg = CLEAN_PLATEAU_START_FRAC
+        out_siltok = CLEAN_PLATEAU_OUT_SILTOK
+        out_manifest = CLEAN_PLATEAU_OUT_MANIFEST
+        sft_path = None
+        sft_target_frac = 0.0
+        seed = 20261601
+        resume_from = "/mnt/f/shale-data/models/shale_moe15b_v7_w15_p1.silckpt"
+        scrub_forum = True
     elif mode == "anneal":
         mix_cfg = ANNEAL_MIX_GB
         start_cfg = ANNEAL_START_FRAC
@@ -285,6 +350,11 @@ def build_siltok(mode: str, n_windows: int = 200, audit_only: bool = False) -> i
         scrub_forum = True
     else:
         raise ValueError(f"Unsupported mode: {mode}")
+
+    if out_override:
+        out_siltok = Path(out_override)
+    if manifest_override:
+        out_manifest = Path(manifest_override)
 
     mix_use = {k: v for k, v in mix_cfg.items() if (P.DOM_DIR / k).exists()}
     missing = [k for k in mix_cfg if k not in mix_use]
@@ -329,12 +399,13 @@ def build_siltok(mode: str, n_windows: int = 200, audit_only: bool = False) -> i
     new_pct = 100.0 * sum(dom_b.get(k, 0) for k in mix_use if k[:2].isdigit() and int(k[:2]) >= 13) / tot_b
     enc_tok_s = enc_info["tokens"] / max(1e-6, enc_info["elapsed_sec"])
 
-    if mode in ("plateau", "plateau_next"):
-        label = "New(13-25)" if mode == "plateau_next" else "New(13-22)"
-        print(f"[MIX] total={tot_b/P.GB:.2f} GB | Code+SE={code_se_pct:.1f}% | Math+STEM={math_pct:.1f}% | {label}={new_pct:.1f}%", flush=True)
+    if mode in ("plateau", "plateau_next", "plateau_clean"):
+        label = "New(13-25)" if mode in ("plateau_next", "plateau_clean") else "New(13-22)"
+        print(f"[MIX] total={tot_b/P.GB:.2f} GB | Code+SE={code_se_pct:.1f}% | Math+STEM={math_pct:.1f}% | {label}={new_pct:.1f}% | forum_scrub={scrub_forum}", flush=True)
         manifest = {
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "resume_from": resume_from,
+            "forum_meta_scrubbed": scrub_forum,
             "code_se_pct": round(code_se_pct, 2),
             "math_stem_pct": round(math_pct, 2),
             "new_domains_pct": round(new_pct, 2),
@@ -374,14 +445,16 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Build disjoint, val-scrubbed pretraining .siltok shards.")
     ap.add_argument(
         "--mode",
-        choices=("plateau", "plateau_next", "anneal", "anneal_next"),
+        choices=("plateau", "plateau_next", "plateau_clean", "anneal", "anneal_next"),
         default="anneal",
-        help="Shard recipe to build: 'plateau', 'plateau_next', 'anneal', or 'anneal_next' (20-domain + clean SFT v8 + forum scrub).",
+        help="Shard recipe to build: 'plateau', 'plateau_next', 'plateau_clean' (forum-scrubbed, knowledge/reasoning tilted), 'anneal', or 'anneal_next'.",
     )
+    ap.add_argument("--out", default="", help="Optional output .siltok path override.")
+    ap.add_argument("--manifest", default="", help="Optional output manifest JSON path override.")
     ap.add_argument("--audit-windows", type=int, default=200, help="Number of random 256-token overlap checks.")
     ap.add_argument("--audit-only", action="store_true", help="Run pre-flight audit & write manifest on an existing .siltok shard.")
     args = ap.parse_args()
-    return build_siltok(args.mode, n_windows=args.audit_windows, audit_only=args.audit_only)
+    return build_siltok(args.mode, n_windows=args.audit_windows, audit_only=args.audit_only, out_override=args.out, manifest_override=args.manifest)
 
 
 if __name__ == "__main__":

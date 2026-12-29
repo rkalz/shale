@@ -192,17 +192,20 @@ static int srv_emit_sse_chunk(SrvSock cs, int is_chat, const char* req_id, long 
 
 void srv_handle_completion(SrvState* st, SrvSock cs, int is_chat, const SrvReq* req_in) {
     SrvReq req = *req_in;
-    SrvBuf prompt_buf;
+    SrvBuf prompt_buf, rag_ctx_buf;
     sbuf_init(&prompt_buf);
+    sbuf_init(&rag_ctx_buf);
     if (is_chat) {
         if (req.n_msgs == 0) {
+            sbuf_free(&rag_ctx_buf);
             sbuf_free(&prompt_buf);
             srv_send_error(cs, 400, "Missing or empty 'messages' array");
             return;
         }
-        srv_format_chat_prompt(st->bpe, st->rag, &req, &prompt_buf);
+        srv_format_chat_prompt(st->bpe, st->rag, &req, &prompt_buf, &rag_ctx_buf);
     } else {
         if (req.prompt.len == 0) {
+            sbuf_free(&rag_ctx_buf);
             sbuf_free(&prompt_buf);
             srv_send_error(cs, 400, "Missing or empty 'prompt'");
             return;
@@ -433,6 +436,7 @@ void srv_handle_completion(SrvState* st, SrvSock cs, int is_chat, const SrvReq* 
     if (req.stream) {
         (void)srv_send_all(cs, "data: [DONE]\n\n", 14u);
         for (int c = 0; c < req.n; c++) sbuf_free(&outs[c]);
+        sbuf_free(&rag_ctx_buf);
         sbuf_free(&prompt_buf);
         return;
     }
@@ -467,14 +471,17 @@ void srv_handle_completion(SrvState* st, SrvSock cs, int is_chat, const SrvReq* 
     snprintf(tail, sizeof(tail),
              "],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d},"
              "\"shale_stats\":{\"prefill_tokens\":%d,\"cached_prefix_tokens\":%d,"
-             "\"prefill_ms\":%.3f,\"decode_ms\":%.3f,\"tok_per_sec\":%.2f,\"backend\":\"%s\"}}",
+             "\"prefill_ms\":%.3f,\"decode_ms\":%.3f,\"tok_per_sec\":%.2f,\"backend\":\"%s\",\"rag_context\":",
              plen, total_gen_toks, plen + total_gen_toks,
              prefilled_toks, lcp, prefill_ms, decode_ms, tok_s, sil_engine_name(st->eng));
     sbuf_puts(&resp, tail);
+    sbuf_append_json_str(&resp, rag_ctx_buf.data ? rag_ctx_buf.data : "", rag_ctx_buf.len);
+    sbuf_puts(&resp, "}}");
 
     srv_send_http(cs, 200, "application/json", resp.data ? resp.data : "{}", resp.len);
     sbuf_free(&resp);
     for (int c = 0; c < req.n; c++) sbuf_free(&outs[c]);
+    sbuf_free(&rag_ctx_buf);
     sbuf_free(&prompt_buf);
 }
 

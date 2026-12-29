@@ -79,6 +79,8 @@ def main() -> int:
                     help="EMA update factor theta_ema <- (1-a)*theta_ema + a*theta per round")
     ap.add_argument("--crema-kl-clip", type=float, default=10.0,
                     help="Per-token log-ratio clamp [-clip, +clip] for CREMA")
+    ap.add_argument("--freeze-router", action="store_true",
+                    help="Pass --freeze-router to shale --train to prevent MoE load drift during RLVR")
     ap.add_argument("--include-expanded", action="store_true",
                     help="Also load & deduplicate math_rlvr_expanded.jsonl and python_rlvr_expanded.jsonl")
     ap.add_argument("--honeypot-frac", type=float, default=0.05,
@@ -365,6 +367,8 @@ def main() -> int:
         ]
         if cur_fp32:
             train_cmd += ["--init-from", _to_bin_path(Path(cur_fp32), is_win_exe)]
+        if args.freeze_router:
+            train_cmd.append("--freeze-router")
         if args.crema:
             train_cmd += ["--crema-beta", f"{args.crema_beta:g}", "--crema-kl-clip", f"{args.crema_kl_clip:g}"]
             if cur_ema_fp32:

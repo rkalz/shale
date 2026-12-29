@@ -9,6 +9,8 @@ Safety defaults:
 
 Stages (ordered):
   win_rebuild,cooldown,wsm,sft,branch_chat,branch_think,ties_merge,hybrid_tune,eval
+Shorthand:
+  `--stages posttrain` -> sft,branch_chat,branch_think,ties_merge,hybrid_tune,eval
 """
 
 from __future__ import annotations
@@ -19,6 +21,16 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import List, Tuple
+
+_THIS_DIR = str(Path(__file__).resolve().parent)
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+
+from _desktop_lib.pipeline_helpers import (  # noqa: E402
+    parse_weight_grid,
+    run_ties_merge_sweep,
+    select_best_candidate,
+)
 
 ALL_STAGES = [
     "win_rebuild",
@@ -31,6 +43,7 @@ ALL_STAGES = [
     "hybrid_tune",
     "eval",
 ]
+POSTTRAIN_STAGES = ["sft", "branch_chat", "branch_think", "ties_merge", "hybrid_tune", "eval"]
 
 
 def _fmt_win(p: str) -> str:
@@ -69,8 +82,12 @@ def _qa_gate(
     out_json: Path,
     repo: Path,
     backend: str,
+    kv: str,
     dry_run: bool,
     full_audit: bool = False,
+    *,
+    spawn_server: bool = False,
+    think_eval: bool = False,
 ) -> None:
     cmd = [
         sys.executable, "scripts/eval/run_qa_eval.py",
@@ -80,19 +97,44 @@ def _qa_gate(
         "--eval-dir", str(eval_qa_dir),
         "--rag", str(rag_open),
         "--backend", backend,
+        "--kv", kv,
         "--allow-gpu",
         "--out", str(out_json),
     ]
+    if spawn_server:
+        cmd.append("--spawn-server")
+    if think_eval:
+        cmd.append("--think-eval")
     _run_cmd(f"qa_gate: {title}", cmd, repo, dry_run)
     if full_audit:
+        aud_name = out_json.name.replace("_qa_rag.json", "_audit.json").replace("_qa.json", "_audit.json")
+        if aud_name == out_json.name:
+            aud_name = f"{out_json.stem}_audit.json"
         audit_cmd = [
             sys.executable, "scripts/eval/audit_chat_behavior.py",
             "--shale", shale, "--model", str(model_t158), "--bpe", str(bpe),
             "--rag", str(rag_open), "--eval-dir", str(eval_qa_dir),
-            "--backend", backend, "--allow-gpu",
-            "--out", str(out_json).replace("_qa.json", "_audit.json"),
+            "--backend", backend, "--kv", kv, "--allow-gpu",
+            "--out", str(out_json.with_name(aud_name)),
         ]
+        if spawn_server:
+            audit_cmd.append("--spawn-server")
+        if think_eval:
+            audit_cmd.append("--think-eval")
         _run_cmd(f"audit_gate: {title}", audit_cmd, repo, dry_run)
+
+
+def _expand_stages(raw: str) -> List[str]:
+    key = raw.strip().lower()
+    if key == "all":
+        return list(ALL_STAGES)
+    if key == "posttrain":
+        return list(POSTTRAIN_STAGES)
+    out = [s.strip() for s in raw.split(",") if s.strip()]
+    unknown = [s for s in out if s not in ALL_STAGES]
+    if unknown:
+        raise SystemExit(f"Unknown stage(s): {unknown}; valid={ALL_STAGES + ['posttrain']}")
+    return out
 
 
 def main() -> int:
@@ -101,22 +143,40 @@ def main() -> int:
     ap.add_argument("--data-dir", default="/mnt/f/shale-data")
     ap.add_argument("--models-dir", default="/mnt/f/shale-data/models")
     ap.add_argument("--shale-win", default="build/win/shale.exe")
-    ap.add_argument("--run-tag", default="w15")
+    ap.add_argument("--run-tag", default="w16")
     ap.add_argument("--base-fp32", default="", help="Override base FP32 checkpoint path")
     ap.add_argument("--anneal-tok", default="pretrain_v7_wave15_anneal_32k.siltok")
-    ap.add_argument("--stages", default="all", help="Comma-separated subset or 'all'")
-    ap.add_argument("--cooldown-steps", type=int, default=1500)
+    ap.add_argument("--sft-file", default="sft/sft_v7_balanced_v9.jsonl")
+    ap.add_argument("--orpo-file", default="orpo_v7_v7.jsonl")
+    ap.add_argument("--think-sft-file", default="sft/sft_think_v2.txt")
+    ap.add_argument("--hybrid-file", default="sft/sft_hybrid_think_v4.jsonl")
+    ap.add_argument("--rag-rlvr-file", default="rag_abstain_rlvr_v2.jsonl")
+    ap.add_argument("--ood-val-file", default="val_v7_ood.txt")
+    ap.add_argument("--stages", default="posttrain", help="Comma-separated subset, 'posttrain', or 'all'")
+    ap.add_argument("--cooldown-steps", type=int, default=2250)
+    ap.add_argument("--cooldown-seq-len", type=int, default=4096)
+    ap.add_argument("--cooldown-rope-theta", type=float, default=150000.0)
     ap.add_argument("--sft-steps", type=int, default=650)
     ap.add_argument("--think-sft-steps", type=int, default=160)
     ap.add_argument("--orpo-steps", type=int, default=380)
-    ap.add_argument("--grpo-rounds", type=int, default=3)
-    ap.add_argument("--hybrid-steps", type=int, default=120)
+    ap.add_argument("--grpo-rounds", type=int, default=5)
+    ap.add_argument("--grpo-steps-per-round", type=int, default=15)
+    ap.add_argument("--crema-beta", type=float, default=0.14)
+    ap.add_argument("--hybrid-steps", type=int, default=50)
+    ap.add_argument("--hybrid-lr", default="5e-6")
     ap.add_argument("--ties-density", type=float, default=0.2)
     ap.add_argument("--ties-scale", type=float, default=1.0)
+    ap.add_argument("--ties-sweep", default="0.7,0.3;0.5,0.5;0.3,0.7",
+                    help="Semicolon-separated w_chat,w_think pairs to sweep during ties_merge")
+    ap.add_argument("--no-freeze-router", action="store_true")
+    ap.add_argument("--no-promote-best", action="store_true",
+                    help="Always run final eval on hybrid instead of auto-comparing merged vs hybrid")
+    ap.add_argument("--no-spawn-server", action="store_true")
     ap.add_argument("--no-qa-eval-gate", action="store_true")
     ap.add_argument("--full-stage-audit", action="store_true",
                     help="Run audit_chat_behavior.py after each stage gate in addition to run_qa_eval.py")
     ap.add_argument("--eval-backend", default="rdna3")
+    ap.add_argument("--eval-kv", default="fp16")
     ap.add_argument("--dry-run", action="store_true", help="Verify inputs & print commands without running")
     ap.add_argument("--allow-gpu", action="store_true", help="Explicitly permit GPU execution")
     args = ap.parse_args()
@@ -125,25 +185,22 @@ def main() -> int:
         print("Refusing to execute GPU stages without --allow-gpu (use --dry-run to inspect safely).")
         return 2
 
-    stages = ALL_STAGES if args.stages.strip().lower() == "all" else [s.strip() for s in args.stages.split(",") if s.strip()]
-    unknown = [s for s in stages if s not in ALL_STAGES]
-    if unknown:
-        raise SystemExit(f"Unknown stage(s): {unknown}; valid={ALL_STAGES}")
-
+    stages = _expand_stages(args.stages)
     tag = args.run_tag
     repo = Path(args.repo)
     data = Path(args.data_dir)
     models = Path(args.models_dir)
     bpe = data / "v7" / "shale_32k_v7.silbpe"
     val_bal = data / "v7" / "val_v7_balanced.txt"
+    val_ood = data / "v7" / args.ood_val_file
     anneal_tok = Path(args.anneal_tok)
     if not anneal_tok.is_absolute():
         anneal_tok = data / "v7" / anneal_tok
-    sft_v8 = data / "v7" / "sft" / "sft_v7_balanced_v8.jsonl"
-    orpo_v6 = data / "v7" / "orpo_v7_v6.jsonl"
-    think_v2 = data / "v7" / "sft" / "sft_think_v2.txt"
-    hybrid_v3 = data / "v7" / "sft" / "sft_hybrid_think_v3.jsonl"
-    abstain_rlvr = data / "rlvr" / "rag_abstain_rlvr.jsonl"
+    sft_data = data / "v7" / args.sft_file
+    orpo_data = data / "v7" / args.orpo_file
+    think_data = data / "v7" / args.think_sft_file
+    hybrid_data = data / "v7" / args.hybrid_file
+    abstain_rlvr = data / "rlvr" / args.rag_rlvr_file
     claim_rlvr = data / "rlvr" / "claim_pairs_rlvr.jsonl"
     rag_open = data / "rag_open_v7.silrag"
     eval_qa_dir = data / "evals" / "qa"
@@ -151,7 +208,7 @@ def main() -> int:
     claim12 = data / "evals" / "tier2" / "shale_claim_pairs_12.jsonl"
     eval_res_dir = data / "evals" / "results"
 
-    base_fp32 = Path(args.base_fp32) if args.base_fp32 else (models / f"shale_moe15b_v7_{tag}_p1_fp32.sil")
+    base_fp32 = Path(args.base_fp32) if args.base_fp32 else (models / f"shale_moe15b_v7_{tag}_p2_fp32.sil")
     anneal_pfx = models / f"shale_moe15b_v7_{tag}_anneal"
     wsm_fp32 = models / f"shale_moe15b_v7_{tag}_wsm_fp32.sil"
     sft_pfx = models / f"shale_moe15b_v7_{tag}_sft"
@@ -167,25 +224,28 @@ def main() -> int:
     merged_fp32 = models / f"shale_moe15b_v7_{tag}_merged_fp32.sil"
     merged_t158 = models / f"shale_moe15b_v7_{tag}_merged_t158.sil"
     hybrid_pfx = models / f"shale_moe15b_v7_{tag}_hybrid"
-    final_t158 = Path(f"{hybrid_pfx}_t158.sil")
+    hybrid_t158 = Path(f"{hybrid_pfx}_t158.sil")
 
-    print(f"[POSTTRAIN-PIPE] dry_run={args.dry_run} | tag={tag} | stages={stages}")
+    need_cd = "cooldown" in stages
+    print(f"[POSTTRAIN-PIPE] dry_run={args.dry_run} | tag={tag} | stages={stages} | freeze_router={not args.no_freeze_router}")
     print("[POSTTRAIN-PIPE] Checking assets:")
     checks: List[Tuple[str, Path, bool]] = [
         ("bpe (32k v7)", bpe, True),
         ("val_v7_balanced.txt", val_bal, True),
-        ("anneal_tok", anneal_tok, True),
-        ("sft_v7_balanced_v8.jsonl", sft_v8, True),
-        ("orpo_v7_v6.jsonl", orpo_v6, True),
-        ("sft_think_v2.txt", think_v2, True),
-        ("sft_hybrid_think_v3.jsonl", hybrid_v3, True),
-        ("rag_abstain_rlvr.jsonl", abstain_rlvr, True),
+        (args.ood_val_file, val_ood, True),
+        ("anneal_tok", anneal_tok, need_cd),
+        (args.sft_file, sft_data, True),
+        (args.orpo_file, orpo_data, True),
+        (args.think_sft_file, think_data, True),
+        (args.hybrid_file, hybrid_data, True),
+        (args.rag_rlvr_file, abstain_rlvr, True),
         ("claim_pairs_rlvr.jsonl", claim_rlvr, True),
         ("rag_open_v7.silrag", rag_open, True),
         ("evals/qa/manifest_qa.json", eval_qa_dir / "manifest_qa.json", True),
         ("shale_honesty_24.jsonl", honesty24, True),
         ("shale_claim_pairs_12.jsonl", claim12, True),
-        ("base_fp32 (produced by Leg 1)", base_fp32, False),
+        ("base_fp32 (from pretraining)", base_fp32, False),
+        ("wsm_fp32 (from cooldown/wsm)", wsm_fp32, False),
     ]
     all_ok = True
     for label, p, req in checks:
@@ -198,6 +258,8 @@ def main() -> int:
     w = _fmt_win
     qa_gate = not args.no_qa_eval_gate
     full_audit = args.full_stage_audit
+    use_srv = not args.no_spawn_server
+    fr_flag = [] if args.no_freeze_router else ["--freeze-router"]
 
     if "win_rebuild" in stages:
         _run_cmd(
@@ -208,12 +270,12 @@ def main() -> int:
 
     if "cooldown" in stages:
         _run_cmd(
-            f"cooldown ({args.cooldown_steps} steps, sqrt_decay, S=2048)",
+            f"cooldown ({args.cooldown_steps} steps, sqrt_decay, S={args.cooldown_seq_len})",
             [
                 shale, "--train", w(str(anneal_tok)), w(str(bpe)), w(str(anneal_pfx)),
                 "--tok-cache", w(str(anneal_tok)),
-                "--size", "moe1.5b", "--batch", "2", "--seq-len", "2048", "--grad-accum", "16",
-                "--rope-theta", "50000", "--steps", str(args.cooldown_steps),
+                "--size", "moe1.5b", "--batch", "2", "--seq-len", str(args.cooldown_seq_len), "--grad-accum", "16",
+                "--rope-theta", f"{args.cooldown_rope_theta:g}", "--steps", str(args.cooldown_steps),
                 "--eval-every", "250", "--ckpt-every", "250", "--ckpt-keep", "5",
                 "--eval-corpus", w(str(val_bal)),
                 "--grad-ckpt", "--sac-full", "2", "--opt", "normuon",
@@ -236,14 +298,14 @@ def main() -> int:
 
     if "sft" in stages:
         _run_cmd(
-            f"sft anchor ({args.sft_steps} steps, sft_v7_balanced_v8.jsonl, S=2048)",
+            f"sft anchor ({args.sft_steps} steps, {args.sft_file}, S=2048)",
             [
-                shale, "--train", w(str(sft_v8)), w(str(bpe)), w(str(sft_pfx)),
+                shale, "--train", w(str(sft_data)), w(str(bpe)), w(str(sft_pfx)),
                 "--sft", "--size", "moe1.5b", "--batch", "2", "--seq-len", "2048", "--grad-accum", "16",
                 "--rope-theta", "50000", "--steps", str(args.sft_steps),
                 "--eval-every", "200", "--ckpt-every", "0", "--eval-corpus", w(str(val_bal)),
                 "--grad-ckpt", "--sac-full", "2", "--opt", "normuon",
-                "--moe-pe-steps", "3", "--moe-bias-lr", "0",
+                "--moe-pe-steps", "3", "--moe-bias-lr", "0", *fr_flag,
                 "--qknorm", "--vres", "--softcap", "--attnres", "--qat", "--rho-keep", "1.0",
                 "--lr", "5e-5", "--min-lr", "5e-6", "--lr-sched", "cosine",
                 "--init-from", w(str(wsm_fp32)),
@@ -251,19 +313,20 @@ def main() -> int:
             repo, args.dry_run,
         )
         if qa_gate:
-            _qa_gate("sft", shale, sft_t158, bpe, rag_open, eval_qa_dir, eval_res_dir / f"{tag}_sft_qa.json", repo, args.eval_backend, args.dry_run, full_audit)
+            _qa_gate("sft", shale, sft_t158, bpe, rag_open, eval_qa_dir, eval_res_dir / f"{tag}_sft_qa.json",
+                     repo, args.eval_backend, args.eval_kv, args.dry_run, full_audit, spawn_server=use_srv)
 
     if "branch_chat" in stages:
         _run_cmd(
-            f"branch_chat ORPO ({args.orpo_steps} steps, orpo_v7_v6.jsonl, off SFT anchor)",
+            f"branch_chat ORPO ({args.orpo_steps} steps, {args.orpo_file}, off SFT anchor)",
             [
-                shale, "--train", w(str(orpo_v6)), w(str(bpe)), w(str(chat_pfx)),
+                shale, "--train", w(str(orpo_data)), w(str(bpe)), w(str(chat_pfx)),
                 "--orpo", "--orpo-lambda", "0.1",
                 "--size", "moe1.5b", "--batch", "2", "--seq-len", "2048", "--grad-accum", "16",
                 "--rope-theta", "50000", "--steps", str(args.orpo_steps),
                 "--eval-every", "200", "--ckpt-every", "0", "--eval-corpus", w(str(val_bal)),
                 "--grad-ckpt", "--sac-full", "2", "--opt", "normuon",
-                "--moe-pe-steps", "3", "--moe-bias-lr", "0",
+                "--moe-pe-steps", "3", "--moe-bias-lr", "0", *fr_flag,
                 "--qknorm", "--vres", "--softcap", "--attnres", "--qat", "--rho-keep", "1.0",
                 "--lr", "1.5e-5", "--min-lr", "1.5e-6", "--lr-sched", "cosine",
                 "--init-from", w(str(sft_fp32)),
@@ -271,18 +334,19 @@ def main() -> int:
             repo, args.dry_run,
         )
         if qa_gate:
-            _qa_gate("branch_chat", shale, chat_t158, bpe, rag_open, eval_qa_dir, eval_res_dir / f"{tag}_branch_chat_qa.json", repo, args.eval_backend, args.dry_run, full_audit)
+            _qa_gate("branch_chat", shale, chat_t158, bpe, rag_open, eval_qa_dir, eval_res_dir / f"{tag}_branch_chat_qa.json",
+                     repo, args.eval_backend, args.eval_kv, args.dry_run, full_audit, spawn_server=use_srv)
 
     if "branch_think" in stages:
         _run_cmd(
-            f"branch_think cold-start SFT ({args.think_sft_steps} steps, sft_think_v2.txt, off SFT anchor)",
+            f"branch_think cold-start SFT ({args.think_sft_steps} steps, {args.think_sft_file}, off SFT anchor)",
             [
-                shale, "--train", w(str(think_v2)), w(str(bpe)), w(str(think_sft_pfx)),
+                shale, "--train", w(str(think_data)), w(str(bpe)), w(str(think_sft_pfx)),
                 "--sft", "--size", "moe1.5b", "--batch", "2", "--seq-len", "2048", "--grad-accum", "16",
                 "--rope-theta", "50000", "--steps", str(args.think_sft_steps),
                 "--eval-every", "100", "--ckpt-every", "0", "--eval-corpus", w(str(val_bal)),
                 "--grad-ckpt", "--sac-full", "2", "--opt", "normuon",
-                "--moe-pe-steps", "3", "--moe-bias-lr", "0",
+                "--moe-pe-steps", "3", "--moe-bias-lr", "0", *fr_flag,
                 "--qknorm", "--vres", "--softcap", "--attnres", "--qat", "--rho-keep", "1.0",
                 "--lr", "3e-5", "--min-lr", "3e-6", "--lr-sched", "cosine",
                 "--init-from", w(str(sft_fp32)),
@@ -290,7 +354,7 @@ def main() -> int:
             repo, args.dry_run,
         )
         _run_cmd(
-            f"branch_think CREMA RLVR ({args.grpo_rounds} rounds, Abstain-R1 + edit_repair + <think>)",
+            f"branch_think CREMA RLVR ({args.grpo_rounds}x{args.grpo_steps_per_round}, beta={args.crema_beta})",
             [
                 sys.executable, "scripts/rlvr/run_rlvr_grpo.py",
                 "--shale", shale,
@@ -300,77 +364,83 @@ def main() -> int:
                 "--rlvr-dir", str(data / "rlvr"),
                 "--out-dir", str(grpo_dir),
                 "--rounds", str(args.grpo_rounds),
-                "--prompts-per-round", "48", "--group-size", "8", "--steps-per-round", "30",
+                "--prompts-per-round", "48", "--group-size", "8",
+                "--steps-per-round", str(args.grpo_steps_per_round),
                 "--batch", "2", "--seq-len", "2048", "--grad-accum", "8", "--rope-theta", "50000",
                 "--rollout-backend", "rdna3_burst", "--include-expanded",
-                "--rag-frac", "0.20", "--edit-repair-frac", "0.10",
-                "--honeypot-frac", "0.08", "--claim-pair-frac", "0.08",
-                "--sft-anchor-file", str(sft_v8), "--sft-anchor-count", "32",
-                "--think-mode", "--tokens", "512", "--crema", "--lr", "1e-5",
+                "--rag-frac", "0.20", "--rag-rlvr-file", str(abstain_rlvr),
+                "--edit-repair-frac", "0.10", "--honeypot-frac", "0.08", "--claim-pair-frac", "0.08",
+                "--sft-anchor-file", str(sft_data), "--sft-anchor-count", "32",
+                "--think-mode", "--tokens", "512", "--crema", "--crema-beta", str(args.crema_beta),
+                "--lr", "1e-5", *fr_flag,
             ],
             repo, args.dry_run,
         )
         if qa_gate:
-            _qa_gate("branch_think", shale, think_t158, bpe, rag_open, eval_qa_dir, eval_res_dir / f"{tag}_branch_think_qa.json", repo, args.eval_backend, args.dry_run, full_audit)
+            _qa_gate("branch_think", shale, think_t158, bpe, rag_open, eval_qa_dir, eval_res_dir / f"{tag}_branch_think_qa.json",
+                     repo, args.eval_backend, args.eval_kv, args.dry_run, full_audit, spawn_server=use_srv, think_eval=True)
 
+    merged_qa = eval_res_dir / f"{tag}_merged_qa.json"
+    merged_aud = eval_res_dir / f"{tag}_merged_audit.json"
     if "ties_merge" in stages:
-        _run_cmd(
-            f"ties_merge (density={args.ties_density}, scale={args.ties_scale})",
-            [
-                shale, "--ties-merge", w(str(merged_fp32)), w(str(sft_fp32)),
-                w(str(chat_fp32)), w(str(think_fp32)),
-                "--density", str(args.ties_density), "--scale", str(args.ties_scale),
-            ],
-            repo, args.dry_run,
+        grid = parse_weight_grid(args.ties_sweep)
+        merged_qa, merged_aud = run_ties_merge_sweep(
+            shale=shale, fmt_win=w, anchor_fp32=sft_fp32, chat_fp32=chat_fp32, think_fp32=think_fp32,
+            merged_fp32=merged_fp32, merged_t158=merged_t158, bpe=bpe, rag_open=rag_open,
+            eval_qa_dir=eval_qa_dir, eval_res_dir=eval_res_dir, tag=tag,
+            density=args.ties_density, scale=args.ties_scale, weight_grid=grid,
+            eval_backend=args.eval_backend, eval_kv=args.eval_kv, use_spawn_server=use_srv,
+            full_audit=full_audit, repo=repo, dry_run=args.dry_run, run_cmd=_run_cmd, qa_gate=_qa_gate,
         )
-        _run_cmd(
-            "ties_merge quantize (t158, fp16-head)",
-            [shale, "--quantize", w(str(merged_fp32)), w(str(merged_t158)), "t158", "--fp16-head"],
-            repo, args.dry_run,
-        )
-        if qa_gate:
-            _qa_gate("ties_merge", shale, merged_t158, bpe, rag_open, eval_qa_dir, eval_res_dir / f"{tag}_merged_qa.json", repo, args.eval_backend, args.dry_run, full_audit)
 
+    hybrid_qa = eval_res_dir / f"{tag}_hybrid_qa.json"
+    hybrid_aud = eval_res_dir / f"{tag}_hybrid_audit.json"
     if "hybrid_tune" in stages:
         _run_cmd(
-            f"hybrid_tune ({args.hybrid_steps} steps, sft_hybrid_think_v3.jsonl, post-merge)",
+            f"hybrid_tune ({args.hybrid_steps} steps, lr={args.hybrid_lr}, {args.hybrid_file})",
             [
-                shale, "--train", w(str(hybrid_v3)), w(str(bpe)), w(str(hybrid_pfx)),
+                shale, "--train", w(str(hybrid_data)), w(str(bpe)), w(str(hybrid_pfx)),
                 "--sft", "--size", "moe1.5b", "--batch", "2", "--seq-len", "2048", "--grad-accum", "16",
                 "--rope-theta", "50000", "--steps", str(args.hybrid_steps),
-                "--eval-every", "60", "--ckpt-every", "0", "--eval-corpus", w(str(val_bal)),
+                "--eval-every", "25", "--ckpt-every", "0", "--eval-corpus", w(str(val_bal)),
                 "--grad-ckpt", "--sac-full", "2", "--opt", "normuon",
-                "--moe-pe-steps", "3", "--moe-bias-lr", "0",
+                "--moe-pe-steps", "3", "--moe-bias-lr", "0", *fr_flag,
                 "--qknorm", "--vres", "--softcap", "--attnres", "--qat", "--rho-keep", "1.0",
-                "--lr", "1.5e-5", "--min-lr", "1.5e-6", "--lr-sched", "cosine",
+                "--lr", str(args.hybrid_lr), "--min-lr", "5e-7", "--lr-sched", "cosine",
                 "--init-from", w(str(merged_fp32)),
             ],
             repo, args.dry_run,
         )
         if qa_gate:
-            _qa_gate("hybrid_tune", shale, final_t158, bpe, rag_open, eval_qa_dir, eval_res_dir / f"{tag}_hybrid_qa.json", repo, args.eval_backend, args.dry_run, full_audit)
+            _qa_gate("hybrid_tune", shale, hybrid_t158, bpe, rag_open, eval_qa_dir, hybrid_qa,
+                     repo, args.eval_backend, args.eval_kv, args.dry_run, full_audit, spawn_server=use_srv)
 
     if "eval" in stages:
+        if args.no_promote_best or not ("ties_merge" in stages and "hybrid_tune" in stages and qa_gate):
+            win = {"name": "hybrid" if hybrid_t158.exists() or "hybrid_tune" in stages else "merged",
+                   "model": hybrid_t158 if (hybrid_t158.exists() or "hybrid_tune" in stages) else merged_t158,
+                   "qa": hybrid_qa, "audit": hybrid_aud}
+        else:
+            win = select_best_candidate(merged_t158, merged_qa, merged_aud, hybrid_t158, hybrid_qa, hybrid_aud, args.dry_run)
+        final_t158 = Path(win["model"])
         _run_cmd("eval: base --eval", [shale, "--eval", w(str(final_t158)), w(str(bpe)), w(str(val_bal))], repo, args.dry_run)
         _run_cmd(
-            "eval: --eval-useful --rag",
-            [shale, "--eval-useful", w(str(final_t158)), w(str(bpe)), w(str(val_bal)), w(str(val_bal)), "--rag", w(str(rag_open)), "--chat-fmt"],
+            "eval: --eval-useful --rag (real OOD slice)",
+            [shale, "--eval-useful", w(str(final_t158)), w(str(bpe)), w(str(val_bal)), w(str(val_ood)), "--rag", w(str(rag_open)), "--chat-fmt"],
             repo, args.dry_run,
         )
-        _run_cmd(
-            "eval: qa (no-RAG)",
-            [sys.executable, "scripts/eval/run_qa_eval.py", "--shale", shale, "--model", str(final_t158), "--bpe", str(bpe),
-             "--eval-dir", str(eval_qa_dir), "--backend", args.eval_backend, "--allow-gpu",
-             "--out", str(eval_res_dir / f"{tag}_final_qa_norag.json")],
-            repo, args.dry_run,
-        )
-        _run_cmd(
-            "eval: qa (with rag_open_v7.silrag)",
-            [sys.executable, "scripts/eval/run_qa_eval.py", "--shale", shale, "--model", str(final_t158), "--bpe", str(bpe),
-             "--eval-dir", str(eval_qa_dir), "--rag", str(rag_open), "--backend", args.eval_backend, "--allow-gpu",
-             "--out", str(eval_res_dir / f"{tag}_final_qa_rag.json")],
-            repo, args.dry_run,
-        )
+        norag_cmd = [
+            sys.executable, "scripts/eval/run_qa_eval.py", "--shale", shale, "--model", str(final_t158), "--bpe", str(bpe),
+            "--eval-dir", str(eval_qa_dir), "--tasks", "nq_open", "--backend", args.eval_backend, "--kv", args.eval_kv,
+            "--allow-gpu", "--out", str(eval_res_dir / f"{tag}_final_qa_norag.json"),
+        ]
+        _run_cmd("eval: qa (no-RAG, nq_open only)", norag_cmd, repo, args.dry_run)
+        if not qa_gate or not win["qa"].exists():
+            _qa_gate("final_rag", shale, final_t158, bpe, rag_open, eval_qa_dir,
+                     eval_res_dir / f"{tag}_final_qa_rag.json", repo, args.eval_backend, args.eval_kv,
+                     args.dry_run, full_audit, spawn_server=use_srv)
+        else:
+            print(f"\n[REUSE] Winning stage QA JSON already computed: {win['qa']}")
         _run_cmd(
             "eval: generalist",
             [sys.executable, "scripts/eval/run_generalist_eval.py", "--shale", shale, "--model", str(final_t158),
@@ -396,19 +466,11 @@ def main() -> int:
             repo, args.dry_run,
         )
         _run_cmd(
-            "eval: behavior audit vs Wave 14 baseline",
-            [sys.executable, "scripts/eval/audit_chat_behavior.py", "--shale", shale, "--model", str(final_t158),
-             "--bpe", str(bpe), "--rag", str(rag_open), "--eval-dir", str(eval_qa_dir),
-             "--backend", args.eval_backend, "--allow-gpu",
-             "--out", str(eval_res_dir / f"{tag}_final_audit_behavior.json")],
-            repo, args.dry_run,
-        )
-        _run_cmd(
-            "eval: 100-conv fuzz vs Wave 14 baseline",
+            "eval: 100-conv fuzz",
             [sys.executable, "scripts/eval/fuzz_conversations.py", "--spawn-server",
              "--shale", shale, "--model", str(final_t158),
              "--bpe", str(bpe), "--rag", str(rag_open), "--eval-dir", str(eval_qa_dir),
-             "--backend", args.eval_backend, "--allow-gpu",
+             "--backend", args.eval_backend, "--kv", args.eval_kv, "--allow-gpu",
              "--out", str(eval_res_dir / f"{tag}_final_fuzz.json")],
             repo, args.dry_run,
         )

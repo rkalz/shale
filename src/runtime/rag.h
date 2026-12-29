@@ -40,6 +40,9 @@ void sil_rag_free(SilRagIndex* idx);
  * Returns the number of passages written (0 if no query terms matched). */
 int sil_rag_query(const SilRagIndex* idx, const char* query, int top_k, char* out_buf, size_t out_cap);
 
+/* Returns 1 if the query is a greeting, self-reference, or pure creative request that should skip RAG. */
+int sil_rag_should_skip_query(const char* query);
+
 /* Returns the number of indexed passages. */
 int sil_rag_doc_count(const SilRagIndex* idx);
 
