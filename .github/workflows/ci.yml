@@ -229,7 +229,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & "$llvmBin\wasm-ld.exe" -m wasm32 --no-entry --export-dynamic "--initial-memory=1048576" -z "stack-size=65536" build/web/wasm_bpe.o build/web/wasm_libc.o build/web/bpe_tables_wasm.o build/web/bpe_io_wasm.o build/web/bpe_wasm.o -o build/web/shale_bpe.wasm
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          gcc -O2 -std=c99 -Wall -Wextra -Isrc -DSIL_NO_OPENCL -DSIL_NO_X86_SIMD -DSIL_SINGLE_THREAD scripts/web/gen_reference.c src/core/silicon_format.c src/core/silicon_synth.c src/core/silicon_io.c src/backends/cpu/cpu_scalar.c -o build/web/gen_reference.exe -lm
+          gcc -O2 -std=c99 -Wall -Wextra -Isrc -DSIL_NO_OPENCL -DSIL_NO_X86_SIMD -DSIL_SINGLE_THREAD scripts/web/gen_reference.c src/core/silicon_format.c src/core/silicon_synth.c src/core/silicon_io.c src/backends/cpu/cpu_scalar.c src/backends/cpu/cpu_scalar_ops.c -o build/web/gen_reference.exe -lm
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\build\web\gen_reference.exe build/web/fixtures
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

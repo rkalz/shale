@@ -98,7 +98,7 @@ int d3d12_spec_generate(D3d12SpecEngine* se, const int32_t* prompt_toks,
     se->ssd_attempts    = 0;
     se->ssd_hits        = 0;
 
-    double t0 = now_sec();
+    double t0 = sil_now_sec();
 
     /* Prefill prompt[0..prompt_len-2] on both target and draft */
     if (prompt_len > 1) {
@@ -224,7 +224,7 @@ int d3d12_spec_generate(D3d12SpecEngine* se, const int32_t* prompt_toks,
         }
     }
 
-    se->elapsed_sec = now_sec() - t0;
+    se->elapsed_sec = sil_now_sec() - t0;
     se->total_generated = gen;
     return gen;
 }
