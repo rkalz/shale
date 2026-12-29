@@ -402,6 +402,7 @@ struct VkTrainState {
     SilMoeConfig moe_cfg = {};
     uint32_t E = 0, K_moe = 0, d_ff_e = 0, d_ff_s = 0, first_moe = 0;
     float moe_bias_lr = 1e-3f, moe_cap_fac = 1.25f;
+    bool freeze_router = false;
     uint32_t moe_pe_steps = 5u, n_moe_layers = 0, C_cap = 0, EC = 0;
     std::vector<int32_t> moe_layer_idx;
     bool use_grad_ckpt = false;

@@ -167,7 +167,8 @@ bool vk_train_parse_and_init_weights(VkTrainState& s, const char* spv_dir) {
     s.d_ff_e = s.use_moe ? (uint32_t)s.moe_cfg.d_ff_expert : 0u;
     s.d_ff_s = s.use_moe ? (uint32_t)s.moe_cfg.d_ff_shared : 0u;
     s.first_moe = s.use_moe ? (uint32_t)s.moe_cfg.first_moe_layer : s.L;
-    s.moe_bias_lr = (opts->moe_bias_lr >= 0.0f) ? opts->moe_bias_lr : 1e-3f;
+    s.freeze_router = (opts->moe_freeze_router != 0);
+    s.moe_bias_lr = s.freeze_router ? 0.0f : ((opts->moe_bias_lr >= 0.0f) ? opts->moe_bias_lr : 1e-3f);
     s.moe_pe_steps = (opts->moe_pe_steps >= 3 && opts->moe_pe_steps <= 5) ? (uint32_t)opts->moe_pe_steps : 5u;
     s.n_moe_layers = 0u;
     s.moe_layer_idx.assign((size_t)s.L, -1);
@@ -234,9 +235,10 @@ bool vk_train_parse_and_init_weights(VkTrainState& s, const char* spv_dir) {
            s.use_rho ? opts->rho_keep : 1.0f, s.use_rho ? s.rho_drop_top : 0.0f, s.use_rho_ref ? "(ref)" : "",
            s.use_mtp ? 1 : 0, s.use_mtp ? s.mtp_weight : 0.0f, cfg->arch_flags);
     if (s.use_moe) {
-        printf("[VK-TRAIN] MoE: %u/%u layers routed | E=%u top_k=%u C_cap=%u(cap=%.2f) | d_ff_e=%u d_ff_s=%u | bias_lr=%.4g | pe=%u%s\n",
+        printf("[VK-TRAIN] MoE: %u/%u layers routed | E=%u top_k=%u C_cap=%u(cap=%.2f) | d_ff_e=%u d_ff_s=%u | bias_lr=%.4g | pe=%u%s%s\n",
                s.n_moe_layers, s.L, s.E, s.K_moe, s.C_cap, s.moe_cap_fac, s.d_ff_e, s.d_ff_s, s.moe_bias_lr, s.moe_pe_steps,
-               s.persist_exp_w16 ? " | persist_w16+m_bf16" : "");
+               s.persist_exp_w16 ? " | persist_w16+m_bf16" : "",
+               s.freeze_router ? " | freeze_router=1" : "");
     }
     if (s.grpo_ok) {
         printf("[VK-TRAIN] GRPO RLVR mode: seqs=%zu | adv_clip=%.2f%s\n",

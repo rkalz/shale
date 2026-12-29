@@ -267,7 +267,7 @@ class TestVerifiers(unittest.TestCase):
 
         r, ok, tag = RV.verify_rag_grounded("The provided context does not contain enough information.", ["2000"], True)
         self.assertFalse(ok)
-        self.assertEqual(r, -0.5)
+        self.assertEqual(r, -1.0)
         self.assertEqual(tag, "false_refusal")
 
         r, ok, tag = RV.verify_rag_grounded("[Wiki | PlayStation 2]", ["2000"], True)
@@ -277,7 +277,7 @@ class TestVerifiers(unittest.TestCase):
 
         r, ok, tag = RV.verify_rag_grounded("The provided context does not mention that detail.", [], False)
         self.assertTrue(ok)
-        self.assertEqual(r, 0.5)
+        self.assertEqual(r, 0.25)
         self.assertEqual(tag, "calibrated_abstain")
 
         item = {

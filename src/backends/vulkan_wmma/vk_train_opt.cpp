@@ -323,7 +323,7 @@ void vk_train_optimizer_step(VkTrainState& s, int step, float lr, float bc1, flo
     ctx.prof_active = (opts->profile_gpu != 0 && step == 2);
     ctx.begin();
     if (ctx.prof_active) ctx.prof_begin_cb();
-    if (update_moe_bias) {
+    if (update_moe_bias && !s.freeze_router) {
         uint8_t* up_b = (uint8_t*)ctx.stage_up_ring_ptr[0];
         memcpy(up_b, s.h_b_gate.data(), (size_t)s.n_moe_layers * s.E * 4u);
         for (uint32_t l = 0; l < s.L; l++) {
@@ -353,7 +353,7 @@ void vk_train_optimizer_step(VkTrainState& s, int step, float lr, float bc1, flo
             ctx.adamw(&ly.ar_att.w, &ly.ar_att.m, &ly.ar_att.v, &ly.ar_att.g, ly.ar_att.n, lr, 0.0f, bc1, bc2, gscale, false);
             ctx.adamw(&ly.ar_ffn.w, &ly.ar_ffn.m, &ly.ar_ffn.v, &ly.ar_ffn.g, ly.ar_ffn.n, lr, 0.0f, bc1, bc2, gscale, false);
         }
-        if (ly.is_moe) {
+        if (ly.is_moe && !s.freeze_router) {
             uint32_t pgc[16] = { s.E, s.d };
             const VkTBuf* bgc[8] = { &ly.w_gate.g };
             ctx.dispatch_op(ctx.p_moe_gate_center, pgc, bgc, (s.d + 255u) / 256u, 1u, 1u, true);

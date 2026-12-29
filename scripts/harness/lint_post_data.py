@@ -52,6 +52,11 @@ FORUM_META_RE = re.compile(
     re.IGNORECASE,
 )
 PROMPT_HAS_OPTS_RE = re.compile(r"(?:\boptions?:|(?:\(|^|\n|\s)[A-E][\)\.])", re.IGNORECASE)
+AI_BOILERPLATE_RE = re.compile(
+    r"(?:\b(?:as|i(?:'m| am)) an? (?:ai|artificial intelligence) (?:language model|assistant)\b|"
+    r"\bas a large language model\b|\bas an artificial intelligence,)",
+    re.IGNORECASE,
+)
 RESP_MC_LEAK_RE = re.compile(
     r"(?:^\s*(?:option\s+[A-E]\.?|[A-E]\)|answer:\s*[A-E]\.?)\s*$|\brefers to option\s+[A-E]\b|\bthe correct answer is option\s+[A-E]\b)",
     re.IGNORECASE,
@@ -297,6 +302,7 @@ def lint_sft(
     forum_meta = 0
     trunc_opener = 0
     mc_leak = 0
+    ai_boilerplate = 0
     leak_hits = 0
     exact, shingles = eval_leaks
     for p, r in recs:
@@ -323,6 +329,8 @@ def lint_sft(
             trunc_opener += 1
         if _has_mc_leak(p, r):
             mc_leak += 1
+        if AI_BOILERPLATE_RE.search(r):
+            ai_boilerplate += 1
         if _is_leak(p, exact, shingles):
             leak_hits += 1
     ans_pct = (100.0 * ctx_ans / ctx_total) if ctx_total else 100.0
@@ -338,6 +346,7 @@ def lint_sft(
         and forum_meta == 0
         and trunc_opener == 0
         and mc_leak == 0
+        and ai_boilerplate == 0
         and leak_hits == 0
         and (ctx_total < 20 or ans_pct >= min_rag_ans_pct)
     )
@@ -345,7 +354,7 @@ def lint_sft(
         f"[LINT-SFT] {'PASS' if ok else 'FAIL'} | {path.name} ({fmt}) | records={len(recs):,} bad={bad} "
         f"odd_fences={odd_fences} eot_lit={eot_hits} calc_tags={calc_hits} orphan_ctx={orphan_ctx} "
         f"conf_bleed={conf_bleed} unclosed_think={unclosed_think} forum_meta={forum_meta} "
-        f"trunc_opener={trunc_opener} mc_leak={mc_leak} leaks={leak_hits} "
+        f"trunc_opener={trunc_opener} mc_leak={mc_leak} ai_bp={ai_boilerplate} leaks={leak_hits} "
         f"rag_ctx={ctx_total:,} (ans={ans_pct:.1f}%)"
     )
     return ok
@@ -368,6 +377,7 @@ def lint_orpo(
     forum_meta = 0
     trunc_opener = 0
     mc_leak = 0
+    ai_boilerplate = 0
     leak_hits = 0
     exact, shingles = eval_leaks
     for p, w, l in recs:
@@ -394,6 +404,8 @@ def lint_orpo(
             trunc_opener += 1
         if _has_mc_leak(p, w):
             mc_leak += 1
+        if AI_BOILERPLATE_RE.search(w):
+            ai_boilerplate += 1
         if _is_leak(p, exact, shingles):
             leak_hits += 1
     ans_pct = (100.0 * ctx_ans / ctx_total) if ctx_total else 100.0
@@ -409,6 +421,7 @@ def lint_orpo(
         and forum_meta == 0
         and trunc_opener == 0
         and mc_leak == 0
+        and ai_boilerplate == 0
         and leak_hits == 0
         and (ctx_total < 20 or ans_pct >= min_rag_ans_pct)
     )
@@ -416,7 +429,7 @@ def lint_orpo(
         f"[LINT-ORPO] {'PASS' if ok else 'FAIL'} | {path.name} ({fmt}) | pairs={len(recs):,} bad={bad} "
         f"odd_fences={odd_fences} eot_lit={eot_hits} calc_tags={calc_hits} orphan_ctx={orphan_ctx} "
         f"conf_bleed={conf_bleed} unclosed_think={unclosed_think} forum_meta={forum_meta} "
-        f"trunc_opener={trunc_opener} mc_leak={mc_leak} leaks={leak_hits} "
+        f"trunc_opener={trunc_opener} mc_leak={mc_leak} ai_bp={ai_boilerplate} leaks={leak_hits} "
         f"rag_ctx={ctx_total:,} (ans={ans_pct:.1f}%)"
     )
     return ok

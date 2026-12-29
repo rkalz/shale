@@ -71,6 +71,7 @@ typedef struct {
     int32_t         moe_d_ff_shared;
     int32_t         moe_first_layer;
     float           moe_bias_lr;
+    int             moe_freeze_router; /* 1 = freeze MoE router weights & bias during post-training */
     float           moe_cap_factor;
     int32_t         moe_pe_steps;
     /* RLVR / GRPO advantage-weighted policy optimization */

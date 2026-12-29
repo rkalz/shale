@@ -3,7 +3,7 @@
 > Detailed Wave 15 engineering tracker, completed items, before/after RAG metrics, dataset SHA-256s, and eval gate table: [docs/ports/desktop-rdna3/18-wave15-rag-hygiene-and-posttraining.md](docs/ports/desktop-rdna3/18-wave15-rag-hygiene-and-posttraining.md).
 > Policy: Keep only open (`- [ ]`) items here — remove items as they are implemented/finished and log them in the active wave summary markdown.
 
-## Wave 15 Post-Training Research Roadmap
+## Wave 15 Post-Training Research Roadmap *(Active in Wave 15 GPU run `task-12399` — archive on completion)*
 
 - [ ] **RAFT multi-passage SFT** (*Zhang et al.*) — Pair 80% of RAG SFT examples with 1 gold passage + 1–2 distractors and 20% with distractors only; include open-ended summaries (`"Tell me about X"`, `"What can you tell me about X?"`) and paraphrase/abbreviation variations (data staged in `sft_v7_balanced_v8.jsonl`; ready for Wave 15 GPU run).
 - [ ] **Yes/No + explanation grounded QA SFT** (e.g., BoolQ-style `"Is X a Y?"` / `"Does X...?"`) — Answer `"Yes/No — <1–2 sentence grounded explanation>"` instead of copying a bare noun span from `Context:` (500 SFT + 150 ORPO pairs staged; ready for Wave 15 GPU run).
@@ -30,18 +30,9 @@
 
 ## Wave 16 Post-Training & Eval Learnings (Observed from Wave 15)
 
-- [ ] **No-context abstention & false-premise correction SFT/ORPO** — Add 500–800 context-free abstention pairs (fictional entities, post-cutoff/future events, unknowable specifics — balanced with answerable parametric trivia) so calibration holds when the BM25 cutoff drops all `Context:` passages, plus explicit refusal-as-rejected vs. correction-as-chosen ORPO pairs for false premises.
-- [ ] **Scale multi-turn SFT ~10× & curb SFT `val_ppl` drift** — Grow clean multi-turn SFT from `402` rows (`0.6%`) to `4,000–6,000` rows (`6–8%`) using strictly val-disjoint open sources (*CoQA train*, *QuAC*, clean *OASST2*, programmatic RAG follow-ups/pivots), and mix 5–10% clean pretraining replay into SFT (or lower peak LR `5e-5 → 3e-5`) to shrink the `11.54 → 12.80` `val_ppl` jump.
-- [ ] **Mitigate MoE router load drift during post-training** — Post-training with `--moe-bias-lr 0` widened expert load from `4.1..9.4%` (pretrain) to `0.2..15.4%` (SFT) / `0.2..22.9%` (ORPO); add a `--freeze-router` flag or test tiny `--moe-bias-lr 1e-4` during SFT/ORPO/RLVR.
 - [ ] **Raise open-domain RAG recall** — With `false_refusal_given_hit` at `0.0%` on SFT, `nq_open` Top-2 recall (`16.5–20%`) is the main ceiling: expand `rag_wiki_2026` leads (`184K → 350K–500K`), bump default `rag_k` `2 → 3` (with 4K–8K context), and pair with offline SPLADE-lite / DeepCT term weighting in `.silrag`.
 - [ ] **Longer pretraining, cooldown & `--muon-asm` A/B** — Resume Wave 16 Leg 2 off `w15_p1.silckpt` (`35K → 50K+` steps), run a 1–2K-step GPU A/B test of `--muon-asm` vs. baseline NorMuon + T158 QAT, and extend cooldown from `1,500 → 2,000–2,500` steps before WSM averaging (since `val_ppl` was still falling at step `1,500`: `13.87 → 11.54`).
 - [ ] **Accelerate stage-gate evals ~15× via resident `shale --serve`** — Route `scripts/eval/run_qa_eval.py` and `scripts/eval/audit_chat_behavior.py` through `--spawn-server` instead of ~350 cold `--generate` spawns (cuts stage gates from ~10 min to ~30s and tests the exact KV-prefix-cached serving path).
-- [ ] **Eliminate refusal attractor in ORPO & rebalance Abstain-R1 RLVR** — Set hard `Context:` refusals in ORPO to `0` (keep ORPO focused on contrastive behavioral pivots like false-premise correction, which went `2/2 → 0/2` failed, plus identity/tone); rebalance Abstain-R1 RLVR (`+0.25` abstain, `-1.0` false refusal, `90%` answerable pool, diversified abstention phrasing) so boilerplate refusals don't become a reward-hacking mode (`nq_open` refusal spiked `14% → 37.5%` in ORPO and `73.5%` in RLVR).
-- [ ] **Tighter CREMA RLVR regularization & shorter rounds** — Raise `--crema-beta` from `0.05 → 0.12–0.15` and use `5–6` rounds × `15` steps (instead of `3 × 30`) so per-round `kl` stays `< 1.0` (avoiding Wave 15's `kl=19.0` R1 spike), paired with `--freeze-router` to prevent `0.0..24.4%` MoE expert starvation.
+- [ ] **Run Wave 16 training with `--freeze-router` + rebalanced datasets (`v9`/`v7`/`rlvr_v2`) & tighter CREMA** — All CPU datasets, `rag_verifier.py` (`-1.0` false refusal / `+0.25` abstain), and `--freeze-router` are built & verified; run with `--crema-beta 0.12–0.15` and `5–6` rounds × `15` steps so per-round `kl < 1.0`.
 - [ ] **Auto-sweep TIES-Merge branch weights before `hybrid_tune`** — Sweep 3 weight blends (e.g., `0.7/0.3`, `0.5/0.5`, `0.3/0.7` — `<60s` total, zero retraining) on the fast resident-server QA/audit gate and pass the best merge into `hybrid_tune`.
 - [ ] **Think-aware stage gating (`--strip-think` + 256–384 token cap)** — Add `--think-eval` to `scripts/eval/run_qa_eval.py` and `scripts/eval/audit_chat_behavior.py` when gating `<think>`-mode checkpoints so reasoning traces aren't truncated at `48` tokens.
-
-## Wave 16+ Post-Training & SFT Follow-Ups
-
-- [ ] **Scrub generic `"I'm an AI language model..."` boilerplate from base SFT** — Remove or replace canned filler attractors in `sft_general.txt` / base SFT so out-of-distribution prompts fall back to concise Shale identity / honest boundaries instead of generic boilerplate.
-- [ ] **Add explicit brevity / format-constraint SFT examples** — Include `"Answer with only yes or no"` / `"in one word"` / strict format-compliance pairs so the model obeys explicit brevity constraints (helping `IFEval`) without regressing into accidental bare-span stubs on open-ended QA.

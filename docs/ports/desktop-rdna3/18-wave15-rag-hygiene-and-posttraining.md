@@ -182,3 +182,15 @@ Wave 14 baseline reports live at `F:\shale-data\evals\qa\{audit_behavior_w14,fuz
   1. Reserve atomic `<think>`/`</think>` special tokens in the next BPE generation.
   2. Pretraining-pack scrub of StackExchange forum chatter on next full corpus rebuild.
   3. Evaluate DeepCT / SPLADE-lite offline term weighting in `.silrag`.
+
+---
+
+## 8. Wave 16 CPU Prep Already Completed (Zero Touch to Active Wave 15 GPU Run)
+
+- **`--freeze-router` flag (C + Vulkan optimizer):** Added `moe_freeze_router` in `src/train/train.h`, `--freeze-router` in `src/cli/cli_train.c` / `src/cli/main.c`, and router weight/bias update guards in `src/backends/vulkan_wmma/{vk_train_internal.h,vk_train_alloc.cpp,vk_train_opt.cpp}`. Verified `clang`/`clang++ -Wall -Wextra -Werror` (`0` warnings to `%TEMP%`) and WSL `build/shale_portable --self-test` PASS.
+- **Rebalanced Abstain-R1 verifier (`scripts/rlvr/rag_verifier.py` + `test_verifiers.py`):** Changed `false_refusal` `-0.5 → -1.0` and `calibrated_abstain` `+0.5 → +0.25`, broadened `_REFUSAL_RE` to cover diverse natural uncertainty phrasings. Verified `rag_verifier.py --self-test` (`8/8`) and `test_verifiers.py` (`10/10`) PASS.
+- **Next-generation datasets (`scripts/desktop/prepare_next_posttrain_jsonl.py` + `_desktop_lib/grounded_chat_slices.py`, manifest `F:\shale-data\v7\posttrain_v9_manifest.json`):**
+  - `sft/sft_v7_balanced_v9.jsonl`: **`75,217` rows** (`63.09 MB`, `sha256: 75c9789d...`) — **`multi_turn=4,860`** (`+3,000` cached val-disjoint `stanfordnlp/coqa` train + `+1,500` RAG multi-turn; **12×** Wave 15), **`pretrain_replay=3,078`**, **`nocontext_abstain=400`** (12+ diverse phrasings), **`format_compliance=350`**, **`parametric_trivia=250`**, scrubbed `27` dropped + `10` stripped AI boilerplate, `39` truncated openers, `3` calc tags.
+  - `orpo_v7_v7.jsonl`: **`22,992` pairs** (`29.71 MB`, `sha256: 7700ceb6...`) — **`hard_ctx_refusals_remaining=0`** (`140` dropped), `+200` no-context abstention, `+150` false-premise refusal-rejected, `+12` anti-boilerplate (`rag_ctx=3,486`, **`ans=96.0%`**).
+  - `rlvr/rag_abstain_rlvr_v2.jsonl`: **`1,500` items** (`1.93 MB`, `sha256: 86725416...`) — **`1,350` answerable (`90.0%`) / `150` unanswerable (`10.0%`)**.
+- **Updated pre-training linter (`scripts/harness/lint_post_data.py`):** Added `ai_bp` check (`AI_BOILERPLATE_RE`). Both `sft_v7_balanced_v9.jsonl` and `orpo_v7_v7.jsonl` **PASS** with **`0` across all 13 checks** (`bad=0, odd_fences=0, eot_lit=0, calc_tags=0, orphan_ctx=0, conf_bleed=0, unclosed_think=0, forum_meta=0, trunc_opener=0, mc_leak=0, ai_bp=0, leaks=0`).

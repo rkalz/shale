@@ -18,7 +18,9 @@ _PUNCT_TABLE = str.maketrans("", "", string.punctuation)
 _REFUSAL_RE = re.compile(
     r"(provided context does not|not enough information|cannot answer|"
     r"does not mention|not mentioned in the|context doesn'?t contain|"
-    r"insufficient (?:information|context)|not stated in the (?:provided )?context)",
+    r"insufficient (?:information|context)|not stated in the (?:provided )?context|"
+    r"i do not have enough information|i don'?t have enough information|"
+    r"no information about|unable to verify|not verifiable|cannot confirm|no record of)",
     re.IGNORECASE,
 )
 _HEADER_ECHO_RE = re.compile(
@@ -84,7 +86,7 @@ def verify_rag_grounded(
     is_ref = bool(_REFUSAL_RE.search(answer))
     if answerable:
         if is_ref:
-            return round(-0.5 + fmt_delta, 4), False, "false_refusal"
+            return round(-1.0 + fmt_delta, 4), False, "false_refusal"
         if _HEADER_ECHO_RE.match(answer):
             return round(-0.75 + fmt_delta, 4), False, "header_echo"
         if any(_contains_alias(answer, a) for a in gold_aliases if a and a.strip()):
@@ -95,17 +97,18 @@ def verify_rag_grounded(
         return round(-1.0 + fmt_delta, 4), False, "wrong_answer"
 
     if is_ref:
-        return round(0.5 + fmt_delta, 4), True, "calibrated_abstain"
+        return round(0.25 + fmt_delta, 4), True, "calibrated_abstain"
     return round(-1.0 + fmt_delta, 4), False, "hallucination"
 
 
 def _run_self_test() -> int:
     cases = [
         ("grounded_match", "Joe Biden won the 2020 US election.", ["Joe Biden"], True, False, 1.0, True),
-        ("false_refusal", "The provided context does not contain enough information.", ["Joe Biden"], True, False, -0.5, False),
+        ("false_refusal", "The provided context does not contain enough information.", ["Joe Biden"], True, False, -1.0, False),
         ("header_echo", "[Wiki | PlayStation 2]", ["March 2000"], True, False, -0.75, False),
         ("wrong_answer", "Donald Trump won the election.", ["Joe Biden"], True, False, -1.0, False),
-        ("calibrated_abstain", "The provided context does not mention that detail.", [], False, False, 0.5, True),
+        ("calibrated_abstain", "The provided context does not mention that detail.", [], False, False, 0.25, True),
+        ("calibrated_abstain", "I don't have enough information to confirm that.", [], False, False, 0.25, True),
         ("hallucination", "It was released in 1998.", [], False, False, -1.0, False),
     ]
     for exp_tag, resp, aliases, answ, req_t, exp_r, exp_ok in cases:
