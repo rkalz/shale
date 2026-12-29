@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import gzip
 import heapq
 import json
 import time
@@ -152,11 +153,12 @@ def _fetch_wiki_vital_leads(cache_path: Path) -> List[Tuple[str, str]]:
 
 def build_rag_wiki_2026_v2(
     wiki_mb: float = 0.0,
-    t2_cap: int = 280_000,
-    t3_cap: int = 100_000,
+    t2_cap: int = 800_000,
+    t3_cap: int = 220_000,
     lead_max_chars: int = 768,
-    sec_article_cap: int = 50_000,
+    sec_article_cap: int = 80_000,
     max_secs_per_article: int = 3,
+    t2b_cap: int = 50_000,
 ) -> Dict[str, object]:
     """Build clean Wikipedia lead + continuation + infobox + key-section pack."""
     import pyarrow.parquet as pq  # type: ignore
@@ -277,6 +279,41 @@ def build_rag_wiki_2026_v2(
             seen_titles.add(tl)
             passages.append(rec)
     log(f"  [WIKI] Tier 2 kept: {len(t2_heap):,} enwiki26 leads")
+
+    wm_path = V7_DIR / "raw" / "cp_wikimedia_0000.json.gz"
+    t2b_kept = 0
+    if t2b_cap > 0 and wm_path.exists():
+        try:
+            with gzip.open(wm_path, "rt", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    if t2b_kept >= t2b_cap:
+                        break
+                    if '"wikipedia.com"' not in line:
+                        continue
+                    try:
+                        row = json.loads(line)
+                    except Exception:
+                        continue
+                    meta = row.get("metadata") or {}
+                    if meta.get("wiki") != "wikipedia.com":
+                        continue
+                    ti = str(meta.get("title") or "").strip()
+                    if not ti:
+                        continue
+                    tl = ti.lower()
+                    if tl in seen_titles or tl.startswith(WIKI_SKIP_PREFIXES) or "(disambiguation)" in tl:
+                        continue
+                    tx = str(row.get("text") or "").replace("\r", "").strip()
+                    if tx.startswith(ti):
+                        tx = tx[len(ti):].lstrip(" \t\n")
+                    chunks = split_wiki_lead_chunks(ti, tx, max_chars=lead_max_chars, max_chunks=1)
+                    if chunks:
+                        seen_titles.add(tl)
+                        passages.append(chunks[0])
+                        t2b_kept += 1
+        except Exception as e:
+            log(f"  [WIKI-T2B] Skipping {wm_path.name}: {e}")
+    log(f"  [WIKI] Tier 2b kept: {t2b_kept:,} cp_wikimedia English Wikipedia leads")
 
     t3_heap: List[Tuple[int, str, str]] = []
     t3_seen: Set[str] = set()

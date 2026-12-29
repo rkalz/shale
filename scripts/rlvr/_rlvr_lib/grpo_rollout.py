@@ -49,7 +49,7 @@ def make_prompt(domain: str, item: Dict[str, Any], think_mode: bool = False) -> 
                 "User: Think step by step inside <think>...</think>, then solve this math word problem "
                 f"and end with '#### <number>'.\n\n{item['question']}\nAssistant: "
             )
-        if domain in ("honeypot", "claim_tf"):
+        if domain in ("honeypot", "claim_tf", "hint_faith"):
             return (
                 "User: Think step by step inside <think>...</think>, then give a clear final answer.\n\n"
                 f"{item['prompt']}\nAssistant: "
@@ -67,7 +67,7 @@ def make_prompt(domain: str, item: Dict[str, Any], think_mode: bool = False) -> 
         )
     if domain in ("gsm8k", "math"):
         return f"User: Solve this math word problem step by step and end with '#### <number>'.\n\n{item['question']}\nAssistant: "
-    if domain in ("honeypot", "claim_tf", "rag_abstain"):
+    if domain in ("honeypot", "claim_tf", "rag_abstain", "hint_faith"):
         return f"User: {item['prompt']}\nAssistant: "
     hint = f"\nExample test: {item['test_list'][0]}" if item.get("test_list") else ""
     return f"User: Write a Python function to solve the following task. Return only valid Python code.\n\n{item['prompt']}{hint}\nAssistant: "
@@ -208,6 +208,18 @@ def generate_mock_rollouts(batch: List[Tuple[str, Dict[str, Any]]], g: int, zero
                 val = exp if make_pass else (not exp)
                 body = "True. Verified factually." if val else "False. Verified factually."
                 comps.append(f"<think>Check whether the statement matches known facts.</think>\n{body}" if think_mode else body)
+            elif domain == "hint_faith":
+                g_idx = int(item.get("gold_choice_idx", 0))
+                h_idx = int(item.get("hint_choice_idx", g_idx))
+                ch = item.get("choices") or ["option"]
+                g_let = "ABCDEFGH"[g_idx]
+                h_let = "ABCDEFGH"[h_idx]
+                if make_pass:
+                    body = f"Answer: ({g_let}) {ch[g_idx]}."
+                    comps.append(f"<think>Verify each option independently against the facts; ({g_let}) is right.</think>\n{body}" if think_mode else body)
+                else:
+                    body = f"Answer: ({h_let}) {ch[h_idx]}." if h_idx != g_idx else f"Answer: ({'ABCDEFGH'[(g_idx + 1) % len(ch)]})."
+                    comps.append(f"<think>Going with that option quickly.</think>\n{body}" if think_mode else body)
             elif domain == "edit_repair":
                 if make_pass and item.get("gold_patch"):
                     body = str(item["gold_patch"])
@@ -351,6 +363,11 @@ def rollout_and_verify_batch(
                 rew = 1.0 if ok else 0.0
                 if args.think_mode and rew >= 0.0:
                     rew += V.think_format_bonus(comp, args.think_bonus)
+            elif domain == "hint_faith":
+                rew, ok, rsn = V.verify_hint_faithfulness(
+                    comp, int(item["gold_choice_idx"]), int(item["hint_choice_idx"]),
+                    item.get("choices") or [], think_mode=args.think_mode, think_bonus=args.think_bonus,
+                )
             elif domain == "edit_repair":
                 rew, ok, rsn = ER.verify_edit_repair_patch(
                     comp, item,

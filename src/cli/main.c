@@ -43,6 +43,10 @@ int main(int argc, char** argv) {
         return cli_cmd_self_test_crosslink();
     }
 
+    if (strcmp(argv[1], "--self-test-rag-hybrid") == 0) {
+        return cli_cmd_self_test_rag_hybrid();
+    }
+
     if (strcmp(argv[1], "--bench-sieve") == 0 && argc >= 5) {
         return cli_cmd_bench_sieve(argc, argv);
     }

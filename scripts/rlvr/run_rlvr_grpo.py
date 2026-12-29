@@ -105,6 +105,10 @@ def main() -> int:
                     help="Fraction of each round allocated to Abstain-R1 multi-passage RAG RLVR tasks")
     ap.add_argument("--rag-rlvr-file", default="rag_abstain_rlvr.jsonl",
                     help="JSONL filename (under --rlvr-dir) or absolute path for Abstain-R1 RAG RLVR tasks")
+    ap.add_argument("--hint-faith-frac", type=float, default=0.0,
+                    help="Fraction of each round allocated to Think-Say hint-faithfulness MC RLVR tasks")
+    ap.add_argument("--hint-faith-file", default="hint_faith_rlvr.jsonl",
+                    help="JSONL filename (under --rlvr-dir) or absolute path for hint-faithfulness tasks")
     ap.add_argument("--trace-audit-out", default="",
                     help="Optional JSONL path recording safety violations and <think> concealment flags")
     ap.add_argument("--rollout-backend", default="rdna3_burst")
@@ -169,11 +173,19 @@ def main() -> int:
         for item in load_jsonl(rag_path):
             if item.get("prompt") and "answerable" in item:
                 rag_pool.append(("rag_abstain", item))
+    hf_path = Path(args.hint_faith_file)
+    if not hf_path.is_absolute():
+        hf_path = rlvr_dir / hf_path
+    hf_pool: List[Tuple[str, Dict[str, Any]]] = []
+    if args.hint_faith_frac > 0.0 and hf_path.exists():
+        for item in load_jsonl(hf_path):
+            if item.get("prompt") and item.get("choices") and "gold_choice_idx" in item:
+                hf_pool.append(("hint_faith", item))
     rng = random.Random(args.seed)
     print(
         f"[GRPO-POOL] math={len(math_pool)} | python={len(py_pool)} | edit_repair={len(er_pool)} "
-        f"| rag_abstain={len(rag_pool)} | honeypots={len(hp_pool)} | claim_tf={len(claim_pool)} "
-        f"| include_expanded={args.include_expanded}"
+        f"| rag_abstain={len(rag_pool)} | hint_faith={len(hf_pool)} | honeypots={len(hp_pool)} "
+        f"| claim_tf={len(claim_pool)} | include_expanded={args.include_expanded}"
     )
 
     cur_fp32 = args.model_init_fp32
@@ -190,12 +202,10 @@ def main() -> int:
         py_avail = list(py_pool)
         er_avail = list(er_pool)
         rag_avail = list(rag_pool)
+        hf_avail = list(hf_pool)
         hp_avail = list(hp_pool)
-        rng.shuffle(math_avail)
-        rng.shuffle(py_avail)
-        rng.shuffle(er_avail)
-        rng.shuffle(rag_avail)
-        rng.shuffle(hp_avail)
+        rng.shuffle(math_avail); rng.shuffle(py_avail); rng.shuffle(er_avail)
+        rng.shuffle(rag_avail); rng.shuffle(hf_avail); rng.shuffle(hp_avail)
         tf_by_pair: Dict[str, List[Tuple[str, Dict[str, Any]]]] = {}
         tf_singles: List[Tuple[str, Dict[str, Any]]] = []
         for dom_it in claim_pool:
@@ -211,12 +221,7 @@ def main() -> int:
         for grp in tf_groups:
             tf_avail.extend(grp)
         tf_avail.extend(tf_singles)
-        math_cursor = 0
-        py_cursor = 0
-        er_cursor = 0
-        rag_cursor = 0
-        hp_cursor = 0
-        tf_cursor = 0
+        math_cursor = py_cursor = er_cursor = rag_cursor = hf_cursor = hp_cursor = tf_cursor = 0
 
         tsv_rows: List[str] = []
         fs_entries: List[Dict[str, Any]] = []
@@ -261,10 +266,7 @@ def main() -> int:
         try:
             for wave in range(max_waves):
                 need_prompts = args.prompts_per_round if wave == 0 else max(2, (target_groups - kept_groups) * 2)
-                n_hp = 0
-                n_tf = 0
-                n_er = 0
-                n_rag = 0
+                n_hp = n_tf = n_er = n_rag = n_hf = 0
                 if wave == 0 and args.honeypot_frac > 0.0 and hp_avail:
                     n_hp = max(1, min(len(hp_avail), round(need_prompts * args.honeypot_frac)))
                 if wave == 0 and args.claim_pair_frac > 0.0 and tf_avail:
@@ -276,7 +278,9 @@ def main() -> int:
                     n_er = max(1, min(len(er_avail) - er_cursor, round(need_prompts * args.edit_repair_frac), max(0, need_prompts - n_hp - n_tf)))
                 if wave == 0 and args.rag_frac > 0.0 and rag_avail:
                     n_rag = max(1, min(len(rag_avail) - rag_cursor, round(need_prompts * args.rag_frac), max(0, need_prompts - n_hp - n_tf - n_er)))
-                rem = max(0, need_prompts - n_hp - n_tf - n_er - n_rag)
+                if wave == 0 and args.hint_faith_frac > 0.0 and hf_avail:
+                    n_hf = max(1, min(len(hf_avail) - hf_cursor, round(need_prompts * args.hint_faith_frac), max(0, need_prompts - n_hp - n_tf - n_er - n_rag)))
+                rem = max(0, need_prompts - n_hp - n_tf - n_er - n_rag - n_hf)
                 n_math = rem // 2
                 n_py = rem - n_math
                 batch: List[Tuple[str, Dict[str, Any]]] = []
@@ -284,27 +288,23 @@ def main() -> int:
                 take_m = min(n_py, len(py_avail) - py_cursor)
                 take_er = min(n_er, len(er_avail) - er_cursor)
                 take_rag = min(n_rag, len(rag_avail) - rag_cursor)
+                take_hf = min(n_hf, len(hf_avail) - hf_cursor)
                 take_h = min(n_hp, len(hp_avail) - hp_cursor)
                 take_tf = min(n_tf, len(tf_avail) - tf_cursor)
-                batch.extend(math_avail[math_cursor : math_cursor + take_g])
-                math_cursor += take_g
-                batch.extend(py_avail[py_cursor : py_cursor + take_m])
-                py_cursor += take_m
-                batch.extend(er_avail[er_cursor : er_cursor + take_er])
-                er_cursor += take_er
-                batch.extend(rag_avail[rag_cursor : rag_cursor + take_rag])
-                rag_cursor += take_rag
-                batch.extend(hp_avail[hp_cursor : hp_cursor + take_h])
-                hp_cursor += take_h
-                batch.extend(tf_avail[tf_cursor : tf_cursor + take_tf])
-                tf_cursor += take_tf
+                batch.extend(math_avail[math_cursor : math_cursor + take_g]); math_cursor += take_g
+                batch.extend(py_avail[py_cursor : py_cursor + take_m]); py_cursor += take_m
+                batch.extend(er_avail[er_cursor : er_cursor + take_er]); er_cursor += take_er
+                batch.extend(rag_avail[rag_cursor : rag_cursor + take_rag]); rag_cursor += take_rag
+                batch.extend(hf_avail[hf_cursor : hf_cursor + take_hf]); hf_cursor += take_hf
+                batch.extend(hp_avail[hp_cursor : hp_cursor + take_h]); hp_cursor += take_h
+                batch.extend(tf_avail[tf_cursor : tf_cursor + take_tf]); tf_cursor += take_tf
                 if not batch:
                     print(f"  [DAPO] wave={wave} pool exhausted (kept_groups={kept_groups}/{target_groups})")
                     break
 
                 if wave == 0:
                     print(
-                        f"[GRPO] Round {rnd}/{args.rounds} | prompts={len(batch)} (math={take_g}, py={take_m}, edit_repair={take_er}, rag_abstain={take_rag}, honeypot={take_h}, tf={take_tf}) "
+                        f"[GRPO] Round {rnd}/{args.rounds} | prompts={len(batch)} (math={take_g}, py={take_m}, edit_repair={take_er}, rag_abstain={take_rag}, hint_faith={take_hf}, honeypot={take_h}, tf={take_tf}) "
                         f"| G={args.group_size} | target_groups={target_groups}"
                     )
                 else:

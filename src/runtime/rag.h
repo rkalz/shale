@@ -40,6 +40,17 @@ void sil_rag_free(SilRagIndex* idx);
  * Returns the number of passages written (0 if no query terms matched). */
 int sil_rag_query(const SilRagIndex* idx, const char* query, int top_k, char* out_buf, size_t out_cap);
 
+/* Hybrid BM25F + Binary/Int8 Dense Retrieval using Reciprocal Rank Fusion (SILRAG v2).
+ * Falls back cleanly to sil_rag_query() when q_vec is NULL or the index is v1 (no dense vectors). */
+int sil_rag_query_hybrid(const SilRagIndex* idx, const char* query,
+                         const float* q_vec, int q_dim, int top_k,
+                         char* out_buf, size_t out_cap);
+
+/* Saves an in-memory index with attached float document embeddings as SILRAG v2
+ * (quantized 1-bit binary Hamming vectors + optional symmetric int8 rescore vectors). */
+int sil_rag_save_v2(const SilRagIndex* idx, const char* path,
+                    const float* doc_vecs, int dim, int store_int8, uint32_t rrf_k);
+
 /* Returns 1 if the query is a greeting, self-reference, or pure creative request that should skip RAG. */
 int sil_rag_should_skip_query(const char* query);
 

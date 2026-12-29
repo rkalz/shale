@@ -2,6 +2,7 @@
 #define SIL_RAG_INTERNAL_H
 
 #include "runtime/rag.h"
+#include "runtime/rag_hybrid.h"
 #include "core/platform.h"
 
 #include <math.h>
@@ -120,6 +121,14 @@ struct SilRagIndex {
     char**       fence_keys;
     uint16_t*    fence_klens;
 
+    /* Optional SILRAG v2 dense vector sections (zero-copy mmap/slab pointers) */
+    uint32_t        vec_dim;
+    uint32_t        vec_flags;
+    uint32_t        rrf_k;
+    const uint64_t* bin_vecs;
+    const int8_t*   int8_vecs;
+    const float*    int8_scales;
+
     int          is_mmap;
     SilMmapFile  mf;
     uint8_t*     slab;
@@ -176,6 +185,8 @@ size_t       uleb128_encode(uint32_t v, uint8_t* out);
 uint32_t     uleb128_decode(const uint8_t* buf, size_t buf_len, size_t* pos_io);
 SilRagIndex* rag_bind_buffer(const uint8_t* base, uint64_t fsz, int is_mmap,
                              const SilMmapFile* mf, uint8_t* slab);
+int          rag_write_v1_or_v2(const SilRagIndex* idx, const char* path,
+                                const float* doc_vecs, int dim, int store_int8, uint32_t rrf_k);
 
 /* rag_stream.c */
 int      rag_fseek64(FILE* f, uint64_t off);

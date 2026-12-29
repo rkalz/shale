@@ -27,6 +27,7 @@ if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
 
 from _desktop_lib.pipeline_helpers import (  # noqa: E402
+    build_branch_think_grpo_cmd,
     parse_weight_grid,
     run_posttrain_extra_gates,
     run_ties_merge_sweep,
@@ -147,11 +148,13 @@ def main() -> int:
     ap.add_argument("--run-tag", default="w16")
     ap.add_argument("--base-fp32", default="", help="Override base FP32 checkpoint path")
     ap.add_argument("--anneal-tok", default="pretrain_v7_wave16_anneal_32k.siltok")
-    ap.add_argument("--sft-file", default="sft/sft_v7_balanced_v9.jsonl")
+    ap.add_argument("--sft-file", default="sft/sft_v7_balanced_v10.jsonl")
     ap.add_argument("--orpo-file", default="orpo_v7_v7.jsonl")
-    ap.add_argument("--think-sft-file", default="sft/sft_think_v3.jsonl")
+    ap.add_argument("--think-sft-file", default="sft/sft_think_v4.jsonl")
     ap.add_argument("--hybrid-file", default="sft/sft_hybrid_think_v4.jsonl")
     ap.add_argument("--rag-rlvr-file", default="rag_abstain_rlvr_v2.jsonl")
+    ap.add_argument("--hint-faith-file", default="hint_faith_rlvr.jsonl")
+    ap.add_argument("--hint-faith-frac", type=float, default=0.08)
     ap.add_argument("--ood-val-file", default="val_v7_ood.txt")
     ap.add_argument("--stages", default="posttrain", help="Comma-separated subset, 'posttrain', or 'all'")
     ap.add_argument("--cooldown-steps", type=int, default=2250)
@@ -206,6 +209,7 @@ def main() -> int:
     think_data = data / "v7" / args.think_sft_file
     hybrid_data = data / "v7" / args.hybrid_file
     abstain_rlvr = data / "rlvr" / args.rag_rlvr_file
+    hint_faith_rlvr = data / "rlvr" / args.hint_faith_file
     claim_rlvr = data / "rlvr" / "claim_pairs_rlvr.jsonl"
     rag_open = data / "rag_open_v7.silrag"
     eval_qa_dir = data / "evals" / "qa"
@@ -244,6 +248,7 @@ def main() -> int:
         (args.think_sft_file, think_data, True),
         (args.hybrid_file, hybrid_data, True),
         (args.rag_rlvr_file, abstain_rlvr, True),
+        (args.hint_faith_file, hint_faith_rlvr, True),
         ("claim_pairs_rlvr.jsonl", claim_rlvr, True),
         ("rag_open_v7.silrag", rag_open, True),
         ("evals/qa/manifest_qa.json", eval_qa_dir / "manifest_qa.json", True),
@@ -362,25 +367,13 @@ def main() -> int:
         )
         _run_cmd(
             f"branch_think CREMA RLVR ({args.grpo_rounds}x{args.grpo_steps_per_round}, beta={args.crema_beta})",
-            [
-                sys.executable, "scripts/rlvr/run_rlvr_grpo.py",
-                "--shale", shale,
-                "--model-init-fp32", f"{think_sft_pfx}_fp32.sil",
-                "--model-rollout", f"{think_sft_pfx}_t158.sil",
-                "--bpe", str(bpe),
-                "--rlvr-dir", str(data / "rlvr"),
-                "--out-dir", str(grpo_dir),
-                "--rounds", str(args.grpo_rounds),
-                "--prompts-per-round", "48", "--group-size", "8",
-                "--steps-per-round", str(args.grpo_steps_per_round),
-                "--batch", "2", "--seq-len", "2048", "--grad-accum", "8", "--rope-theta", pt_theta,
-                "--rollout-backend", "rdna3_burst", "--include-expanded",
-                "--rag-frac", "0.20", "--rag-rlvr-file", str(abstain_rlvr),
-                "--edit-repair-frac", "0.10", "--honeypot-frac", "0.08", "--claim-pair-frac", "0.08",
-                "--sft-anchor-file", str(sft_data), "--sft-anchor-count", "32",
-                "--think-mode", "--tokens", "512", "--crema", "--crema-beta", str(args.crema_beta),
-                "--lr", "1e-5", *fr_flag, *(["--fs-opsd"] if args.fs_opsd else []),
-            ],
+            build_branch_think_grpo_cmd(
+                shale=shale, think_sft_pfx=think_sft_pfx, bpe=bpe, rlvr_dir=data / "rlvr",
+                grpo_dir=grpo_dir, abstain_rlvr=abstain_rlvr, hint_faith_rlvr=hint_faith_rlvr,
+                hint_faith_frac=args.hint_faith_frac, sft_data=sft_data,
+                grpo_rounds=args.grpo_rounds, grpo_steps_per_round=args.grpo_steps_per_round,
+                pt_theta=pt_theta, crema_beta=args.crema_beta, fr_flag=fr_flag, fs_opsd=args.fs_opsd,
+            ),
             repo, args.dry_run,
         )
         if qa_gate:

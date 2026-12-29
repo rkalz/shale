@@ -240,3 +240,47 @@ def run_posttrain_extra_gates(
         if use_srv:
             n_cmd.append("--spawn-server")
         run_cmd("eval: niah4096 (4K context gate)", n_cmd, repo, dry_run)
+
+
+def build_branch_think_grpo_cmd(
+    *,
+    shale: str,
+    think_sft_pfx: Path,
+    bpe: Path,
+    rlvr_dir: Path,
+    grpo_dir: Path,
+    abstain_rlvr: Path,
+    hint_faith_rlvr: Path,
+    hint_faith_frac: float,
+    sft_data: Path,
+    grpo_rounds: int,
+    grpo_steps_per_round: int,
+    pt_theta: str,
+    crema_beta: float,
+    fr_flag: List[str],
+    fs_opsd: bool,
+) -> List[str]:
+    """Build the `run_rlvr_grpo.py` command for the parallel Think+RLVR branch."""
+    cmd = [
+        sys.executable, "scripts/rlvr/run_rlvr_grpo.py",
+        "--shale", shale,
+        "--model-init-fp32", f"{think_sft_pfx}_fp32.sil",
+        "--model-rollout", f"{think_sft_pfx}_t158.sil",
+        "--bpe", str(bpe),
+        "--rlvr-dir", str(rlvr_dir),
+        "--out-dir", str(grpo_dir),
+        "--rounds", str(grpo_rounds),
+        "--prompts-per-round", "48", "--group-size", "8",
+        "--steps-per-round", str(grpo_steps_per_round),
+        "--batch", "2", "--seq-len", "2048", "--grad-accum", "8", "--rope-theta", pt_theta,
+        "--rollout-backend", "rdna3_burst", "--include-expanded",
+        "--rag-frac", "0.20", "--rag-rlvr-file", str(abstain_rlvr),
+        "--edit-repair-frac", "0.10", "--honeypot-frac", "0.08", "--claim-pair-frac", "0.08",
+        "--hint-faith-frac", f"{hint_faith_frac:g}", "--hint-faith-file", str(hint_faith_rlvr),
+        "--sft-anchor-file", str(sft_data), "--sft-anchor-count", "32",
+        "--think-mode", "--tokens", "512", "--crema", "--crema-beta", str(crema_beta),
+        "--lr", "1e-5", *fr_flag,
+    ]
+    if fs_opsd:
+        cmd.append("--fs-opsd")
+    return cmd

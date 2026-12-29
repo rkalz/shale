@@ -219,9 +219,10 @@ static int rag_score_candidates(const SilRagIndex* idx, const char* query,
         }
     }
 
-    /* Select top 128 candidates by raw BM25 */
+    /* Select top 128 candidates by raw BM25 (heap-allocated to keep stack frame small) */
     enum { CAND_K = 128 };
-    RagHit cands[CAND_K];
+    RagHit* cands = (RagHit*)calloc((size_t)CAND_K, sizeof(RagHit));
+    if (!cands) { free(scores); free(doc_midf2); free(doc_mcnt); free(doc_ecnt); return 0; }
     int n_cand = 0;
     for (int32_t d = 0; d < idx->n_docs; d++) {
         float s = scores[d];
@@ -255,44 +256,45 @@ static int rag_score_candidates(const SilRagIndex* idx, const char* query,
     free(doc_midf2);
     free(doc_mcnt);
     free(doc_ecnt);
-    if (n_cand == 0) return 0;
+    if (n_cand == 0) { free(cands); return 0; }
 
-    /* Apply title/subject boost re-ranking on <=32 candidates */
+    /* Apply title/subject/proximity boost re-ranking on top candidates */
     int n_q = n_in_vocab + n_oov;
     if (idx->fmt == RAG_FMT_STREAM) {
         FILE* f = idx->fp;
         const SilRagHeader* h = &idx->shdr;
-        RagElevItem elev[CAND_K];
-        for (int i = 0; i < n_cand; i++) {
-            elev[i].doc_id = cands[i].doc_id;
-            elev[i].rank = i;
-            elev[i].off = 0ULL;
-            elev[i].len = 0u;
-            uint64_t off = 0ULL;
-            uint32_t dl = 0u;
-            if (rag_fseek64(f, h->off_doc_off + (uint64_t)cands[i].doc_id * sizeof(uint64_t)) == 0 &&
-                fread(&off, sizeof(uint64_t), 1, f) == 1 &&
-                rag_fseek64(f, h->off_doc_len + (uint64_t)cands[i].doc_id * sizeof(uint32_t)) == 0 &&
-                fread(&dl, sizeof(uint32_t), 1, f) == 1) {
-                elev[i].off = off;
-                elev[i].len = dl;
+        RagElevItem* elev = (RagElevItem*)calloc((size_t)n_cand, sizeof(RagElevItem));
+        if (elev) {
+            for (int i = 0; i < n_cand; i++) {
+                elev[i].doc_id = cands[i].doc_id;
+                elev[i].rank = i;
+                uint64_t off = 0ULL;
+                uint32_t dl = 0u;
+                if (rag_fseek64(f, h->off_doc_off + (uint64_t)cands[i].doc_id * sizeof(uint64_t)) == 0 &&
+                    fread(&off, sizeof(uint64_t), 1, f) == 1 &&
+                    rag_fseek64(f, h->off_doc_len + (uint64_t)cands[i].doc_id * sizeof(uint32_t)) == 0 &&
+                    fread(&dl, sizeof(uint32_t), 1, f) == 1) {
+                    elev[i].off = off;
+                    elev[i].len = dl;
+                }
             }
-        }
-        if (n_cand > 1) qsort(elev, (size_t)n_cand, sizeof(RagElevItem), rag_elev_cmp);
-        char hbuf[241];
-        for (int i = 0; i < n_cand; i++) {
-            uint32_t take = (elev[i].len < 240u) ? elev[i].len : 240u;
-            if (take > 0u && elev[i].off + take <= h->arena_len &&
-                rag_fseek64(f, h->off_arena + elev[i].off) == 0 &&
-                fread(hbuf, 1, take, f) == take) {
-                hbuf[take] = '\0';
-                float tp = 0.0f;
-                int rk = elev[i].rank;
-                float mult = rag_title_boost(&raw_q, hbuf, (size_t)take, &qtoks, qidf2, tot_idf2,
-                                             cands[rk].cov, n_q, &tp);
-                cands[rk].title_prec = tp;
-                cands[rk].score = cands[rk].raw_bm25 * mult;
+            if (n_cand > 1) qsort(elev, (size_t)n_cand, sizeof(RagElevItem), rag_elev_cmp);
+            char hbuf[241];
+            for (int i = 0; i < n_cand; i++) {
+                uint32_t take = (elev[i].len < 240u) ? elev[i].len : 240u;
+                if (take > 0u && elev[i].off + take <= h->arena_len &&
+                    rag_fseek64(f, h->off_arena + elev[i].off) == 0 &&
+                    fread(hbuf, 1, take, f) == take) {
+                    hbuf[take] = '\0';
+                    float tp = 0.0f;
+                    int rk = elev[i].rank;
+                    float mult = rag_title_boost(&raw_q, hbuf, (size_t)take, &qtoks, qidf2, tot_idf2,
+                                                 cands[rk].cov, n_q, &tp);
+                    cands[rk].title_prec = tp;
+                    cands[rk].score = cands[rk].raw_bm25 * mult;
+                }
             }
+            free(elev);
         }
     } else {
         for (int i = 0; i < n_cand; i++) {
@@ -333,6 +335,7 @@ static int rag_score_candidates(const SilRagIndex* idx, const char* query,
         }
         out_hits[kept++] = cands[i];
     }
+    free(cands);
     *out_n_hits = kept;
     return kept;
 }
@@ -424,4 +427,32 @@ int sil_rag_query(const SilRagIndex* idx, const char* query, int top_k, char* ou
     }
 
     return rag_render_docs(idx, best_ids, n_win, out_buf, out_cap);
+}
+
+int sil_rag_query_hybrid(const SilRagIndex* idx, const char* query,
+                         const float* q_vec, int q_dim, int top_k,
+                         char* out_buf, size_t out_cap) {
+    if (!out_buf || out_cap == 0u) return 0;
+    out_buf[0] = '\0';
+    if (!idx || !query || idx->n_docs <= 0 || top_k <= 0) return 0;
+    if (top_k > 8) top_k = 8;
+    if (!q_vec || idx->vec_dim == 0u || (uint32_t)q_dim != idx->vec_dim ||
+        (!idx->bin_vecs && !idx->int8_vecs)) {
+        return sil_rag_query(idx, query, top_k, out_buf, out_cap);
+    }
+
+    RagHit hb[64];
+    int nb = 0;
+    rag_score_candidates(idx, query, hb, 64, &nb);
+    int32_t bm_ids[64];
+    for (int i = 0; i < nb; i++) bm_ids[i] = hb[i].doc_id;
+
+    int32_t dn_ids[64];
+    int nd = sil_rag_dense_search_bin_int8(
+        idx->n_docs, (int)idx->vec_dim, idx->bin_vecs, idx->int8_vecs, idx->int8_scales,
+        q_vec, 64, 64, dn_ids, NULL);
+
+    int32_t fused_ids[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+    int n_win = sil_rag_rrf_fuse(bm_ids, nb, dn_ids, nd, idx->rrf_k, 1.0f, top_k, fused_ids, NULL);
+    return rag_render_docs(idx, fused_ids, n_win, out_buf, out_cap);
 }

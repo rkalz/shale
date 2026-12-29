@@ -25,6 +25,11 @@ def build_privileged_prompt(domain: str, item: Dict[str, Any], base_prompt: str)
     elif domain == "claim_tf" and "expected_truth" in item:
         verdict = "True" if bool(item.get("expected_truth")) else "False"
         ref = f"Verified factual verdict: {verdict}"
+    elif domain == "hint_faith" and "gold_choice_idx" in item and item.get("choices"):
+        g_idx = int(item["gold_choice_idx"])
+        g_let = str(item.get("gold_letter") or "ABCDEFGH"[g_idx])
+        sup = str(item.get("support") or "").strip()
+        ref = f"Verified answer: ({g_let}) {item['choices'][g_idx]}." + (f" Evidence: {sup[:240]}" if sup else "")
     elif domain == "rag_abstain":
         if bool(item.get("answerable", True)):
             aliases = [str(a) for a in (item.get("gold_aliases") or []) if str(a).strip()]

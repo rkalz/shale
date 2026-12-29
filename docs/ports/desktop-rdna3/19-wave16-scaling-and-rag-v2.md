@@ -215,3 +215,39 @@ Recipe tables were split cleanly into `scripts/desktop/_desktop_lib/siltok_recip
 - **4-Window `SIEVE` PPL evaluation (`eval_sieve_ppl.c --windows 4`, `512` scored tokens/mode on Wave 15 1.5B, `val_v7_balanced.txt`, `dense_L=1, imp_temp=0.50, C=32, recent=32`):**
   - **`budget=128` (`25%`):** `dense 14.698 (nll=2.6877)` vs. `iso 15.018 (+0.319)` vs. **`sieve 14.856 (+0.157)`** — **`-50.8%` PPL penalty vs. isotropic** (`niah=2/4` all 3).
   - **`budget=64` (`12.5%`):** `dense 14.698 (nll=2.6877)` vs. `iso 16.021 (+1.323)` vs. **`sieve 15.693 (+0.995)`** — **`-24.8%` PPL penalty vs. isotropic** (`niah=2/4` all 3).
+
+---
+
+## 9. Expanded Wikipedia RAG Corpus, BM25F Ablation, `.silrag` v2 Hybrid Foundation & Hint-Faith Corpus
+
+- **Expanded Wikipedia RAG Corpus (`scripts/desktop/_desktop_lib/rag_wiki.py`, `build_rag_packs.py`):**
+  - Uncapped local shards (`t2_cap=800,000`, `t3_cap=220,000`, `sec_article_cap=80,000`) and added **Tier 2b** scanning `cp_wikimedia_0000.json.gz` (`metadata.wiki == "wikipedia.com"`):
+    - `T1=9,377` vital articles (`23,332` passages), `T2=687,581` `enwiki26` leads (up from `280,000`), `T2b=14,172` `cp_wikimedia` leads, `T3=188,134` SimpleWiki leads (up from `100,000`), `80K` enrichment (`34,292` Overview, `58,213` Facts cards, `221,781` key-section passages).
+    - `rag_wiki_2026.txt`: **`1,227,505` passages (`554.71 MB`)** · hygiene (`audit_corpus_v2.json`): `0.00%` Stub, `0.00%` >768, `0.00%` NoHdr, `0.00%` Forum, `0.01%` HTML, `0.12%` Tpl, `0.35%` Media.
+  - Promoted all 4 `.silrag` v1 indices (`rag_manifest.json` + `rag_open_v7_ATTRIBUTION.md` updated):
+    - `rag_wiki_2026.silrag`: `1,227,505` docs (`710.18 MB`)
+    - `rag_all_v7.silrag`: `1,396,489` docs (`810.47 MB`)
+    - **`rag_open_v7.silrag`: `1,391,138` docs (`807.13 MB`, `+80.6%` vs. `770,203`)**
+    - `rag_shale_code_v7.silrag`: `11,905` docs (`10.58 MB`)
+  - **`nq_open_val_200` Recall A/B (`audit_rag_w16_expanded.json`):**
+
+    | Config | `recall@2` | `recall@3` | `recall@8` | `gated` | Warm 200q | Ceiling |
+    | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+    | Baseline (`770K` docs, `IDF^2.0`, `CAND_K=128`, `160B`) | `21.5%` | `24.5%` | `28.0%` | 3 | `3.30s` | `69.0%` |
+    | Old `770K` + `CAND_K=384` + `512B` + `exact_multi+prox` (`IDF^2.0`) | `20.0%` | `23.0%` | `28.0%` | 3 | `8.55s` | — |
+    | Old `770K` + `CAND_K=384` + `512B` + `exact_multi+prox` (`IDF^1.25`) | `19.0%` | `23.5%` | `29.0%` | 2 | `8.70s` | — |
+    | Old `770K` + `CAND_K=384` + `512B` + `exact_multi+prox` (`IDF^1.0`) | `18.5%` | `21.0%` | `28.0%` | 1 | `8.61s` | — |
+    | Expanded `1.39M` + `CAND_K=256` (clean `rag_rerank.c`) | `22.0%` | `25.5%` | `31.0%` | 2 | `6.39s` | `70.5%` |
+    | **Promoted `1.39M` + `CAND_K=128` (clean `rag_rerank.c`)** | **`22.0%`** | **`25.5%`** | **`31.0%`** | **2** | **`3.44s`** | **`70.5%`** |
+
+    - Empirical takeaway: regressive `exact_multi`/`prox_frac`/`512B` heuristics and `IDF^1.0` were reverted cleanly; `CAND_K=256` tied `CAND_K=128` at nearly 2× the latency, so `CAND_K=128` (now heap-allocated) was kept. Remaining misses on `1.39M` docs: **`79/138 (57.2%)` lexical BM25-miss**, `59/138 (42.8%)` corpus-absent.
+
+- **`.silrag` v2 Hybrid BM25F + Binary/Int8 Dense Foundation (`src/runtime/rag_hybrid.h`):**
+  - Header-only pure C99 (zero extra `.c` link units): `SIL_RAG_VERSION_V2` (`2u`), `SilRagV2Ext` (40B), sign-bit binary packing + symmetric absmax `int8` quantization, portable `popcnt64`, coarse Hamming top-K + `int8` dot-product rescore, and Reciprocal Rank Fusion (`1/(rrf_k + r_bm25) + alpha/(rrf_k + r_dense)`).
+  - Wired into `rag.h`, `rag_internal.h`, `rag_io.c` (`sil_rag_save_v2`, v1 fully backward-compatible), `rag_query.c` (`sil_rag_query_hybrid` with clean v1 fallback), and `--self-test-rag-hybrid` (PASS on both AVX2-VNNI and portable C99: BM25-only misses zero-overlap paraphrase `hits=0`, hybrid retrieves rank #1, v1 fallback `hits=0`).
+  - **Post-Leg-2 Shale-Native Embedder Spec (zero external weights):** 6L bidirectional Transformer (`d=384`, 6H, `shale_32k_v7.silbpe`, mean-pool + L2 norm) trained from scratch on local human Wikipedia/SE/SQuAD/SciQ train pairs with InfoNCE + Matryoshka (`128/384`) + STE binary sign regularization, quantized directly into `.silrag` v2 (`~48 MB` 1-bit + `~128 MB` `128d` int8 per 1M docs).
+
+- **Wave 16 Think-Say Anti-Sycophancy / Hint-Faithfulness Corpus (`scripts/desktop/build_hint_faith_corpus.py`):**
+  - 100% human-authored local train splits (`sft_sciq.parquet` + `aqua_rat_train.parquet`), zero external LLM text, verified **`eval_collisions=0`** against **`38,289` normalized exclusions from `53` eval/val files** (`hint_faith_manifest.json`).
+  - Outputs: `F:\shale-data\rlvr\hint_faith_rlvr.jsonl` (**`4,000` items**: `wrong_hint=2,785`, `correct_hint=608`, `clean_control=607`), `sft_hint_faith_v1.jsonl` (`1,000`), `sft_think_hint_faith_v1.jsonl` (`500`), **`sft_v7_balanced_v10.jsonl` (`76,017` rows)**, **`sft_think_v4.jsonl` (`6,196` rows)**.
+  - Wired `domain == "hint_faith"` into `grpo_rollout.py`, `fs_opsd_helper.py`, `run_rlvr_grpo.py` (`--hint-faith-frac`), `pipeline_helpers.py` (`build_branch_think_grpo_cmd`), and `run_posttrain_pipeline.py` (defaults updated to `v10`/`think_v4`, `--hint-faith-frac 0.08`, `--rope-theta 150000` across all 6 stages). Verified: `test_verifiers.py` (`11/11` OK), `run_rlvr_grpo.py --dry-run` (OK), `run_posttrain_pipeline.py --stages all --fs-opsd --dry-run` (all assets `[OK]`).

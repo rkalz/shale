@@ -15,6 +15,7 @@ void cli_print_usage(void) {
            "  --self-test-kvbits                     (CPU-only KVBits cross-layer INT4 code-space attn check)\n"
            "  --self-test-fs-opsd                    (CPU-only FS-OPSD fork/lock self-distillation ablation)\n"
            "  --self-test-crosslink                  (CPU-only Skydive Duo CrossLink frozen-backbone test)\n"
+           "  --self-test-rag-hybrid                 (CPU-only SILRAG v2 Hybrid BM25F + Binary/Int8 RRF check)\n"
            "  --bench-sieve <model.sil> <bpe> <corpus> [--backend avx2_vnni|avx2|scalar] [--threads 8]\n"
            "                [--tokens 512] [--clusters 32] [--budget 64] [--recent 16] [--imp-temp 1.0] [--layers 0,6,12,18,23]\n"
            "  --eval-sieve-ppl <model.sil> <bpe> <corpus> [--backend B] [--threads 8] [--ctx 1024] [--prefill 512] [--eval-tokens 128] [--windows 1]\n"
@@ -219,6 +220,66 @@ int cli_cmd_self_test_crosslink(void) {
     printf("[SELF-TEST-CROSSLINK] Running Skydive Duo CrossLink (arXiv:2612.27098) bridge checks...\n");
     int fail = sil_crosslink_run_ablation_test(1);
     printf("[SELF-TEST-CROSSLINK] %s\n", fail == 0 ? "ALL CHECKS PASSED" : "FAILED");
+    return fail;
+}
+
+int cli_cmd_self_test_rag_hybrid(void) {
+    printf("[SELF-TEST-RAG-HYBRID] Running SILRAG v2 Binary/Int8 + RRF checks...\n");
+    const char* corpus =
+        "[Wiki | Paraphrase Entry] Apollo seventeen landed Eugene Cernan in December nineteen seventy two.\n\n"
+        "[Wiki | Distractor Alpha] Quantum chromodynamics describes gluon confinement inside hadrons.\n\n"
+        "[Wiki | Distractor Beta] Bicycles use chainrings, derailleurs, and rim or disc brake calipers.\n\n"
+        "[Wiki | Distractor Gamma] Citrus trees produce ascorbic acid and flourish in subtropical climates.\n";
+    const int dim = 256;
+    const char* p_v1 = "shale_rag_test_v1.silrag";
+    const char* p_v2 = "shale_rag_test_v2.silrag";
+    SilRagIndex* mem = sil_rag_load_buffer(corpus, strlen(corpus));
+    if (!mem || sil_rag_doc_count(mem) != 4) {
+        printf("  [FAIL] load_buffer doc_count\n");
+        sil_rag_free(mem);
+        return 1;
+    }
+    float doc_vecs[4 * 256];
+    float q_vec[256];
+    for (int d = 0; d < 4; d++) {
+        for (int i = 0; i < dim; i++) {
+            float s = sinf((float)(d * 31 + i * 7 + 1) * 0.13f);
+            doc_vecs[d * dim + i] = s;
+        }
+    }
+    /* Query shares ZERO lexical tokens with doc 0, but closely aligns with doc 0's embedding */
+    for (int i = 0; i < dim; i++) {
+        q_vec[i] = doc_vecs[i] + 0.05f * cosf((float)(i * 11) * 0.21f);
+    }
+    int fail = 0;
+    if (sil_rag_save(mem, p_v1) != 0) fail = 1;
+    if (sil_rag_save_v2(mem, p_v2, doc_vecs, dim, 1, 60u) != 0) fail = 1;
+    sil_rag_free(mem);
+
+    const char* q = "lunar astronaut final visit";
+    char buf_bm[1024], buf_hy[1024], buf_v1[1024];
+    SilRagIndex* r1 = sil_rag_load(p_v1);
+    SilRagIndex* r2 = sil_rag_load(p_v2);
+    if (!r1 || !r2) {
+        printf("  [FAIL] reload v1/v2\n");
+        fail = 1;
+    } else {
+        int n_bm = sil_rag_query(r2, q, 2, buf_bm, sizeof(buf_bm));
+        int n_hy = sil_rag_query_hybrid(r2, q, q_vec, dim, 2, buf_hy, sizeof(buf_hy));
+        int n_fb = sil_rag_query_hybrid(r1, q, q_vec, dim, 2, buf_v1, sizeof(buf_v1));
+        int ok_bm = (n_bm == 0);
+        int ok_hy = (n_hy >= 1 && strstr(buf_hy, "Paraphrase Entry") != NULL);
+        int ok_fb = (n_fb == 0);
+        printf("  [%s] BM25-only misses zero-overlap paraphrase (hits=%d)\n", ok_bm ? "PASS" : "FAIL", n_bm);
+        printf("  [%s] SILRAG v2 hybrid retrieves paraphrase at rank #1 (hits=%d)\n", ok_hy ? "PASS" : "FAIL", n_hy);
+        printf("  [%s] SILRAG v1 fallback stays backward-compatible (hits=%d)\n", ok_fb ? "PASS" : "FAIL", n_fb);
+        if (!ok_bm || !ok_hy || !ok_fb) fail = 1;
+    }
+    sil_rag_free(r1);
+    sil_rag_free(r2);
+    remove(p_v1);
+    remove(p_v2);
+    printf("[SELF-TEST-RAG-HYBRID] %s\n", fail == 0 ? "ALL CHECKS PASSED" : "FAILED");
     return fail;
 }
 

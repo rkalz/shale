@@ -48,7 +48,7 @@ static int rag_check_section(uint64_t off, uint64_t size, uint64_t expected_off,
 }
 
 static SilRagIndex* rag_bind_flat(const uint8_t* base, uint64_t fsz, int is_mmap,
-                                  const SilMmapFile* mf, uint8_t* slab) {
+                                  const SilMmapFile* mf, uint8_t* slab, uint32_t ver) {
     SilRagHeader hdr;
     memcpy(&hdr, base, sizeof(hdr));
     if (hdr.total_bytes != fsz) return NULL;
@@ -83,6 +83,28 @@ static SilRagIndex* rag_bind_flat(const uint8_t* base, uint64_t fsz, int is_mmap
     cur = rag_align8(cur + sz_posts);
     if (!rag_check_section(hdr.off_arena, sz_arena, cur, fsz)) return NULL;
     cur = rag_align8(cur + sz_arena);
+
+    SilRagV2Ext ext;
+    memset(&ext, 0, sizeof(ext));
+    if (ver == SIL_RAG_VERSION_V2) {
+        if (!rag_check_section(cur, sizeof(ext), cur, fsz)) return NULL;
+        memcpy(&ext, base + cur, sizeof(ext));
+        cur = rag_align8(cur + sizeof(ext));
+        if (ext.vec_dim == 0u || (ext.vec_dim & 63u) != 0u) return NULL;
+        if (ext.vec_flags & SIL_RAG_VEC_HAS_BIN) {
+            uint64_t sz_b = (uint64_t)hdr.n_docs * (uint64_t)(ext.vec_dim >> 6) * sizeof(uint64_t);
+            if (!rag_check_section(ext.off_bin_vecs, sz_b, cur, fsz)) return NULL;
+            cur = rag_align8(cur + sz_b);
+        }
+        if (ext.vec_flags & SIL_RAG_VEC_HAS_INT8) {
+            uint64_t sz_q = (uint64_t)hdr.n_docs * (uint64_t)ext.vec_dim * sizeof(int8_t);
+            uint64_t sz_s = (uint64_t)hdr.n_docs * sizeof(float);
+            if (!rag_check_section(ext.off_int8_vecs, sz_q, cur, fsz)) return NULL;
+            cur = rag_align8(cur + sz_q);
+            if (!rag_check_section(ext.off_int8_scales, sz_s, cur, fsz)) return NULL;
+            cur = rag_align8(cur + sz_s);
+        }
+    }
     if (cur != fsz) return NULL;
 
     SilRagIndex* idx = (SilRagIndex*)calloc(1, sizeof(SilRagIndex));
@@ -104,6 +126,17 @@ static SilRagIndex* rag_bind_flat(const uint8_t* base, uint64_t fsz, int is_mmap
     idx->n_fences     = hdr.n_fences;
     idx->fence_stride = hdr.fence_stride;
     idx->avgdl        = hdr.avgdl;
+    if (ver == SIL_RAG_VERSION_V2) {
+        idx->vec_dim   = ext.vec_dim;
+        idx->vec_flags = ext.vec_flags;
+        idx->rrf_k     = (ext.rrf_k > 0u) ? ext.rrf_k : 60u;
+        if (ext.vec_flags & SIL_RAG_VEC_HAS_BIN)
+            idx->bin_vecs = (const uint64_t*)(const void*)(base + ext.off_bin_vecs);
+        if (ext.vec_flags & SIL_RAG_VEC_HAS_INT8) {
+            idx->int8_vecs   = (const int8_t*)(const void*)(base + ext.off_int8_vecs);
+            idx->int8_scales = (const float*)(const void*)(base + ext.off_int8_scales);
+        }
+    }
     idx->is_mmap      = is_mmap;
     if (is_mmap && mf) idx->mf = *mf;
     idx->slab         = slab;
@@ -117,7 +150,8 @@ SilRagIndex* rag_bind_buffer(const uint8_t* base, uint64_t fsz, int is_mmap,
     memcpy(&magic, base, sizeof(magic));
     memcpy(&ver, base + 4, sizeof(ver));
     if (magic != SIL_RAG_MAGIC) return NULL;
-    if (ver == SIL_RAG_VERSION) return rag_bind_flat(base, fsz, is_mmap, mf, slab);
+    if (ver == SIL_RAG_VERSION || ver == SIL_RAG_VERSION_V2)
+        return rag_bind_flat(base, fsz, is_mmap, mf, slab, ver);
     return NULL;
 }
 
@@ -143,10 +177,13 @@ static int rag_post_pair_cmp(const void* a, const void* b) {
     return (da < db) ? -1 : ((da > db) ? 1 : 0);
 }
 
-int sil_rag_save(const SilRagIndex* idx, const char* path) {
+int rag_write_v1_or_v2(const SilRagIndex* idx, const char* path,
+                       const float* doc_vecs, int dim, int store_int8, uint32_t rrf_k) {
     if (!idx || !path || !path[0] || idx->n_docs <= 0) return -1;
     if (idx->fmt != RAG_FMT_MEM) return -1;
     if (sizeof(SilRagHeader) != 128u || sizeof(RagTermDisk) != 24u || sizeof(RagFence) != 8u) return -1;
+    int is_v2 = (doc_vecs != NULL && dim > 0 && (dim & 63) == 0);
+    if (doc_vecs != NULL && !is_v2) return -1;
 
     int32_t n_terms = idx->n_terms;
     uint32_t stride = SIL_RAG_FENCE_STRIDE;
@@ -270,7 +307,7 @@ int sil_rag_save(const SilRagIndex* idx, const char* path) {
     SilRagHeader hdr;
     memset(&hdr, 0, sizeof(hdr));
     hdr.magic        = SIL_RAG_MAGIC;
-    hdr.version      = SIL_RAG_VERSION;
+    hdr.version      = is_v2 ? SIL_RAG_VERSION_V2 : SIL_RAG_VERSION;
     hdr.fence_stride = stride;
     hdr.n_fences     = n_fences;
     hdr.n_docs       = idx->n_docs;
@@ -298,6 +335,23 @@ int sil_rag_save(const SilRagIndex* idx, const char* path) {
     hdr.off_key_pool = cur; cur = rag_align8(cur + sz_key_pool);
     hdr.off_posts    = cur; cur = rag_align8(cur + sz_posts);
     hdr.off_arena    = cur; cur = rag_align8(cur + sz_arena);
+    SilRagV2Ext ext;
+    memset(&ext, 0, sizeof(ext));
+    uint64_t off_ext = 0ULL, sz_b = 0ULL, sz_q = 0ULL, sz_s = 0ULL;
+    if (is_v2) {
+        ext.vec_dim = (uint32_t)dim;
+        ext.vec_flags = SIL_RAG_VEC_HAS_BIN | (store_int8 ? SIL_RAG_VEC_HAS_INT8 : 0u);
+        ext.rrf_k = (rrf_k > 0u) ? rrf_k : 60u;
+        off_ext = cur; cur = rag_align8(cur + sizeof(ext));
+        sz_b = (uint64_t)idx->n_docs * (uint64_t)(dim >> 6) * sizeof(uint64_t);
+        ext.off_bin_vecs = cur; cur = rag_align8(cur + sz_b);
+        if (store_int8) {
+            sz_q = (uint64_t)idx->n_docs * (uint64_t)dim * sizeof(int8_t);
+            sz_s = (uint64_t)idx->n_docs * sizeof(float);
+            ext.off_int8_vecs = cur; cur = rag_align8(cur + sz_q);
+            ext.off_int8_scales = cur; cur = rag_align8(cur + sz_s);
+        }
+    }
     hdr.total_bytes  = cur;
 
     size_t plen = strlen(path);
@@ -359,6 +413,37 @@ int sil_rag_save(const SilRagIndex* idx, const char* path) {
     if (!err && sz_arena > 0 && fwrite(idx->arena, 1, (size_t)sz_arena, f) != (size_t)sz_arena) err = 1;
     pos += sz_arena;
 
+    if (!err && is_v2) {
+        uint64_t* bbuf = (uint64_t*)malloc((size_t)sz_b);
+        int8_t* qbuf = store_int8 ? (int8_t*)malloc((size_t)sz_q) : NULL;
+        float* sbuf = store_int8 ? (float*)malloc((size_t)sz_s) : NULL;
+        if (!bbuf || (store_int8 && (!qbuf || !sbuf))) err = 1;
+        for (int32_t d = 0; !err && d < idx->n_docs; d++) {
+            const float* v = doc_vecs + (size_t)d * (size_t)dim;
+            sil_rag_quantize_bin(v, dim, bbuf + (size_t)d * (size_t)(dim >> 6));
+            if (store_int8) sil_rag_quantize_int8(v, dim, qbuf + (size_t)d * (size_t)dim, &sbuf[d]);
+        }
+        if (!err && rag_write_zeros(f, off_ext - pos) != 0) err = 1;
+        pos = off_ext;
+        if (!err && fwrite(&ext, 1, sizeof(ext), f) != sizeof(ext)) err = 1;
+        pos += (uint64_t)sizeof(ext);
+        if (!err && rag_write_zeros(f, ext.off_bin_vecs - pos) != 0) err = 1;
+        pos = ext.off_bin_vecs;
+        if (!err && sz_b > 0 && fwrite(bbuf, 1, (size_t)sz_b, f) != (size_t)sz_b) err = 1;
+        pos += sz_b;
+        if (store_int8) {
+            if (!err && rag_write_zeros(f, ext.off_int8_vecs - pos) != 0) err = 1;
+            pos = ext.off_int8_vecs;
+            if (!err && sz_q > 0 && fwrite(qbuf, 1, (size_t)sz_q, f) != (size_t)sz_q) err = 1;
+            pos += sz_q;
+            if (!err && rag_write_zeros(f, ext.off_int8_scales - pos) != 0) err = 1;
+            pos = ext.off_int8_scales;
+            if (!err && sz_s > 0 && fwrite(sbuf, 1, (size_t)sz_s, f) != (size_t)sz_s) err = 1;
+            pos += sz_s;
+        }
+        free(bbuf); free(qbuf); free(sbuf);
+    }
+
     if (!err && rag_write_zeros(f, hdr.total_bytes - pos) != 0) err = 1;
     if (fflush(f) != 0) err = 1;
     if (fclose(f) != 0) err = 1;
@@ -371,5 +456,14 @@ int sil_rag_save(const SilRagIndex* idx, const char* path) {
     }
     free(tmp_path);
     return 0;
+}
+
+int sil_rag_save(const SilRagIndex* idx, const char* path) {
+    return rag_write_v1_or_v2(idx, path, NULL, 0, 0, 60u);
+}
+
+int sil_rag_save_v2(const SilRagIndex* idx, const char* path,
+                    const float* doc_vecs, int dim, int store_int8, uint32_t rrf_k) {
+    return rag_write_v1_or_v2(idx, path, doc_vecs, dim, store_int8, rrf_k);
 }
 
