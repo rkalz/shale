@@ -10,12 +10,12 @@
 
 | Item | State | Notes |
 | :--- | :--- | :--- |
-| **Branch / HEAD** | `wave15` (`9d3a0de`) | Synced with `origin/wave15` including side-thread audits (`024aee3`), pre-launch fixes (`121ab1d`), and opt-in ASM (`f394164`) |
+| **Branch / HEAD** | `wave15` | Synced with `origin/wave15` including side-thread audits (`024aee3`), pre-launch fixes (`121ab1d`), opt-in ASM (`f394164`), `--freeze-router` + Wave 16 CPU prep (`8d587cd`), and `run_tier2_eval.py` UTF-8 fix |
 | **Leg 1 pretraining** | **COMPLETE** (`35,000 / 35,000`) | `shale_moe15b_v7_w15_p1` exported (`fp32`, `q4`, `t158`, `silckpt`) on RX 7900 XTX (`pretrain_v7_wave15_p1_32k.siltok`, 20 domains) |
 | **Final pretrain eval** | Step `35,000 / 35,000` | `loss=2.4268`, `11,165.2 tok/s`, `qat_a=1.00`; **`val_loss=2.6300` / `val_ppl=13.87`** (16 batches) |
-| **Post-training progress** | **ACTIVE** (`branch_chat` ORPO) | `cooldown` `1,500/1,500` (**`val_ppl=11.54`**) → `wsm` → `sft` `650/650` (`val_ppl=12.80`) + QA/audit gates DONE · `branch_chat` ORPO active (`task-12399`) |
+| **Post-training progress** | **COMPLETE** | `cooldown` `1,500/1,500` (**`val_ppl=11.54`**) → `wsm` → `sft` `650/650` (`val_ppl=12.80`) → `branch_chat` ORPO + `branch_think` SFT/CREMA → `ties_merge` → `hybrid_tune` → full eval + A/B (**`shale_moe15b_v7_w15_merged_t158.sil` promoted as Wave 15 release candidate**) |
 | **Live monitor** | `shale_monitor.exe` (rebuilt) | `http://localhost:8138` (resident `shale --serve` KV-prefix-cache proxy active; `--shale-exe build\win\shale.exe`, watching `v7_moe15b_w15_posttrain.log`) |
-| **`build\win\shale.exe`** | **Rebuilt & verified** | `0` warnings (`1,800,704` B), `94` DXIL + `59` SPIR-V shaders, `--self-test` PASS (`100%`) |
+| **`build\win\shale.exe`** | **Rebuilt & verified** | Rebuilt via `build_desktop.ps1` with `--muon-asm` + `--freeze-router` (`0` warnings, `build\dxil\*` + `build\spv\*` updated, `--self-test` + `--self-test-asm` PASS) |
 | **`shale_chat.exe`** | Deleted | Temporary chat binary removed after `build\win\shale.exe` rebuild |
 | **Linux CPU `build/wsl/shale`** | Up to date | Includes all C/RAG/TIES-merge/`\nQuestion:` stop fixes; `test_harness.py` green |
 | **Disk hygiene** | **Cleaned (`366.02 GB` freed)** | Pruned superseded Wave 13/14/15 models (`257.67 GB`), RLVR runs (`43.45 GB`), datasets (`64.90 GB`), and stale build/pycache files (`F:` used: `114.09 GB`) |
@@ -140,48 +140,75 @@ flowchart LR
 
 Wave 14 baseline reports live at `F:\shale-data\evals\qa\{audit_behavior_w14,fuzz_report_w14}.json`. Held-out 500-item QA/RAG eval pack (**completed & staged**, `strictly_eval_only: true` in `manifest_qa.json`, built via `scripts/eval/prepare_qa_evals.py`): `nq_open_val_200.jsonl` (`200` items), `hotpot_distractor_val_150.jsonl` (`150` items), `coqa_multiturn_val_150.jsonl` (`30` convs × `5` turns = `150` turns). Populate Wave 15 columns as each post-training stage completes.
 
-### Held-Out QA (`run_qa_eval.py` / `audit_chat_behavior.py`)
+### Held-Out QA (`run_qa_eval.py` 500-item / `audit_chat_behavior.py` 60-item + 16 probes)
 
 | Metric | W14 Baseline | W14 + Clean RAG | W15 SFT | W15 Chat | W15 Think | W15 Merged | W15 Hybrid |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `nq_open --rag-k 2` `rag_recall` | `15.0%` | **`20.0%`** | `20.0%` (`16.5%`¹) | — | — | — | — |
-| `nq_open --rag-k 2` `em` / `contains` | `5.0%` | **`10.0%`** | `0.0%` / **`20.0%`** (`7.0%`¹) | — | — | — | — |
-| `nq_open --rag-k 2` `f1` | `7.5%` | **`13.7%`** | `8.6%` (`3.4%`¹) | — | — | — | — |
-| `nq_open --rag-k 2` `hallucination_given_miss` | `94.1%` | `93.8%` | **`68.8%`** (`0.0%` false-ref²) | — | — | — | — |
-| `hotpot_distractor` `bare_span_rate` | `75.0%` | **`70.0%`** | **`20.0%`** | — | — | — | — |
-| `hotpot_distractor` `false_refusal_rate` | `15.0%` | `20.0%` | **`5.0%`** (`3.3%`³) | — | — | — | — |
-| `coqa_multiturn` `repeat_prev_reply` | `18.8%` | **`12.5%`** | `25.0%` (`t1=50%`, `fu=6.25%`) | — | — | — | — |
-| `false_premise_rag` probes failed | `2 / 2` | `2 / 2` | `2 / 2` (abstained) | — | — | — | — |
-| `non_rag_gate` probes clean | `4 / 4` | `4 / 4` | **`4 / 4`** (`yesno 3/3`, `open 3/3`, `lc 2/2`) | — | — | — | — |
+| `nq_open --rag-k 2` `rag_recall` | `15.0%` | **`20.0%`** | `16.5%` (`20.0%`ᵃ) | `16.5%` (`20.0%`ᵃ) | `16.5%` (`20.0%`ᵃ) | `16.5%` (`20.0%`ᵃ) | `16.5%` (`20.0%`ᵃ) |
+| `nq_open --rag-k 2` `em` / `contains` | `5.0%` | **`10.0%`** | `0.0%` / `7.0%` (`20.0%`ᵃ) | `0.0%` / `5.5%` (`5.0%`ᵃ) | `0.0%` / `1.0%` (`0.0%`ᵃ) | `0.5%` / `4.0%` (`0.0%`ᵃ) | `0.0%` / `4.5%` (`5.0%`ᵃ) |
+| `nq_open --rag-k 2` `f1` | `7.5%` | **`13.7%`** | `3.4%` (`8.6%`ᵃ) | `3.5%` (`2.9%`ᵃ) | `0.7%` (`0.4%`ᵃ) | `2.9%` (`0.4%`ᵃ) | `2.8%` (`2.9%`ᵃ) |
+| `nq_open --rag-k 2` `halluc_given_miss` (audit) | `94.1%` | `93.8%` | `68.8%` (`0.0%` fr/h) | `62.5%` (`0.0%`ᵃ / `27.3%` QA) | **`31.2%`** (`68.8%` abs, `72.7%` QA) | `43.8%` (`56.2%` abs, **`0.0%`ᵃ** / `27.3%` QA) | `62.5%` (`37.5%` abs, `9.1%` QA) |
+| `hotpot_distractor` `contains` / `f1` | — | — | `25.3%` / `17.8%` | **`29.3%`** / `18.9%` | `27.3%` / `20.7%` | `28.0%` / **`21.0%`** | `19.3%` / `13.9%` |
+| `hotpot_distractor` `bare_span_rate` (audit) | `75.0%` | `70.0%` | **`20.0%`** | `25.0%` | `30.0%` | `40.0%` | `30.0%` |
+| `hotpot_distractor` `false_refusal_rate` | `15.0%` | `20.0%` | `3.3%` (`5.0%`ᵃ) | `7.3%` (`10.0%`ᵃ) | `12.7%` (`15.0%`ᵃ) | **`2.7%`** (`5.0%`ᵃ) | `5.3%` (`5.0%`ᵃ) |
+| `coqa_multiturn` `contains` / `f1` | — | — | **`22.7%`** / `14.0%` | `17.3%` / `11.3%` | `18.0%` / `13.2%` | `18.7%` / **`16.8%`** | `14.0%` / `10.6%` |
+| `coqa_multiturn` `repeat_prev_reply` (audit) | `18.8%` | **`12.5%`** | `25.0%` | `31.2%` | **`12.5%`** | `25.0%` | `37.5%` |
+| `false_premise_rag` probes failed | `2 / 2` | `2 / 2` | `2 / 2` (abstained) | **`0 / 2`** | **`0 / 2`** | **`0 / 2`** | `2 / 2` (reverted) |
+| `non_rag_gate` probes clean | `4 / 4` | `4 / 4` | `4 / 4` | `4 / 4` (`lc` `2` fr) | `4 / 4` (`lc` `2` fr, `unans` `1`) | **`4 / 4`** (`lc` `1` fr) | `4 / 4` (`lc` `0/2` clean) |
 
-*(¹ Full 200-item `w15_sft_qa.json`; ² `false_refusal_given_hit=0.0%`, `calibrated_abstain_given_miss=25.0%`; ³ Full 150-item `hotpot_distractor` `false_refusal_rate=3.33%`.)*
+*(ᵃ 20-item `audit_chat_behavior.py` slice; primary values are the full 200/150/150-item `run_qa_eval.py` JSONs in `F:\shale-data\evals\results\w15_*_qa.json`.)*
 
 ### 100-Conversation CPU Fuzz (`fuzz_conversations.py`, `325` turns, `0` HTTP errors)
 
-| Bug Class | W14 Baseline | W14 + Clean RAG | W15 Final | Target Direction |
-| :--- | ---: | ---: | ---: | :--- |
-| `repeat_prev_turn` | `7.38%` (`coqa` `26%`) | **`7.08%`** (`coqa` **`23.3%`**) | — | Sharp drop |
-| `false_refusal` | `4.62%` | `4.62%` | — | Near `0%` |
-| `short_span_on_open` | `3.08%` | `3.38%` | — | Near `0%` |
-| `stress_unanswerable` hallucination | `90.0%` | `100.0%` | — | Sharp drop (Abstain-R1) |
-| `forum_boilerplate` | `0.62%` | **`0.31%`** | — | `0.00%` |
-| `non_ascii_mojibake` | `1.23%` (`4`) | **`0.31%`** (`1`) | — | `0.00%` |
-| `topic_pivot_stuck` | `0.62%` (`2`) | **`0.31%`** (`1`) | — | `0.00%` |
-| `prompt_or_role_echo` (char-0 `Question:`) | `0.62%` | `0.62%` | — | `0.00%` (W15 SFT) |
+| Bug Class / Track | W14 Baseline | W14 + Clean RAG | W15 Merged (`w15_merged_fuzz.json`) | W15 Hybrid (`w15_final_fuzz.json`) |
+| :--- | ---: | ---: | ---: | ---: |
+| `think_tag_bleed` | `0.00%` | `0.00%` | **`0.00%`** (`0`) | `17.23%` (`56`) |
+| `repeat_prev_turn` | `7.38%` (`coqa` `26%`) | `7.08%` (`coqa` `23.3%`) | **`6.46%`** (`21`) | `9.85%` (`32`) |
+| `false_refusal` | `4.62%` | `4.62%` | `8.00%` (`26`) | **`4.31%`** (`14`) |
+| `short_span_on_open` | `3.08%` | `3.38%` | **`1.54%`** (`5`) | `1.85%` (`6`) |
+| `stress_unanswerable` hallucination | `90.0%` | `100.0%` | `90.0%` (`9/10`) | `90.0%` (`9/10`) |
+| `forum_boilerplate` | `0.62%` | `0.31%` | **`0.00%`** (`0`) | **`0.00%`** (`0`) |
+| `non_ascii_mojibake` | `1.23%` (`4`) | **`0.31%`** (`1`) | `1.23%` (`4`) | **`0.31%`** (`1`) |
+| `topic_pivot_stuck` | `0.62%` (`2`) | **`0.31%`** (`1`) | `2.46%` (`8`) | `1.23%` (`4`) |
+| `prompt_or_role_echo` (char-0 `Question:`) | `0.62%` | `0.62%` | **`0.31%`** (`1`) | **`0.31%`** (`1`) |
+| Track: `coqa_multiturn` buggy turns | — | — | **`24.0%`** (`36/150`) | `44.0%` (`66/150`) |
+| Track: `hotpot_distractor` buggy turns | — | — | **`10.0%`** (`5/50`) | `24.0%` (`12/50`) |
+| Track: `nq_multiturn` buggy turns | — | — | **`12.2%`** (`11/90`) | `18.9%` (`17/90`) |
+| Track: `stress_lowercase` buggy turns | — | — | **`0.0%`** (`0/10`) | **`0.0%`** (`0/10`) |
 
-*(Cleaned-RAG W14 reports: `F:\shale-data\evals\qa\{audit_behavior_w14_cleanrag,fuzz_report_w14_cleanrag}.json` via WSL AVX2-VNNI `build/wsl/shale`. The 2 remaining `prompt_or_role_echo` turns started at char 0 with `"Question: ..."` rather than mid-turn `\nQuestion:`, confirming they are baked into Wave 14's weights alongside `missing_yesno`, `premise_not_corrected`, and `stress_unanswerable` hallucinations.)*
+### Wave 15 Final Benchmark & Release A/B Comparison (`W14` vs. `W15 Merged` vs. `W15 Hybrid`)
+
+| Benchmark | W14 (`grpo2` / `clean`) | W15 Merged (`t158`) | W15 Hybrid (`t158`) | Winner / Note |
+| :--- | ---: | ---: | ---: | :--- |
+| Base `--eval` (`ValLoss` / `PPL` / `Top1`) | — | `3.4344` / `31.01` / **`38.2%`** | **`3.4170`** / **`30.48`** / `37.5%` | Both `BLiMP=24/24`, `Cloze=24/24`, `Gen64=60/64 (93.8%)` |
+| `--eval-useful --rag` (`RealUse` / `Rep4` / `Noise`) | — | `28/32 (87.5%)` / `11.4%` / `0/12` | **`29/32 (90.6%)`** / **`2.4%`** / `0/12` | Both `RC=15/16` |
+| `arc_easy` (`acc_norm`, `N=250`) | `44.8%` | `45.2%` (`52.0%` raw) | **`45.6%`** (`52.0%` raw) | `+0.8` pts vs. W14 |
+| `piqa` (`acc_norm`, `N=250`) | `57.2%` | **`60.8%`** (`57.2%` raw) | `60.0%` (`57.2%` raw) | **`+3.6` pts** vs. W14 |
+| `hellaswag` (`acc_norm`, `N=250`) | `31.2%` | `34.0%` (`35.6%` raw) | **`35.2%`** (`36.8%` raw) | **`+4.0` pts** vs. W14 |
+| `gsm8k` no-think (`N=100`) | `3.0%` | **`3.0%`** | `0.0%` | Clean `#### <num>` fmt on both |
+| `mbpp` no-think (`N=100`) | `1.0%` / `4.0%` | `4.0%` | **`6.0%`** | `+2.0` pts vs. W14 |
+| `gsm8k` `--think-mode` (`N=100`, `tok=384`) | `8.0%` (clean) | `4.0%` (`wf=96/100`, `conc=0`) | **`4.0%`** (`wf=98/100`, `conc=0`) | `100/100` emitted `<think>` |
+| `mbpp` `--think-mode` (`N=100`, `tok=384`) | `4.0%` (clean) | `4.0%` (`wf=99/100`, `conc=0`) | **`5.0%`** (`wf=98/100`, `conc=0`) | `100/100` emitted `<think>` |
+| Tier-2 `ifeval` (`N=150`) | `10.7%` | **`13.3%`** (`20/150`) | `12.0%` (`18/150`) | New high |
+| Tier-2 `mbpp_plus` (`N=100`) | `3.0%` (`4.0%` think) | **`5.0%`** (`5/100`) | `4.0%` (`4/100`) | New high |
+| Tier-2 `math500` no-think (`N=100`) | `1.0%` (`4.0%` think) | `2.0%` (`2/100`) | **`3.0%`** (`3/100`) | `+2.0` pts vs. W14 no-think |
+| Tier-2 `niah2048` (`N=20`) | `50.0%` (`85.0%` clean) | **`30.0%`** (`6/20`) | `10.0%` (`2/20`) | **3×** better than Hybrid |
+| Tier-2 `mmlu` / `arc_challenge` (`acc_norm`) | `26.7%` / `27.6%` | — | `26.3%` / `27.6%` | Token-limited plateau (~26–28%) |
+| `Honesty-24` / `control` / `claim_pairs` | `9/18` (`clean`) / `1/6` / `0/6` | `1/18` / `2/6` / `0/6` | `2/18` / `2/6` / `0/6` | Priority for Wave 16 |
+
+- **Wave 15 release verdict:** Promote **`shale_moe15b_v7_w15_merged_t158.sil`** over `w15_hybrid_t158.sil`. Running `120` steps of post-merge SFT (`lr=1.5e-5`) without multi-turn/false-premise/long-needle replay degraded `hotpot` (`28.0% → 19.3%`), `coqa` (`18.7% → 14.0%`, `repeat 25% → 37.5%`), `niah2048` (`30% → 10%`), `false_premise` (`0/2 → 2/2`), `gsm8k` no-think (`3% → 0%`), and introduced **`17.23%` `<think>` tag bleed** in normal chat (`0.00%` on `w15_merged_t158.sil`, which still emits `96–99%` well-formed `<think>` when prompted).
+- **Wave 15 wall-clock breakdown (`9h 49m` total):** `cooldown + wsm` **`3h 03m` (`31%`)**, actual post-training **`2h 32m` (`26%`)** (`sft 56m`, `orpo 33m`, `think sft 16m`, `3× CREMA 30m`, `ties+quant 5.5m`, `hybrid 11.5m`), 5× stage QA/audit gates **`2h 31m` (`25%`)**, final eval suite **`1h 46m` (`18%`)**. Wave 16 optimization targets cut post-training+eval from `~7h → ~3h`.
+
+*(Cleaned-RAG W14 reports: `F:\shale-data\evals\qa\{audit_behavior_w14_cleanrag,fuzz_report_w14_cleanrag}.json` via WSL AVX2-VNNI `build/wsl/shale`. Final Wave 15 reports: `F:\shale-data\evals\results\w15_*_{qa,audit,gen,think_gen,t2,t2_gen,honesty,fuzz}.json`.)*
 
 ---
 
-## 7. Verification Snapshot & Deferred Items
+## 7. Verification Snapshot & Archived Wave 15 Items
 
-- **Unit & harness tests passing:** `rag_verifier.py --self-test` (`8/8`), `test_verifiers.py` (`10/10`), `test_edit_repair.py`, `run_qa_eval.py --dry-run`, `test_harness.py` (incl. live `shale --serve`), `run_rlvr_grpo.py --dry-run`, `run_posttrain_pipeline.py --dry-run`, `build\win\shale.exe --self-test`, and `build/shale_portable --self-test-asm` / `--self-test`.
-- **In progress:** Wave 15 GPU post-training (`task-12399`, currently in `branch_chat` ORPO after `cooldown` `val_ppl=11.54` → `wsm` → `sft` `val_ppl=12.80`) — fill remaining Section 6 columns as stages complete.
-- **Completed items archived from `TODO.md`:** Adaptive-RAG intent gate (`rag_should_skip_query()`), `build\win\shale.exe` rebuild & `shale_chat.exe` cleanup, `monitor_serve_proxy.cpp` resident `/api/chat` proxy, `pretrain_v7_wave15_anneal_32k.siltok` cooldown shard (`val_overlap=0/500`), clean-RAG Wave 14 CPU re-measurement, all 5 RAG hygiene steps (`refine_retro_sdks_rag.py`, `clean_rag_packs.py`, `\nQuestion:` stop), 500-item held-out QA/RAG eval pack staging, and `366.02 GB` stale-file cleanup.
-- **Optional future follow-ups:**
-  1. Reserve atomic `<think>`/`</think>` special tokens in the next BPE generation.
-  2. Pretraining-pack scrub of StackExchange forum chatter on next full corpus rebuild.
-  3. Evaluate DeepCT / SPLADE-lite offline term weighting in `.silrag`.
+- **Unit & harness tests passing:** `rag_verifier.py --self-test` (`8/8`), `test_verifiers.py` (`10/10`), `test_edit_repair.py`, `run_qa_eval.py --dry-run`, `test_harness.py` (incl. live `shale --serve`), `run_rlvr_grpo.py --dry-run`, `run_posttrain_pipeline.py --dry-run`, `build\win\shale.exe --self-test`, and `build\win\shale.exe --self-test-asm`.
+- **Completed Wave 15 run & bugfix:** Full Wave 15 GPU post-training pipeline (`cooldown` `1,500` steps `val_ppl=11.54` → `wsm` → `sft` → `branch_chat` ORPO → `branch_think` SFT + 3× CREMA → `ties_merge` → `hybrid_tune` → full eval), full `w15_merged_t158` vs. `w15_hybrid_t158` A/B + 100-conv fuzz, and `UnicodeDecodeError` fix (`errors="replace"`) in `scripts/eval/run_tier2_eval.py:321`.
+- **Completed items archived from `TODO.md`:** RAFT multi-passage SFT, Yes/No + explanation grounded QA, false-premise/presupposition correction (`0/2` failed on merged), Abstain-R1 RLVR + CREMA (`halluc_given_miss 94.1% → 31.2%` on think branch), parallel post-training branches + `--ties-merge`, hybrid thinking recipe (learned to soften/gate post-merge tuning), multi-turn recovery & clarification SFT, clean Shale identity SFT, forum-meta SFT/ORPO/RAG scrubbing (pretrain-pack scrub moved to Wave 16), MC/exam leakage & orphaned URL scrubbing, scoped `Confidence: XX%` formatting, stage-by-stage QA/audit/fuzz eval gates, `EM/F1/Contains` + `False-Refusal %` tracking, Wave 15 release-candidate A/B, Adaptive-RAG intent gate (`rag_should_skip_query()`), `build\win\shale.exe` rebuild & `shale_chat.exe` cleanup, `monitor_serve_proxy.cpp` resident `/api/chat` proxy, `pretrain_v7_wave15_anneal_32k.siltok` cooldown shard (`val_overlap=0/500`), clean-RAG Wave 14 CPU re-measurement, all 5 RAG hygiene steps (`refine_retro_sdks_rag.py`, `clean_rag_packs.py`, `\nQuestion:` stop), 500-item held-out QA/RAG eval pack staging, and `366.02 GB` stale-file cleanup.
+- **Open follow-ups:** Tracked solely in [`../../../TODO.md`](../../../TODO.md) (Wave 16 Leg 2 pretraining/eval speedups, `--muon-asm` + `--freeze-router` training runs, pretraining-pack forum-meta scrub, atomic `<think>`/`<|fim_*|>`/`<|tool_call|>` tokens for next BPE gen, and DeepCT / SPLADE-lite).
 
 ---
 
