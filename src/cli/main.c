@@ -10,6 +10,7 @@ int main(int argc, char** argv) {
                "  --self-test-asm                        (CPU-only Angle-Scheduled Muon invariance + ablation check)\n"
                "  --train-bpe <corpus> <out_bpe> [vocab=4096] [max_mb=4]\n"
                "  --build-rag-index <in.txt[,...]> <out.silrag>\n"
+               "  --rag-query-tsv <index.silrag> <in.tsv> <out.tsv> [--rag-k K]\n"
                "  --train-check\n"
                "  --train-check-dual\n"
                "  --train <corpus> <bpe> <out_prefix> [--size 2m|13m|25m|50m|85m|125m|300m|moe1.3b|moe1.5b] [--steps N] [--batch N] [--seq-len N] [--max-seq N]\n"
@@ -133,6 +134,17 @@ int main(int argc, char** argv) {
                t1 - t0, t2 - t1);
         sil_rag_free(idx);
         return 0;
+    }
+
+    if (strcmp(argv[1], "--rag-query-tsv") == 0 && argc >= 5) {
+        int rag_k = 3;
+        for (int i = 5; i < argc; i++) {
+            if (strcmp(argv[i], "--rag-k") == 0 && i + 1 < argc) {
+                rag_k = atoi(argv[++i]);
+                if (rag_k < 1) rag_k = 1;
+            }
+        }
+        return sil_rag_query_tsv(argv[2], argv[3], argv[4], rag_k) == 0 ? 0 : 1;
     }
 
     if (strcmp(argv[1], "--train-check") == 0) {

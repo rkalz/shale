@@ -43,6 +43,10 @@ int sil_rag_query(const SilRagIndex* idx, const char* query, int top_k, char* ou
 /* Returns 1 if the query is a greeting, self-reference, or pure creative request that should skip RAG. */
 int sil_rag_should_skip_query(const char* query);
 
+/* Batch-queries an index from in_tsv ("id\tquery") and writes "id\thits\tescaped_ctx" lines to out_tsv.
+ * Returns 0 on success, -1 on error. */
+int sil_rag_query_tsv(const char* index_path, const char* in_tsv, const char* out_tsv, int top_k);
+
 /* Returns the number of indexed passages. */
 int sil_rag_doc_count(const SilRagIndex* idx);
 

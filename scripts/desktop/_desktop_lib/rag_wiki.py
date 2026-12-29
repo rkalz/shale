@@ -18,8 +18,29 @@ _WIKI_SKIP_PREFIXES = (
     "list of ", "index of ", "outline of ", "timeline of ",
     "category:", "template:", "wikipedia:", "portal:", "file:", "help:",
 )
+_SKIP_SECTION_EXACT = frozenset({
+    "abstract", "references", "external links", "see also", "notes",
+    "further reading", "bibliography", "sources", "footnotes", "gallery",
+    "filmography", "discography", "track listing", "charts", "certifications",
+    "personnel", "cast", "credits", "awards", "honors", "honours",
+    "selected works", "selected publications", "citations", "works cited",
+    "explanatory notes", "literature", "trivia", "links", "navigation",
+})
 _DISAMBIG_RE = re.compile(r"\b(may refer to|can refer to|commonly refers to):\s*$", re.IGNORECASE)
 _EMPTY_PAREN_RE = re.compile(r"\(\s*[,;]?\s*\)")
+
+
+def _clean_wiki_prose(text: str) -> str:
+    s = (text or "").replace("\r", "").replace("<|endoftext|>", "").strip()
+    s = WS_RE.sub(" ", _EMPTY_PAREN_RE.sub("", s)).strip()
+    return s.replace(" ,", ",").replace(" .", ".")
+
+
+def _clip_at_sentence(text: str, max_chars: int) -> str:
+    if len(text) <= max_chars:
+        return text
+    cut = text.rfind(". ", 0, max_chars)
+    return (text[: cut + 1] if cut >= max_chars // 2 else text[:max_chars]).strip()
 
 
 def _clean_wiki_lead(title: str, raw_text: str, max_chars: int = 1050) -> Optional[str]:
@@ -38,19 +59,17 @@ def _clean_wiki_lead(title: str, raw_text: str, max_chars: int = 1050) -> Option
     paras = [p.strip() for p in re.split(r"\n{2,}", txt) if p.strip()]
     if not paras:
         return None
-    lead = " ".join(paras[:3])
-    lead = WS_RE.sub(" ", _EMPTY_PAREN_RE.sub("", lead)).strip()
-    lead = lead.replace(" ,", ",").replace(" .", ".")
+    lead = _clean_wiki_prose(" ".join(paras[:3]))
     if len(lead) < 90:
         return None
     if GEO_STUB_RE.search(lead[:320]) or _DISAMBIG_RE.search(lead[:240]):
         return None
     if "may refer to:" in lead[:260].lower() or "can refer to:" in lead[:260].lower():
         return None
-    if len(lead) > max_chars:
-        cut = lead.rfind(". ", 0, max_chars)
-        lead = lead[: cut + 1] if cut >= max_chars // 2 else lead[:max_chars]
-    return f"[Wiki | {t}] {lead.strip()}"
+    hdr = f"[Wiki | {t}] "
+    body_cap = max(160, max_chars - len(hdr))
+    lead = _clip_at_sentence(lead, body_cap)
+    return f"{hdr}{lead}"
 
 
 def _wiki_api_json(params: Dict[str, str], timeout: int = 20) -> Optional[Dict[str, object]]:
@@ -217,13 +236,86 @@ def _extract_enwiki_lead_text(ab: object, sc_raw: object) -> str:
     return "\n\n".join(paras) if paras else str(ab or "").strip()
 
 
+def _collect_section_paragraphs(node: object, out: List[str]) -> None:
+    if isinstance(node, dict):
+        if node.get("type") == "paragraph" and isinstance(node.get("value"), str):
+            val = node["value"].strip()
+            if val:
+                out.append(val)
+            return
+        for key in ("has_parts", "sections"):
+            sub = node.get(key)
+            if isinstance(sub, (dict, list)):
+                _collect_section_paragraphs(sub, out)
+    elif isinstance(node, list):
+        for item in node:
+            _collect_section_paragraphs(item, out)
+
+
+def _extract_key_sections(
+    title: str,
+    sc_raw: object,
+    max_secs: int = 3,
+    max_chars: int = 768,
+) -> Tuple[List[str], int]:
+    """Extract clean opening passages from up to max_secs non-boilerplate sections."""
+    t = (title or "").strip().replace("<|endoftext|>", "")
+    if not t or not sc_raw:
+        return [], 0
+    try:
+        secs = json.loads(sc_raw) if isinstance(sc_raw, str) else sc_raw
+    except Exception:
+        return [], 0
+    if not isinstance(secs, list):
+        return [], 0
+
+    out: List[str] = []
+    total_prose_len = 0
+    for sec in secs:
+        if not isinstance(sec, dict):
+            continue
+        sec_name = _clean_wiki_prose(str(sec.get("name") or ""))
+        sn_low = sec_name.lower()
+        if not sec_name or sn_low in _SKIP_SECTION_EXACT or sn_low.startswith("list of "):
+            continue
+        if sn_low.startswith("references") or sn_low.startswith("external links"):
+            continue
+        paras: List[str] = []
+        _collect_section_paragraphs(sec.get("has_parts") or [], paras)
+        if not paras:
+            continue
+        for p in paras:
+            total_prose_len += len(p)
+        if len(out) >= max_secs:
+            continue
+        picked = [p for p in paras if len(p) >= 80][:2]
+        if not picked:
+            continue
+        body = _clean_wiki_prose(" ".join(picked))
+        if len(body) < 80:
+            continue
+        hdr = f"[Wiki | {t} — {sec_name}] "
+        if len(hdr) > 158:
+            trim = max(8, 158 - len(f"[Wiki | {t} — ] "))
+            hdr = f"[Wiki | {t} — {sec_name[:trim].rstrip()}] "
+        body_cap = max_chars - len(hdr)
+        if body_cap < 80:
+            continue
+        body = _clip_at_sentence(body, body_cap)
+        if len(hdr) + len(body) >= 80:
+            out.append(f"{hdr}{body}")
+    return out, total_prose_len
+
+
 def build_rag_wiki_2026_v2(
     wiki_mb: float = 0.0,
     t2_cap: int = 280_000,
     t3_cap: int = 100_000,
     lead_max_chars: int = 768,
+    sec_article_cap: int = 50_000,
+    max_secs_per_article: int = 3,
 ) -> Dict[str, object]:
-    """Build clean Wikipedia lead-paragraph pack formatted as `[Wiki | <Title>] <lead>`."""
+    """Build clean Wikipedia lead + key-section pack formatted as `[Wiki | <Title>]` / `[Wiki | <Title> — <Section>]`."""
     import pyarrow.parquet as pq  # type: ignore
 
     _ = wiki_mb  # retained for CLI compatibility
@@ -244,6 +336,12 @@ def build_rag_wiki_2026_v2(
             passages.append(rec)
             t1_kept += 1
     log(f"  [WIKI] Tier 1 kept: {t1_kept:,} vital English Wikipedia leads")
+
+    t1_titles: Set[str] = set(seen_titles)
+    t1_sec_passages: List[str] = []
+    sec_t1_seen: Set[str] = set()
+    sec_heap: List[Tuple[int, str, List[str]]] = []
+    sec_seen: Set[str] = set()
 
     t2_heap: List[Tuple[int, str, str]] = []
     t2_seen: Set[str] = set()
@@ -273,26 +371,45 @@ def build_rag_wiki_2026_v2(
                     if not ti:
                         continue
                     tl = ti.lower()
-                    if tl in seen_titles or tl in t2_seen:
-                        continue
                     if tl.startswith(_WIKI_SKIP_PREFIXES) or "(disambiguation)" in tl:
                         continue
-                    score = int(nc) if isinstance(nc, (int, float)) and nc > 0 else 0
-                    if len(t2_heap) >= t2_cap and score > 0 and score <= t2_heap[0][0]:
-                        continue
-                    lead_raw = _extract_enwiki_lead_text(ab, sc)
-                    if score <= 0:
-                        score = len(lead_raw)
-                    if len(t2_heap) >= t2_cap and score <= t2_heap[0][0]:
-                        continue
-                    rec = _clean_wiki_lead(ti, lead_raw, max_chars=lead_max_chars)
-                    if not rec:
-                        continue
-                    t2_seen.add(tl)
-                    if len(t2_heap) < t2_cap:
-                        heapq.heappush(t2_heap, (score, tl, rec))
-                    else:
-                        heapq.heapreplace(t2_heap, (score, tl, rec))
+                    is_t1 = tl in t1_titles
+                    if not is_t1 and tl not in t2_seen:
+                        score = int(nc) if isinstance(nc, (int, float)) and nc > 0 else 0
+                        if not (len(t2_heap) >= t2_cap and score > 0 and score <= t2_heap[0][0]):
+                            lead_raw = _extract_enwiki_lead_text(ab, sc)
+                            if score <= 0:
+                                score = len(lead_raw)
+                            if not (len(t2_heap) >= t2_cap and score <= t2_heap[0][0]):
+                                rec = _clean_wiki_lead(ti, lead_raw, max_chars=lead_max_chars)
+                                if rec:
+                                    t2_seen.add(tl)
+                                    if len(t2_heap) < t2_cap:
+                                        heapq.heappush(t2_heap, (score, tl, rec))
+                                    else:
+                                        heapq.heapreplace(t2_heap, (score, tl, rec))
+                    if sc and sec_article_cap > 0 and max_secs_per_article > 0:
+                        if is_t1:
+                            if tl not in sec_t1_seen:
+                                sec_p, _ = _extract_key_sections(
+                                    ti, sc, max_secs=max_secs_per_article, max_chars=lead_max_chars
+                                )
+                                if sec_p:
+                                    sec_t1_seen.add(tl)
+                                    t1_sec_passages.extend(sec_p)
+                        elif tl not in sec_seen:
+                            if len(sec_heap) >= sec_article_cap and isinstance(sc, str) and len(sc) <= sec_heap[0][0]:
+                                continue
+                            sec_p, prose_len = _extract_key_sections(
+                                ti, sc, max_secs=max_secs_per_article, max_chars=lead_max_chars
+                            )
+                            if sec_p and prose_len > 0:
+                                if len(sec_heap) < sec_article_cap:
+                                    sec_seen.add(tl)
+                                    heapq.heappush(sec_heap, (prose_len, tl, sec_p))
+                                elif prose_len > sec_heap[0][0]:
+                                    sec_seen.add(tl)
+                                    heapq.heapreplace(sec_heap, (prose_len, tl, sec_p))
         except Exception as e:
             log(f"  [WIKI-T2] Skipping {sp.name}: {e}")
     t2_heap.sort(key=lambda x: -x[0])
@@ -338,5 +455,22 @@ def build_rag_wiki_2026_v2(
             seen_titles.add(tl)
             passages.append(rec)
     log(f"  [WIKI] Tier 3 kept: {len(t3_heap):,} Simple English Wikipedia leads")
+
+    passages.extend(t1_sec_passages)
+    sec_passages_kept = len(t1_sec_passages)
+    t1_sec_articles = len(sec_t1_seen)
+    rem_sec_cap = max(0, sec_article_cap - t1_sec_articles)
+    non_t1_kept = 0
+    if rem_sec_cap > 0 and sec_heap:
+        sec_heap.sort(key=lambda x: -x[0])
+        for _, _, sec_p in sec_heap[:rem_sec_cap]:
+            passages.extend(sec_p)
+            sec_passages_kept += len(sec_p)
+            non_t1_kept += 1
+    sec_articles_kept = t1_sec_articles + non_t1_kept
+    log(
+        f"  [WIKI] Key sections kept: {sec_passages_kept:,} passages from "
+        f"{sec_articles_kept:,} articles ({t1_sec_articles:,} T1 + {non_t1_kept:,} longest enwiki26)"
+    )
 
     return write_pack(out_p, passages)

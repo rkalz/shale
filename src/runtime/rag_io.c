@@ -544,3 +544,60 @@ SilRagIndex* sil_rag_load(const char* path) {
     return idx;
 }
 
+int sil_rag_query_tsv(const char* index_path, const char* in_tsv, const char* out_tsv, int top_k) {
+    if (!index_path || !in_tsv || !out_tsv || top_k < 1) return -1;
+    SilRagIndex* idx = sil_rag_load(index_path);
+    if (!idx) {
+        fprintf(stderr, "[RAG] Failed to load index: %s\n", index_path);
+        return -1;
+    }
+    FILE* fin = fopen(in_tsv, "rb");
+    if (!fin) {
+        fprintf(stderr, "[RAG] Failed to open input TSV: %s\n", in_tsv);
+        sil_rag_free(idx);
+        return -1;
+    }
+    FILE* fout = fopen(out_tsv, "wb");
+    if (!fout) {
+        fprintf(stderr, "[RAG] Failed to open output TSV: %s\n", out_tsv);
+        fclose(fin);
+        sil_rag_free(idx);
+        return -1;
+    }
+    char line[16384];
+    char ctx[4096];
+    int rows = 0;
+    while (fgets(line, (int)sizeof(line), fin)) {
+        size_t len = strlen(line);
+        while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
+        if (len == 0) continue;
+        char* tab = strchr(line, '\t');
+        if (!tab) continue;
+        *tab = '\0';
+        const char* id = line;
+        const char* query = tab + 1;
+        int hits = 0;
+        ctx[0] = '\0';
+        if (!sil_rag_should_skip_query(query)) {
+            hits = sil_rag_query(idx, query, top_k, ctx, sizeof(ctx));
+        }
+        fprintf(fout, "%s\t%d\t", id, hits);
+        for (const char* p = ctx; *p; p++) {
+            if (*p == '\t') fputs("\\t", fout);
+            else if (*p == '\n') fputs("\\n", fout);
+            else if (*p == '\r') fputs("\\r", fout);
+            else if (*p == '\\') fputs("\\\\", fout);
+            else fputc((unsigned char)*p, fout);
+        }
+        fputc('\n', fout);
+        rows++;
+    }
+    int ferr = ferror(fout);
+    fclose(fin);
+    if (fclose(fout) != 0) ferr = 1;
+    sil_rag_free(idx);
+    if (ferr) return -1;
+    printf("[RAG] Queried %d rows from %s -> %s (top-k=%d)\n", rows, in_tsv, out_tsv, top_k);
+    return 0;
+}
+
