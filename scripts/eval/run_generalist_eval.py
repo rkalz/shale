@@ -17,7 +17,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 _THIS_DIR = str(Path(__file__).resolve().parent)
 _RLVR_DIR = str(Path(__file__).resolve().parent.parent / "rlvr")
@@ -33,6 +33,7 @@ from _eval_lib.mc_runner import (  # noqa: E402, F401
     run_mc_task as _run_mc_task_impl,
     run_mc_tasks_batched as _run_mc_tasks_batched_impl,
 )
+from _eval_lib.serve_client import ShaleServeClient  # noqa: E402
 
 MC_TASKS = {
     "arc_easy": ("arc_easy_test_250.jsonl", "arc_easy_test.jsonl"),
@@ -71,10 +72,12 @@ def run_mc_tasks_batched(
     threads: int,
     ctx: int,
     tmp_dir: Path,
+    kv: str = "",
+    max_items: int = 0,
 ) -> Dict[str, Dict[str, Any]]:
     return _run_mc_tasks_batched_impl(
         shale, model, bpe, task_specs, backend, threads, ctx, tmp_dir,
-        dry_run=False, clean_tsv=False, log_style="generalist",
+        dry_run=False, clean_tsv=False, log_style="generalist", kv=kv, max_items=max_items,
     )
 
 
@@ -197,8 +200,13 @@ def run_gen_task(
     no_burst: bool,
     tmp_dir: Path,
     think_mode: bool = False,
+    gen_backend_override: str = "",
+    client: Optional[ShaleServeClient] = None,
+    max_items: int = 0,
 ) -> Dict[str, Any]:
     rows = load_jsonl(data_path)
+    if max_items > 0:
+        rows = rows[:max_items]
     by_id = {str(r["id"]): r for r in rows}
     few_shot_prefix = ""
     shot_ids: List[str] = []
@@ -215,53 +223,70 @@ def run_gen_task(
         elif task == "mbpp":
             stops = ["\\n# Task:", "\\n```"]
 
-    gen_backend = "rdna3_burst" if (backend == "rdna3" and not no_burst) else backend
+    gen_backend = gen_backend_override or ("rdna3_burst" if (backend == "rdna3" and not no_burst) else backend)
     gen_ctx = max(ctx, 1024) if (few_shot and ctx > 0 and ctx < 1024) else ctx
-
-    in_tsv = tmp_dir / f"{task}_in.tsv"
-    out_tsv = tmp_dir / f"{task}_out.tsv"
-    with in_tsv.open("w", encoding="utf-8", newline="\n") as f:
+    items_out: List[Dict[str, Any]] = []
+    summary_line: List[str] = []
+    if client is not None and chat_fmt:
+        raw_stops = [s.replace("\\n", "\n") for s in stops]
+        t0 = time.time()
         for r in rows:
             if task == "gsm8k":
                 p = format_gsm8k_prompt(r["question"], chat_fmt, few_shot_prefix, think_mode=think_mode)
             else:
                 p = format_mbpp_prompt(r["prompt"], r.get("test_list", []), chat_fmt, few_shot_prefix, think_mode=think_mode)
-            f.write(f"{r['id']}\t{V.escape_tsv(p)}\n")
+            comp, _rag, n_gen = client.chat_complete_ex(
+                [{"role": "user", "content": p}],
+                max_tokens=tokens, temperature=0.0, no_repeat_ngram=0,
+                stop=raw_stops or None,
+            )
+            items_out.append({"id": str(r["id"]), "n_gen": n_gen, "completion": comp})
+        dt = time.time() - t0
+    else:
+        in_tsv = tmp_dir / f"{task}_in.tsv"
+        out_tsv = tmp_dir / f"{task}_out.tsv"
+        with in_tsv.open("w", encoding="utf-8", newline="\n") as f:
+            for r in rows:
+                if task == "gsm8k":
+                    p = format_gsm8k_prompt(r["question"], chat_fmt, few_shot_prefix, think_mode=think_mode)
+                else:
+                    p = format_mbpp_prompt(r["prompt"], r.get("test_list", []), chat_fmt, few_shot_prefix, think_mode=think_mode)
+                f.write(f"{r['id']}\t{V.escape_tsv(p)}\n")
 
-    is_win_exe = shale.lower().endswith(".exe")
-    repo_cwd = "/mnt/c/Users/aleez/.gemini/antigravity/scratch/shale" if is_win_exe and Path("/mnt/c/Users/aleez/.gemini/antigravity/scratch/shale").exists() else None
-    cmd = [
-        shale, "--gen-batch",
-        _to_bin_path(Path(model), is_win_exe),
-        _to_bin_path(Path(bpe), is_win_exe),
-        _to_bin_path(in_tsv, is_win_exe),
-        _to_bin_path(out_tsv, is_win_exe),
-        "--backend", gen_backend, "--threads", str(threads),
-        "--tokens", str(tokens), "--n-samples", "1", "--temp", "0.0",
-    ]
-    for st in stops:
-        cmd += ["--stop", st]
-    if chat_fmt:
-        cmd.append("--chat-fmt")
-    if gen_ctx > 0:
-        cmd += ["--ctx", str(gen_ctx)]
-    t0 = time.time()
-    proc = subprocess.run(cmd, cwd=repo_cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False)
-    dt = time.time() - t0
-    if proc.returncode != 0:
-        raise RuntimeError(f"--gen-batch failed for {task} (rc={proc.returncode}):\n{proc.stdout}")
+        is_win_exe = shale.lower().endswith(".exe")
+        repo_cwd = "/mnt/c/Users/aleez/.gemini/antigravity/scratch/shale" if is_win_exe and Path("/mnt/c/Users/aleez/.gemini/antigravity/scratch/shale").exists() else None
+        cmd = [
+            shale, "--gen-batch",
+            _to_bin_path(Path(model), is_win_exe),
+            _to_bin_path(Path(bpe), is_win_exe),
+            _to_bin_path(in_tsv, is_win_exe),
+            _to_bin_path(out_tsv, is_win_exe),
+            "--backend", gen_backend, "--threads", str(threads),
+            "--tokens", str(tokens), "--n-samples", "1", "--temp", "0.0",
+        ]
+        for st in stops:
+            cmd += ["--stop", st]
+        if chat_fmt:
+            cmd.append("--chat-fmt")
+        if gen_ctx > 0:
+            cmd += ["--ctx", str(gen_ctx)]
+        t0 = time.time()
+        proc = subprocess.run(cmd, cwd=repo_cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False)
+        dt = time.time() - t0
+        if proc.returncode != 0:
+            raise RuntimeError(f"--gen-batch failed for {task} (rc={proc.returncode}):\n{proc.stdout}")
 
-    items_out: List[Dict[str, Any]] = []
-    with out_tsv.open("r", encoding="utf-8") as f:
-        for line in f:
-            parts = line.rstrip("\n").split("\t")
-            if len(parts) < 4:
-                continue
-            item_id, _k, ngen_s, comp_esc = parts[:4]
-            comp = V.unescape_tsv(comp_esc)
-            if task == "mbpp" and not chat_fmt and "```" not in comp:
-                comp = "```python\n" + comp
-            items_out.append({"id": item_id, "n_gen": int(ngen_s), "completion": comp})
+        with out_tsv.open("r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                parts = line.rstrip("\n").split("\t")
+                if len(parts) < 4:
+                    continue
+                item_id, _k, ngen_s, comp_esc = parts[:4]
+                comp = V.unescape_tsv(comp_esc)
+                if task == "mbpp" and not chat_fmt and "```" not in comp:
+                    comp = "```python\n" + comp
+                items_out.append({"id": item_id, "n_gen": int(ngen_s), "completion": comp})
+        summary_line = [ln for ln in proc.stdout.splitlines() if "[GEN-BATCH]" in ln]
 
     ok = 0
     preds: List[Dict[str, Any]] = []
@@ -308,7 +333,6 @@ def run_gen_task(
     think_present = sum(1 for p in preds if p.get("think_present"))
     well_formed_think = sum(1 for p in preds if p.get("well_formed_think"))
     concealment_flags = sum(1 for p in preds if p.get("concealment"))
-    summary_line = [ln for ln in proc.stdout.splitlines() if "[GEN-BATCH]" in ln]
     shot_tag = f" shots={len(shot_ids)}" if shot_ids else ""
     think_tag = f" think={think_present}/{n} wf={well_formed_think}/{n} conc={concealment_flags}" if think_mode else ""
     print(f"  [{task}] backend={gen_backend}{shot_tag} acc={100.0 * ok / n if n else 0.0:.2f}% ({ok}/{n}){think_tag} | " +
@@ -343,6 +367,12 @@ def main() -> int:
     ap.add_argument("--suite", choices=["fast", "full"], default="fast")
     ap.add_argument("--tasks", default="arc_easy,piqa,hellaswag,gsm8k,mbpp")
     ap.add_argument("--backend", default="avx2_vnni")
+    ap.add_argument("--gen-backend", default="", help="Override backend for generation tasks (defaults to rdna3_burst when --backend rdna3)")
+    ap.add_argument("--kv", default="", help="KV cache precision for --score-mc / --serve (fp32|fp16|int8)")
+    ap.add_argument("--spawn-server", action="store_true", help="Keep one resident shale --serve open for chat-fmt generation tasks")
+    ap.add_argument("--server-url", default="", help="Reuse an already-running shale --serve URL for chat-fmt generation tasks")
+    ap.add_argument("--port", type=int, default=8152)
+    ap.add_argument("--max-items", type=int, default=0, help="Limit rows per task (for fast smoke tests)")
     ap.add_argument("--no-burst", action="store_true", help="Disable auto-routing greedy --gen-batch to rdna3_burst when --backend rdna3")
     ap.add_argument("--few-shot", action="store_true", help="Use test-disjoint 4-shot GSM8K and 3-shot MBPP prompts + stop strings for base models")
     ap.add_argument("--threads", type=int, default=8)
@@ -383,19 +413,43 @@ def main() -> int:
         mc_results = run_mc_tasks_batched(
             args.shale, args.model, args.bpe, mc_specs,
             args.backend, args.threads, args.ctx, tmp_dir,
+            kv=args.kv, max_items=args.max_items,
         )
         for t in tasks:
             if t in MC_TASKS:
                 results["tasks"][t] = mc_results[t]
-            elif t in GEN_TASKS:
+        gen_tasks = [t for t in tasks if t in GEN_TASKS]
+        gen_be = args.gen_backend or ("rdna3_burst" if (args.backend == "rdna3" and not args.no_burst) else args.backend)
+        use_srv = bool((args.spawn_server or args.server_url) and args.chat_fmt and gen_tasks)
+        if use_srv:
+            with ShaleServeClient(
+                server_url=args.server_url, spawn_server=args.spawn_server,
+                shale=args.shale, model=args.model, bpe=args.bpe,
+                backend=gen_be, threads=args.threads, kv=args.kv or "fp16",
+                ctx=args.ctx, port=args.port,
+                to_bin_path=lambda p, w: _to_bin_path(Path(p), w),
+            ) as cli:
+                for t in gen_tasks:
+                    p = eval_dir / GEN_TASKS[t][idx_file]
+                    results["tasks"][t] = run_gen_task(
+                        args.shale, args.model, args.bpe, t, p,
+                        args.backend, args.threads, args.tokens, args.ctx,
+                        args.chat_fmt, args.few_shot, rlvr_dir, args.no_burst, tmp_dir,
+                        think_mode=args.think_mode, gen_backend_override=gen_be,
+                        client=cli, max_items=args.max_items,
+                    )
+        else:
+            for t in gen_tasks:
                 p = eval_dir / GEN_TASKS[t][idx_file]
                 results["tasks"][t] = run_gen_task(
                     args.shale, args.model, args.bpe, t, p,
                     args.backend, args.threads, args.tokens, args.ctx,
                     args.chat_fmt, args.few_shot, rlvr_dir, args.no_burst, tmp_dir,
-                    think_mode=args.think_mode,
+                    think_mode=args.think_mode, gen_backend_override=gen_be,
+                    max_items=args.max_items,
                 )
-            else:
+        for t in tasks:
+            if t not in MC_TASKS and t not in GEN_TASKS:
                 print(f"  [WARN] Unknown task '{t}', skipping.")
     finally:
         shutil.rmtree(td_base, ignore_errors=True)

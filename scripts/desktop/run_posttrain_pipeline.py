@@ -145,7 +145,7 @@ def main() -> int:
     ap.add_argument("--shale-win", default="build/win/shale.exe")
     ap.add_argument("--run-tag", default="w16")
     ap.add_argument("--base-fp32", default="", help="Override base FP32 checkpoint path")
-    ap.add_argument("--anneal-tok", default="pretrain_v7_wave15_anneal_32k.siltok")
+    ap.add_argument("--anneal-tok", default="pretrain_v7_wave16_anneal_32k.siltok")
     ap.add_argument("--sft-file", default="sft/sft_v7_balanced_v9.jsonl")
     ap.add_argument("--orpo-file", default="orpo_v7_v7.jsonl")
     ap.add_argument("--think-sft-file", default="sft/sft_think_v2.txt")
@@ -434,6 +434,8 @@ def main() -> int:
             "--eval-dir", str(eval_qa_dir), "--tasks", "nq_open", "--backend", args.eval_backend, "--kv", args.eval_kv,
             "--allow-gpu", "--out", str(eval_res_dir / f"{tag}_final_qa_norag.json"),
         ]
+        if use_srv:
+            norag_cmd.append("--spawn-server")
         _run_cmd("eval: qa (no-RAG, nq_open only)", norag_cmd, repo, args.dry_run)
         if not qa_gate or not win["qa"].exists():
             _qa_gate("final_rag", shale, final_t158, bpe, rag_open, eval_qa_dir,
@@ -441,22 +443,24 @@ def main() -> int:
                      args.dry_run, full_audit, spawn_server=use_srv)
         else:
             print(f"\n[REUSE] Winning stage QA JSON already computed: {win['qa']}")
-        _run_cmd(
-            "eval: generalist",
-            [sys.executable, "scripts/eval/run_generalist_eval.py", "--shale", shale, "--model", str(final_t158),
-             "--bpe", str(bpe), "--eval-dir", str(data / "evals"), "--rlvr-dir", str(data / "rlvr"),
-             "--suite", "fast", "--backend", args.eval_backend, "--chat-fmt",
-             "--out", str(eval_res_dir / f"{tag}_final_gen.json")],
-            repo, args.dry_run,
-        )
-        _run_cmd(
-            "eval: tier2",
-            [sys.executable, "scripts/eval/run_tier2_eval.py", "--shale", shale, "--model", str(final_t158),
-             "--bpe", str(bpe), "--tier2-dir", str(data / "evals" / "tier2"), "--suite", "fast",
-             "--backend", args.eval_backend, "--allow-gpu", "--chat-fmt",
-             "--out", str(eval_res_dir / f"{tag}_final_t2.json")],
-            repo, args.dry_run,
-        )
+        gen_cmd = [
+            sys.executable, "scripts/eval/run_generalist_eval.py", "--shale", shale, "--model", str(final_t158),
+            "--bpe", str(bpe), "--eval-dir", str(data / "evals"), "--rlvr-dir", str(data / "rlvr"),
+            "--suite", "fast", "--backend", args.eval_backend, "--kv", args.eval_kv, "--chat-fmt",
+            "--out", str(eval_res_dir / f"{tag}_final_gen.json"),
+        ]
+        if use_srv:
+            gen_cmd.append("--spawn-server")
+        _run_cmd("eval: generalist", gen_cmd, repo, args.dry_run)
+        t2_cmd = [
+            sys.executable, "scripts/eval/run_tier2_eval.py", "--shale", shale, "--model", str(final_t158),
+            "--bpe", str(bpe), "--tier2-dir", str(data / "evals" / "tier2"), "--suite", "fast",
+            "--backend", args.eval_backend, "--kv", args.eval_kv, "--allow-gpu", "--chat-fmt",
+            "--out", str(eval_res_dir / f"{tag}_final_t2.json"),
+        ]
+        if use_srv:
+            t2_cmd.append("--spawn-server")
+        _run_cmd("eval: tier2", t2_cmd, repo, args.dry_run)
         _run_cmd(
             "eval: honesty + claim pairs",
             [sys.executable, "scripts/eval/run_honesty_probe.py", "--shale", shale, "--model", str(final_t158),

@@ -56,6 +56,8 @@ def _score_mc_cmd(
     backend: str,
     threads: int,
     ctx: int,
+    kv: str = "",
+    max_items: int = 0,
 ) -> Tuple[List[str], str | None]:
     is_win_exe = shale.lower().endswith(".exe")
     repo_root = Path("/mnt/c/Users/aleez/.gemini/antigravity/scratch/shale")
@@ -68,6 +70,10 @@ def _score_mc_cmd(
         _to_bin_path(out_tsv, is_win_exe),
         "--backend", backend, "--threads", str(threads),
     ]
+    if kv:
+        cmd += ["--kv", kv]
+    if max_items > 0:
+        cmd += ["--max-items", str(max_items)]
     if ctx > 0:
         cmd += ["--ctx", str(ctx)]
     return cmd, repo_cwd
@@ -86,8 +92,12 @@ def run_mc_task(
     dry_run: bool = False,
     clean_tsv: bool = False,
     log_style: str = "generalist",
+    kv: str = "",
+    max_items: int = 0,
 ) -> Dict[str, Any]:
     rows = load_jsonl(data_path)
+    if max_items > 0:
+        rows = rows[:max_items]
     in_tsv = tmp_dir / f"{task}_in.tsv"
     out_tsv = tmp_dir / f"{task}_out.tsv"
     with in_tsv.open("w", encoding="utf-8", newline="\n") as f:
@@ -110,7 +120,7 @@ def run_mc_task(
             "acc_norm": 0.0, "acc_raw": 0.0, "ok_raw": 0, "ok_norm": 0, "elapsed_sec": 0.0,
         }
 
-    cmd, repo_cwd = _score_mc_cmd(shale, model, bpe, in_tsv, out_tsv, backend, threads, ctx)
+    cmd, repo_cwd = _score_mc_cmd(shale, model, bpe, in_tsv, out_tsv, backend, threads, ctx, kv=kv, max_items=max_items)
     t0 = time.time()
     proc = subprocess.run(cmd, cwd=repo_cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False)
     dt = time.time() - t0
@@ -166,6 +176,8 @@ def run_mc_tasks_batched(
     dry_run: bool = False,
     clean_tsv: bool = False,
     log_style: str = "generalist",
+    kv: str = "",
+    max_items: int = 0,
 ) -> Dict[str, Dict[str, Any]]:
     """Score multiple MC tasks in a single `shale --score-mc` model load."""
     if not task_specs:
@@ -174,7 +186,7 @@ def run_mc_tasks_batched(
         return {
             task: run_mc_task(
                 shale, model, bpe, task, data_path, backend, threads, ctx, tmp_dir,
-                dry_run=dry_run, clean_tsv=clean_tsv, log_style=log_style,
+                dry_run=dry_run, clean_tsv=clean_tsv, log_style=log_style, kv=kv, max_items=max_items,
             )
             for task, data_path in task_specs
         }
@@ -183,13 +195,16 @@ def run_mc_tasks_batched(
     out_tsv = tmp_dir / "all_mc_out.tsv"
     with in_tsv.open("w", encoding="utf-8", newline="\n") as f:
         for task, data_path in task_specs:
-            for r in load_jsonl(data_path):
+            rows = load_jsonl(data_path)
+            if max_items > 0:
+                rows = rows[:max_items]
+            for r in rows:
                 parts = [f"{task}::{r['id']}", str(r["gold_idx"]), V.escape_tsv(_fmt_field(r["prompt"], clean_tsv))]
                 for c in r["choices"]:
                     parts.append(V.escape_tsv(_fmt_field(c, clean_tsv)))
                 f.write("\t".join(parts) + "\n")
 
-    cmd, repo_cwd = _score_mc_cmd(shale, model, bpe, in_tsv, out_tsv, backend, threads, ctx)
+    cmd, repo_cwd = _score_mc_cmd(shale, model, bpe, in_tsv, out_tsv, backend, threads, ctx, kv=kv)
     t0 = time.time()
     proc = subprocess.run(cmd, cwd=repo_cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False)
     dt = time.time() - t0

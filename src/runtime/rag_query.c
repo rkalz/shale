@@ -366,8 +366,8 @@ static int rag_score_candidates(const SilRagIndex* idx, const char* query,
         }
     }
 
-    /* Select top 96 candidates by raw BM25 */
-    enum { CAND_K = 96 };
+    /* Select top 128 candidates by raw BM25 */
+    enum { CAND_K = 128 };
     RagHit cands[CAND_K];
     int n_cand = 0;
     for (int32_t d = 0; d < idx->n_docs; d++) {
@@ -761,11 +761,11 @@ int sil_rag_query(const SilRagIndex* idx, const char* query, int top_k, char* ou
     rag_tokenize_query(query, strlen(query), rag_toklist_cb, &qtoks);
 
     if (top_k >= 2 && rag_split_comparison(query, qa, sizeof(qa), qb, sizeof(qb))) {
-        RagHit hf[8], ha[8], hb[8];
+        RagHit hf[32], ha[32], hb[32];
         int nf = 0, na = 0, nb = 0;
-        rag_score_candidates(idx, query, hf, 8, &nf);
-        rag_score_candidates(idx, qa, ha, 8, &na);
-        rag_score_candidates(idx, qb, hb, 8, &nb);
+        rag_score_candidates(idx, query, hf, 32, &nf);
+        rag_score_candidates(idx, qa, ha, 32, &na);
+        rag_score_candidates(idx, qb, hb, 32, &nb);
 
         RagTokList ta, tb, diff_a, diff_b;
         ta.n_toks = 0; tb.n_toks = 0; diff_a.n_toks = 0; diff_b.n_toks = 0;
@@ -817,17 +817,17 @@ int sil_rag_query(const SilRagIndex* idx, const char* query, int top_k, char* ou
             }
         }
         /* Fill remaining slots from full, qa, qb with per-title diversity */
-        RagHit pool[24];
+        RagHit pool[96];
         int np = 0;
-        for (int i = 0; i < nf && np < 24; i++) pool[np++] = hf[i];
-        for (int i = 0; i < na && np < 24; i++) pool[np++] = ha[i];
-        for (int i = 0; i < nb && np < 24; i++) pool[np++] = hb[i];
+        for (int i = 0; i < nf && np < 96; i++) pool[np++] = hf[i];
+        for (int i = 0; i < na && np < 96; i++) pool[np++] = ha[i];
+        for (int i = 0; i < nb && np < 96; i++) pool[np++] = hb[i];
         if (np > 1) qsort(pool, (size_t)np, sizeof(RagHit), rag_hit_cmp_desc);
         rag_select_diverse(idx, pool, np, &qtoks, top_k, best_ids, &n_win);
     } else {
-        RagHit hf[24];
+        RagHit hf[128];
         int nf = 0;
-        rag_score_candidates(idx, query, hf, 24, &nf);
+        rag_score_candidates(idx, query, hf, 128, &nf);
         rag_select_diverse(idx, hf, nf, &qtoks, top_k, best_ids, &n_win);
     }
 

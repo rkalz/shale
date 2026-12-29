@@ -43,6 +43,10 @@ int eval_run_useful_ex(const char* model_path, const char* bpe_path,
                        const char* rag_path);
 
 /* Model-load-once TSV batch scorers for generalist evals & RLVR/GRPO rollouts (portable ISO C99). */
+int eval_score_mc_tsv_ex(const char* model_path, const char* bpe_path,
+                         const char* in_tsv_path, const char* out_tsv_path,
+                         const char* backend_name, int num_threads,
+                         int max_items, int ctx_override, SilKvType kv_type);
 int eval_score_mc_tsv(const char* model_path, const char* bpe_path,
                       const char* in_tsv_path, const char* out_tsv_path,
                       const char* backend_name, int num_threads,

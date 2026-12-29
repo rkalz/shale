@@ -71,6 +71,7 @@ class ShaleServeClient:
         backend: str = "avx2_vnni",
         threads: int = 8,
         kv: str = "fp16",
+        ctx: int = 0,
         port: int = 8149,
         to_bin_path=None,
     ) -> None:
@@ -84,6 +85,7 @@ class ShaleServeClient:
         self.backend = backend
         self.threads = threads
         self.kv = kv
+        self.ctx = ctx
         self.port = port
         self.to_bin_path = to_bin_path or (lambda p, _w: p)
         self.proc: Optional[subprocess.Popen[str]] = None
@@ -115,6 +117,8 @@ class ShaleServeClient:
             "--threads", str(self.threads),
             "--kv", self.kv,
         ]
+        if self.ctx > 0:
+            cmd += ["--ctx", str(self.ctx)]
         if self.rag:
             cmd += ["--rag", self.to_bin_path(self.rag, is_win_exe), "--rag-k", str(self.rag_k)]
         self.proc = subprocess.Popen(cmd, cwd=repo_cwd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
@@ -124,6 +128,35 @@ class ShaleServeClient:
             self.close()
             raise
         return self
+
+    def chat_complete_ex(
+        self,
+        messages: List[Dict[str, str]],
+        *,
+        max_tokens: int = 48,
+        temperature: float = 0.0,
+        no_repeat_ngram: int = 4,
+        stop: Optional[List[str]] = None,
+        use_rag: bool = False,
+        rag_k: Optional[int] = None,
+        timeout: int = 180,
+    ) -> Tuple[str, str, int]:
+        payload: Dict[str, Any] = {
+            "messages": messages,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "no_repeat_ngram": no_repeat_ngram,
+            "use_rag": bool(use_rag and self.rag),
+            "rag_k": rag_k if rag_k is not None else self.rag_k,
+        }
+        if stop:
+            payload["stop"] = stop
+        resp = http_json(f"{self.base_url}/v1/chat/completions", payload=payload, timeout=timeout)
+        reply = str(resp["choices"][0]["message"]["content"])
+        stats = resp.get("shale_stats") or {}
+        rag_ctx = str(stats.get("rag_context", "")).strip()
+        n_gen = int((resp.get("usage") or {}).get("completion_tokens", 0))
+        return reply, rag_ctx, n_gen
 
     def chat_complete(
         self,
@@ -136,19 +169,16 @@ class ShaleServeClient:
         rag_k: Optional[int] = None,
         timeout: int = 120,
     ) -> Tuple[str, str]:
-        payload: Dict[str, Any] = {
-            "messages": messages,
-            "max_tokens": max_tokens,
-            "temperature": temperature,
-            "no_repeat_ngram": no_repeat_ngram,
-            "use_rag": bool(use_rag and self.rag),
-            "rag_k": rag_k if rag_k is not None else self.rag_k,
-        }
-        resp = http_json(f"{self.base_url}/v1/chat/completions", payload=payload, timeout=timeout)
-        reply = str(resp["choices"][0]["message"]["content"]).strip()
-        stats = resp.get("shale_stats") or {}
-        rag_ctx = str(stats.get("rag_context", "")).strip()
-        return reply, rag_ctx
+        reply, rag_ctx, _n_gen = self.chat_complete_ex(
+            messages,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            no_repeat_ngram=no_repeat_ngram,
+            use_rag=use_rag,
+            rag_k=rag_k,
+            timeout=timeout,
+        )
+        return reply.strip(), rag_ctx
 
     def close(self) -> None:
         if self.proc is not None:

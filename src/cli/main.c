@@ -25,7 +25,7 @@ int main(int argc, char** argv) {
                "  --verify <model.sil> [draft.sil]\n"
                "  --eval <model.sil> <bpe> <corpus> [--fast-int8]\n"
                "  --eval-useful <model.sil> <bpe> <in_valid> <ood_valid> [--chat-fmt] [--rag file.txt]\n"
-               "  --score-mc <model.sil> <bpe> <in.tsv> <out.tsv> [--backend B] [--threads N] [--max-items N] [--ctx N]\n"
+               "  --score-mc <model.sil> <bpe> <in.tsv> <out.tsv> [--backend B] [--threads N] [--kv fp32|fp16|int8] [--max-items N] [--ctx N]\n"
                "  --gen-batch <model.sil> <bpe> <in.tsv> <out.tsv> [--backend B] [--threads N] [--tokens N] [--n-samples G] [--temp T] [--top-p P] [--min-p F] [--rep-pen R] [--seed U] [--chat-fmt] [--ctx N]\n"
                "  --gen-batch-server <model.sil> <bpe> [same optional flags as --gen-batch; reads in.tsv\\tout.tsv[\\tseed] or QUIT on stdin]\n"
                "  --serve <model.sil> <bpe> [--host 127.0.0.1] [--port 8080] [--backend B] [--threads N] [--kv fp16|int8|fp32] [--ctx N] [--rag path] [--rag-k K] [--fast-int8] [--model-id ID]\n"
@@ -246,13 +246,15 @@ int main(int argc, char** argv) {
         int threads = 8;
         int max_items = 0;
         int ctx_override = 0;
+        SilKvType kv_type = SIL_KV_FP32;
         for (int i = 6; i < argc; i++) {
             if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) backend = argv[++i];
             else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) threads = atoi(argv[++i]);
+            else if (strcmp(argv[i], "--kv") == 0 && i + 1 < argc) kv_type = parse_kv_type(argv[++i]);
             else if (strcmp(argv[i], "--max-items") == 0 && i + 1 < argc) max_items = atoi(argv[++i]);
             else if (strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) ctx_override = atoi(argv[++i]);
         }
-        return eval_score_mc_tsv(argv[2], argv[3], argv[4], argv[5], backend, threads, max_items, ctx_override);
+        return eval_score_mc_tsv_ex(argv[2], argv[3], argv[4], argv[5], backend, threads, max_items, ctx_override, kv_type);
     }
 
     if ((strcmp(argv[1], "--gen-batch") == 0 && argc >= 6) ||
