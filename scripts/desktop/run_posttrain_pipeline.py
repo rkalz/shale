@@ -148,7 +148,7 @@ def main() -> int:
     ap.add_argument("--anneal-tok", default="pretrain_v7_wave16_anneal_32k.siltok")
     ap.add_argument("--sft-file", default="sft/sft_v7_balanced_v9.jsonl")
     ap.add_argument("--orpo-file", default="orpo_v7_v7.jsonl")
-    ap.add_argument("--think-sft-file", default="sft/sft_think_v2.txt")
+    ap.add_argument("--think-sft-file", default="sft/sft_think_v3.jsonl")
     ap.add_argument("--hybrid-file", default="sft/sft_hybrid_think_v4.jsonl")
     ap.add_argument("--rag-rlvr-file", default="rag_abstain_rlvr_v2.jsonl")
     ap.add_argument("--ood-val-file", default="val_v7_ood.txt")

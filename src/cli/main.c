@@ -1,4 +1,5 @@
 #include "cli/cli_internal.h"
+#include "runtime/sieve_attn.h"
 
 int main(int argc, char** argv) {
     if (argc < 2) {
@@ -8,6 +9,7 @@ int main(int argc, char** argv) {
                "  --self-test-kv                         (CPU-only .silkv prompt-prefix snapshot parity check)\n"
                "  --self-test-crema                      (CPU-only CREMA 4-way off-policy ablation + EMA check)\n"
                "  --self-test-asm                        (CPU-only Angle-Scheduled Muon invariance + ablation check)\n"
+               "  --self-test-sieve                      (CPU-only SIEVE query-induced sparse attention ablation)\n"
                "  --train-bpe <corpus> <out_bpe> [vocab=4096] [max_mb=4]\n"
                "  --build-rag-index <in.txt[,...]> <out.silrag>\n"
                "  --rag-query-tsv <index.silrag> <in.tsv> <out.tsv> [--rag-k K]\n"
@@ -99,6 +101,13 @@ int main(int argc, char** argv) {
         printf("[SELF-TEST-ASM] Running Angle-Scheduled Muon (arXiv:2612.34357) CPU ablation checks...\n");
         int fail = sil_muon_asm_run_ablation_test(1);
         printf("[SELF-TEST-ASM] %s\n", fail == 0 ? "ALL CHECKS PASSED" : "FAILED");
+        return fail;
+    }
+
+    if (strcmp(argv[1], "--self-test-sieve") == 0) {
+        printf("[SELF-TEST-SIEVE] Running SIEVE (arXiv:2612.40324) query-induced sparse attention ablation...\n");
+        int fail = sil_sieve_run_ablation_test(1);
+        printf("[SELF-TEST-SIEVE] %s\n", fail == 0 ? "ALL CHECKS PASSED" : "FAILED");
         return fail;
     }
 

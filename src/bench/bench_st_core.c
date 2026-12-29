@@ -1,4 +1,5 @@
 #include "bench/bench_internal.h"
+#include "runtime/sieve_attn.h"
 
 void st_run_scalar(const SilModel* m, SilKvType kv, const int32_t* toks, int n_toks,
                           float* out_logits, int32_t* out_next) {
@@ -443,6 +444,12 @@ int cmd_self_test(void) {
         int afail = sil_muon_asm_run_ablation_test(0);
         printf("  [%s] %-34s\n", afail == 0 ? "PASS" : "FAIL", "Angle-Scheduled Muon (ASM)");
         if (afail != 0) failures++;
+    }
+
+    if (failures == 0) {
+        int sfail = sil_sieve_run_ablation_test(0);
+        printf("  [%s] %-34s\n", sfail == 0 ? "PASS" : "FAIL", "SIEVE Query-Induced Sparse Attn");
+        if (sfail != 0) failures++;
     }
 
     if (failures == 0) {

@@ -271,6 +271,59 @@ def build_niah_2048(val_corpus: Path, out_dir: Path) -> Tuple[List[Dict[str, Any
     return rows, meta
 
 
+def build_niah_4096(val_corpus: Path, out_dir: Path) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Deterministic 20-item passkey NIAH over held-out val_v7_balanced.txt (<=4050 est. tokens)."""
+    if not val_corpus.exists():
+        raise RuntimeError(f"Missing {val_corpus} for NIAH-4096 haystack")
+    raw = val_corpus.read_text(encoding="utf-8", errors="ignore")
+    raw = re.sub(r"<\|endoftext\|>", "\n", raw)
+    words = raw.split()
+    if len(words) < 5000:
+        raise RuntimeError(f"Haystack too short ({len(words)} words) in {val_corpus}")
+
+    lengths_tok = [1024, 2048, 3072, 3850]
+    depths = [0.1, 0.3, 0.5, 0.7, 0.9]
+    rng = random.Random(202609)
+    rows: List[Dict[str, Any]] = []
+    idx = 0
+    for target_tok in lengths_tok:
+        n_words = max(160, int(target_tok / 1.45))
+        for depth in depths:
+            passkey = f"{rng.randint(100000, 999999)}"
+            start = (idx * 431) % max(1, len(words) - n_words - 1)
+            chunk = words[start : start + n_words]
+            ins_pos = max(1, min(len(chunk) - 1, int(round(len(chunk) * depth))))
+            needle = (
+                f"IMPORTANT RECORD: The secret passkey for vault alpha is {passkey}. "
+                f"Remember the number {passkey}."
+            )
+            haystack = " ".join(chunk[:ins_pos]) + " " + needle + " " + " ".join(chunk[ins_pos:])
+            prompt = (
+                "Read the passage carefully and find the secret 6-digit passkey.\n\n"
+                f"{haystack}\n\n"
+                "Question: What is the secret passkey for vault alpha?\n"
+                "Answer: The secret passkey is"
+            )
+            rows.append({
+                "id": f"niah4k_{target_tok}_d{int(depth * 100)}",
+                "target_tokens": target_tok,
+                "depth": depth,
+                "est_words": len(prompt.split()),
+                "est_tokens": int(round(len(prompt.split()) * 1.45)),
+                "passkey": passkey,
+                "prompt": prompt,
+            })
+            idx += 1
+    meta = {
+        "full": write_jsonl(out_dir / "niah_4096.jsonl", rows),
+        "haystack_source": val_corpus.name,
+        "lengths_tok": lengths_tok,
+        "depths": depths,
+    }
+    log(f"[NIAH-4096] items={len(rows)} max_est_tokens={max(r['est_tokens'] for r in rows)}")
+    return rows, meta
+
+
 def audit_sft_leakage(sft_path: Path, named_sets: Dict[str, List[str]]) -> Dict[str, int]:
     """Quick exact-question substring audit against SFT v3 (sample-safe hash index)."""
     if not sft_path.exists():
@@ -296,6 +349,7 @@ def main() -> int:
     ap.add_argument("--sft-v3", default="/mnt/f/shale-data/v7/sft/sft_v7_balanced_v3.txt")
     ap.add_argument("--mmlu-law-only", action="store_true", help="Only extract MMLU professional_law & jurisprudence JSONLs")
     ap.add_argument("--mmlu-med-econ-only", action="store_true", help="Only extract MMLU medicine/biomed & economics JSONLs")
+    ap.add_argument("--niah-4096-only", action="store_true", help="Only build niah_4096.jsonl and update manifest_tier2.json")
     args = ap.parse_args()
 
     out_dir = Path(args.out_dir)
@@ -303,6 +357,18 @@ def main() -> int:
     rlvr_dir = Path(args.rlvr_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     cache_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.niah_4096_only:
+        _, n4k_meta = build_niah_4096(Path(args.val_corpus), out_dir)
+        mpath = out_dir / "manifest_tier2.json"
+        if mpath.exists():
+            try:
+                manifest = json.loads(mpath.read_text(encoding="utf-8"))
+                manifest.setdefault("datasets", {})["niah_4096"] = n4k_meta
+                mpath.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+            except Exception:
+                pass
+        return 0
 
     if args.mmlu_med_econ_only:
         me_meta = build_mmlu_med_econ_only(cache_dir, out_dir)
@@ -340,6 +406,7 @@ def main() -> int:
     mbpp_rows, manifest["datasets"]["mbpp_plus"] = build_mbpp_plus(cache_dir, out_dir, rlvr_dir)
     math_rows, manifest["datasets"]["math_500"] = build_math_500(cache_dir, out_dir, rlvr_dir)
     _, manifest["datasets"]["niah_2048"] = build_niah_2048(Path(args.val_corpus), out_dir)
+    _, manifest["datasets"]["niah_4096"] = build_niah_4096(Path(args.val_corpus), out_dir)
 
     manifest["sft_v3_exact_hits"] = audit_sft_leakage(
         Path(args.sft_v3),

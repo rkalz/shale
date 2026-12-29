@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import gzip
 import hashlib
 import json
@@ -28,6 +29,9 @@ EVAL_DIR = DATA_DIR / "evals"
 SFT_V9 = SFT_DIR / "sft_v7_balanced_v9.jsonl"
 HYBRID_V3 = SFT_DIR / "sft_hybrid_think_v3.jsonl"
 LONG_NEEDLE = SFT_DIR / "sft_long_needle_v1.txt"
+THINK_V2 = SFT_DIR / "sft_think_v2.txt"
+OUT_THINK_V3 = SFT_DIR / "sft_think_v3.jsonl"
+OUT_THINK_V3_MANIFEST = V7_DIR / "think_v3_manifest.json"
 OUT_HYBRID_V4 = SFT_DIR / "sft_hybrid_think_v4.jsonl"
 OUT_OOD_VAL = V7_DIR / "val_v7_ood.txt"
 OUT_MANIFEST = V7_DIR / "hybrid_v4_manifest.json"
@@ -259,8 +263,114 @@ def build_ood_val(target_bytes: int = 512 * 1024) -> Dict[str, object]:
     return info
 
 
+def build_think_v3(seed: int = 20261605) -> Dict[str, object]:
+    """Scrub legacy sft_think_v2.txt into clean, balanced, leak-free sft_think_v3.jsonl."""
+    rng = random.Random(seed)
+    val_bal = V7_DIR / "val_v7_balanced.txt"
+    exact_eval, shing_eval = L._load_eval_leaks(EVAL_DIR)
+    for line in val_bal.read_text(encoding="utf-8", errors="replace").splitlines():
+        s = line.strip()
+        if len(s) >= 24:
+            exact_eval.add(" ".join(L._norm_words(s)))
+
+    raw = THINK_V2.read_text(encoding="utf-8", errors="replace")
+    blocks = raw.split("\n\nUser: ")
+    dropped = Counter()
+    kept_non_rag: List[Dict[str, str]] = []
+    rag_ans: List[Dict[str, str]] = []
+    rag_abs: List[Dict[str, str]] = []
+
+    for idx, blk in enumerate(blocks):
+        txt = blk if idx == 0 else ("User: " + blk)
+        txt = txt.strip()
+        if not txt:
+            continue
+        pos = txt.find("\nAssistant:")
+        if pos == -1 or not txt.startswith("User: "):
+            dropped["bad_struct"] += 1
+            continue
+        p = txt[: pos + len("\nAssistant:")] + " "
+        a = txt[pos + len("\nAssistant:") :].strip()
+        if not _is_clean_reply(p, a):
+            dropped["clean_reply"] += 1
+            continue
+        if p.count("```") % 2 != 0:
+            dropped["odd_fences_prompt"] += 1
+            continue
+        if L.CALC_RE.search(a) or L.CALC_RE.search(p):
+            dropped["calc_tags"] += 1
+            continue
+        if L.FORUM_META_RE.search(a) or L.FORUM_META_RE.search(p):
+            dropped["forum_meta"] += 1
+            continue
+        if L.AI_BOILERPLATE_RE.search(a):
+            dropped["ai_bp"] += 1
+            continue
+        if L._has_mc_leak(p, a):
+            dropped["mc_leak"] += 1
+            continue
+        if L._is_trunc_opener(a):
+            dropped["trunc_opener"] += 1
+            continue
+        if L.CONF_SUFFIX_RE.search(a) and not L.CONF_REQ_RE.search(p):
+            dropped["conf_bleed"] += 1
+            continue
+        if "Question:" in p and "Context:" not in p:
+            dropped["orphan_ctx"] += 1
+            continue
+        if L._is_leak(p + " " + a, exact_eval, shing_eval):
+            dropped["leak"] += 1
+            continue
+
+        row = {"prompt": p, "response": a, "domain": "think_sft"}
+        if "Context:" in p and "Question:" in p:
+            if any(m in a.lower() for m in L.ABS_MARKERS):
+                rag_abs.append(row)
+            else:
+                rag_ans.append(row)
+        else:
+            kept_non_rag.append(row)
+
+    rng.shuffle(rag_abs)
+    max_abs = int(len(rag_ans) * 15 / 85) if rag_ans else 0
+    kept_rag_abs = rag_abs[:max_abs]
+    dropped["rag_abs_cap"] = len(rag_abs) - len(kept_rag_abs)
+
+    all_rows = kept_non_rag + rag_ans + kept_rag_abs
+    rng.shuffle(all_rows)
+    OUT_THINK_V3.parent.mkdir(parents=True, exist_ok=True)
+    with OUT_THINK_V3.open("w", encoding="utf-8", newline="\n") as f:
+        for r in all_rows:
+            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+    tot_rag = len(rag_ans) + len(kept_rag_abs)
+    ans_pct = round(100.0 * len(rag_ans) / tot_rag, 2) if tot_rag else 100.0
+    info = {
+        "path": str(OUT_THINK_V3),
+        "input_blocks": len(blocks),
+        "rows": len(all_rows),
+        "non_rag_rows": len(kept_non_rag),
+        "rag_ans_rows": len(rag_ans),
+        "rag_abs_rows": len(kept_rag_abs),
+        "rag_ans_pct": ans_pct,
+        "dropped": dict(sorted(dropped.items())),
+        "sha256": _sha256(OUT_THINK_V3),
+        "size_mb": round(OUT_THINK_V3.stat().st_size / (1024 * 1024), 2),
+    }
+    print(f"[THINK-V3] rows={len(all_rows)} (non_rag={len(kept_non_rag)} rag_ans={len(rag_ans)} rag_abs={len(kept_rag_abs)} ans={ans_pct}%) dropped={dict(sorted(dropped.items()))}")
+    return info
+
+
 def main() -> int:
+    ap = argparse.ArgumentParser(description="Build leak-scrubbed SFT JSONL packs and OOD val slice.")
+    ap.add_argument("--think-v3-only", action="store_true", help="Only scrub sft_think_v2.txt -> sft_think_v3.jsonl")
+    args = ap.parse_args()
     t0 = time.time()
+    if args.think_v3_only:
+        t_info = build_think_v3()
+        OUT_THINK_V3_MANIFEST.write_text(json.dumps({"think_v3": t_info, "elapsed_sec": round(time.time() - t0, 1)}, indent=2) + "\n", encoding="utf-8")
+        print(f"[DONE] Manifest -> {OUT_THINK_V3_MANIFEST}")
+        return 0
     h_info = build_hybrid_v4()
     o_info = build_ood_val()
     OUT_MANIFEST.write_text(json.dumps({"hybrid_v4": h_info, "ood_val": o_info, "elapsed_sec": round(time.time() - t0, 1)}, indent=2) + "\n", encoding="utf-8")
