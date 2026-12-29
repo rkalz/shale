@@ -84,7 +84,36 @@ Recipe tables were split cleanly into `scripts/desktop/_desktop_lib/siltok_recip
 
 ---
 
-## 5. CPU Research Prototypes (Header-Only ISO C99, Verified)
+## 5. CPU Research Prototypes & Real-Weight Evaluation
 
-- **`SIEVE` (`arXiv:2612.40324`, `src/runtime/sieve_attn.h`, `--self-test-sieve`):** Query-induced second-moment Cholesky whitening + importance-weighted $k$-means++ sparse attention (`T=512, d=32, C=32, budget=48`). Full-budget parity **`max_err=0.00000000`**, **`100.0%` (`32/32`) vs. `37.5%` (`12/32`)** needle cluster recall, **`4,054.0×` lower MSE** (`0.000057` vs. `0.229178`).
+- **`SIEVE` (`arXiv:2612.40324`, `src/runtime/sieve_attn.h`, `src/eval/eval_sieve.c`, `--self-test-sieve`, `--bench-sieve`):** Query-induced second-moment Cholesky whitening + importance-weighted $k$-means++ sparse attention.
+  - Synthetic ablation (`T=512, d=32, C=32, B=48`): full-budget parity **`max_err=0.00000000`**, **`100.0%` (`32/32`) vs. `37.5%` (`12/32`)** needle cluster recall, **`4,054.0×` lower MSE** (`0.000057` vs. `0.229178`).
+  - **Real Wave 15 1.5B post-RoPE/QKNorm benchmark** (`shale_moe15b_v7_w15_merged_t158.sil` on `val_v7_balanced.txt`, CPU `avx2_vnni`, zero-overhead `SilAttnObserver`, strictly disjoint `Q_cal` / `Q_eval` split, `recent=16`, `imp_temp=1.0`, `reg=0.01`):
+
+| Config | Layer | `r_eff/d` | Iso MSE | Iso Peak% | Wht MSE | Wht Peak% | SIEVE MSE | SIEVE Mass | SIEVE Peak% | Δ Peak vs Iso |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `T=512` (`ctx=384, C=32, B=64` = `16.7%`) | `L0` | `0.553` | `0.2888` | `68.36%` | `0.2975` | `66.85%` | **`0.2866`** | `0.3882` | **`72.66%`** | `+4.30 pp` |
+| `T=512` (`ctx=384, C=32, B=64` = `16.7%`) | `L6` | `0.320` | `0.1039` | `81.54%` | `0.1003` | `86.72%` | **`0.0971`** | `0.4759` | **`87.40%`** | `+5.86 pp` |
+| `T=512` (`ctx=384, C=32, B=64` = `16.7%`) | `L12` | `0.306` | `0.0726` | `75.73%` | `0.0730` | `80.13%` | `0.0777` | `0.3828` | **`81.05%`** | `+5.32 pp` |
+| `T=512` (`ctx=384, C=32, B=64` = `16.7%`) | `L18` | `0.288` | `0.1453` | `82.47%` | `0.1469` | `82.71%` | `0.1454` | `0.4501` | **`85.16%`** | `+2.69 pp` |
+| `T=512` (`ctx=384, C=32, B=64` = `16.7%`) | `L23` | **`0.218`** | `0.0277` | `81.88%` | `0.0277` | `90.53%` | **`0.0266`** | `0.4722` | **`91.94%`** | **`+10.06 pp`** |
+| `T=512, B=64` **Mean** | *5L* | `0.337` | `0.1277` | `78.00%` | `0.1291` | `81.39%` | **`0.1267`** | **`0.4338`** | **`83.64%`** | **`+5.64 pp`** |
+| `T=512, B=96` **Mean** (`25.0%`) | *5L* | `0.337` | `0.0688` | `88.77%` | `0.0702` | `90.14%` | `0.0712` | **`0.5470`** | **`90.43%`** | `+1.66 pp` |
+| `T=1024` (`ctx=768, C=48, B=96` = `12.5%`) | `L0` | `0.628` | `0.3172` | `69.43%` | **`0.3114`** | **`70.39%`** | `0.3223` | `0.3310` | `64.79%` | `-4.64 pp` |
+| `T=1024` (`ctx=768, C=48, B=96` = `12.5%`) | `L23` | **`0.277`** | `0.0316` | `85.50%` | `0.0313` | `91.58%` | **`0.0299`** | `0.4675` | **`93.31%`** | **`+7.81 pp`** |
+| `T=1024, B=96` **Mean** (`12.5%`) | *5L* | `0.404` | `0.1381` | `80.66%` | `0.1343` | `81.88%` | **`0.1327`** | **`0.4012`** | **`83.27%`** | **`+2.61 pp`** |
+| `T=1024, B=128` **Mean** (`16.7%`) | *5L* | `0.404` | `0.0926` | `86.56%` | **`0.0903`** | `87.43%` | `0.0920` | **`0.4706`** | **`87.65%`** | `+1.09 pp` |
+
+  - **Takeaway:** Query anisotropy strengthens monotonically with depth (`r_eff/d`: `L0 0.55–0.63 → L23 0.22–0.28`), and SIEVE's gain tracks it directly: **`+10.06 pp` (`T=512`) / `+7.81 pp` (`T=1024`) non-recent top-1 peak recall on `L23`** and `-3.9%` to `-6.5%` MSE on deep/mid layers. Conversely, early `L0` is nearly isotropic, where importance weighting hurts peak recall at `T=1024` (`-4.64 pp`) — **if deployed on GPU for `8K–32K`, keep `L0` dense (or whitening-only) and apply full SIEVE selectively to anisotropic mid/deep layers (`L6+`).**
 - **`KVBits` (`arXiv:2612.40502`, `src/runtime/kvbits_cache.h`, `340`L, `--self-test-kvbits`):** Shared cross-layer packed `int4` KV cache with cyclic sector sharding (`3/8`th slice per layer) + direct folded code-space attention (`D_k` folded into `Q`, `D_v` applied once to weighted code; zero K/V materialization). Verified on both `build/shale_portable` and `build/wsl/shale`: code-space vs. materialized parity **`max_err=0.00000024`** (`0.00000027` portable), **`90.4×` memory compression** (`68 B` vs. `6,144 B/tok`), **`10.7×` lower per-layer bandwidth**, and **`int4` vs. `fp32` latent attention `mse=0.000449` / `cos=0.993804`**.
+
+---
+
+## 6. C Module Refactor (`<= 500`L Soft Cap) & Verification
+
+- Split the 4 C files that exceeded 500L (all registered in `scripts/sources.mk`):
+  - `src/runtime/rag_query.c` (`835`L) → `rag_query.c` (`427`L) + `rag_rerank.c` (`397`L)
+  - `src/runtime/rag_tokenize.c` (`658`L) → `rag_tokenize.c` (`278`L) + `rag_parse.c` (`383`L)
+  - `src/runtime/rag_io.c` (`603`L) → `rag_io.c` (`375`L) + `rag_stream.c` (`230`L)
+  - `src/cli/main.c` (`554`L) → `main.c` (`453`L) + `cli_tools.c` (`167`L)
+- Verified `0` warnings under `-Werror` on both `build/shale_portable` (`PORTABLE=1 WERROR=1`) and `build/wsl/shale` (`AVX2-VNNI`, D3D12-PC stubs), full `--self-test` PASS on both, and **100% byte-for-byte identical `--rag-query-tsv` output** vs. pre-refactor `HEAD` on `nq_open_val_200` (`k=2`: `244,088`B `4.45s`; `k=3`: `358,194`B `4.56s`).

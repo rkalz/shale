@@ -81,4 +81,13 @@ void run_chat_session(const SilModel* m, const SilBpe* bpe, const char* backend_
 /* cli_train.c */
 int cli_cmd_train(int argc, char** argv);
 
+/* cli_tools.c */
+void cli_print_usage(void);
+int  cli_cmd_self_test_crema(void);
+int  cli_cmd_self_test_asm(void);
+int  cli_cmd_self_test_sieve(void);
+int  cli_cmd_self_test_kvbits(void);
+int  cli_cmd_build_rag_index(const char* src_spec, const char* out_path);
+int  cli_cmd_bench_sieve(int argc, char** argv);
+
 #endif /* SIL_CLI_INTERNAL_H */

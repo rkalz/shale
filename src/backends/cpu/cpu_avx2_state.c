@@ -293,6 +293,10 @@ void avx2_set_moe_observer(SilAvx2State* st, const SilMoeObserver* obs) {
     if (st) st->moe_obs = obs;
 }
 
+void avx2_set_attn_observer(SilAvx2State* st, const SilAttnObserver* obs) {
+    if (st) st->attn_obs = obs;
+}
+
 double avx2_get_ffn_sparsity(const SilAvx2State* st) {
     if (!st || st->ffn_total_count == 0) return 0.0;
     return 100.0 * (double)st->ffn_zero_count / (double)st->ffn_total_count;

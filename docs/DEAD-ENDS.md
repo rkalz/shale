@@ -112,6 +112,15 @@
 - **Hardware Root Cause**: At `113.8 MB` (`25M`), FP32 host-pinned PCIe sync already took only `~330–360 ms` per step (`~3%` of a `12s` step); launching extra FP16 pack/unpack/add kernels cost more time than halving the sync bytes saved.
 - **Disposition**: **Kept Opt-In (`--dual-fp16`)**; FP32 DMA sync remains the default for all dual-GPU runs.
 
+### 15. Wave 16 Mid-Run `--muon-asm --muon-asm-scale 10.0` on `Shale-MoE-1.5B` ([`19-wave16-scaling-and-rag-v2.md`](ports/desktop-rdna3/19-wave16-scaling-and-rag-v2.md))
+- **Hypothesis**: Enabling Angle-Scheduled Muon (`--muon-asm --muon-asm-scale 10.0`) when resuming Leg 2 pretraining at step `35,000` would accelerate convergence versus Baseline NorMuon.
+- **Baseline vs. Variant** (`val_v7_balanced.txt`, 16 batches, resuming `shale_moe15b_v7_w15_p1.silckpt` at `S=2048`):
+  - Start (`35,000`): `val_loss=2.6300 / val_ppl=13.87`
+  - Step `35,250`: Baseline NorMuon **`2.5748 / 13.13`** vs. `--muon-asm --muon-asm-scale 10.0` `2.6994 / 14.87` (`+0.125` loss / `+1.74` PPL overshoot; Arm B early-stopped).
+  - Arm A finished `36,000` at **`2.5709 / 13.08`**. Logs retained at `F:\shale-data\logs\v7_moe15b_w16_ab_{base,asm}.log`.
+- **Why It Failed / Was Dropped**: Weight Frobenius norms `‖W‖_F` have already grown substantially by step `35,000`, causing an uncalibrated `asm_scale=10.0` to overshoot effective update magnitude mid-run.
+- **Disposition**: **Kept Opt-In (`--muon-asm`)**; Baseline NorMuon runs Wave 16 Leg 2 (`35K → 55K`). Only revisit ASM from step `0` or with norm-calibrated scaling.
+
 ---
 
 ## Template for Future Unshipped Experiments (Wave 13+)

@@ -39,7 +39,8 @@ struct SilScalarState {
     float*    ar_p;
     float*    moe_tmp;
     float*    moe_obs_prev;
-    const SilMoeObserver* moe_obs;
+    const SilMoeObserver*  moe_obs;
+    const SilAttnObserver* attn_obs;
     uint64_t ffn_zero_count;
     uint64_t ffn_total_count;
 };
@@ -263,6 +264,10 @@ void cpu_scalar_set_moe_observer(SilScalarState* st, const SilMoeObserver* obs) 
     if (st) st->moe_obs = obs;
 }
 
+void cpu_scalar_set_attn_observer(SilScalarState* st, const SilAttnObserver* obs) {
+    if (st) st->attn_obs = obs;
+}
+
 double cpu_scalar_get_ffn_sparsity(const SilScalarState* st) {
     if (!st || st->ffn_total_count == 0) return 0.0;
     return 100.0 * (double)st->ffn_zero_count / (double)st->ffn_total_count;
@@ -426,6 +431,11 @@ static int32_t cpu_scalar_forward_token_internal(SilScalarState* st, int32_t tok
         }
         if (c->arch_flags & SIL_FLAG_VRES) {
             sil_layer_vres_apply(st->v, st->v0_cur, kv_dim, l);
+        }
+        if (st->attn_obs && st->attn_obs->on_qkv) {
+            st->attn_obs->on_qkv(l, pos, st->q, st->k, st->v,
+                                 c->n_heads, c->n_kv_heads, c->head_dim,
+                                 st->attn_obs->user);
         }
 
         size_t layer_off = (size_t)l * c->max_seq_len * kv_dim;

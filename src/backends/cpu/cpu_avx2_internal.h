@@ -95,7 +95,8 @@ struct SilAvx2State {
     float* ar_p;
     float* moe_tmp;
     float* moe_obs_prev;
-    const SilMoeObserver* moe_obs;
+    const SilMoeObserver*  moe_obs;
+    const SilAttnObserver* attn_obs;
     float* att;          /* [n_heads * max_seq_len] */
     float* logits;
 

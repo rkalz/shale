@@ -133,12 +133,24 @@ typedef struct {
     int    n_toks;
 } RagTokList;
 
+typedef struct {
+    int32_t  doc_id;
+    int      rank;
+    uint64_t off;
+    uint32_t len;
+} RagElevItem;
+
+typedef struct {
+    int32_t doc_id;
+    float   score;
+    float   raw_bm25;
+    float   cov;         /* matched_idf2 / tot_query_idf2 */
+    float   title_prec;  /* fraction of title tokens matched by raw query */
+    int     matched_cnt;
+} RagHit;
+
 /* rag_tokenize.c */
 uint64_t rag_fnv1a(const char* s, size_t len);
-int      rag_extract_title_span(const char* doc, size_t dlen, const char** out_ptr, size_t* out_len);
-void     rag_split_title_section(const char* tptr, size_t tlen,
-                                 const char** prim_ptr, size_t* prim_len,
-                                 const char** sec_ptr, size_t* sec_len);
 int      rag_cmp_key(const char* a, size_t alen, const char* b, size_t blen);
 void     rag_tokenize(const char* text, size_t len, RagTokCb cb, void* user);
 void     rag_tokenize_query(const char* text, size_t len, RagTokCb cb, void* user);
@@ -146,6 +158,12 @@ void     rag_extract_query_entities(const char* query, size_t len, RagTokList* o
 void     rag_tokenize_with_digits(const char* text, size_t len, int use_query_sw, RagTokCb cb, void* user);
 void     rag_toklist_cb(const char* tok, size_t len, void* user);
 int      rag_toklist_contains(const RagTokList* tl, const char* tok, size_t len);
+
+/* rag_parse.c */
+int      rag_extract_title_span(const char* doc, size_t dlen, const char** out_ptr, size_t* out_len);
+void     rag_split_title_section(const char* tptr, size_t tlen,
+                                 const char** prim_ptr, size_t* prim_len,
+                                 const char** sec_ptr, size_t* sec_len);
 int      rag_split_comparison(const char* query, char* qa, size_t qa_cap, char* qb, size_t qb_cap);
 
 /* rag_index.c */
@@ -154,8 +172,28 @@ int32_t  rag_find_term_flat(const SilRagIndex* idx, const char* tok, size_t len)
 int      rag_append_file(const char* path, char** buf_io, size_t* len_io, size_t* cap_io, int add_sep);
 
 /* rag_io.c */
-size_t   uleb128_encode(uint32_t v, uint8_t* out);
-uint32_t uleb128_decode(const uint8_t* buf, size_t buf_len, size_t* pos_io);
+size_t       uleb128_encode(uint32_t v, uint8_t* out);
+uint32_t     uleb128_decode(const uint8_t* buf, size_t buf_len, size_t* pos_io);
+SilRagIndex* rag_bind_buffer(const uint8_t* base, uint64_t fsz, int is_mmap,
+                             const SilMmapFile* mf, uint8_t* slab);
+
+/* rag_stream.c */
 int      rag_fseek64(FILE* f, uint64_t off);
+
+/* rag_rerank.c */
+int      rag_elev_cmp(const void* a, const void* b);
+int      rag_hit_cmp_desc(const void* a, const void* b);
+float    rag_title_boost(const RagTokList* raw_q,
+                         const char* hdr_buf, size_t hdr_len,
+                         const RagTokList* qtoks, const float* qidf2,
+                         float tot_idf2, float doc_cov, int n_q_terms,
+                         float* out_title_prec);
+int      rag_contains_doc(const int32_t* ids, int n, int32_t d);
+int      rag_doc_matches_any(const SilRagIndex* idx, int32_t doc_id, const RagTokList* req);
+void     rag_select_diverse(const SilRagIndex* idx, const RagHit* pool, int np,
+                            const RagTokList* qtoks, int top_k,
+                            int32_t* best_ids, int* n_win_io);
+int      rag_render_docs(const SilRagIndex* idx, const int32_t* best_ids, int n_win,
+                         char* out_buf, size_t out_cap);
 
 #endif

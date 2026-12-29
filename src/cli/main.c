@@ -1,47 +1,8 @@
 #include "cli/cli_internal.h"
-#include "runtime/sieve_attn.h"
-#include "runtime/kvbits_cache.h"
 
 int main(int argc, char** argv) {
     if (argc < 2) {
-        printf("Shale CLI (2013 Ivy Bridge + Kepler GK208 + HD 4000 LLM Engine):\n"
-               "  --backends\n"
-               "  --self-test\n"
-               "  --self-test-kv                         (CPU-only .silkv prompt-prefix snapshot parity check)\n"
-               "  --self-test-crema                      (CPU-only CREMA 4-way off-policy ablation + EMA check)\n"
-               "  --self-test-asm                        (CPU-only Angle-Scheduled Muon invariance + ablation check)\n"
-               "  --self-test-sieve                      (CPU-only SIEVE query-induced sparse attention ablation)\n"
-               "  --self-test-kvbits                     (CPU-only KVBits cross-layer INT4 code-space attn check)\n"
-               "  --train-bpe <corpus> <out_bpe> [vocab=4096] [max_mb=4]\n"
-               "  --build-rag-index <in.txt[,...]> <out.silrag>\n"
-               "  --rag-query-tsv <index.silrag> <in.tsv> <out.tsv> [--rag-k K]\n"
-               "  --train-check\n"
-               "  --train-check-dual\n"
-               "  --train <corpus> <bpe> <out_prefix> [--size 2m|13m|25m|50m|85m|125m|300m|moe1.3b|moe1.5b] [--steps N] [--batch N] [--seq-len N] [--max-seq N]\n"
-               "          [--grad-accum K] [--dual-gpu] [--hd4000-ga M] [--dual-fp16] [--grad-ckpt] [--qat] [--qat-after N] [--sft] [--orpo] [--orpo-lambda F] [--grpo] [--grpo-clip F] [--crema-beta F] [--crema-ref fp32.sil] [--crema-kl-clip F] [--crema-no-center]\n"
-               "          [--subln] [--opt adamw|muon|normuon] [--muon-asm] [--muon-asm-scale F] [--qknorm] [--vres] [--softcap] [--attnres] [--seed U] [--lr-sched wsd|cosine|decay|constant] [--lr F] [--min-lr F]\n"
-               "          [--data-offset U64] [--data-len U64] [--rho-keep F] [--rho-after N] [--rho-ref-loss file.silloss] [--mtp] [--mtp-weight F] [--mtp-warmup N]\n"
-               "          [--moe-experts N] [--moe-top-k N] [--moe-dff N] [--moe-shared-dff N] [--moe-first-layer N] [--moe-bias-lr F] [--freeze-router]\n"
-               "          [--ckpt-every N] [--eval-every N] [--eval-corpus path] [--resume file.silckpt]\n"
-               "          [--init-from file_fp32.sil] [--tok-cache file.siltok] [--max-train-mb N] [--profile]\n"
-               "  --quantize <in_fp32.sil> <out.sil> <q4|t158> [--fp16-head|--fp32-head|--quant-head]\n"
-               "  --import-gguf <in.gguf> <out.sil> <out.silbpe> [--quant q4|t158|fp32] [--max-seq N]\n"
-               "  --verify <model.sil> [draft.sil]\n"
-               "  --eval <model.sil> <bpe> <corpus> [--fast-int8]\n"
-               "  --eval-useful <model.sil> <bpe> <in_valid> <ood_valid> [--chat-fmt] [--rag file.txt]\n"
-               "  --score-mc <model.sil> <bpe> <in.tsv> <out.tsv> [--backend B] [--threads N] [--kv fp32|fp16|int8] [--max-items N] [--ctx N]\n"
-               "  --gen-batch <model.sil> <bpe> <in.tsv> <out.tsv> [--backend B] [--threads N] [--tokens N] [--n-samples G] [--temp T] [--top-p P] [--min-p F] [--rep-pen R] [--seed U] [--chat-fmt] [--ctx N]\n"
-               "  --gen-batch-server <model.sil> <bpe> [same optional flags as --gen-batch; reads in.tsv\\tout.tsv[\\tseed] or QUIT on stdin]\n"
-               "  --serve <model.sil> <bpe> [--host 127.0.0.1] [--port 8080] [--backend B] [--threads N] [--kv fp16|int8|fp32] [--ctx N] [--rag path] [--rag-k K] [--fast-int8] [--model-id ID]\n"
-               "  --inspect-moe <model.sil> <bpe> <probes.tsv> <out.json> [--backend B] [--threads N] [--max-toks N] [--knockout] [--ko-toks N]\n"
-               "  --clone-split-moe <in_fp32.sil> <out_fp32.sil> --layer L --src E0 --dst E1 [--noise F] [--seed U]\n"
-               "  --bench <target.sil> [draft.sil]\n"
-               "  --bench-power <model.sil> [seconds=2]\n"
-               "  --bench-shapes\n"
-               "  --generate <model.sil> <bpe> [--backend scalar|cpu|cpu_int8|gt740m|mega|hd4000|hd4000_mega|spec_cpu|spec_hd4000|spec_3way]\n"
-               "             [--fast-int8] [--kv fp32|fp16|int8] [--ctx N] [--chat-fmt] [--draft d.sil] [--rag file.txt] [--rag-k K] [--rag-query \"...\"] [--prompt \"...\"]\n"
-               "             [--tokens N] [--temp T] [--top-p P] [--min-p F] [--rep-pen R] [--no-repeat-ngram N] [--seed U]\n"
-               "  --chat <model.sil> <bpe> [--backend ...] [--fast-int8] [--kv ...] [--ctx N] [--chat-fmt|--no-chat-fmt] [--draft d.sil] [--rag file.txt] [--rag-k K] [--temp T] [--top-p P] [--min-p F] [--rep-pen R] [--no-repeat-ngram N] [--seed U]\n");
+        cli_print_usage();
         return 0;
     }
 
@@ -59,65 +20,23 @@ int main(int argc, char** argv) {
     }
 
     if (strcmp(argv[1], "--self-test-crema") == 0) {
-        printf("[SELF-TEST-CREMA] Running CREMA (arXiv:2612.40955) off-policy ablation & EMA blend check...\n");
-        int fail = sil_crema_run_ablation_test(1);
-        /* Verify CPU --avg-sil EMA weight blend on two tiny synthetic FP32 models */
-        SilConfig cc = {0};
-        cc.vocab_size = 64; cc.d_model = 32; cc.n_layers = 1; cc.n_heads = 2; cc.n_kv_heads = 1;
-        cc.head_dim = 16; cc.d_ff = 64; cc.max_seq_len = 32; cc.rope_theta = 10000.0f;
-        cc.rms_eps = 1e-5f; cc.quant_type = SIL_QUANT_FP32; cc.tied_embeddings = 1;
-        SilModel* ma = sil_model_create_synthetic(&cc, 101u);
-        SilModel* mb = sil_model_create_synthetic(&cc, 202u);
-        const char* pa = "shale_crema_ema_a.sil";
-        const char* pb = "shale_crema_ema_b.sil";
-        const char* po = "shale_crema_ema_out.sil";
-        int ema_ok = 0;
-        if (ma && mb && sil_model_save(ma, pa) == 0 && sil_model_save(mb, pb) == 0) {
-            const char* ins[2] = { pa, pb };
-            double wts[2] = { 0.85, 0.15 };
-            if (eval_avg_sil(po, ins, wts, 2) == 0) {
-                SilModel* mo = sil_model_load(po);
-                if (mo) {
-                    float max_e = 0.0f;
-                    for (int i = 0; i < cc.vocab_size * cc.d_model; i++) {
-                        float exp_v = 0.85f * ma->token_emb[i] + 0.15f * mb->token_emb[i];
-                        float d = fabsf(mo->token_emb[i] - exp_v);
-                        if (d > max_e) max_e = d;
-                    }
-                    ema_ok = (max_e < 1e-6f);
-                    printf("  [%s] CREMA --avg-sil EMA blend (0.85/0.15) | max_err=%.8f\n",
-                           ema_ok ? "PASS" : "FAIL", max_e);
-                    sil_model_free(mo);
-                }
-            }
-        }
-        remove(pa); remove(pb); remove(po);
-        if (ma) sil_model_free(ma);
-        if (mb) sil_model_free(mb);
-        if (!ema_ok) fail = 1;
-        printf("[SELF-TEST-CREMA] %s\n", fail == 0 ? "ALL CHECKS PASSED" : "FAILED");
-        return fail;
+        return cli_cmd_self_test_crema();
     }
 
     if (strcmp(argv[1], "--self-test-asm") == 0) {
-        printf("[SELF-TEST-ASM] Running Angle-Scheduled Muon (arXiv:2612.34357) CPU ablation checks...\n");
-        int fail = sil_muon_asm_run_ablation_test(1);
-        printf("[SELF-TEST-ASM] %s\n", fail == 0 ? "ALL CHECKS PASSED" : "FAILED");
-        return fail;
+        return cli_cmd_self_test_asm();
     }
 
     if (strcmp(argv[1], "--self-test-sieve") == 0) {
-        printf("[SELF-TEST-SIEVE] Running SIEVE (arXiv:2612.40324) query-induced sparse attention ablation...\n");
-        int fail = sil_sieve_run_ablation_test(1);
-        printf("[SELF-TEST-SIEVE] %s\n", fail == 0 ? "ALL CHECKS PASSED" : "FAILED");
-        return fail;
+        return cli_cmd_self_test_sieve();
     }
 
     if (strcmp(argv[1], "--self-test-kvbits") == 0) {
-        printf("[SELF-TEST-KVBITS] Running KVBits (arXiv:2612.40502) cross-layer INT4 code-space attention check...\n");
-        int fail = sil_kvbits_run_ablation_test(1);
-        printf("[SELF-TEST-KVBITS] %s\n", fail == 0 ? "ALL CHECKS PASSED" : "FAILED");
-        return fail;
+        return cli_cmd_self_test_kvbits();
+    }
+
+    if (strcmp(argv[1], "--bench-sieve") == 0 && argc >= 5) {
+        return cli_cmd_bench_sieve(argc, argv);
     }
 
     if (strcmp(argv[1], "--train-bpe") == 0 && argc >= 4) {
@@ -131,27 +50,7 @@ int main(int argc, char** argv) {
     }
 
     if (strcmp(argv[1], "--build-rag-index") == 0 && argc >= 4) {
-        double t0 = wall_sec();
-        SilRagIndex* idx = sil_rag_load(argv[2]);
-        if (!idx) {
-            fprintf(stderr, "[RAG] Failed to load source pack(s): %s\n", argv[2]);
-            return 1;
-        }
-        double t1 = wall_sec();
-        if (sil_rag_save(idx, argv[3]) != 0) {
-            fprintf(stderr, "[RAG] Failed to write index: %s\n", argv[3]);
-            sil_rag_free(idx);
-            return 1;
-        }
-        double t2 = wall_sec();
-        long fsz = -1;
-        FILE* ff = fopen(argv[3], "rb");
-        if (ff) { fseek(ff, 0, SEEK_END); fsz = ftell(ff); fclose(ff); }
-        printf("[RAG] Built %s | docs=%d | bytes=%ld (%.2f MB) | build=%.3fs save=%.3fs\n",
-               argv[3], sil_rag_doc_count(idx), fsz, (fsz > 0) ? (double)fsz / (1024.0 * 1024.0) : 0.0,
-               t1 - t0, t2 - t1);
-        sil_rag_free(idx);
-        return 0;
+        return cli_cmd_build_rag_index(argv[2], argv[3]);
     }
 
     if (strcmp(argv[1], "--rag-query-tsv") == 0 && argc >= 5) {

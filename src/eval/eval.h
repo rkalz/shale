@@ -86,6 +86,13 @@ int eval_clone_split_moe(const char* in_model_path, const char* out_model_path,
                          int32_t layer, int32_t src_expert, int32_t dst_expert,
                          float noise_scale, uint32_t seed);
 
+/* Real-weight CPU attention benchmark comparing SIEVE vs. isotropic k-means on post-RoPE Q/K/V. */
+int eval_bench_sieve(const char* model_path, const char* bpe_path, const char* corpus_path,
+                     const char* backend_name, int num_threads,
+                     int seq_tokens, int n_clusters, int budget, int recent_win,
+                     float imp_temp, float reg,
+                     const int* req_layers, int n_req_layers);
+
 #ifdef __cplusplus
 }
 #endif
