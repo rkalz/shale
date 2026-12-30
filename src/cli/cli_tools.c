@@ -2,6 +2,8 @@
 #include "runtime/sieve_attn.h"
 #include "runtime/sieve_gpu_plan.h"
 #include "runtime/rag_embed.h"
+#include "runtime/rag_embed_data.h"
+#include "train/train_embedder.h"
 #include "runtime/kvbits_cache.h"
 #include "runtime/crosslink.h"
 #include "train/fs_opsd.h"
@@ -27,8 +29,10 @@ void cli_print_usage(void) {
            "                 [--tokens 896] [--fit-tokens 512] [--ctx-tokens 256] [--code-dim 768] [--sectors 8] [--span 3] [--ridge 1e-2] [--pre-rope]\n"
            "  --train-bpe <corpus> <out_bpe> [vocab=4096] [max_mb=4]\n"
            "  --build-rag-index <in.txt[,...]> <out.silrag>\n"
-           "  --build-rag-v2 <in.txt[,...]> <embed.silemb> <bpe.silbpe> <out.silrag>\n"
-           "  --rag-query-tsv <index.silrag> <in.tsv> <out.tsv> [--rag-k K]\n"
+           "  --build-rag-v2 <in.txt[,...]> <embed.silemb> <bpe.silbpe> <out.silrag> [--threads N]\n"
+           "  --tokenize-pairs <in.jsonl> <bpe.silbpe> <train.bin> <val.bin> [--max-seq 128] [--val-count 1000]\n"
+           "  --train-embedder <train.bin> <val.bin> <out.silemb> [--layers 4] [--d-model 256] [--heads 4] [--iters 2000]\n"
+           "  --rag-query-tsv <index.silrag> <in.tsv> <out.tsv> [--rag-k K] [--rag-embed m.silemb --bpe b.silbpe]\n"
            "  --train-check\n"
            "  --train-check-dual\n"
            "  --train <corpus> <bpe> <out_prefix> [--size 2m|13m|25m|50m|85m|125m|300m|moe1.3b|moe1.5b] [--steps N] [--batch N] [--seq-len N] [--max-seq N]\n"
@@ -309,38 +313,56 @@ int cli_cmd_score_fs_opsd(int argc, char** argv) {
 }
 
 int cli_cmd_self_test_rag_embed(void) {
-    return sil_emb_run_self_test();
+    int rc = sil_emb_run_self_test();
+    if (sil_emb_train_self_test() != 0) rc = 1;
+    return rc;
 }
 
-int cli_cmd_build_rag_v2(const char* src_spec, const char* emb_path, const char* bpe_path, const char* out_path) {
-    double t0 = wall_sec();
-    SilRagIndex* idx = sil_rag_load(src_spec);
-    if (!idx) { fprintf(stderr, "[RAG-V2] Failed to load source pack(s): %s\n", src_spec); return 1; }
-    SilEmbModel* emb = sil_emb_load(emb_path);
-    if (!emb) { fprintf(stderr, "[RAG-V2] Failed to load embedder: %s\n", emb_path); sil_rag_free(idx); return 1; }
-    SilBpe* bpe = bpe_load(bpe_path);
-    if (!bpe) { fprintf(stderr, "[RAG-V2] Failed to load BPE: %s\n", bpe_path); sil_emb_free(emb); sil_rag_free(idx); return 1; }
-    int n_docs = sil_rag_doc_count(idx);
-    int dim = emb->hdr.d_model;
-    float* vecs = (float*)calloc((size_t)n_docs * (size_t)dim, sizeof(float));
-    char* dbuf = (char*)malloc(4096u);
-    if (!vecs || !dbuf) {
-        free(vecs); free(dbuf); bpe_free(bpe); sil_emb_free(emb); sil_rag_free(idx);
-        return 1;
+int cli_cmd_build_rag_v2(int argc, char** argv) {
+    int threads = 8;
+    for (int i = 6; i < argc; i++) {
+        if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) threads = atoi(argv[++i]);
     }
-    double t1 = wall_sec();
-    for (int d = 0; d < n_docs; d++) {
-        if (sil_rag_get_doc_text(idx, d, dbuf, 4096u) >= 0) {
-            sil_emb_encode_text(emb, bpe, dbuf, vecs + (size_t)d * (size_t)dim);
-        }
+    return sil_rag_build_v2_mt(argv[2], argv[3], argv[4], argv[5], threads);
+}
+
+int cli_cmd_rag_query_tsv(int argc, char** argv) {
+    int rag_k = 3;
+    const char* emb = NULL;
+    const char* bpe = NULL;
+    for (int i = 5; i < argc; i++) {
+        if (strcmp(argv[i], "--rag-k") == 0 && i + 1 < argc) { rag_k = atoi(argv[++i]); if (rag_k < 1) rag_k = 1; }
+        else if (strcmp(argv[i], "--rag-embed") == 0 && i + 1 < argc) emb = argv[++i];
+        else if (strcmp(argv[i], "--bpe") == 0 && i + 1 < argc) bpe = argv[++i];
     }
-    double t2 = wall_sec();
-    int rc = sil_rag_save_v2(idx, out_path, vecs, dim, 1, 60u);
-    free(dbuf); free(vecs); bpe_free(bpe); sil_emb_free(emb); sil_rag_free(idx);
-    if (rc != 0) { fprintf(stderr, "[RAG-V2] Failed to save %s\n", out_path); return 1; }
-    printf("[RAG-V2] Built %s | docs=%d dim=%d | load=%.2fs enc=%.2fs save=%.2fs\n",
-           out_path, n_docs, dim, t1 - t0, t2 - t1, wall_sec() - t2);
-    return 0;
+    return sil_rag_query_tsv_hybrid(argv[2], argv[3], argv[4], rag_k, emb, bpe) == 0 ? 0 : 1;
+}
+
+int cli_cmd_tokenize_pairs(int argc, char** argv) {
+    uint32_t max_seq = 128u, val_count = 1000u;
+    for (int i = 6; i < argc; i++) {
+        if (strcmp(argv[i], "--max-seq") == 0 && i + 1 < argc) max_seq = (uint32_t)atoi(argv[++i]);
+        else if (strcmp(argv[i], "--val-count") == 0 && i + 1 < argc) val_count = (uint32_t)atoi(argv[++i]);
+    }
+    return sil_emb_tokenize_pairs_jsonl(argv[2], argv[3], argv[4], argv[5], max_seq, val_count);
+}
+
+int cli_cmd_train_embedder(int argc, char** argv) {
+    SilEmbTrainCfg cfg = { 4, 256, 4, 768, 64, 32, 2000, 200, 8, 3e-4f, 0.01f, 0.05f, 0.5f, 0.1f, 2026u };
+    for (int i = 5; i < argc; i++) {
+        if (strcmp(argv[i], "--layers") == 0 && i + 1 < argc) cfg.n_layers = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--d-model") == 0 && i + 1 < argc) cfg.d_model = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--heads") == 0 && i + 1 < argc) cfg.n_heads = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--d-ff") == 0 && i + 1 < argc) cfg.d_ff = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--max-seq") == 0 && i + 1 < argc) cfg.max_seq = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--batch") == 0 && i + 1 < argc) cfg.batch = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--iters") == 0 && i + 1 < argc) cfg.n_iters = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--lr") == 0 && i + 1 < argc) cfg.lr = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--eval-every") == 0 && i + 1 < argc) cfg.eval_every = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) cfg.n_threads = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) cfg.seed = (uint32_t)strtoul(argv[++i], NULL, 10);
+    }
+    return sil_emb_train_run(argv[2], argv[3], argv[4], &cfg);
 }
 
 int cli_cmd_build_rag_index(const char* src_spec, const char* out_path) {

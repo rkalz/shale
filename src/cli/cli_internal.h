@@ -70,6 +70,7 @@ int load_grpo_dataset(const SilBpe* bpe, const char* path, int32_t S,
 
 /* cli_generate.c */
 void cli_set_generate_sieve_kv(int budget, int recent_win, int n_clusters, float imp_temp);
+void cli_set_generate_rag_embed(const void* emb_ptr);
 void run_generate(const SilModel* m, const SilBpe* bpe, const char* backend_str,
                   const char* draft_path, const SilRagIndex* rag, int rag_k,
                   const char* rag_query, const char* prompt,
@@ -94,7 +95,10 @@ int  cli_cmd_self_test_crosslink(void);
 int  cli_cmd_self_test_rag_hybrid(void);
 int  cli_cmd_self_test_rag_embed(void);
 int  cli_cmd_build_rag_index(const char* src_spec, const char* out_path);
-int  cli_cmd_build_rag_v2(const char* src_spec, const char* emb_path, const char* bpe_path, const char* out_path);
+int  cli_cmd_build_rag_v2(int argc, char** argv);
+int  cli_cmd_rag_query_tsv(int argc, char** argv);
+int  cli_cmd_tokenize_pairs(int argc, char** argv);
+int  cli_cmd_train_embedder(int argc, char** argv);
 int  cli_cmd_bench_sieve(int argc, char** argv);
 int  cli_cmd_eval_sieve_ppl(int argc, char** argv);
 int  cli_cmd_bench_kvbits(int argc, char** argv);

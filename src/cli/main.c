@@ -1,4 +1,5 @@
 #include "cli/cli_internal.h"
+#include "runtime/rag_embed.h"
 
 int main(int argc, char** argv) {
     if (argc < 2) {
@@ -71,20 +72,10 @@ int main(int argc, char** argv) {
     if (strcmp(argv[1], "--build-rag-index") == 0 && argc >= 4) {
         return cli_cmd_build_rag_index(argv[2], argv[3]);
     }
-    if (strcmp(argv[1], "--build-rag-v2") == 0 && argc >= 6) {
-        return cli_cmd_build_rag_v2(argv[2], argv[3], argv[4], argv[5]);
-    }
-
-    if (strcmp(argv[1], "--rag-query-tsv") == 0 && argc >= 5) {
-        int rag_k = 3;
-        for (int i = 5; i < argc; i++) {
-            if (strcmp(argv[i], "--rag-k") == 0 && i + 1 < argc) {
-                rag_k = atoi(argv[++i]);
-                if (rag_k < 1) rag_k = 1;
-            }
-        }
-        return sil_rag_query_tsv(argv[2], argv[3], argv[4], rag_k) == 0 ? 0 : 1;
-    }
+    if (strcmp(argv[1], "--build-rag-v2") == 0 && argc >= 6) return cli_cmd_build_rag_v2(argc, argv);
+    if (strcmp(argv[1], "--tokenize-pairs") == 0 && argc >= 6) return cli_cmd_tokenize_pairs(argc, argv);
+    if (strcmp(argv[1], "--train-embedder") == 0 && argc >= 5) return cli_cmd_train_embedder(argc, argv);
+    if (strcmp(argv[1], "--rag-query-tsv") == 0 && argc >= 5) return cli_cmd_rag_query_tsv(argc, argv);
 
     if (strcmp(argv[1], "--train-check") == 0) {
 #if SIL_HAVE_D3D12_PC
@@ -278,6 +269,7 @@ int main(int argc, char** argv) {
             else if (strcmp(argv[i], "--kv") == 0 && i + 1 < argc) scfg.kv_type = parse_kv_type(argv[++i]);
             else if (strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) scfg.ctx_override = atoi(argv[++i]);
             else if (strcmp(argv[i], "--rag") == 0 && i + 1 < argc) scfg.rag_path = argv[++i];
+            else if (strcmp(argv[i], "--rag-embed") == 0 && i + 1 < argc) scfg.rag_embed_path = argv[++i];
             else if (strcmp(argv[i], "--rag-k") == 0 && i + 1 < argc) { scfg.rag_k = atoi(argv[++i]); if (scfg.rag_k < 1) scfg.rag_k = 1; }
             else if (strcmp(argv[i], "--fast-int8") == 0) scfg.fast_int8 = 1;
             else if (strcmp(argv[i], "--model-id") == 0 && i + 1 < argc) scfg.model_id = argv[++i];
@@ -422,6 +414,7 @@ int main(int argc, char** argv) {
         const char* backend = "mega";
         const char* draft = NULL;
         const char* rag_path = NULL;
+        const char* rag_emb_path = NULL;
         int rag_k = 1;
         const char* rag_query = NULL;
         const char* prompt = "Once upon a time, there was a little ";
@@ -442,6 +435,7 @@ int main(int argc, char** argv) {
             if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) backend = argv[++i];
             else if (strcmp(argv[i], "--draft") == 0 && i + 1 < argc) draft = argv[++i];
             else if (strcmp(argv[i], "--rag") == 0 && i + 1 < argc) rag_path = argv[++i];
+            else if (strcmp(argv[i], "--rag-embed") == 0 && i + 1 < argc) rag_emb_path = argv[++i];
             else if (strcmp(argv[i], "--rag-k") == 0 && i + 1 < argc) { rag_k = atoi(argv[++i]); if (rag_k < 1) rag_k = 1; }
             else if (strcmp(argv[i], "--rag-query") == 0 && i + 1 < argc) rag_query = argv[++i];
             else if (strcmp(argv[i], "--prompt") == 0 && i + 1 < argc) prompt = argv[++i];
@@ -473,12 +467,17 @@ int main(int argc, char** argv) {
             return 1;
         }
         if (rag) printf("[RAG] Loaded %d organic passages from %s (top-k=%d)\n", sil_rag_doc_count(rag), rag_path, rag_k);
+        SilEmbModel* rag_emb = rag_emb_path ? sil_emb_load(rag_emb_path) : NULL;
+        if (rag_emb_path && !rag_emb) { fprintf(stderr, "[RAG] Cannot load embedder: %s\n", rag_emb_path); if (rag) sil_rag_free(rag); bpe_free(bpe); sil_model_free(m); return 1; }
+        cli_set_generate_rag_embed(rag_emb);
         cli_set_generate_sieve_kv(kv_budget, kv_recent, kv_clusters, kv_imp_temp);
         if (!is_chat) {
             run_generate(m, bpe, backend, draft, rag, rag_k, rag_query, prompt, tokens, temp, top_p, min_p, rep_pen, no_rep_n, fast_int8, kv_type, custom_seed, chat_fmt);
         } else {
             run_chat_session(m, bpe, backend, draft, rag, rag_k, tokens, temp, top_p, min_p, rep_pen, no_rep_n, fast_int8, kv_type, custom_seed, chat_fmt);
         }
+        cli_set_generate_rag_embed(NULL);
+        if (rag_emb) sil_emb_free(rag_emb);
         if (rag) sil_rag_free(rag);
         bpe_free(bpe);
         sil_model_free(m);

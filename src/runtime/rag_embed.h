@@ -13,6 +13,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__AVX2__) && !defined(SIL_NO_X86_SIMD)
+#include <immintrin.h>
+#endif
 
 #define SIL_EMB_MAGIC   0x424D4553u /* "SEMB" */
 #define SIL_EMB_VERSION 1u
@@ -200,7 +203,20 @@ static inline void sil_emb_matvec(const float* w, const float* x, int rows, int 
     for (int r = 0; r < rows; r++) {
         const float* wr = w + (size_t)r * (size_t)cols;
         float acc = 0.0f;
-        for (int c = 0; c < cols; c++) acc += wr[c] * x[c];
+        int c = 0;
+#if defined(__AVX2__) && !defined(SIL_NO_X86_SIMD)
+        __m256 vsum = _mm256_setzero_ps();
+        for (; c + 8 <= cols; c += 8) {
+            vsum = _mm256_fmadd_ps(_mm256_loadu_ps(wr + c), _mm256_loadu_ps(x + c), vsum);
+        }
+        __m128 lo = _mm256_castps256_ps128(vsum);
+        __m128 hi = _mm256_extractf128_ps(vsum, 1);
+        __m128 s4 = _mm_add_ps(lo, hi);
+        s4 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+        s4 = _mm_add_ss(s4, _mm_shuffle_ps(s4, s4, 1));
+        acc = _mm_cvtss_f32(s4);
+#endif
+        for (; c < cols; c++) acc += wr[c] * x[c];
         y[r] = acc;
     }
 }
@@ -330,6 +346,22 @@ static inline int sil_emb_encode_text(const SilEmbModel* m, const SilBpe* bpe, c
     int rc = sil_emb_encode_tokens(m, toks, n, out_vec);
     free(toks);
     return rc;
+}
+
+static inline int sil_rag_query_auto(const SilRagIndex* idx, const SilEmbModel* emb, const SilBpe* bpe,
+                                     const char* query, int top_k, char* out_buf, size_t out_cap) {
+    if (!idx || !query || !out_buf || out_cap == 0u) return 0;
+    if (emb && bpe && emb->hdr.d_model > 0 && emb->hdr.d_model <= 2048) {
+        int dim = emb->hdr.d_model;
+        float* qv = (float*)malloc((size_t)dim * sizeof(float));
+        if (qv && sil_emb_encode_text(emb, bpe, query, qv) == 0) {
+            int hits = sil_rag_query_hybrid(idx, query, qv, dim, top_k, out_buf, out_cap);
+            free(qv);
+            return hits;
+        }
+        free(qv);
+    }
+    return sil_rag_query(idx, query, top_k, out_buf, out_cap);
 }
 
 static inline int sil_emb_run_self_test(void) {

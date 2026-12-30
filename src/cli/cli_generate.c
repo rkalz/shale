@@ -1,4 +1,5 @@
 #include "cli/cli_internal.h"
+#include "runtime/rag_embed.h"
 
 static char* format_chat_prompt_alloc(const SilBpe* bpe, const char* prompt, int is_first) {
     size_t fl = strlen(prompt) + 160u;
@@ -110,6 +111,11 @@ static int   g_gen_kv_budget = 0;
 static int   g_gen_kv_recent = 32;
 static int   g_gen_kv_clusters = 32;
 static float g_gen_kv_imp_temp = 0.50f;
+static const SilEmbModel* g_gen_rag_emb = NULL;
+
+void cli_set_generate_rag_embed(const void* emb_ptr) {
+    g_gen_rag_emb = (const SilEmbModel*)emb_ptr;
+}
 
 void cli_set_generate_sieve_kv(int budget, int recent_win, int n_clusters, float imp_temp) {
     g_gen_kv_budget = budget;
@@ -144,7 +150,7 @@ void run_generate(const SilModel* m, const SilBpe* bpe, const char* backend_str,
                 }
             }
             const char* rq = (rag_query && rag_query[0]) ? rag_query : (last_u ? (last_u + 7) : prompt);
-            if (!sil_rag_should_skip_query(rq) && sil_rag_query(rag, rq, rag_k, rdoc, rcap) > 0) {
+            if (!sil_rag_should_skip_query(rq) && sil_rag_query_auto(rag, g_gen_rag_emb, bpe, rq, rag_k, rdoc, rcap) > 0) {
                 size_t rl = strlen(rdoc) + strlen(prompt) + 32u;
                 rag_comb = (char*)malloc(rl);
                 if (rag_comb) {
@@ -337,7 +343,7 @@ void run_chat_session(const SilModel* m, const SilBpe* bpe, const char* backend_
             if (rcap < 440u) rcap = 440u;
             char* rdoc = (char*)malloc(rcap);
             if (rdoc) {
-                if (!sil_rag_should_skip_query(line) && sil_rag_query(rag, line, rag_k, rdoc, rcap) > 0) {
+                if (!sil_rag_should_skip_query(line) && sil_rag_query_auto(rag, g_gen_rag_emb, bpe, line, rag_k, rdoc, rcap) > 0) {
                     size_t rl = strlen(rdoc) + l + 32u;
                     rag_comb = (char*)malloc(rl);
                     if (rag_comb) {

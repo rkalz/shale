@@ -284,3 +284,23 @@ Recipe tables were split cleanly into `scripts/desktop/_desktop_lib/siltok_recip
   - Added header-only `src/runtime/sieve_gpu_plan.h` (`sil_sieve_build_active_indices`, `sil_sieve_indexed_attn_ref`, `sil_sieve_gpu_plan_self_test` wired into `--self-test-sieve`): exact gather parity **`n_active=28 | max_err=1.68e-08`** on both AVX2-VNNI and portable C99.
   - Added standalone RDNA 3 HLSL sparse-KV Flash-Attention kernel `kernels/rdna3_hlsl/infer_sieve_attn.hlsli` (`gqa_attn_sieve_rdna3`, FP32/FP16/INT8 KV gather): compiled cleanly offline with `dxc.exe -T cs_6_6 -O3 -enable-16bit-types -WX` (0 warnings, 0 errors; live `build/dxil/*` untouched).
 - **CI Check (`493182a`, run `52638637920`):** `12/12` started jobs GREEN (Linux/Windows/Xbox UWP/WASM/Chrome/Firefox/Ladybird/Mermaid/Python); only `macOS ARM64` timed out in GitHub runner queue (0 steps).
+
+---
+
+## 11. Zero-PyTorch Pure C99 Embedder Trainer, `--rag-embed` End-to-End, `SIEVE` FP16/INT8 Parity & CI Polish
+
+- **Removed PyTorch completely:** deleted `scripts/desktop/train_shale_embedder.py` and replaced it with 100% pure ISO C99 + multi-threaded AVX2 headers (zero external ML libraries, zero new `.c` files in `sources.mk`).
+- **`src/runtime/rag_embed_data.h` (pure C99 `EMBD` v1 + MT encoder + hybrid TSV):**
+  - Pre-tokenized `F:\shale-data\embedder\contrastive_pairs.jsonl` via `--tokenize-pairs`: **`481,085` total (`train=480,085`, `val=1,000`, `skipped=0`, `max_seq=128`, `vocab=32,768`)** in **`12s`**.
+  - Multi-threaded `--build-rag-v2 --threads N` (`SilThread` when `!SIL_SINGLE_THREAD`) + hybrid `--rag-query-tsv --rag-embed <m.silemb> --bpe <b.silbpe>`.
+- **`src/train/train_embedder_ops.h` + `src/train/train_embedder.h` (pure C99 `--train-embedder`):**
+  - Full bidirectional RMSNorm+RoPE+QKNorm+SwiGLU forward + exact analytical backward, symmetric in-batch InfoNCE + Matryoshka (`d/2` + `d`) + STE binary sign regularization, AdamW with linear warmup + cosine LR + grad norm clip (`1.0`), held-out `val_mrr10` / `r@1` evaluation, and atomic best `.silemb v1` export.
+  - Verified (`--self-test-rag-embed` on BOTH AVX2 & portable C99):
+    - **Central finite-diff gradient check (`tok_emb, wq, w1, ln_f`):** **`max_rel_err=2.60e-03`** (`PASS`).
+    - **8-pair synthetic InfoNCE overfit (`30` iters):** **`init=7.552 → final=0.063`** (`PASS`).
+    - **10-iter real-data CPU smoke test (`L=2, d=64, 4H, B=16, 4 thr`):** **`loss 8.1032 → 4.0913` in `0.8s`** (`val_mrr10=0.2845`), end-to-end `--build-rag-v2 --threads 4` + `--rag-query-tsv --rag-embed` retrieved both queries rank #1.
+- **`--rag-embed` wired end-to-end:** `sil_rag_query_auto()` (with AVX2 FMA dot-product fast path + scalar fallback) wired into `--generate`, `--chat`, `--serve` (`server.h`, `server.c`, `server_kv_cache.c`, `server_generate.c`), `--rag-query-tsv`, and `scripts/eval/audit_rag_recall.py`.
+- **`SIEVE` GPU-plan multi-precision parity (`src/runtime/sieve_gpu_plan.h`):**
+  - **FP32:** `n_active=28 | max_err=1.68e-08` · **FP16:** `n_active=28 | max_err=1.54e-08` · **INT8:** `n_active=28 | max_err=7.45e-09` (all `PASS` on both AVX2 & portable C99).
+- **CI polish (`.github/workflows/ci.yml`):** bumped verified release tags (`actions/setup-node@v7`, `actions/cache@v6`, `actions/setup-python@v7`) to clear Node 20 deprecation warnings, and added `continue-on-error: true` + `timeout-minutes: 30` on `macos-arm64` hosted runner.
+- **Note:** Wave 16 Leg 2 (`task-13639`) hit a new best **`val_loss=2.5412 / ppl=12.69`** at `step 44,500` (`45,250/55,000` running cleanly).

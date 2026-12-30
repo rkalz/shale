@@ -46,7 +46,8 @@ def _win_path(p: Path) -> str:
     return s
 
 
-def run_rag_tsv(shale: str, rag: str, items: List[Dict[str, Any]], k: int) -> Tuple[Dict[str, str], float]:
+def run_rag_tsv(shale: str, rag: str, items: List[Dict[str, Any]], k: int,
+                rag_embed: str = "", bpe: str = "") -> Tuple[Dict[str, str], float]:
     is_win = shale.lower().endswith(".exe")
     base_dir = Path("/mnt/c/Users/aleez/.gemini/antigravity/brain/1a9cf4b9-5cbf-4237-a3b0-66c95045f6a5/scratch") if is_win and Path("/mnt/c").exists() else None
     with tempfile.TemporaryDirectory(dir=str(base_dir) if base_dir else None) as td:
@@ -61,8 +62,13 @@ def run_rag_tsv(shale: str, rag: str, items: List[Dict[str, Any]], k: int) -> Tu
         in_arg = _win_path(in_tsv) if is_win else str(in_tsv)
         out_arg = _win_path(out_tsv) if is_win else str(out_tsv)
         t0 = time.time()
+        cmd = [shale, "--rag-query-tsv", rag_arg, in_arg, out_arg, "--rag-k", str(k)]
+        if rag_embed and bpe:
+            emb_arg = _win_path(Path(rag_embed)) if is_win and rag_embed.startswith("/mnt/") else rag_embed
+            bpe_arg = _win_path(Path(bpe)) if is_win and bpe.startswith("/mnt/") else bpe
+            cmd += ["--rag-embed", emb_arg, "--bpe", bpe_arg]
         proc = subprocess.run(
-            [shale, "--rag-query-tsv", rag_arg, in_arg, out_arg, "--rag-k", str(k)],
+            cmd,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False,
         )
         dt = time.time() - t0
@@ -141,6 +147,8 @@ def main() -> int:
     ap.add_argument("--shale", required=True)
     ap.add_argument("--rag", required=True)
     ap.add_argument("--eval-jsonl", default=r"F:\shale-data\evals\qa\nq_open_val_200.jsonl")
+    ap.add_argument("--rag-embed", default="", help="Optional .silemb v1 encoder for hybrid BM25F+Dense")
+    ap.add_argument("--bpe", default="", help="Optional .silbpe tokenizer (required with --rag-embed)")
     ap.add_argument("--out-json", default="")
     ap.add_argument("--show-misses", type=int, default=10)
     ap.add_argument("--corpus-ceiling", action="store_true",
@@ -156,9 +164,9 @@ def main() -> int:
         aliases = r.get("answers") or r.get("gold_aliases") or ([r["answer"]] if r.get("answer") else [])
         items.append({"id": str(r.get("id", len(items))), "question": str(r["question"]), "aliases": [str(a) for a in aliases]})
 
-    r2, dt2 = run_rag_tsv(args.shale, args.rag, items, 2)
-    r3, dt3 = run_rag_tsv(args.shale, args.rag, items, 3)
-    r8, dt8 = run_rag_tsv(args.shale, args.rag, items, 8)
+    r2, dt2 = run_rag_tsv(args.shale, args.rag, items, 2, args.rag_embed, args.bpe)
+    r3, dt3 = run_rag_tsv(args.shale, args.rag, items, 3, args.rag_embed, args.bpe)
+    r8, dt8 = run_rag_tsv(args.shale, args.rag, items, 8, args.rag_embed, args.bpe)
 
     n = len(items)
     h2 = h3 = h8 = 0

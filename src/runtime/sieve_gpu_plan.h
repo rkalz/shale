@@ -96,44 +96,75 @@ static inline int sil_sieve_gpu_plan_self_test(void) {
     memset(&c, 0, sizeof(c));
     c.n_layers = 2; c.n_heads = 2; c.n_kv_heads = 1; c.head_dim = 16; c.max_seq_len = 128;
     const int seq = 80, hd = 16;
+    size_t kv_tot = (size_t)2 * 128 * hd;
     SilSieveKvRt* rt = sil_sieve_rt_create(&c, 16, 8, 8, 0.50f, 1, 0);
-    float* kf = (float*)calloc((size_t)2 * 128 * hd, sizeof(float));
-    float* vf = (float*)calloc((size_t)2 * 128 * hd, sizeof(float));
+    float* kf = (float*)calloc(kv_tot, sizeof(float));
+    float* vf = (float*)calloc(kv_tot, sizeof(float));
+    uint16_t* kh = (uint16_t*)calloc(kv_tot, sizeof(uint16_t));
+    uint16_t* vh = (uint16_t*)calloc(kv_tot, sizeof(uint16_t));
+    int8_t* ki = (int8_t*)calloc(kv_tot, sizeof(int8_t));
+    int8_t* vi = (int8_t*)calloc(kv_tot, sizeof(int8_t));
+    float* ks = (float*)calloc((size_t)2 * 128, sizeof(float));
+    float* vs = (float*)calloc((size_t)2 * 128, sizeof(float));
     float q[16], o_rt[16], o_gp[16];
     int32_t raw_idx[128];
     uint32_t gpu_idx[128], raw_u32[128];
-    if (!rt || !kf || !vf) { sil_sieve_rt_free(rt); free(kf); free(vf); return 1; }
+    if (!rt || !kf || !vf || !kh || !vh || !ki || !vi || !ks || !vs) {
+        sil_sieve_rt_free(rt);
+        free(kf); free(vf); free(kh); free(vh); free(ki); free(vi); free(ks); free(vs);
+        return 1;
+    }
     for (int t = 0; t < seq; t++) {
+        size_t base = ((size_t)1 * 128 + (size_t)t) * hd;
+        float kmx = 0.0f, vmx = 0.0f;
         for (int d = 0; d < hd; d++) {
-            kf[((size_t)1 * 128 + (size_t)t) * hd + d] = sinf((float)(t * 13 + d * 7) * 0.17f);
-            vf[((size_t)1 * 128 + (size_t)t) * hd + d] = cosf((float)(t * 5 + d * 11) * 0.19f);
+            float kv_v = sinf((float)(t * 13 + d * 7) * 0.17f);
+            float vv_v = cosf((float)(t * 5 + d * 11) * 0.19f);
+            kf[base + d] = kv_v; vf[base + d] = vv_v;
+            kh[base + d] = sil_fp32_to_fp16(kv_v); vh[base + d] = sil_fp32_to_fp16(vv_v);
+            if (fabsf(kv_v) > kmx) kmx = fabsf(kv_v);
+            if (fabsf(vv_v) > vmx) vmx = fabsf(vv_v);
+        }
+        float ksc = (kmx > 1e-12f) ? (kmx / 127.0f) : 1.0f;
+        float vsc = (vmx > 1e-12f) ? (vmx / 127.0f) : 1.0f;
+        ks[(size_t)1 * 128 + (size_t)t] = ksc; vs[(size_t)1 * 128 + (size_t)t] = vsc;
+        for (int d = 0; d < hd; d++) {
+            ki[base + d] = (int8_t)lrintf(kf[base + d] / ksc);
+            vi[base + d] = (int8_t)lrintf(vf[base + d] / vsc);
         }
         for (int d = 0; d < hd; d++) q[d] = sinf((float)(t * 3 + d * 17) * 0.13f);
         sil_sieve_rt_record_q(rt, 1, q, 2, hd);
     }
     for (int d = 0; d < hd; d++) q[d] = cosf((float)(d * 9 + 1) * 0.23f);
-    sil_sieve_rt_ensure_index(rt, 1, seq - 1, SIL_KV_FP32, kf, NULL, NULL, NULL);
-    int n_raw = sil_sieve_rt_select_keys(rt, 1, 0, q, seq - 1, raw_idx, 128);
-    int n_act = sil_sieve_build_active_indices(rt, 1, 0, q, seq - 1, gpu_idx, 128);
-    int sorted_ok = (n_raw > 0 && n_act == n_raw);
-    for (int i = 0; i < n_raw; i++) raw_u32[i] = (uint32_t)raw_idx[i];
-    for (int i = 1; i < n_act; i++) if (gpu_idx[i] <= gpu_idx[i - 1]) sorted_ok = 0;
-    sil_sieve_indexed_attn_ref(SIL_KV_FP32, kf, vf, NULL, NULL, NULL, NULL, NULL, NULL,
-                               1, 128, 1, hd, 0, q, raw_u32, n_raw, o_rt);
-    sil_sieve_indexed_attn_ref(SIL_KV_FP32, kf, vf, NULL, NULL, NULL, NULL, NULL, NULL,
-                               1, 128, 1, hd, 0, q, gpu_idx, n_act, o_gp);
-    float max_e = 0.0f;
-    for (int d = 0; d < hd; d++) {
-        float e = fabsf(o_gp[d] - o_rt[d]);
-        if (e > max_e) max_e = e;
+
+    int fail = 0;
+    const SilKvType modes[3] = { SIL_KV_FP32, SIL_KV_FP16, SIL_KV_INT8 };
+    const char* names[3] = { "FP32", "FP16", "INT8" };
+    for (int m = 0; m < 3; m++) {
+        memset(rt->indexed_upto, 0, (size_t)rt->n_layers * sizeof(int));
+        sil_sieve_rt_ensure_index(rt, 1, seq - 1, modes[m], kf, kh, ki, ks);
+        int n_raw = sil_sieve_rt_select_keys(rt, 1, 0, q, seq - 1, raw_idx, 128);
+        int n_act = sil_sieve_build_active_indices(rt, 1, 0, q, seq - 1, gpu_idx, 128);
+        int sorted_ok = (n_raw > 0 && n_act == n_raw);
+        for (int i = 0; i < n_raw; i++) raw_u32[i] = (uint32_t)raw_idx[i];
+        for (int i = 1; i < n_act; i++) if (gpu_idx[i] <= gpu_idx[i - 1]) sorted_ok = 0;
+        sil_sieve_indexed_attn_ref(modes[m], kf, vf, kh, vh, ki, ks, vi, vs,
+                                   1, 128, 1, hd, 0, q, raw_u32, n_raw, o_rt);
+        sil_sieve_indexed_attn_ref(modes[m], kf, vf, kh, vh, ki, ks, vi, vs,
+                                   1, 128, 1, hd, 0, q, gpu_idx, n_act, o_gp);
+        float max_e = 0.0f;
+        for (int d = 0; d < hd; d++) {
+            float e = fabsf(o_gp[d] - o_rt[d]);
+            if (e > max_e) max_e = e;
+        }
+        int ok = (sorted_ok && max_e < 1e-5f);
+        printf("  [%s] SIEVE GPU active_pos gather parity (%s) | n_active=%d max_err=%.2e\n",
+               ok ? "PASS" : "FAIL", names[m], n_act, max_e);
+        if (!ok) fail = 1;
     }
-    int ok = (sorted_ok && max_e < 1e-5f);
-    printf("  [%s] SIEVE GPU active_pos gather parity | n_active=%d max_err=%.2e\n",
-           ok ? "PASS" : "FAIL", n_act, max_e);
     sil_sieve_rt_free(rt);
-    free(kf);
-    free(vf);
-    return ok ? 0 : 1;
+    free(kf); free(vf); free(kh); free(vh); free(ki); free(vi); free(ks); free(vs);
+    return fail;
 }
 
 #endif

@@ -202,7 +202,7 @@ void srv_handle_completion(SrvState* st, SrvSock cs, int is_chat, const SrvReq* 
             srv_send_error(cs, 400, "Missing or empty 'messages' array");
             return;
         }
-        srv_format_chat_prompt(st->bpe, st->rag, &req, &prompt_buf, &rag_ctx_buf);
+        srv_format_chat_prompt(st->bpe, st->rag, st->rag_emb, &req, &prompt_buf, &rag_ctx_buf);
     } else {
         if (req.prompt.len == 0) {
             sbuf_free(&rag_ctx_buf);

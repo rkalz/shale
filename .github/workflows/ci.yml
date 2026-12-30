@@ -62,9 +62,11 @@ jobs:
   macos-arm64:
     name: macOS ARM64 (Portable + Xbox UWP + Web Chrome/Firefox/Ladybird)
     runs-on: macos-latest
+    continue-on-error: true
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '22'
           cache: 'npm'
@@ -117,7 +119,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang lld
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '22'
           cache: 'npm'
@@ -162,7 +164,7 @@ jobs:
               sudo apt-get install -y firefox-esr || sudo apt-get install -y firefox
             fi
           fi
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '22'
           cache: 'npm'
@@ -187,7 +189,7 @@ jobs:
         browser: [ chrome, firefox ]
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '22'
           cache: 'npm'
@@ -257,7 +259,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Cache desktop toolchain
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: toolchain
           key: desktop-toolchain-${{ hashFiles('scripts/desktop/setup_toolchain.ps1') }}
@@ -339,7 +341,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - name: Syntax-check Python scripts & run unit tests
