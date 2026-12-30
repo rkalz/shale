@@ -10,6 +10,9 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__AVX2__) && !defined(SIL_NO_X86_SIMD)
+#include <immintrin.h>
+#endif
 
 #define SIL_RAG_VERSION_V2   2u
 #define SIL_RAG_VEC_HAS_BIN  1u
@@ -89,6 +92,27 @@ static inline int sil_rag_rank_cmp_desc(const void* a, const void* b) {
     return (da < db) ? -1 : ((da > db) ? 1 : 0);
 }
 
+static inline int32_t sil_rag_dot_i8(const int8_t* a, const int8_t* b, int dim) {
+    int i = 0;
+    int32_t total = 0;
+#if defined(__AVX2__) && !defined(SIL_NO_X86_SIMD)
+    __m256i acc = _mm256_setzero_si256();
+    for (; i + 16 <= dim; i += 16) {
+        __m256i va = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(a + i)));
+        __m256i vb = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i*)(b + i)));
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(va, vb));
+    }
+    __m128i lo = _mm256_castsi256_si128(acc);
+    __m128i hi = _mm256_extracti128_si256(acc, 1);
+    __m128i s4 = _mm_add_epi32(lo, hi);
+    s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, _MM_SHUFFLE(1, 0, 3, 2)));
+    s4 = _mm_add_epi32(s4, _mm_shuffle_epi32(s4, _MM_SHUFFLE(2, 3, 0, 1)));
+    total = _mm_cvtsi128_si32(s4);
+#endif
+    for (; i < dim; i++) total += (int32_t)a[i] * (int32_t)b[i];
+    return total;
+}
+
 /* Brute-force 1-bit Hamming top-coarse_k scan + optional int8 dot-product rescore into out_k docs. */
 static inline int sil_rag_dense_search_bin_int8(
     int32_t n_docs,
@@ -127,32 +151,68 @@ static inline int sil_rag_dense_search_bin_int8(
     }
 
     int n_cand = 0;
-    for (int32_t d = 0; d < n_docs; d++) {
-        float sc = 0.0f;
-        if (q_bin) {
-            const uint64_t* db = bin_vecs + (size_t)d * (size_t)n_words;
-            uint32_t dist = 0u;
-            for (int w = 0; w < n_words; w++) dist += sil_rag_popcnt64(q_bin[w] ^ db[w]);
-            sc = (float)(dim - (int)dist);
-        } else if (q_i8 && int8_scales) {
-            const int8_t* dq = int8_vecs + (size_t)d * (size_t)dim;
-            int32_t dot = 0;
-            for (int i = 0; i < dim; i++) dot += (int32_t)q_i8[i] * (int32_t)dq[i];
-            sc = (float)dot * q_scale * int8_scales[d];
-        }
-        if (n_cand < coarse_k) {
-            cands[n_cand].doc_id = d;
-            cands[n_cand].score = sc;
-            n_cand++;
-        } else {
-            int min_i = 0;
-            float min_s = cands[0].score;
-            for (int i = 1; i < coarse_k; i++) {
-                if (cands[i].score < min_s) { min_s = cands[i].score; min_i = i; }
+    if (q_bin) {
+        uint32_t worst_dist = 0u;
+        int worst_i = 0;
+        if (n_words == 4) {
+            uint64_t q0 = q_bin[0], q1 = q_bin[1], q2 = q_bin[2], q3 = q_bin[3];
+            for (int32_t d = 0; d < n_docs; d++) {
+                const uint64_t* db = bin_vecs + (size_t)d * 4u;
+                uint32_t dist = sil_rag_popcnt64(q0 ^ db[0]) + sil_rag_popcnt64(q1 ^ db[1])
+                              + sil_rag_popcnt64(q2 ^ db[2]) + sil_rag_popcnt64(q3 ^ db[3]);
+                if (n_cand == coarse_k && dist >= worst_dist) continue;
+                float sc = (float)(dim - (int)dist);
+                if (n_cand < coarse_k) {
+                    cands[n_cand].doc_id = d; cands[n_cand].score = sc;
+                    if (n_cand == 0 || dist > worst_dist) { worst_dist = dist; worst_i = n_cand; }
+                    n_cand++;
+                } else {
+                    cands[worst_i].doc_id = d; cands[worst_i].score = sc;
+                    worst_dist = (uint32_t)(dim - (int)cands[0].score); worst_i = 0;
+                    for (int i = 1; i < coarse_k; i++) {
+                        uint32_t di = (uint32_t)(dim - (int)cands[i].score);
+                        if (di > worst_dist) { worst_dist = di; worst_i = i; }
+                    }
+                }
             }
-            if (sc > min_s) {
-                cands[min_i].doc_id = d;
-                cands[min_i].score = sc;
+        } else {
+            for (int32_t d = 0; d < n_docs; d++) {
+                const uint64_t* db = bin_vecs + (size_t)d * (size_t)n_words;
+                uint32_t dist = 0u;
+                for (int w = 0; w < n_words; w++) dist += sil_rag_popcnt64(q_bin[w] ^ db[w]);
+                if (n_cand == coarse_k && dist >= worst_dist) continue;
+                float sc = (float)(dim - (int)dist);
+                if (n_cand < coarse_k) {
+                    cands[n_cand].doc_id = d; cands[n_cand].score = sc;
+                    if (n_cand == 0 || dist > worst_dist) { worst_dist = dist; worst_i = n_cand; }
+                    n_cand++;
+                } else {
+                    cands[worst_i].doc_id = d; cands[worst_i].score = sc;
+                    worst_dist = (uint32_t)(dim - (int)cands[0].score); worst_i = 0;
+                    for (int i = 1; i < coarse_k; i++) {
+                        uint32_t di = (uint32_t)(dim - (int)cands[i].score);
+                        if (di > worst_dist) { worst_dist = di; worst_i = i; }
+                    }
+                }
+            }
+        }
+    } else if (q_i8 && int8_scales) {
+        float min_s = 0.0f;
+        int min_i = 0;
+        for (int32_t d = 0; d < n_docs; d++) {
+            int32_t dot = sil_rag_dot_i8(q_i8, int8_vecs + (size_t)d * (size_t)dim, dim);
+            float sc = (float)dot * q_scale * int8_scales[d];
+            if (n_cand == coarse_k && sc <= min_s) continue;
+            if (n_cand < coarse_k) {
+                cands[n_cand].doc_id = d; cands[n_cand].score = sc;
+                if (n_cand == 0 || sc < min_s) { min_s = sc; min_i = n_cand; }
+                n_cand++;
+            } else {
+                cands[min_i].doc_id = d; cands[min_i].score = sc;
+                min_s = cands[0].score; min_i = 0;
+                for (int i = 1; i < coarse_k; i++) {
+                    if (cands[i].score < min_s) { min_s = cands[i].score; min_i = i; }
+                }
             }
         }
     }
@@ -160,9 +220,7 @@ static inline int sil_rag_dense_search_bin_int8(
     if (q_bin && q_i8 && int8_scales) {
         for (int i = 0; i < n_cand; i++) {
             int32_t d = cands[i].doc_id;
-            const int8_t* dq = int8_vecs + (size_t)d * (size_t)dim;
-            int32_t dot = 0;
-            for (int k = 0; k < dim; k++) dot += (int32_t)q_i8[k] * (int32_t)dq[k];
+            int32_t dot = sil_rag_dot_i8(q_i8, int8_vecs + (size_t)d * (size_t)dim, dim);
             cands[i].score = (float)dot * q_scale * int8_scales[d];
         }
     }
@@ -179,40 +237,39 @@ static inline int sil_rag_dense_search_bin_int8(
     return keep;
 }
 
-/* Reciprocal Rank Fusion: score(d) = 1/(rrf_k + r_bm25) + alpha/(rrf_k + r_dense). */
-static inline int sil_rag_rrf_fuse(
+/* Reciprocal Rank Fusion: score(d) = bm25_w/(rrf_k + r_bm25) + dense_w/(rrf_k + r_dense). */
+static inline int sil_rag_rrf_fuse_w(
     const int32_t* bm25_ids, int n_bm25,
     const int32_t* dense_ids, int n_dense,
-    uint32_t rrf_k, float alpha,
+    uint32_t rrf_k, float bm25_w, float dense_w,
     int out_k, int32_t* out_ids, float* out_scores
 ) {
     if (out_k <= 0 || !out_ids) return 0;
     float kf = (rrf_k > 0u) ? (float)rrf_k : 60.0f;
-    int max_u = n_bm25 + n_dense;
+    int max_u = ((bm25_w > 0.0f) ? n_bm25 : 0) + ((dense_w > 0.0f) ? n_dense : 0);
     if (max_u <= 0) return 0;
     SilRagRankItem* fused = (SilRagRankItem*)malloc((size_t)max_u * sizeof(SilRagRankItem));
     if (!fused) return 0;
     int n_u = 0;
-
-    for (int r = 0; r < n_bm25; r++) {
-        int32_t d = bm25_ids[r];
-        float add = 1.0f / (kf + (float)(r + 1));
-        int found = -1;
-        for (int i = 0; i < n_u; i++) {
-            if (fused[i].doc_id == d) { found = i; break; }
+    if (bm25_w > 0.0f) {
+        for (int r = 0; r < n_bm25; r++) {
+            int32_t d = bm25_ids[r];
+            float add = bm25_w / (kf + (float)(r + 1));
+            int found = -1;
+            for (int i = 0; i < n_u; i++) if (fused[i].doc_id == d) { found = i; break; }
+            if (found >= 0) fused[found].score += add;
+            else { fused[n_u].doc_id = d; fused[n_u].score = add; n_u++; }
         }
-        if (found >= 0) fused[found].score += add;
-        else { fused[n_u].doc_id = d; fused[n_u].score = add; n_u++; }
     }
-    for (int r = 0; r < n_dense; r++) {
-        int32_t d = dense_ids[r];
-        float add = alpha / (kf + (float)(r + 1));
-        int found = -1;
-        for (int i = 0; i < n_u; i++) {
-            if (fused[i].doc_id == d) { found = i; break; }
+    if (dense_w > 0.0f) {
+        for (int r = 0; r < n_dense; r++) {
+            int32_t d = dense_ids[r];
+            float add = dense_w / (kf + (float)(r + 1));
+            int found = -1;
+            for (int i = 0; i < n_u; i++) if (fused[i].doc_id == d) { found = i; break; }
+            if (found >= 0) fused[found].score += add;
+            else { fused[n_u].doc_id = d; fused[n_u].score = add; n_u++; }
         }
-        if (found >= 0) fused[found].score += add;
-        else { fused[n_u].doc_id = d; fused[n_u].score = add; n_u++; }
     }
     if (n_u > 1) qsort(fused, (size_t)n_u, sizeof(SilRagRankItem), sil_rag_rank_cmp_desc);
     int keep = (n_u < out_k) ? n_u : out_k;
@@ -222,6 +279,15 @@ static inline int sil_rag_rrf_fuse(
     }
     free(fused);
     return keep;
+}
+
+static inline int sil_rag_rrf_fuse(
+    const int32_t* bm25_ids, int n_bm25,
+    const int32_t* dense_ids, int n_dense,
+    uint32_t rrf_k, float alpha,
+    int out_k, int32_t* out_ids, float* out_scores
+) {
+    return sil_rag_rrf_fuse_w(bm25_ids, n_bm25, dense_ids, n_dense, rrf_k, 1.0f, alpha, out_k, out_ids, out_scores);
 }
 
 #endif

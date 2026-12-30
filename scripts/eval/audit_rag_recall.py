@@ -95,7 +95,7 @@ def audit_corpus_ceiling(rag_path: str, miss_items: List[Dict[str, Any]]) -> Dic
     with p.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
         hdr = mm[:128]
         magic, ver, _fs, _nf, n_docs, _nt = struct.unpack_from("<IIIIii", hdr, 0)
-        if magic != 0x47524C53 or ver != 1:
+        if magic != 0x47524C53 or ver not in (1, 2):
             return {"error": f"unsupported silrag header magic={hex(magic)} ver={ver}"}
         _avgdl, _res, _pb, arena_len, _kp, off_do, off_dl = struct.unpack_from("<fIQQQQQ", hdr, 24)
         off_arena = struct.unpack_from("<Q", hdr, 112)[0]

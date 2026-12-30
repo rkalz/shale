@@ -51,6 +51,12 @@ int sil_rag_query_hybrid(const SilRagIndex* idx, const char* query,
 int sil_rag_save_v2(const SilRagIndex* idx, const char* path,
                     const float* doc_vecs, int dim, int store_int8, uint32_t rrf_k);
 
+/* Streams an existing SILRAG v1/v2 binary to SILRAG v2 atomically with pre-quantized dense blocks.
+ * Returns 0 on success, -2 if src_path is not a SILRAG binary, -1 on I/O or validation error. */
+int sil_rag_upgrade_v1_to_v2(const char* src_path, const char* dst_path,
+                             const uint64_t* bin_vecs, const int8_t* int8_vecs,
+                             const float* int8_scales, int dim, uint32_t rrf_k);
+
 /* Returns 1 if the query is a greeting, self-reference, or pure creative request that should skip RAG. */
 int sil_rag_should_skip_query(const char* query);
 

@@ -441,18 +441,37 @@ int sil_rag_query_hybrid(const SilRagIndex* idx, const char* query,
         return sil_rag_query(idx, query, top_k, out_buf, out_cap);
     }
 
+    float alpha = 1.0f, bm25_w = 1.0f;
+    uint32_t rrf_k = idx->rrf_k;
+    const char* ea = getenv("SIL_RAG_ALPHA");
+    const char* eb = getenv("SIL_RAG_BM25_WEIGHT");
+    const char* ek = getenv("SIL_RAG_RRF_K");
+    if (ea && ea[0]) alpha = (float)atof(ea);
+    if (eb && eb[0]) bm25_w = (float)atof(eb);
+    if (ek && ek[0]) { int v = atoi(ek); if (v > 0) rrf_k = (uint32_t)v; }
+
     RagHit hb[64];
     int nb = 0;
-    rag_score_candidates(idx, query, hb, 64, &nb);
     int32_t bm_ids[64];
-    for (int i = 0; i < nb; i++) bm_ids[i] = hb[i].doc_id;
-
+    if (bm25_w > 0.0f) {
+        rag_score_candidates(idx, query, hb, 64, &nb);
+        for (int i = 0; i < nb; i++) bm_ids[i] = hb[i].doc_id;
+    }
     int32_t dn_ids[64];
-    int nd = sil_rag_dense_search_bin_int8(
+    int nd = (alpha > 0.0f) ? sil_rag_dense_search_bin_int8(
         idx->n_docs, (int)idx->vec_dim, idx->bin_vecs, idx->int8_vecs, idx->int8_scales,
-        q_vec, 64, 64, dn_ids, NULL);
+        q_vec, 512, 64, dn_ids, NULL) : 0;
 
-    int32_t fused_ids[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
-    int n_win = sil_rag_rrf_fuse(bm_ids, nb, dn_ids, nd, idx->rrf_k, 1.0f, top_k, fused_ids, NULL);
-    return rag_render_docs(idx, fused_ids, n_win, out_buf, out_cap);
+    int32_t fused_ids[32];
+    float fused_sc[32];
+    int nf = sil_rag_rrf_fuse_w(bm_ids, nb, dn_ids, nd, rrf_k, bm25_w, alpha, 32, fused_ids, fused_sc);
+    RagHit pool[32];
+    memset(pool, 0, sizeof(pool));
+    for (int i = 0; i < nf; i++) { pool[i].doc_id = fused_ids[i]; pool[i].score = fused_sc[i]; }
+    RagTokList qtoks; qtoks.n_toks = 0;
+    rag_tokenize_query(query, strlen(query), rag_toklist_cb, &qtoks);
+    int32_t best_ids[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+    int n_win = 0;
+    rag_select_diverse(idx, pool, nf, &qtoks, top_k, best_ids, &n_win);
+    return rag_render_docs(idx, best_ids, n_win, out_buf, out_cap);
 }

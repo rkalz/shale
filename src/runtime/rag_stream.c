@@ -245,3 +245,106 @@ int sil_rag_query_tsv(const char* index_path, const char* in_tsv, const char* ou
     return 0;
 }
 
+static int rag_pad_zeros(FILE* f, uint64_t n) {
+    static const uint8_t z[8] = {0};
+    while (n > 0ULL) {
+        size_t w = (n > 8ULL) ? 8u : (size_t)n;
+        if (fwrite(z, 1, w, f) != w) return -1;
+        n -= (uint64_t)w;
+    }
+    return 0;
+}
+
+int sil_rag_upgrade_v1_to_v2(const char* src_path, const char* dst_path,
+                             const uint64_t* bin_vecs, const int8_t* int8_vecs,
+                             const float* int8_scales, int dim, uint32_t rrf_k) {
+    if (!src_path || !src_path[0] || !dst_path || !dst_path[0] ||
+        !bin_vecs || dim <= 0 || (dim & 63) != 0) return -1;
+    FILE* fin = fopen(src_path, "rb");
+    if (!fin) return -1;
+    int64_t src_sz = rag_file_size64(fin);
+    if (src_sz < (int64_t)sizeof(SilRagHeader)) { fclose(fin); return -2; }
+    SilRagHeader hdr;
+    if (fread(&hdr, 1, sizeof(hdr), fin) != sizeof(hdr) || hdr.magic != SIL_RAG_MAGIC) {
+        fclose(fin);
+        return -2;
+    }
+    if ((hdr.version != SIL_RAG_VERSION && hdr.version != SIL_RAG_VERSION_V2) ||
+        hdr.n_docs <= 0 || hdr.arena_len == 0ULL) {
+        fclose(fin);
+        return -1;
+    }
+    uint64_t v1_end = ((hdr.off_arena + hdr.arena_len) + 7ULL) & ~7ULL;
+    if (v1_end < sizeof(hdr) || v1_end > (uint64_t)src_sz) { fclose(fin); return -1; }
+
+    int has_i8 = (int8_vecs != NULL && int8_scales != NULL) ? 1 : 0;
+    SilRagV2Ext ext;
+    memset(&ext, 0, sizeof(ext));
+    ext.vec_dim = (uint32_t)dim;
+    ext.vec_flags = SIL_RAG_VEC_HAS_BIN | (has_i8 ? SIL_RAG_VEC_HAS_INT8 : 0u);
+    ext.rrf_k = (rrf_k > 0u) ? rrf_k : 60u;
+    uint64_t off_ext = v1_end;
+    uint64_t cur = (off_ext + (uint64_t)sizeof(ext) + 7ULL) & ~7ULL;
+    uint64_t sz_b = (uint64_t)hdr.n_docs * (uint64_t)(dim >> 6) * sizeof(uint64_t);
+    uint64_t sz_q = has_i8 ? ((uint64_t)hdr.n_docs * (uint64_t)dim * sizeof(int8_t)) : 0ULL;
+    uint64_t sz_s = has_i8 ? ((uint64_t)hdr.n_docs * sizeof(float)) : 0ULL;
+    ext.off_bin_vecs = cur; cur = (cur + sz_b + 7ULL) & ~7ULL;
+    if (has_i8) {
+        ext.off_int8_vecs = cur; cur = (cur + sz_q + 7ULL) & ~7ULL;
+        ext.off_int8_scales = cur; cur = (cur + sz_s + 7ULL) & ~7ULL;
+    }
+    hdr.version = SIL_RAG_VERSION_V2;
+    hdr.total_bytes = cur;
+
+    size_t plen = strlen(dst_path);
+    char* tmp = (char*)malloc(plen + 8u);
+    uint8_t* cbuf = (uint8_t*)malloc(4u * 1024u * 1024u);
+    if (!tmp || !cbuf) { free(tmp); free(cbuf); fclose(fin); return -1; }
+    snprintf(tmp, plen + 8u, "%s.tmp", dst_path);
+    FILE* fout = fopen(tmp, "wb");
+    if (!fout) { free(tmp); free(cbuf); fclose(fin); return -1; }
+
+    int err = (fwrite(&hdr, 1, sizeof(hdr), fout) != sizeof(hdr));
+    uint64_t rem = v1_end - (uint64_t)sizeof(hdr);
+    uint64_t copy_rem = (hdr.off_arena + hdr.arena_len) - (uint64_t)sizeof(hdr);
+    if (!err && copy_rem > rem) copy_rem = rem;
+    uint64_t pos = (uint64_t)sizeof(hdr);
+    while (!err && copy_rem > 0ULL) {
+        size_t chunk = (copy_rem > 4194304ULL) ? 4194304u : (size_t)copy_rem;
+        if (fread(cbuf, 1, chunk, fin) != chunk || fwrite(cbuf, 1, chunk, fout) != chunk) {
+            err = 1; break;
+        }
+        copy_rem -= (uint64_t)chunk;
+        pos += (uint64_t)chunk;
+    }
+    fclose(fin);
+    free(cbuf);
+
+    if (!err && rag_pad_zeros(fout, off_ext - pos) != 0) err = 1;
+    pos = off_ext;
+    if (!err && fwrite(&ext, 1, sizeof(ext), fout) != sizeof(ext)) err = 1;
+    pos += (uint64_t)sizeof(ext);
+    if (!err && rag_pad_zeros(fout, ext.off_bin_vecs - pos) != 0) err = 1;
+    pos = ext.off_bin_vecs;
+    if (!err && sz_b > 0ULL && fwrite(bin_vecs, 1, (size_t)sz_b, fout) != (size_t)sz_b) err = 1;
+    pos += sz_b;
+    if (has_i8) {
+        if (!err && rag_pad_zeros(fout, ext.off_int8_vecs - pos) != 0) err = 1;
+        pos = ext.off_int8_vecs;
+        if (!err && sz_q > 0ULL && fwrite(int8_vecs, 1, (size_t)sz_q, fout) != (size_t)sz_q) err = 1;
+        pos += sz_q;
+        if (!err && rag_pad_zeros(fout, ext.off_int8_scales - pos) != 0) err = 1;
+        pos = ext.off_int8_scales;
+        if (!err && sz_s > 0ULL && fwrite(int8_scales, 1, (size_t)sz_s, fout) != (size_t)sz_s) err = 1;
+        pos += sz_s;
+    }
+    if (!err && rag_pad_zeros(fout, hdr.total_bytes - pos) != 0) err = 1;
+    if (fflush(fout) != 0) err = 1;
+    if (fclose(fout) != 0) err = 1;
+    if (err || sil_atomic_replace_file(tmp, dst_path) != 0) {
+        remove(tmp); free(tmp); return -1;
+    }
+    free(tmp);
+    return 0;
+}
+
