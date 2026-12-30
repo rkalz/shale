@@ -74,11 +74,14 @@ static inline void sil_emb_scatter_one_cache(const SilEmbCache* c, int d, int V,
 }
 
 static inline void sil_emb_scatter_tok_grads(const SilEmbCache* qcs, const SilEmbCache* pcs,
+                                             const SilEmbCache* ncs, const uint8_t* has_n,
                                              int B, int d, int V, float* g_tok,
                                              uint8_t* seen, int32_t* touched, int* n_touched) {
     for (int i = 0; i < B; i++) {
         sil_emb_scatter_one_cache(&qcs[i], d, V, g_tok, seen, touched, n_touched);
         sil_emb_scatter_one_cache(&pcs[i], d, V, g_tok, seen, touched, n_touched);
+        if (ncs && has_n && has_n[i])
+            sil_emb_scatter_one_cache(&ncs[i], d, V, g_tok, seen, touched, n_touched);
     }
 }
 
@@ -211,20 +214,34 @@ typedef struct {
     const uint32_t*      bidx;
     SilEmbCache*         qcs;
     SilEmbCache*         pcs;
+    SilEmbCache*         ncs;
+    uint8_t*             has_n;
     int                  B, ms, tid, n_thr;
 } SilEmbFwdCtx;
 
 static inline void sil_emb_fwd_range(SilEmbFwdCtx* c) {
     int32_t tok[1024];
     int cap = (c->ms <= 1024) ? c->ms : 1024;
+    int is_v2 = (c->ds->hdr.version == SIL_EMBD_VERSION_V2) ? 1 : 0;
+    size_t off = is_v2 ? 3u : 2u, sm = (size_t)c->ds->hdr.max_seq;
     for (int i = c->tid; i < c->B; i += c->n_thr) {
         const uint16_t* r = c->ds->data + (size_t)c->bidx[i] * c->ds->rec_u16;
         int nq = (r[0] > cap) ? cap : (r[0] > 0 ? r[0] : 1);
         int np = (r[1] > cap) ? cap : (r[1] > 0 ? r[1] : 1);
-        for (int k = 0; k < nq; k++) tok[k] = (int32_t)r[2 + k];
+        for (int k = 0; k < nq; k++) tok[k] = (int32_t)r[off + k];
         sil_emb_fwd_cache(c->m, tok, nq, &c->qcs[i]);
-        for (int k = 0; k < np; k++) tok[k] = (int32_t)r[2 + c->ds->hdr.max_seq + k];
+        for (int k = 0; k < np; k++) tok[k] = (int32_t)r[off + sm + k];
         sil_emb_fwd_cache(c->m, tok, np, &c->pcs[i]);
+        if (c->ncs && c->has_n) {
+            if (is_v2 && r[2] > 0u) {
+                int nn = (r[2] > cap) ? cap : (int)r[2];
+                for (int k = 0; k < nn; k++) tok[k] = (int32_t)r[off + 2u * sm + k];
+                sil_emb_fwd_cache(c->m, tok, nn, &c->ncs[i]);
+                c->has_n[i] = 1u;
+            } else {
+                c->has_n[i] = 0u;
+            }
+        }
     }
 }
 
@@ -237,7 +254,7 @@ static SilThreadRet SIL_THREAD_CALL sil_emb_fwd_worker(void* arg) {
 
 static inline void sil_emb_fwd_batch_mt(const SilEmbModel* m, const SilEmbDataSet* ds,
                                         const uint32_t* bidx, SilEmbCache* qcs, SilEmbCache* pcs,
-                                        int B, int ms, int nt) {
+                                        SilEmbCache* ncs, uint8_t* has_n, int B, int ms, int nt) {
 #if !defined(SIL_SINGLE_THREAD)
     if (nt > 1 && B >= 2) {
         int u = (nt < 32) ? nt : 32;
@@ -246,7 +263,7 @@ static inline void sil_emb_fwd_batch_mt(const SilEmbModel* m, const SilEmbDataSe
         SilThread ths[32];
         for (int t = 0; t < u; t++) {
             ctxs[t].m = m; ctxs[t].ds = ds; ctxs[t].bidx = bidx;
-            ctxs[t].qcs = qcs; ctxs[t].pcs = pcs;
+            ctxs[t].qcs = qcs; ctxs[t].pcs = pcs; ctxs[t].ncs = ncs; ctxs[t].has_n = has_n;
             ctxs[t].B = B; ctxs[t].ms = ms; ctxs[t].tid = t; ctxs[t].n_thr = u;
             ths[t] = sil_thread_create(sil_emb_fwd_worker, &ctxs[t]);
         }
@@ -256,7 +273,7 @@ static inline void sil_emb_fwd_batch_mt(const SilEmbModel* m, const SilEmbDataSe
 #else
     (void)nt;
 #endif
-    SilEmbFwdCtx c0 = { m, ds, bidx, qcs, pcs, B, ms, 0, 1 };
+    SilEmbFwdCtx c0 = { m, ds, bidx, qcs, pcs, ncs, has_n, B, ms, 0, 1 };
     sil_emb_fwd_range(&c0);
 }
 
@@ -264,8 +281,11 @@ typedef struct {
     const SilEmbModel* m;
     SilEmbCache*       qcs;
     SilEmbCache*       pcs;
+    SilEmbCache*       ncs;
+    const uint8_t*     has_n;
     const float*       dQ;
     const float*       dP;
+    const float*       dN;
     SilEmbModel*       grad;
     int                B, d, tid, n_thr;
 } SilEmbBwdCtx;
@@ -275,6 +295,8 @@ static inline void sil_emb_bwd_range(SilEmbBwdCtx* c) {
     for (int i = c->tid; i < c->B; i += c->n_thr) {
         sil_emb_bwd_cache(c->m, &c->qcs[i], c->dQ + (size_t)i * (size_t)c->d, c->grad);
         sil_emb_bwd_cache(c->m, &c->pcs[i], c->dP + (size_t)i * (size_t)c->d, c->grad);
+        if (c->ncs && c->has_n && c->dN && c->has_n[i])
+            sil_emb_bwd_cache(c->m, &c->ncs[i], c->dN + (size_t)i * (size_t)c->d, c->grad);
     }
 }
 
@@ -286,7 +308,8 @@ static SilThreadRet SIL_THREAD_CALL sil_emb_bwd_worker(void* arg) {
 #endif
 
 static inline void sil_emb_bwd_batch_mt(const SilEmbModel* m, SilEmbCache* qcs, SilEmbCache* pcs,
-                                        const float* dQ, const float* dP, int B,
+                                        SilEmbCache* ncs, const uint8_t* has_n,
+                                        const float* dQ, const float* dP, const float* dN, int B,
                                         SilEmbModel* g_main, SilEmbModel** tg_workers, int nt,
                                         uint8_t* seen, int32_t* touched, int* n_touched) {
     int d = m->hdr.d_model, V = m->hdr.vocab_size;
@@ -298,45 +321,56 @@ static inline void sil_emb_bwd_batch_mt(const SilEmbModel* m, SilEmbCache* qcs, 
         SilEmbBwdCtx ctxs[32];
         SilThread ths[32];
         for (int t = 0; t < u; t++) {
-            ctxs[t].m = m; ctxs[t].qcs = qcs; ctxs[t].pcs = pcs; ctxs[t].dQ = dQ; ctxs[t].dP = dP;
+            ctxs[t].m = m; ctxs[t].qcs = qcs; ctxs[t].pcs = pcs; ctxs[t].ncs = ncs; ctxs[t].has_n = has_n;
+            ctxs[t].dQ = dQ; ctxs[t].dP = dP; ctxs[t].dN = dN;
             ctxs[t].grad = tg_workers[t]; ctxs[t].B = B; ctxs[t].d = d; ctxs[t].tid = t; ctxs[t].n_thr = u;
             ths[t] = sil_thread_create(sil_emb_bwd_worker, &ctxs[t]);
         }
         for (int t = 0; t < u; t++) sil_thread_join(ths[t]);
         sil_emb_zero_layers(g_main);
         for (int t = 0; t < u; t++) sil_emb_accum_layers(g_main, tg_workers[t]);
-        sil_emb_scatter_tok_grads(qcs, pcs, B, d, V, g_main->tok_emb, seen, touched, n_touched);
+        sil_emb_scatter_tok_grads(qcs, pcs, ncs, has_n, B, d, V, g_main->tok_emb, seen, touched, n_touched);
         return;
     }
 #else
     (void)nt;
 #endif
-    SilEmbBwdCtx c0 = { m, qcs, pcs, dQ, dP, tg_workers[0], B, d, 0, 1 };
+    SilEmbBwdCtx c0 = { m, qcs, pcs, ncs, has_n, dQ, dP, dN, tg_workers[0], B, d, 0, 1 };
     sil_emb_bwd_range(&c0);
     sil_emb_zero_layers(g_main);
     sil_emb_accum_layers(g_main, tg_workers[0]);
-    sil_emb_scatter_tok_grads(qcs, pcs, B, d, V, g_main->tok_emb, seen, touched, n_touched);
+    sil_emb_scatter_tok_grads(qcs, pcs, ncs, has_n, B, d, V, g_main->tok_emb, seen, touched, n_touched);
 }
 
 typedef struct {
     const SilEmbModel*   m;
     const SilEmbDataSet* val;
-    float*               Q;
-    float*               P;
+    float *Q, *P, *Nvec;
+    uint8_t*             has_n;
     int                  N, d, ms, tid, n_thr;
 } SilEmbEvalCtx;
 
 static inline void sil_emb_eval_enc_range(const SilEmbEvalCtx* c) {
     int32_t tok[1024];
     int cap = (c->ms <= 1024) ? c->ms : 1024;
+    int is_v2 = (c->val->hdr.version == SIL_EMBD_VERSION_V2) ? 1 : 0;
+    size_t off = is_v2 ? 3u : 2u, sm = (size_t)c->val->hdr.max_seq;
     for (int i = c->tid; i < c->N; i += c->n_thr) {
         const uint16_t* r = c->val->data + (size_t)i * c->val->rec_u16;
         int nq = (r[0] > cap) ? cap : (r[0] > 0 ? r[0] : 1);
         int np = (r[1] > cap) ? cap : (r[1] > 0 ? r[1] : 1);
-        for (int k = 0; k < nq; k++) tok[k] = (int32_t)r[2 + k];
+        for (int k = 0; k < nq; k++) tok[k] = (int32_t)r[off + k];
         sil_emb_encode_tokens(c->m, tok, nq, c->Q + (size_t)i * (size_t)c->d);
-        for (int k = 0; k < np; k++) tok[k] = (int32_t)r[2 + c->val->hdr.max_seq + k];
+        for (int k = 0; k < np; k++) tok[k] = (int32_t)r[off + sm + k];
         sil_emb_encode_tokens(c->m, tok, np, c->P + (size_t)i * (size_t)c->d);
+        if (c->Nvec && c->has_n && is_v2 && r[2] > 0u) {
+            int nn = (r[2] > cap) ? cap : (int)r[2];
+            for (int k = 0; k < nn; k++) tok[k] = (int32_t)r[off + 2u * sm + k];
+            sil_emb_encode_tokens(c->m, tok, nn, c->Nvec + (size_t)i * (size_t)c->d);
+            c->has_n[i] = 1u;
+        } else if (c->has_n) {
+            c->has_n[i] = 0u;
+        }
     }
 }
 
@@ -348,14 +382,17 @@ static SilThreadRet SIL_THREAD_CALL sil_emb_eval_enc_worker(void* arg) {
 #endif
 
 static inline void sil_emb_eval_mrr_mt(const SilEmbModel* m, const SilEmbDataSet* val,
-                                       int max_n, int nt, float* out_mrr10, float* out_r1) {
+                                       int max_n, int nt, float* out_mrr10, float* out_r1, float* out_hn_acc) {
     int N = (int)val->hdr.n_pairs;
     if (max_n > 0 && N > max_n) N = max_n;
-    if (N <= 1) { *out_mrr10 = 0.0f; *out_r1 = 0.0f; return; }
+    if (N <= 1) { *out_mrr10 = 0.0f; *out_r1 = 0.0f; if (out_hn_acc) *out_hn_acc = -1.0f; return; }
     int d = m->hdr.d_model, ms = (m->hdr.max_seq < (int)val->hdr.max_seq) ? m->hdr.max_seq : (int)val->hdr.max_seq;
+    int is_v2 = (val->hdr.version == SIL_EMBD_VERSION_V2) ? 1 : 0;
     float* Q = (float*)malloc((size_t)N * (size_t)d * sizeof(float));
     float* P = (float*)malloc((size_t)N * (size_t)d * sizeof(float));
-    if (!Q || !P) { free(Q); free(P); *out_mrr10 = 0.0f; *out_r1 = 0.0f; return; }
+    float* Nv = is_v2 ? (float*)malloc((size_t)N * (size_t)d * sizeof(float)) : NULL;
+    uint8_t* hn = is_v2 ? (uint8_t*)calloc((size_t)N, 1u) : NULL;
+    if (!Q || !P) { free(Q); free(P); free(Nv); free(hn); *out_mrr10 = 0.0f; *out_r1 = 0.0f; if (out_hn_acc) *out_hn_acc = -1.0f; return; }
 #if !defined(SIL_SINGLE_THREAD)
     if (nt > 1 && N >= 4) {
         int u = (nt < 32) ? nt : 32;
@@ -363,7 +400,7 @@ static inline void sil_emb_eval_mrr_mt(const SilEmbModel* m, const SilEmbDataSet
         SilEmbEvalCtx ctxs[32];
         SilThread ths[32];
         for (int t = 0; t < u; t++) {
-            ctxs[t].m = m; ctxs[t].val = val; ctxs[t].Q = Q; ctxs[t].P = P;
+            ctxs[t].m = m; ctxs[t].val = val; ctxs[t].Q = Q; ctxs[t].P = P; ctxs[t].Nvec = Nv; ctxs[t].has_n = hn;
             ctxs[t].N = N; ctxs[t].d = d; ctxs[t].ms = ms; ctxs[t].tid = t; ctxs[t].n_thr = u;
             ths[t] = sil_thread_create(sil_emb_eval_enc_worker, &ctxs[t]);
         }
@@ -373,10 +410,11 @@ static inline void sil_emb_eval_mrr_mt(const SilEmbModel* m, const SilEmbDataSet
     (void)nt;
 #endif
     {
-        SilEmbEvalCtx c0 = { m, val, Q, P, N, d, ms, 0, 1 };
+        SilEmbEvalCtx c0 = { m, val, Q, P, Nv, hn, N, d, ms, 0, 1 };
         sil_emb_eval_enc_range(&c0);
     }
     float mrr = 0.0f, r1 = 0.0f;
+    int hn_cnt = 0, hn_win = 0;
     for (int i = 0; i < N; i++) {
         float gold = 0.0f;
         for (int k = 0; k < d; k++) gold += Q[i * d + k] * P[i * d + k];
@@ -389,10 +427,17 @@ static inline void sil_emb_eval_mrr_mt(const SilEmbModel* m, const SilEmbDataSet
         }
         if (rank == 1) r1 += 1.0f;
         if (rank <= 10) mrr += 1.0f / (float)rank;
+        if (Nv && hn && hn[i]) {
+            float ns = 0.0f;
+            for (int k = 0; k < d; k++) ns += Q[i * d + k] * Nv[i * d + k];
+            hn_cnt++;
+            if (gold > ns) hn_win++;
+        }
     }
-    free(Q); free(P);
+    free(Q); free(P); free(Nv); free(hn);
     *out_mrr10 = mrr / (float)N;
     *out_r1 = r1 / (float)N;
+    if (out_hn_acc) *out_hn_acc = (hn_cnt > 0) ? ((float)hn_win / (float)hn_cnt) : -1.0f;
 }
 
 static inline int sil_emb_save_atomic(const SilEmbModel* m, const char* path) {

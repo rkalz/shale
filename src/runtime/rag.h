@@ -40,6 +40,9 @@ void sil_rag_free(SilRagIndex* idx);
  * Returns the number of passages written (0 if no query terms matched). */
 int sil_rag_query(const SilRagIndex* idx, const char* query, int top_k, char* out_buf, size_t out_cap);
 
+/* Retrieves up to top_k raw BM25F doc_ids into out_ids without text rendering (thread-safe). */
+int sil_rag_query_ids(const SilRagIndex* idx, const char* query, int top_k, int32_t* out_ids);
+
 /* Hybrid BM25F + Binary/Int8 Dense Retrieval using Reciprocal Rank Fusion (SILRAG v2).
  * Falls back cleanly to sil_rag_query() when q_vec is NULL or the index is v1 (no dense vectors). */
 int sil_rag_query_hybrid(const SilRagIndex* idx, const char* query,

@@ -429,6 +429,17 @@ int sil_rag_query(const SilRagIndex* idx, const char* query, int top_k, char* ou
     return rag_render_docs(idx, best_ids, n_win, out_buf, out_cap);
 }
 
+int sil_rag_query_ids(const SilRagIndex* idx, const char* query, int top_k, int32_t* out_ids) {
+    if (!idx || !query || !out_ids || idx->n_docs <= 0 || top_k <= 0) return 0;
+    if (top_k > 64) top_k = 64;
+    RagHit hf[64];
+    int nf = 0;
+    rag_score_candidates(idx, query, hf, 64, &nf);
+    int keep = (nf < top_k) ? nf : top_k;
+    for (int i = 0; i < keep; i++) out_ids[i] = hf[i].doc_id;
+    return keep;
+}
+
 int sil_rag_query_hybrid(const SilRagIndex* idx, const char* query,
                          const float* q_vec, int q_dim, int top_k,
                          char* out_buf, size_t out_cap) {

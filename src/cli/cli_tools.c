@@ -3,6 +3,7 @@
 #include "runtime/sieve_gpu_plan.h"
 #include "runtime/rag_embed.h"
 #include "runtime/rag_embed_data.h"
+#include "runtime/rag_embed_mine.h"
 #include "train/train_embedder.h"
 #include "runtime/kvbits_cache.h"
 #include "runtime/crosslink.h"
@@ -340,15 +341,21 @@ int cli_cmd_rag_query_tsv(int argc, char** argv) {
 
 int cli_cmd_tokenize_pairs(int argc, char** argv) {
     uint32_t max_seq = 128u, val_count = 1000u;
+    int lowercase = 0, threads = 8;
+    const char* mine_rag = NULL;
     for (int i = 6; i < argc; i++) {
         if (strcmp(argv[i], "--max-seq") == 0 && i + 1 < argc) max_seq = (uint32_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--val-count") == 0 && i + 1 < argc) val_count = (uint32_t)atoi(argv[++i]);
+        else if (strcmp(argv[i], "--lowercase") == 0) lowercase = 1;
+        else if (strcmp(argv[i], "--rag") == 0 && i + 1 < argc) mine_rag = argv[++i];
+        else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) threads = atoi(argv[++i]);
     }
-    return sil_emb_tokenize_pairs_jsonl(argv[2], argv[3], argv[4], argv[5], max_seq, val_count);
+    return sil_emb_tokenize_pairs_jsonl(argv[2], argv[3], argv[4], argv[5], max_seq, val_count,
+                                        lowercase, mine_rag, threads);
 }
 
 int cli_cmd_train_embedder(int argc, char** argv) {
-    SilEmbTrainCfg cfg = { 4, 256, 4, 768, 64, 32, 2000, 200, 8, 3e-4f, 0.01f, 0.05f, 0.5f, 0.1f, 2026u, NULL };
+    SilEmbTrainCfg cfg = { 4, 256, 4, 768, 64, 32, 2000, 200, 8, 3e-4f, 0.01f, 0.05f, 0.5f, 0.1f, 2026u, NULL, 0 };
     for (int i = 5; i < argc; i++) {
         if (strcmp(argv[i], "--layers") == 0 && i + 1 < argc) cfg.n_layers = atoi(argv[++i]);
         else if (strcmp(argv[i], "--d-model") == 0 && i + 1 < argc) cfg.d_model = atoi(argv[++i]);
@@ -366,6 +373,7 @@ int cli_cmd_train_embedder(int argc, char** argv) {
         else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) cfg.n_threads = atoi(argv[++i]);
         else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) cfg.seed = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--resume") == 0 && i + 1 < argc) cfg.resume_path = argv[++i];
+        else if (strcmp(argv[i], "--lowercase") == 0) cfg.lowercase = 1;
     }
     return sil_emb_train_run(argv[2], argv[3], argv[4], &cfg);
 }

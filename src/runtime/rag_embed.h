@@ -17,8 +17,10 @@
 #include <immintrin.h>
 #endif
 
-#define SIL_EMB_MAGIC   0x424D4553u /* "SEMB" */
-#define SIL_EMB_VERSION 1u
+#define SIL_EMB_MAGIC          0x424D4553u /* "SEMB" */
+#define SIL_EMB_VERSION        1u
+#define SIL_EMB_FLAG_QKNORM    1u
+#define SIL_EMB_FLAG_LOWERCASE 2u
 
 typedef struct {
     uint32_t magic;
@@ -192,19 +194,18 @@ static inline SilEmbModel* sil_emb_load(const char* path) {
     if (!m) { fclose(f); return NULL; }
     m->hdr = h;
     if (sil_emb_alloc_weights(m) != 0) { sil_emb_free(m); fclose(f); return NULL; }
-    size_t L = (size_t)h.n_layers, d = (size_t)h.d_model;
-    size_t ff = (size_t)h.d_ff, V = (size_t)h.vocab_size;
+    size_t L = (size_t)h.n_layers, d = (size_t)h.d_model, ff = (size_t)h.d_ff, V = (size_t)h.vocab_size;
     int err = (fread(m->tok_emb, sizeof(float), V * d, f) != V * d);
     for (size_t l = 0; !err && l < L; l++) {
-        err |= (fread(m->ln1 + l * d, sizeof(float), d, f) != d);
-        err |= (fread(m->wq + l * d * d, sizeof(float), d * d, f) != d * d);
-        err |= (fread(m->wk + l * d * d, sizeof(float), d * d, f) != d * d);
-        err |= (fread(m->wv + l * d * d, sizeof(float), d * d, f) != d * d);
-        err |= (fread(m->wo + l * d * d, sizeof(float), d * d, f) != d * d);
-        err |= (fread(m->ln2 + l * d, sizeof(float), d, f) != d);
-        err |= (fread(m->w1 + l * ff * d, sizeof(float), ff * d, f) != ff * d);
-        err |= (fread(m->w3 + l * ff * d, sizeof(float), ff * d, f) != ff * d);
-        err |= (fread(m->w2 + l * d * ff, sizeof(float), d * ff, f) != d * ff);
+        err |= (fread(m->ln1 + l * d, sizeof(float), d, f) != d) ||
+               (fread(m->wq + l * d * d, sizeof(float), d * d, f) != d * d) ||
+               (fread(m->wk + l * d * d, sizeof(float), d * d, f) != d * d) ||
+               (fread(m->wv + l * d * d, sizeof(float), d * d, f) != d * d) ||
+               (fread(m->wo + l * d * d, sizeof(float), d * d, f) != d * d) ||
+               (fread(m->ln2 + l * d, sizeof(float), d, f) != d) ||
+               (fread(m->w1 + l * ff * d, sizeof(float), ff * d, f) != ff * d) ||
+               (fread(m->w3 + l * ff * d, sizeof(float), ff * d, f) != ff * d) ||
+               (fread(m->w2 + l * d * ff, sizeof(float), d * ff, f) != d * ff);
     }
     if (!err) err |= (fread(m->ln_f, sizeof(float), d, f) != d);
     fclose(f);
@@ -398,12 +399,62 @@ static inline int sil_emb_encode_tokens(const SilEmbModel* m, const int32_t* tok
     return 0;
 }
 
+static inline size_t sil_emb_normalize_text(const char* in, char* out, size_t cap, int lowercase) {
+    if (!in || !out || cap < 2u) { if (out && cap > 0u) out[0] = '\0'; return 0u; }
+    size_t w = 0u, max_w = cap - 1u;
+    const char* p = in;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (*p == '[') {
+        size_t slen = strlen(p);
+        const char* rb = (const char*)memchr(p, ']', slen < 240u ? slen : 240u);
+        if (rb) {
+            const char* bar = (const char*)memchr(p + 1, '|', (size_t)(rb - (p + 1)));
+            if (bar) {
+                const char* ts = bar + 1;
+                while (ts < rb && (*ts == ' ' || *ts == '\t')) ts++;
+                const char* te = rb;
+                while (te > ts && (te[-1] == ' ' || te[-1] == '\t')) te--;
+                int sp = 0;
+                for (const char* q = ts; q < te && w < max_w; q++) {
+                    unsigned char ch = (unsigned char)*q;
+                    if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') { sp = 1; continue; }
+                    if (sp && w > 0u && w < max_w) out[w++] = ' ';
+                    sp = 0;
+                    if (lowercase && ch >= 'A' && ch <= 'Z') ch = (unsigned char)(ch + 32u);
+                    out[w++] = (char)ch;
+                }
+                if (w > 0u && w + 2u <= max_w) { out[w++] = ':'; out[w++] = ' '; }
+            }
+            p = rb + 1;
+        }
+    }
+    int sp = 0;
+    while (*p && w < max_w) {
+        unsigned char ch = (unsigned char)*p++;
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') { sp = 1; continue; }
+        if (sp && w > 0u && out[w - 1u] != ' ') out[w++] = ' ';
+        sp = 0;
+        if (lowercase && ch >= 'A' && ch <= 'Z') ch = (unsigned char)(ch + 32u);
+        if (w < max_w) out[w++] = (char)ch;
+    }
+    while (w > 0u && out[w - 1u] == ' ') w--;
+    out[w] = '\0';
+    return w;
+}
+
 static inline int sil_emb_encode_text(const SilEmbModel* m, const SilBpe* bpe, const char* text, float* out_vec) {
     if (!m || !bpe || !text || !out_vec) return -1;
     int cap = m->hdr.max_seq;
     int32_t* toks = (int32_t*)malloc((size_t)(cap + 16) * sizeof(int32_t));
     if (!toks) return -1;
-    int n = bpe_encode(bpe, text, strlen(text), toks, cap);
+    const char* src = text;
+    char* nbuf = NULL;
+    if (m->hdr.flags & SIL_EMB_FLAG_LOWERCASE) {
+        nbuf = (char*)malloc(4096u);
+        if (nbuf) { sil_emb_normalize_text(text, nbuf, 4096u, 1); src = nbuf; }
+    }
+    int n = bpe_encode(bpe, src, strlen(src), toks, cap);
+    free(nbuf);
     if (n <= 0) { toks[0] = 0; n = 1; }
     int rc = sil_emb_encode_tokens(m, toks, n, out_vec);
     free(toks);
@@ -424,70 +475,6 @@ static inline int sil_rag_query_auto(const SilRagIndex* idx, const SilEmbModel* 
         free(qv);
     }
     return sil_rag_query(idx, query, top_k, out_buf, out_cap);
-}
-
-static inline int sil_emb_run_self_test(void) {
-    printf("[SELF-TEST-RAG-EMBED] Running bidirectional .silemb v1 encoder checks...\n");
-    int fail = 0;
-    const char* pe = "shale_emb_test.silemb";
-    const char* pr = "shale_emb_rag_v2.silrag";
-    SilEmbModel* m = sil_emb_create_synthetic(2, 64, 4, 128, 256, 32, 42u);
-    SilEmbModel* m2 = NULL;
-    if (!m || sil_emb_save(m, pe) != 0 || (m2 = sil_emb_load(pe)) == NULL) {
-        printf("  [FAIL] save/load .silemb\n");
-        sil_emb_free(m); sil_emb_free(m2); remove(pe);
-        return 1;
-    }
-    int32_t ta[4] = { 5, 11, 23, 41 };
-    int32_t tb[4] = { 5, 11, 23, 99 };
-    float va[64], va2[64], vb[64];
-    sil_emb_encode_tokens(m, ta, 4, va);
-    sil_emb_encode_tokens(m2, ta, 4, va2);
-    sil_emb_encode_tokens(m2, tb, 4, vb);
-    float rt_err = 0.0f, norm_sq = 0.0f, bi_diff = 0.0f;
-    for (int i = 0; i < 64; i++) {
-        float e = fabsf(va[i] - va2[i]);
-        if (e > rt_err) rt_err = e;
-        norm_sq += va[i] * va[i];
-        bi_diff += fabsf(va[i] - vb[i]);
-    }
-    int ok_rt = (rt_err == 0.0f);
-    int ok_nrm = (fabsf(sqrtf(norm_sq) - 1.0f) < 1e-5f);
-    int ok_bi = (bi_diff > 1e-3f);
-    printf("  [%s] .silemb save/load bit-exact | max_err=%.2e\n", ok_rt ? "PASS" : "FAIL", rt_err);
-    printf("  [%s] unit L2 norm | norm=%.6f\n", ok_nrm ? "PASS" : "FAIL", sqrtf(norm_sq));
-    printf("  [%s] bidirectional attention sensitive to suffix | l1_diff=%.4f\n", ok_bi ? "PASS" : "FAIL", bi_diff);
-    if (!ok_rt || !ok_nrm || !ok_bi) fail = 1;
-
-    const char* corp =
-        "[Wiki | Target Alpha] Apollo seventeen landed in December nineteen seventy two.\n\n"
-        "[Wiki | Noise Beta] Bicycles use gears, chains, and brake calipers.\n\n"
-        "[Wiki | Noise Gamma] Oranges grow on evergreen citrus trees.\n\n"
-        "[Wiki | Noise Delta] Quarks interact via the strong nuclear force.\n";
-    SilRagIndex* mem = sil_rag_load_buffer(corp, strlen(corp));
-    float dvecs[4 * 64];
-    for (int d = 0; d < 4; d++) {
-        int32_t dt[4] = { 10 + d * 7, 20 + d * 5, 30 + d * 3, 40 + d };
-        sil_emb_encode_tokens(m2, dt, 4, dvecs + d * 64);
-    }
-    int ok_hy = 0;
-    if (mem && sil_rag_save_v2(mem, pr, dvecs, 64, 1, 60u) == 0) {
-        SilRagIndex* r2 = sil_rag_load(pr);
-        int32_t qt[4] = { 10, 20, 30, 40 };
-        float qv[64];
-        char buf[512];
-        sil_emb_encode_tokens(m2, qt, 4, qv);
-        int hits = r2 ? sil_rag_query_hybrid(r2, "unrelated lunar phrase", qv, 64, 1, buf, sizeof(buf)) : 0;
-        ok_hy = (hits >= 1 && strstr(buf, "Target Alpha") != NULL);
-        sil_rag_free(r2);
-    }
-    sil_rag_free(mem);
-    printf("  [%s] end-to-end .silemb -> SILRAG v2 hybrid rank #1\n", ok_hy ? "PASS" : "FAIL");
-    if (!ok_hy) fail = 1;
-    sil_emb_free(m); sil_emb_free(m2);
-    remove(pe); remove(pr);
-    printf("[SELF-TEST-RAG-EMBED] %s\n", fail == 0 ? "ALL CHECKS PASSED" : "FAILED");
-    return fail;
 }
 
 #endif

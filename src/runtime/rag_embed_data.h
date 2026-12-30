@@ -2,7 +2,7 @@
 #define SIL_RAG_EMBED_DATA_H
 
 /* Header-only pure ISO C99 utilities for Shale-native contrastive embedder data:
- *   - EMBD v1 binary format writer/reader (zero Python BPE required)
+ *   - EMBD v1 (pairs) & EMBD v2 (triplets with optional BM25 hard negative) loader
  *   - Multi-threaded SILRAG v2 document encoder (--build-rag-v2 --threads N)
  *   - Hybrid BM25F+Dense TSV batch query (--rag-query-tsv --rag-embed ... --bpe ...) */
 
@@ -17,8 +17,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define SIL_EMBD_MAGIC   0x44424D45u /* "EMBD" */
-#define SIL_EMBD_VERSION 1u
+#define SIL_EMBD_MAGIC      0x44424D45u /* "EMBD" */
+#define SIL_EMBD_VERSION    1u
+#define SIL_EMBD_VERSION_V2 2u
 
 typedef struct {
     uint32_t magic;
@@ -31,7 +32,7 @@ typedef struct {
 
 typedef struct {
     SilEmbDataHdr hdr;
-    uint16_t*     data; /* n_pairs * (2 + 2 * max_seq) uint16_t */
+    uint16_t*     data;    /* v1: n*(2+2*S) [nq,np,q,p]; v2: n*(3+3*S) [nq,np,nn,q,p,n] */
     size_t        rec_u16;
 } SilEmbDataSet;
 
@@ -46,13 +47,15 @@ static inline int sil_embd_load(const char* path, SilEmbDataSet* out) {
     FILE* f = fopen(path, "rb");
     if (!f) return -1;
     SilEmbDataHdr h;
-    if (fread(&h, 1, sizeof(h), f) != sizeof(h) ||
-        h.magic != SIL_EMBD_MAGIC || h.version != SIL_EMBD_VERSION ||
+    if (fread(&h, 1, sizeof(h), f) != sizeof(h) || h.magic != SIL_EMBD_MAGIC ||
+        (h.version != SIL_EMBD_VERSION && h.version != SIL_EMBD_VERSION_V2) ||
         h.max_seq == 0u || h.max_seq > 1024u) {
         fclose(f);
         return -1;
     }
-    size_t rec = 2u + 2u * (size_t)h.max_seq;
+    size_t rec = (h.version == SIL_EMBD_VERSION_V2)
+        ? (3u + 3u * (size_t)h.max_seq)
+        : (2u + 2u * (size_t)h.max_seq);
     size_t tot = (size_t)h.n_pairs * rec;
     uint16_t* buf = (tot > 0u) ? (uint16_t*)malloc(tot * sizeof(uint16_t)) : NULL;
     if (tot > 0u && (!buf || fread(buf, sizeof(uint16_t), tot, f) != tot)) {
@@ -67,148 +70,16 @@ static inline int sil_embd_load(const char* path, SilEmbDataSet* out) {
     return 0;
 }
 
-static inline int sil_embd_write_slice(const char* path, uint32_t max_seq, uint32_t vocab_size,
-                                       const uint16_t* recs, uint32_t n_pairs) {
-    size_t rec_u16 = 2u + 2u * (size_t)max_seq;
-    FILE* f = fopen(path, "wb");
-    if (!f) return -1;
-    SilEmbDataHdr h;
-    memset(&h, 0, sizeof(h));
-    h.magic = SIL_EMBD_MAGIC;
-    h.version = SIL_EMBD_VERSION;
-    h.n_pairs = n_pairs;
-    h.max_seq = max_seq;
-    h.vocab_size = vocab_size;
-    int err = (fwrite(&h, 1, sizeof(h), f) != sizeof(h));
-    if (!err && n_pairs > 0u) {
-        size_t tot = (size_t)n_pairs * rec_u16;
-        err = (fwrite(recs, sizeof(uint16_t), tot, f) != tot);
-    }
-    if (fclose(f) != 0) err = 1;
-    return err ? -1 : 0;
-}
-
-static inline int sil_embd_extract_json_str(const char* line, const char* key,
-                                            char* out, size_t out_cap) {
-    if (!line || !key || !out || out_cap < 2u) return 0;
-    char pat[64];
-    int pl = snprintf(pat, sizeof(pat), "\"%s\"", key);
-    if (pl <= 0) return 0;
-    const char* p = strstr(line, pat);
-    if (!p) return 0;
-    p += pl;
-    while (*p == ' ' || *p == '\t') p++;
-    if (*p != ':') return 0;
-    p++;
-    while (*p == ' ' || *p == '\t') p++;
-    if (*p != '"') return 0;
-    p++;
-    size_t w = 0u;
-    while (*p && *p != '"' && w + 1u < out_cap) {
-        if (*p == '\\' && p[1]) {
-            p++;
-            if (*p == 'n') out[w++] = '\n';
-            else if (*p == 't') out[w++] = '\t';
-            else if (*p == 'r') out[w++] = '\r';
-            else if (*p == 'u' && p[1] && p[2] && p[3] && p[4]) {
-                unsigned cp = 0u;
-                for (int k = 1; k <= 4; k++) {
-                    char c = p[k];
-                    cp <<= 4;
-                    if (c >= '0' && c <= '9') cp |= (unsigned)(c - '0');
-                    else if (c >= 'a' && c <= 'f') cp |= (unsigned)(c - 'a' + 10);
-                    else if (c >= 'A' && c <= 'F') cp |= (unsigned)(c - 'A' + 10);
-                }
-                if (cp < 0x80u) out[w++] = (char)cp;
-                else if (cp < 0x800u && w + 2u < out_cap) {
-                    out[w++] = (char)(0xC0u | (cp >> 6));
-                    out[w++] = (char)(0x80u | (cp & 0x3Fu));
-                } else if (w + 3u < out_cap) {
-                    out[w++] = (char)(0xE0u | (cp >> 12));
-                    out[w++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
-                    out[w++] = (char)(0x80u | (cp & 0x3Fu));
-                }
-                p += 4;
-            } else {
-                out[w++] = *p;
-            }
-            p++;
-        } else {
-            out[w++] = *p++;
-        }
-    }
-    out[w] = '\0';
-    return (w > 0u) ? 1 : 0;
-}
-
-static inline int sil_emb_tokenize_pairs_jsonl(const char* in_jsonl, const char* bpe_path,
-                                               const char* out_train_bin, const char* out_val_bin,
-                                               uint32_t max_seq, uint32_t val_count) {
-    if (!in_jsonl || !bpe_path || !out_train_bin || !out_val_bin || max_seq == 0u || max_seq > 512u) {
-        return 1;
-    }
-    SilBpe* bpe = bpe_load(bpe_path);
-    if (!bpe) { fprintf(stderr, "[TOK-PAIRS] Failed to load BPE: %s\n", bpe_path); return 1; }
-    FILE* f = fopen(in_jsonl, "rb");
-    if (!f) { fprintf(stderr, "[TOK-PAIRS] Failed to open JSONL: %s\n", in_jsonl); bpe_free(bpe); return 1; }
-
-    size_t rec_u16 = 2u + 2u * (size_t)max_seq;
-    size_t cap_pairs = 65536u;
-    uint32_t n_pairs = 0u, skipped = 0u;
-    uint16_t* buf = (uint16_t*)malloc(cap_pairs * rec_u16 * sizeof(uint16_t));
-    char* line = (char*)malloc(16384u);
-    char* qstr = (char*)malloc(4096u);
-    char* pstr = (char*)malloc(4096u);
-    int32_t* qids = (int32_t*)malloc((size_t)(max_seq + 8u) * sizeof(int32_t));
-    int32_t* pids = (int32_t*)malloc((size_t)(max_seq + 8u) * sizeof(int32_t));
-    if (!buf || !line || !qstr || !pstr || !qids || !pids) {
-        free(buf); free(line); free(qstr); free(pstr); free(qids); free(pids);
-        fclose(f); bpe_free(bpe); return 1;
-    }
-    while (fgets(line, 16384, f)) {
-        if (sil_embd_extract_json_str(line, "query", qstr, 4096u) == 0 ||
-            sil_embd_extract_json_str(line, "positive", pstr, 4096u) == 0) { skipped++; continue; }
-        int32_t nq = bpe_encode(bpe, qstr, strlen(qstr), qids, (int32_t)max_seq);
-        int32_t np = bpe_encode(bpe, pstr, strlen(pstr), pids, (int32_t)max_seq);
-        if (nq <= 0 || np <= 0) { skipped++; continue; }
-        if ((size_t)n_pairs >= cap_pairs) {
-            size_t nc = cap_pairs * 2u;
-            uint16_t* nb = (uint16_t*)realloc(buf, nc * rec_u16 * sizeof(uint16_t));
-            if (!nb) { free(buf); free(line); free(qstr); free(pstr); free(qids); free(pids); fclose(f); bpe_free(bpe); return 1; }
-            buf = nb; cap_pairs = nc;
-        }
-        uint16_t* dst = buf + (size_t)n_pairs * rec_u16;
-        memset(dst, 0, rec_u16 * sizeof(uint16_t));
-        dst[0] = (uint16_t)nq; dst[1] = (uint16_t)np;
-        for (int32_t i = 0; i < nq; i++) dst[2 + i] = (uint16_t)qids[i];
-        for (int32_t i = 0; i < np; i++) dst[2 + max_seq + i] = (uint16_t)pids[i];
-        n_pairs++;
-    }
-    fclose(f);
-    free(line); free(qstr); free(pstr); free(qids); free(pids);
-    uint32_t vsz = (uint32_t)bpe->vocab_size;
-    bpe_free(bpe);
-
-    uint32_t n_val = (val_count < n_pairs) ? val_count : (n_pairs / 10u);
-    uint32_t n_trn = n_pairs - n_val;
-    int rc = sil_embd_write_slice(out_train_bin, max_seq, vsz, buf, n_trn);
-    if (rc == 0) rc = sil_embd_write_slice(out_val_bin, max_seq, vsz, buf + (size_t)n_trn * rec_u16, n_val);
-    free(buf);
-    if (rc != 0) { fprintf(stderr, "[TOK-PAIRS] Write failed.\n"); return 1; }
-    printf("[TOK-PAIRS] total=%u (train=%u, val=%u, skipped=%u) max_seq=%u vocab=%u\n",
-           n_pairs, n_trn, n_val, skipped, max_seq, vsz);
-    return 0;
-}
-
 typedef struct {
     float *x, *nx, *q, *k, *v, *ao, *sc, *g1, *g3, *vec;
     int32_t* toks;
-    char*    dbuf;
+    char *dbuf, *nbuf;
 } SilEmbEncBuf;
 
 static inline void sil_emb_enc_buf_free(SilEmbEncBuf* b) {
     free(b->x); free(b->nx); free(b->q); free(b->k); free(b->v); free(b->ao);
-    free(b->sc); free(b->g1); free(b->g3); free(b->vec); free(b->toks); free(b->dbuf);
+    free(b->sc); free(b->g1); free(b->g3); free(b->vec); free(b->toks);
+    free(b->dbuf); free(b->nbuf);
     memset(b, 0, sizeof(*b));
 }
 
@@ -220,9 +91,13 @@ static inline int sil_emb_enc_buf_alloc(SilEmbEncBuf* b, const SilEmbHeader* h) 
     b->v = (float*)malloc(ms * d * sizeof(float)); b->ao = (float*)malloc(ms * d * sizeof(float));
     b->sc = (float*)malloc(ms * sizeof(float)); b->g1 = (float*)malloc(ff * sizeof(float));
     b->g3 = (float*)malloc(ff * sizeof(float)); b->vec = (float*)malloc(d * sizeof(float));
-    b->toks = (int32_t*)malloc((ms + 16u) * sizeof(int32_t)); b->dbuf = (char*)malloc(4096u);
+    b->toks = (int32_t*)malloc((ms + 16u) * sizeof(int32_t));
+    b->dbuf = (char*)malloc(4096u); b->nbuf = (char*)malloc(4096u);
     if (!b->x || !b->nx || !b->q || !b->k || !b->v || !b->ao || !b->sc ||
-        !b->g1 || !b->g3 || !b->vec || !b->toks || !b->dbuf) { sil_emb_enc_buf_free(b); return -1; }
+        !b->g1 || !b->g3 || !b->vec || !b->toks || !b->dbuf || !b->nbuf) {
+        sil_emb_enc_buf_free(b);
+        return -1;
+    }
     return 0;
 }
 
@@ -232,8 +107,8 @@ static inline int sil_emb_encode_tokens_buf(const SilEmbModel* m, const int32_t*
     int d = h->d_model, ff = h->d_ff, nh = h->n_heads, hd = h->head_dim, V = h->vocab_size;
     int T = (n_tok > h->max_seq) ? h->max_seq : n_tok;
     if (T <= 0) return -1;
-    float* x = sb->x; float* nx = sb->nx; float* q = sb->q; float* k = sb->k;
-    float* v = sb->v; float* ao = sb->ao; float* sc = sb->sc; float* g1 = sb->g1; float* g3 = sb->g3;
+    float *x = sb->x, *nx = sb->nx, *q = sb->q, *k = sb->k, *v = sb->v;
+    float *ao = sb->ao, *sc = sb->sc, *g1 = sb->g1, *g3 = sb->g3;
     for (int t = 0; t < T; t++) {
         int32_t tid = (toks[t] >= 0 && toks[t] < V) ? toks[t] : 0;
         memcpy(x + (size_t)t * (size_t)d, m->tok_emb + (size_t)tid * (size_t)d, (size_t)d * sizeof(float));
@@ -247,7 +122,7 @@ static inline int sil_emb_encode_tokens_buf(const SilEmbModel* m, const int32_t*
         const float* w2 = m->w2 + (size_t)l * (size_t)d * (size_t)ff;
         for (int t = 0; t < T; t++) {
             sil_emb_rmsnorm(x + (size_t)t * (size_t)d, ln1, d, h->rms_eps, nx);
-            float* qt = q + (size_t)t * (size_t)d, *kt = k + (size_t)t * (size_t)d, *vt = v + (size_t)t * (size_t)d;
+            float *qt = q + (size_t)t * (size_t)d, *kt = k + (size_t)t * (size_t)d, *vt = v + (size_t)t * (size_t)d;
             sil_emb_matvec(wq, nx, d, d, qt); sil_emb_matvec(wk, nx, d, d, kt); sil_emb_matvec(wv, nx, d, d, vt);
             if (m->rope_cos && m->rope_sin) {
                 sil_emb_rope_tab(qt, nh, hd, t, m->rope_cos, m->rope_sin);
@@ -320,10 +195,10 @@ typedef struct {
     const SilRagIndex* idx;
     const SilEmbModel* emb;
     const SilBpe*      bpe;
-    float*             vecs;        /* optional (text source fallback) */
-    uint64_t*          bin_vecs;    /* direct quantized output */
-    int8_t*            int8_vecs;   /* direct quantized output */
-    float*             int8_scales; /* direct quantized output */
+    float*             vecs;
+    uint64_t*          bin_vecs;
+    int8_t*            int8_vecs;
+    float*             int8_scales;
     int32_t            n_docs, dim, tid, n_thr;
     double             t_start;
 } SilEmbEncodeCtx;
@@ -332,9 +207,12 @@ static inline void sil_emb_encode_range(SilEmbEncodeCtx* c) {
     SilEmbEncBuf sb;
     if (sil_emb_enc_buf_alloc(&sb, &c->emb->hdr) != 0) return;
     int cap = c->emb->hdr.max_seq, n_words = c->dim >> 6, local_done = 0;
+    int do_low = (c->emb->hdr.flags & SIL_EMB_FLAG_LOWERCASE) ? 1 : 0;
     for (int32_t d = c->tid; d < c->n_docs; d += c->n_thr) {
         if (sil_rag_get_doc_text(c->idx, d, sb.dbuf, 4096u) >= 0) {
-            int n = bpe_encode(c->bpe, sb.dbuf, strlen(sb.dbuf), sb.toks, cap);
+            const char* src = sb.dbuf;
+            if (do_low) { sil_emb_normalize_text(sb.dbuf, sb.nbuf, 4096u, 1); src = sb.nbuf; }
+            int n = bpe_encode(c->bpe, src, strlen(src), sb.toks, cap);
             if (n <= 0) { sb.toks[0] = 0; n = 1; }
             float* dst = c->vecs ? (c->vecs + (size_t)d * (size_t)c->dim) : sb.vec;
             if (sil_emb_encode_tokens_buf(c->emb, sb.toks, n, dst, &sb) == 0 && c->bin_vecs) {
@@ -398,8 +276,9 @@ static inline int sil_rag_build_v2_mt(const char* src_spec, const char* emb_path
         bpe_free(bpe); sil_emb_free(emb); sil_rag_free(idx); return 1;
     }
     double t1 = sil_now_sec();
-    printf("[RAG-V2] Encoding %d docs (dim=%d, thr=%d, mode=%s)...\n",
-           n_docs, dim, n_threads, is_bin ? "stream-v1->v2" : "mem-save-v2");
+    printf("[RAG-V2] Encoding %d docs (dim=%d, thr=%d, lower=%d, mode=%s)...\n",
+           n_docs, dim, n_threads, (emb->hdr.flags & SIL_EMB_FLAG_LOWERCASE) ? 1 : 0,
+           is_bin ? "stream-v1->v2" : "mem-save-v2");
     fflush(stdout);
 #if !defined(SIL_SINGLE_THREAD)
     if (n_threads > 1 && n_docs >= 16) {
@@ -490,6 +369,66 @@ static inline int sil_rag_query_tsv_hybrid(const char* index_path, const char* i
     bpe_free(bpe); sil_emb_free(emb); sil_rag_free(idx);
     printf("[RAG-HYBRID] Queried %d rows from %s -> %s (top-k=%d)\n", rows, in_tsv, out_tsv, top_k);
     return ferr ? -1 : 0;
+}
+
+static inline int sil_emb_run_self_test(void) {
+    printf("[SELF-TEST-RAG-EMBED] Running bidirectional .silemb v1 encoder checks...\n");
+    int fail = 0;
+    const char* pe = "shale_emb_test.silemb";
+    const char* pr = "shale_emb_rag_v2.silrag";
+    SilEmbModel* m = sil_emb_create_synthetic(2, 64, 4, 128, 256, 32, 42u);
+    SilEmbModel* m2 = NULL;
+    if (!m || sil_emb_save(m, pe) != 0 || (m2 = sil_emb_load(pe)) == NULL) {
+        printf("  [FAIL] save/load .silemb\n");
+        sil_emb_free(m); sil_emb_free(m2); remove(pe);
+        return 1;
+    }
+    int32_t ta[4] = { 5, 11, 23, 41 }, tb[4] = { 5, 11, 23, 99 };
+    float va[64], va2[64], vb[64];
+    sil_emb_encode_tokens(m, ta, 4, va);
+    sil_emb_encode_tokens(m2, ta, 4, va2);
+    sil_emb_encode_tokens(m2, tb, 4, vb);
+    float rt_err = 0.0f, norm_sq = 0.0f, bi_diff = 0.0f;
+    for (int i = 0; i < 64; i++) {
+        float e = fabsf(va[i] - va2[i]);
+        if (e > rt_err) rt_err = e;
+        norm_sq += va[i] * va[i];
+        bi_diff += fabsf(va[i] - vb[i]);
+    }
+    int ok_rt = (rt_err == 0.0f), ok_nrm = (fabsf(sqrtf(norm_sq) - 1.0f) < 1e-5f), ok_bi = (bi_diff > 1e-3f);
+    printf("  [%s] .silemb save/load bit-exact | max_err=%.2e\n", ok_rt ? "PASS" : "FAIL", rt_err);
+    printf("  [%s] unit L2 norm | norm=%.6f\n", ok_nrm ? "PASS" : "FAIL", sqrtf(norm_sq));
+    printf("  [%s] bidirectional attention sensitive to suffix | l1_diff=%.4f\n", ok_bi ? "PASS" : "FAIL", bi_diff);
+    if (!ok_rt || !ok_nrm || !ok_bi) fail = 1;
+
+    const char* corp =
+        "[Wiki | Target Alpha] Apollo seventeen landed in December nineteen seventy two.\n\n"
+        "[Wiki | Noise Beta] Bicycles use gears, chains, and brake calipers.\n\n"
+        "[Wiki | Noise Gamma] Oranges grow on evergreen citrus trees.\n\n"
+        "[Wiki | Noise Delta] Quarks interact via the strong nuclear force.\n";
+    SilRagIndex* mem = sil_rag_load_buffer(corp, strlen(corp));
+    float dvecs[4 * 64];
+    for (int d = 0; d < 4; d++) {
+        int32_t dt[4] = { 10 + d * 7, 20 + d * 5, 30 + d * 3, 40 + d };
+        sil_emb_encode_tokens(m2, dt, 4, dvecs + d * 64);
+    }
+    int ok_hy = 0;
+    if (mem && sil_rag_save_v2(mem, pr, dvecs, 64, 1, 60u) == 0) {
+        SilRagIndex* r2 = sil_rag_load(pr);
+        int32_t qt[4] = { 10, 20, 30, 40 };
+        float qv[64]; char buf[512];
+        sil_emb_encode_tokens(m2, qt, 4, qv);
+        int hits = r2 ? sil_rag_query_hybrid(r2, "unrelated lunar phrase", qv, 64, 1, buf, sizeof(buf)) : 0;
+        ok_hy = (hits >= 1 && strstr(buf, "Target Alpha") != NULL);
+        sil_rag_free(r2);
+    }
+    sil_rag_free(mem);
+    printf("  [%s] end-to-end .silemb -> SILRAG v2 hybrid rank #1\n", ok_hy ? "PASS" : "FAIL");
+    if (!ok_hy) fail = 1;
+    sil_emb_free(m); sil_emb_free(m2);
+    remove(pe); remove(pr);
+    printf("[SELF-TEST-RAG-EMBED] %s\n", fail == 0 ? "ALL CHECKS PASSED" : "FAILED");
+    return fail;
 }
 
 #endif

@@ -1,13 +1,24 @@
 # Shale Hardware Performance Benchmarks
 
-> **Latest active-wave benchmarks alongside Initial / Wave 1 baselines** on 2013 Toshiba laptop silicon (**Intel Core i5-3337U** Ivy Bridge 2C/4T AVX1+F16C, **NVIDIA GeForce GT 740M** Kepler GK208 `sm_35` 64-bit DDR3 `12.83 GB/s`, and **Intel HD Graphics 4000** 16 EUs `12.59 GB/s` 4 KB zero-copy).
-> - **Retired/intermediate suites** (`Waves 1–16` training/kernel profiles, speculative decoding progressions, `--bench-power`, and per-wave intermediate columns) are preserved verbatim in [`docs/BENCHMARKS-ARCHIVE.md`](docs/BENCHMARKS-ARCHIVE.md).
-> - For model quality (`ValLoss`, `PPL`, `BPB`, `BLiMP`, `StoryCloze`), see [`MODEL-QUALITY.md`](MODEL-QUALITY.md) ([`docs/QUALITY-ARCHIVE.md`](docs/QUALITY-ARCHIVE.md) for historical checkpoints).
-> - For external GGUF model instructions (`SmolLM2-135M`, `TinyLlama-1.1B`), see [`EXTERNAL-MODELS.md`](EXTERNAL-MODELS.md).
+> **Cross-platform hardware performance ledger** covering **Desktop PC (`RX 7900 XTX RDNA 3` + `i7-13700K AVX2/VNNI`)**, **Web (`WASM SIMD128` + `WebGPU` + `WebNN`)**, **Xbox One S (`GCN 1.1` + `Jaguar 6C`)**, and **2013 legacy laptop silicon (`i5-3337U` + `GT 740M` + `HD 4000`)**.
+> - **Retired/intermediate laptop suites** (`Waves 1–16` profiles, speculative decoding, `--bench-power`) are preserved verbatim in [`docs/BENCHMARKS-ARCHIVE.md`](docs/BENCHMARKS-ARCHIVE.md).
+> - For model quality (`ValLoss`, `PPL`, `BPB`, `BLiMP`, `StoryCloze`, QA/Generalist/Tier-2, RAG recall), see [`MODEL-QUALITY.md`](MODEL-QUALITY.md).
+> - For external GGUF model instructions, see [`EXTERNAL-MODELS.md`](EXTERNAL-MODELS.md).
 
 ---
 
-## 1. Native Shale Ongoing Benchmarks: Initial Baseline -> Latest Peak (Waves 17–23)
+## 1. Cross-Platform Verified Peaks (`Desktop`, `Web`, `Xbox One S`, `2013 Laptop`)
+
+| Platform / Port | Compute / Training Peak | Native `T158` Decode Peak | External `Q4_0` / Large-Model Peak | Retrieval / Engine Note |
+| :--- | :--- | :--- | :--- | :--- |
+| **[Desktop PC (Win + WSL2)](docs/ports/desktop-rdna3.md)** | **`78.28 TFLOP/s`** WMMA (`NT`) · **`77.4k tok/s`** `85M` QAT · **`65.5k tok/s`** `125M` QAT (`52.5k` `NorMuon`) · **`10.5k–11.2k tok/s`** `Shale-MoE-1.5B` (`S=2048, SAC-full`) | **`5,797.9 tok/s`** `13M` `CPU INT8` · **`1,495.6 tok/s`** `13M` `RDNA 3 Burst` · **`1,436.6 tok/s`** `110M` `AVX2/VNNI` | **`1,097.6 tok/s`** `Qwen2.5-0.5B` (`305.2 GB/s`) · **`696.1 tok/s`** `TinyLlama-1.1B` (`405.3 GB/s`) | `.silrag` v2 **`2.51M` docs**: **`8.0 ms/q`** dense scan (`33 ms/q` BM25F), **`953 docs/s`** encode (`10T`), pure-C99 `.silemb` **`1.92 it/s`** train |
+| **[Web Browser](docs/ports/web.md)** | Inference-only (`zero Emscripten`) | **`13,593.9 tok/s`** `2M` · **`3,521.7 tok/s`** `13M` · **`2,232.3 tok/s`** `25M` (`SAB WASM SIMD128`) | **`563.9 tok/s`** `SmolLM2-135M` · **`269.4 tok/s`** `360M` · **`120.2 tok/s`** `TinyLlama-1.1B` (`70.0 GB/s`) | `>2 GiB` streaming (`SmolLM2-1.7B`, `Llama-3.2-3B`) + `WebNN` NPU/GPU/CPU |
+| **[Xbox One S (UWP)](docs/ports/xbox-one-s.md)** | **`545.99 GFLOP/s`** `SGEMM` · **`17,577.2 tok/s`** `2M` QAT · **`2,562.2 tok/s`** `25M` QAT (`S=128`) | **`807.2 tok/s`** `13M` CPU / **`727.7 tok/s`** `D3D12 Burst` · **`3,119.5 tok/s`** `13M` prefill | **`341.4 tok/s`** `135M T158` · **`49.7 tok/s`** `1.1B Q4_0` · **`29.1 tok/s`** `Llama-3.2-3B` · **`15.0 tok/s`** `Mistral-7B` | Cross-compiled & signed MSIX on macOS (`5120 MB` Game Mode) |
+| **2013 Laptop (`GK208 + HD4K`)** | **`1,721 tok/s`** `13M` Dual-GPU QAT · **`709 tok/s`** `25M` Dual-GPU QAT | **`1,226.8 tok/s`** `13M` `740M` · **`1,224.9 tok/s`** `CPU INT8` · **`389.6 tok/s`** `HD 4000` | **`60.4 tok/s`** `SmolLM2-135M Q4_0` · **`15.8 tok/s`** `TinyLlama-1.1B Q4_0` | Full breakdown in Sections 2–4 below |
+
+---
+
+## 2. 2013 Laptop Ongoing Benchmarks: Initial Baseline -> Latest Peak (Waves 17–23)
 
 Ongoing native **Shale** (`T158` + `ReLU^2`) benchmarks tracked from Wave 1 (or initial introduction) through **Wave 23**, keeping initial baselines visible alongside latest peaks to show end-to-end engineering progress:
 
@@ -44,7 +55,7 @@ xychart-beta
 
 ---
 
-## 2. Wave 19: Real Pretrained External GGUF Inference (`--import-gguf`)
+## 3. 2013 Laptop Wave 19: Real Pretrained External GGUF Inference (`--import-gguf`)
 
 Zero-dependency `--import-gguf` + `BPE2` (`GPT-2` / `SentencePiece`) + `SIL_FLAG_SILU` SwiGLU verified `100% EXACT` across CPU Scalar, CPU AVX1, GT 740M (`Fused` / `2-SMX Megakernel` / `Burst`), and Intel HD 4000 (`SLM` / `1-WG Mega` / `KV-FP16` / `KV-INT8`) on real Hugging Face weights (`ctx = 512`, `temp = 0.0`):
 
@@ -57,7 +68,7 @@ Zero-dependency `--import-gguf` + `BPE2` (`GPT-2` / `SentencePiece`) + `SIL_FLAG
 
 ---
 
-## 3. Wave 18: Industry Small-LLM Shape Benchmarks (`--bench-shapes`, `135M` to `1.1B`)
+## 4. 2013 Laptop Wave 18: Industry Small-LLM Shape Benchmarks (`--bench-shapes`, `135M` to `1.1B`)
 
 Direct low-RAM synthetic benchmarks (`sil_model_create_synthetic_direct()`, `ctx = 128`) measuring hardware memory/compute throughput across four modern small-LLM architectures:
 
@@ -74,7 +85,7 @@ Direct low-RAM synthetic benchmarks (`sil_model_create_synthetic_direct()`, `ctx
 
 ---
 
-## 4. Hardware Benchmarking & Profiling Citations
+## 5. Hardware Benchmarking & Profiling Citations
 
 | Metric / Methodology | Reference & Source | How Shale Applies It (`src/bench/bench.c`, `src/train/train.c`) |
 | :--- | :--- | :--- |
