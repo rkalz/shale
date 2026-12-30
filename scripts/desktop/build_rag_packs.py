@@ -268,6 +268,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--wiki-mb", type=float, default=12.0, help="Target size in MB for rag_wiki_2026.txt")
     ap.add_argument("--t2-cap", type=int, default=800_000, help="Max Tier 2 enwiki26 leads")
+    ap.add_argument("--t2c-cap", type=int, default=1_200_000, help="Max Tier 2c wikimedia/wikipedia 20231101.en leads")
     ap.add_argument("--t3-cap", type=int, default=220_000, help="Max Tier 3 Simple English Wikipedia leads")
     ap.add_argument("--sec-cap", type=int, default=80_000, help="Max articles for infobox/key-section enrichment")
     ap.add_argument("--wiki-only", action="store_true", help="Only rebuild rag_wiki_2026.txt (keep other packs intact)")
@@ -298,7 +299,7 @@ def main() -> int:
         packs["rag_cli_dev.txt"] = build_rag_cli_dev()
     if args.wiki_only or not partial:
         packs["rag_wiki_2026.txt"] = build_rag_wiki_2026_v2(
-            args.wiki_mb, t2_cap=args.t2_cap, t3_cap=args.t3_cap, sec_article_cap=args.sec_cap,
+            args.wiki_mb, t2_cap=args.t2_cap, t2c_cap=args.t2c_cap, t3_cap=args.t3_cap, sec_article_cap=args.sec_cap,
         )
     if args.shale_repo_only or not partial:
         d_info, c_info = build_rag_shale_repo(Path(args.repo_dir))

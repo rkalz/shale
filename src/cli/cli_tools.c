@@ -1,5 +1,7 @@
 #include "cli/cli_internal.h"
 #include "runtime/sieve_attn.h"
+#include "runtime/sieve_gpu_plan.h"
+#include "runtime/rag_embed.h"
 #include "runtime/kvbits_cache.h"
 #include "runtime/crosslink.h"
 #include "train/fs_opsd.h"
@@ -16,6 +18,7 @@ void cli_print_usage(void) {
            "  --self-test-fs-opsd                    (CPU-only FS-OPSD fork/lock self-distillation ablation)\n"
            "  --self-test-crosslink                  (CPU-only Skydive Duo CrossLink frozen-backbone test)\n"
            "  --self-test-rag-hybrid                 (CPU-only SILRAG v2 Hybrid BM25F + Binary/Int8 RRF check)\n"
+           "  --self-test-rag-embed                  (CPU-only bidirectional .silemb encoder + v2 RAG check)\n"
            "  --bench-sieve <model.sil> <bpe> <corpus> [--backend avx2_vnni|avx2|scalar] [--threads 8]\n"
            "                [--tokens 512] [--clusters 32] [--budget 64] [--recent 16] [--imp-temp 1.0] [--layers 0,6,12,18,23]\n"
            "  --eval-sieve-ppl <model.sil> <bpe> <corpus> [--backend B] [--threads 8] [--ctx 1024] [--prefill 512] [--eval-tokens 128] [--windows 1]\n"
@@ -24,6 +27,7 @@ void cli_print_usage(void) {
            "                 [--tokens 896] [--fit-tokens 512] [--ctx-tokens 256] [--code-dim 768] [--sectors 8] [--span 3] [--ridge 1e-2] [--pre-rope]\n"
            "  --train-bpe <corpus> <out_bpe> [vocab=4096] [max_mb=4]\n"
            "  --build-rag-index <in.txt[,...]> <out.silrag>\n"
+           "  --build-rag-v2 <in.txt[,...]> <embed.silemb> <bpe.silbpe> <out.silrag>\n"
            "  --rag-query-tsv <index.silrag> <in.tsv> <out.tsv> [--rag-k K]\n"
            "  --train-check\n"
            "  --train-check-dual\n"
@@ -131,6 +135,7 @@ int cli_cmd_self_test_sieve(void) {
     }
     if (sm) sil_model_free(sm);
     if (!parity_ok) fail = 1;
+    if (sil_sieve_gpu_plan_self_test() != 0) fail = 1;
     printf("[SELF-TEST-SIEVE] %s\n", fail == 0 ? "ALL CHECKS PASSED" : "FAILED");
     return fail;
 }
@@ -303,6 +308,41 @@ int cli_cmd_score_fs_opsd(int argc, char** argv) {
                                   ctx_override, kv_type, tau, sharp, clip, blend, unpriv_scale);
 }
 
+int cli_cmd_self_test_rag_embed(void) {
+    return sil_emb_run_self_test();
+}
+
+int cli_cmd_build_rag_v2(const char* src_spec, const char* emb_path, const char* bpe_path, const char* out_path) {
+    double t0 = wall_sec();
+    SilRagIndex* idx = sil_rag_load(src_spec);
+    if (!idx) { fprintf(stderr, "[RAG-V2] Failed to load source pack(s): %s\n", src_spec); return 1; }
+    SilEmbModel* emb = sil_emb_load(emb_path);
+    if (!emb) { fprintf(stderr, "[RAG-V2] Failed to load embedder: %s\n", emb_path); sil_rag_free(idx); return 1; }
+    SilBpe* bpe = bpe_load(bpe_path);
+    if (!bpe) { fprintf(stderr, "[RAG-V2] Failed to load BPE: %s\n", bpe_path); sil_emb_free(emb); sil_rag_free(idx); return 1; }
+    int n_docs = sil_rag_doc_count(idx);
+    int dim = emb->hdr.d_model;
+    float* vecs = (float*)calloc((size_t)n_docs * (size_t)dim, sizeof(float));
+    char* dbuf = (char*)malloc(4096u);
+    if (!vecs || !dbuf) {
+        free(vecs); free(dbuf); bpe_free(bpe); sil_emb_free(emb); sil_rag_free(idx);
+        return 1;
+    }
+    double t1 = wall_sec();
+    for (int d = 0; d < n_docs; d++) {
+        if (sil_rag_get_doc_text(idx, d, dbuf, 4096u) >= 0) {
+            sil_emb_encode_text(emb, bpe, dbuf, vecs + (size_t)d * (size_t)dim);
+        }
+    }
+    double t2 = wall_sec();
+    int rc = sil_rag_save_v2(idx, out_path, vecs, dim, 1, 60u);
+    free(dbuf); free(vecs); bpe_free(bpe); sil_emb_free(emb); sil_rag_free(idx);
+    if (rc != 0) { fprintf(stderr, "[RAG-V2] Failed to save %s\n", out_path); return 1; }
+    printf("[RAG-V2] Built %s | docs=%d dim=%d | load=%.2fs enc=%.2fs save=%.2fs\n",
+           out_path, n_docs, dim, t1 - t0, t2 - t1, wall_sec() - t2);
+    return 0;
+}
+
 int cli_cmd_build_rag_index(const char* src_spec, const char* out_path) {
     double t0 = wall_sec();
     SilRagIndex* idx = sil_rag_load(src_spec);
@@ -317,10 +357,17 @@ int cli_cmd_build_rag_index(const char* src_spec, const char* out_path) {
         return 1;
     }
     double t2 = wall_sec();
-    long fsz = -1;
+    long long fsz = -1;
     FILE* ff = fopen(out_path, "rb");
-    if (ff) { fseek(ff, 0, SEEK_END); fsz = ftell(ff); fclose(ff); }
-    printf("[RAG] Built %s | docs=%d | bytes=%ld (%.2f MB) | build=%.3fs save=%.3fs\n",
+    if (ff) {
+#if defined(_WIN32)
+        _fseeki64(ff, 0LL, SEEK_END); fsz = (long long)_ftelli64(ff);
+#else
+        fseeko(ff, 0, SEEK_END); fsz = (long long)ftello(ff);
+#endif
+        fclose(ff);
+    }
+    printf("[RAG] Built %s | docs=%d | bytes=%lld (%.2f MB) | build=%.3fs save=%.3fs\n",
            out_path, sil_rag_doc_count(idx), fsz, (fsz > 0) ? (double)fsz / (1024.0 * 1024.0) : 0.0,
            t1 - t0, t2 - t1);
     sil_rag_free(idx);

@@ -61,6 +61,9 @@ int sil_rag_query_tsv(const char* index_path, const char* in_tsv, const char* ou
 /* Returns the number of indexed passages. */
 int sil_rag_doc_count(const SilRagIndex* idx);
 
+/* Copies up to cap-1 bytes of doc_id's UTF-8 text (in-memory/flat modes) into out. */
+int sil_rag_get_doc_text(const SilRagIndex* idx, int32_t doc_id, char* out, size_t cap);
+
 #ifdef __cplusplus
 }
 #endif

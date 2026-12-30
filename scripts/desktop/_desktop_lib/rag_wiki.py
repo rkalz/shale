@@ -159,6 +159,7 @@ def build_rag_wiki_2026_v2(
     sec_article_cap: int = 80_000,
     max_secs_per_article: int = 3,
     t2b_cap: int = 50_000,
+    t2c_cap: int = 1_200_000,
 ) -> Dict[str, object]:
     """Build clean Wikipedia lead + continuation + infobox + key-section pack."""
     import pyarrow.parquet as pq  # type: ignore
@@ -314,6 +315,46 @@ def build_rag_wiki_2026_v2(
         except Exception as e:
             log(f"  [WIKI-T2B] Skipping {wm_path.name}: {e}")
     log(f"  [WIKI] Tier 2b kept: {t2b_kept:,} cp_wikimedia English Wikipedia leads")
+
+    t2c_dir = V7_DIR / "raw_enwiki_full" / "20231101.en"
+    t2c_shards = sorted(t2c_dir.glob("train-*.parquet")) if t2c_dir.is_dir() else []
+    t2c_heap: List[Tuple[int, str, str]] = []
+    t2c_seen: Set[str] = set()
+    if t2c_cap > 0 and t2c_shards:
+        for sp in t2c_shards:
+            try:
+                pf = pq.ParquetFile(str(sp))
+                for rg in range(pf.num_row_groups):
+                    tbl = pf.read_row_group(rg, columns=["title", "text"])
+                    for ti_raw, tx_raw in zip(tbl.column("title").to_pylist(), tbl.column("text").to_pylist()):
+                        ti = str(ti_raw or "").strip()
+                        if not ti:
+                            continue
+                        tl = ti.lower()
+                        if tl in seen_titles or tl in t2c_seen:
+                            continue
+                        if tl.startswith(WIKI_SKIP_PREFIXES) or "(disambiguation)" in tl:
+                            continue
+                        tx = str(tx_raw or "").strip()
+                        score = len(tx)
+                        if score < 180 or (len(t2c_heap) >= t2c_cap and score <= t2c_heap[0][0]):
+                            continue
+                        chunks = split_wiki_lead_chunks(ti, tx, max_chars=lead_max_chars, max_chunks=1)
+                        if not chunks:
+                            continue
+                        t2c_seen.add(tl)
+                        if len(t2c_heap) < t2c_cap:
+                            heapq.heappush(t2c_heap, (score, tl, chunks[0]))
+                        else:
+                            heapq.heapreplace(t2c_heap, (score, tl, chunks[0]))
+            except Exception as e:
+                log(f"  [WIKI-T2C] Skipping {sp.name}: {e}")
+        t2c_heap.sort(key=lambda x: -x[0])
+        for _, tl, rec in t2c_heap:
+            if tl not in seen_titles:
+                seen_titles.add(tl)
+                passages.append(rec)
+    log(f"  [WIKI] Tier 2c kept: {len(t2c_heap):,} wikimedia/wikipedia 20231101.en leads ({len(t2c_shards)} shards)")
 
     t3_heap: List[Tuple[int, str, str]] = []
     t3_seen: Set[str] = set()

@@ -46,6 +46,9 @@ int main(int argc, char** argv) {
     if (strcmp(argv[1], "--self-test-rag-hybrid") == 0) {
         return cli_cmd_self_test_rag_hybrid();
     }
+    if (strcmp(argv[1], "--self-test-rag-embed") == 0) {
+        return cli_cmd_self_test_rag_embed();
+    }
 
     if (strcmp(argv[1], "--bench-sieve") == 0 && argc >= 5) {
         return cli_cmd_bench_sieve(argc, argv);
@@ -67,6 +70,9 @@ int main(int argc, char** argv) {
 
     if (strcmp(argv[1], "--build-rag-index") == 0 && argc >= 4) {
         return cli_cmd_build_rag_index(argv[2], argv[3]);
+    }
+    if (strcmp(argv[1], "--build-rag-v2") == 0 && argc >= 6) {
+        return cli_cmd_build_rag_v2(argv[2], argv[3], argv[4], argv[5]);
     }
 
     if (strcmp(argv[1], "--rag-query-tsv") == 0 && argc >= 5) {

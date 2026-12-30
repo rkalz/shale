@@ -343,3 +343,12 @@ int sil_rag_doc_count(const SilRagIndex* idx) {
     return idx ? (int)idx->n_docs : 0;
 }
 
+int sil_rag_get_doc_text(const SilRagIndex* idx, int32_t doc_id, char* out, size_t cap) {
+    if (!idx || !out || cap <= 1u || doc_id < 0 || doc_id >= idx->n_docs || !idx->arena) return -1;
+    size_t dlen = (size_t)idx->doc_len[doc_id];
+    size_t take = (dlen < cap - 1u) ? dlen : (cap - 1u);
+    if (take > 0u) memcpy(out, idx->arena + idx->doc_off[doc_id], take);
+    out[take] = '\0';
+    return (int)take;
+}
+

@@ -10,6 +10,25 @@ int rag_fseek64(FILE* f, uint64_t off) {
 #endif
 }
 
+static int64_t rag_file_size64(FILE* f) {
+#if defined(_WIN32)
+    if (_fseeki64(f, 0LL, SEEK_END) != 0) return -1;
+    int64_t sz = (int64_t)_ftelli64(f);
+    _fseeki64(f, 0LL, SEEK_SET);
+    return sz;
+#elif !defined(__STRICT_ANSI__) || defined(_POSIX_C_SOURCE) || defined(_GNU_SOURCE)
+    if (fseeko(f, 0, SEEK_END) != 0) return -1;
+    int64_t sz = (int64_t)ftello(f);
+    fseeko(f, 0, SEEK_SET);
+    return sz;
+#else
+    if (fseek(f, 0, SEEK_END) != 0) return -1;
+    int64_t sz = (int64_t)ftell(f);
+    fseek(f, 0, SEEK_SET);
+    return sz;
+#endif
+}
+
 SilRagIndex* sil_rag_open_stream(const char* path) {
     if (!path || !path[0]) return NULL;
     FILE* f = fopen(path, "rb");
@@ -85,9 +104,7 @@ SilRagIndex* sil_rag_load_mmap(const char* path) {
     }
     FILE* f = fopen(path, "rb");
     if (!f) return NULL;
-    fseek(f, 0, SEEK_END);
-    long fsz = ftell(f);
-    fseek(f, 0, SEEK_SET);
+    int64_t fsz = rag_file_size64(f);
     if (fsz < 128) { fclose(f); return NULL; }
     uint8_t* slab = (uint8_t*)malloc((size_t)fsz);
     if (!slab) { fclose(f); return NULL; }

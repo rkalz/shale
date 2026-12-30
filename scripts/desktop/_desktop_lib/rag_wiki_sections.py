@@ -28,6 +28,12 @@ _IMG_EXTS = (".svg", ".png", ".jpg", ".jpeg", ".webp", ".gif")
 
 def clean_wiki_prose(text: str) -> str:
     s = (text or "").replace("\r", "").replace("<|endoftext|>", "").strip()
+    if "%5B%5B" in s or "%5b%5b" in s:
+        s = re.sub(r"%5[Bb]%5[Bb].*?%5[Dd]%5[Dd]", " ", s)
+    if "{{{" in s:
+        s = re.sub(r"\{\{\{[^}]*\}\}\}", " ", s)
+    if "''" in s:
+        s = s.replace("'''", "").replace("''", "")
     s = WS_RE.sub(" ", _EMPTY_PAREN_RE.sub("", s)).strip()
     return s.replace(" ,", ",").replace(" .", ".")
 

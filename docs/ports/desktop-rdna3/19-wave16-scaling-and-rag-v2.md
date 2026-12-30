@@ -251,3 +251,36 @@ Recipe tables were split cleanly into `scripts/desktop/_desktop_lib/siltok_recip
   - 100% human-authored local train splits (`sft_sciq.parquet` + `aqua_rat_train.parquet`), zero external LLM text, verified **`eval_collisions=0`** against **`38,289` normalized exclusions from `53` eval/val files** (`hint_faith_manifest.json`).
   - Outputs: `F:\shale-data\rlvr\hint_faith_rlvr.jsonl` (**`4,000` items**: `wrong_hint=2,785`, `correct_hint=608`, `clean_control=607`), `sft_hint_faith_v1.jsonl` (`1,000`), `sft_think_hint_faith_v1.jsonl` (`500`), **`sft_v7_balanced_v10.jsonl` (`76,017` rows)**, **`sft_think_v4.jsonl` (`6,196` rows)**.
   - Wired `domain == "hint_faith"` into `grpo_rollout.py`, `fs_opsd_helper.py`, `run_rlvr_grpo.py` (`--hint-faith-frac`), `pipeline_helpers.py` (`build_branch_think_grpo_cmd`), and `run_posttrain_pipeline.py` (defaults updated to `v10`/`think_v4`, `--hint-faith-frac 0.08`, `--rope-theta 150000` across all 6 stages). Verified: `test_verifiers.py` (`11/11` OK), `run_rlvr_grpo.py --dry-run` (OK), `run_posttrain_pipeline.py --stages all --fs-opsd --dry-run` (all assets `[OK]`).
+
+---
+
+## 10. Full English Wikipedia (`2.51M` Docs), Turnkey `.silemb` Embedder, 64-Bit `.silrag` & `SIEVE` GPU Prep
+
+- **64-bit `.silrag` file-size safety (Windows `>2 GB` LLP64 guard):**
+  - `src/runtime/rag_stream.c`: added `rag_file_size64()` (`_fseeki64`/`_ftelli64` on `_WIN32`, `fseeko`/`ftello` on POSIX).
+  - `src/cli/cli_tools.c`: upgraded `cli_cmd_build_rag_index()` size print to `long long` 64-bit.
+- **Full English Wikipedia Expansion (`scripts/desktop/fetch_enwiki_shards.py`, `rag_wiki.py`, `rag_wiki_sections.py`):**
+  - Downloaded all **41/41** `wikimedia/wikipedia` `20231101.en` parquet shards (`10.83 GB`, `ok=41 failed=0`, `181.2s`).
+  - Tightened `clean_wiki_prose()` (stripped `%5B%5B...%5D%5D`, `{{{...}}}`, and `''`/`'''`), lowering `rag_wiki_2026.txt` `Media%` **`0.35% → 0.19%`** (`0.00%` Stub / >768 / NoHdr / Forum, `0.05%` HTML, `0.17%` Tpl in `audit_corpus_v3.json`).
+  - Rebuilt with **Tier 2c (`t2c_cap=1,200,000`)** → `rag_wiki_2026.txt`: **`2,341,628` passages (`1,297.63 MB`)**. Promoted all 4 `.silrag` indices + manifest + attribution:
+    - `rag_wiki_2026.silrag`: `2,341,628` docs (`1,628.44 MB`)
+    - `rag_all_v7.silrag`: `2,510,612` docs (`1,728.33 MB`)
+    - **`rag_open_v7.silrag`: `2,505,261` docs (`1,724.99 MB`, `3.25×` vs. original `770K`)**
+    - `rag_shale_code_v7.silrag`: `11,905` docs (`10.58 MB`)
+  - **`nq_open_val_200` Full Progression (`audit_rag_w16_fullwiki.json`):**
+
+    | Stage | Docs | Index Size | `recall@2` | `recall@3` | `recall@8` | `gated` | Warm 200q | Ceiling |
+    | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+    | Initial (`8` shards, `t2=280K`) | `770,203` | `556.4 MB` | `21.5%` | `24.5%` | `28.0%` | 3 | `3.30s` | `69.0%` |
+    | Uncapped local (`8` shards + `cp_wikimedia`) | `1,391,138` | `807.1 MB` | `22.0%` | `25.5%` | `31.0%` | 2 | `3.44s` | `70.5%` |
+    | **Full Wiki (`+41` shards, `t2c=1.20M`)** | **`2,505,261`** | **`1,725.0 MB`** | **`34.5%`** | **`37.5%`** | **`39.5%`** | **2** | **`6.47s`** | **`79.0%`** |
+
+    - Total gain: **`+13.0 pp` `recall@2`**, **`+13.0 pp` `recall@3`**, **`+11.5 pp` `recall@8`**, **`+10.0 pp` ceiling** (`corpus_absent`: `62 → 42`, remaining `BM25-miss`: **`79/121 = 65.3%`**).
+- **Turnkey Shale-Native 20M Bidirectional Contrastive Embedder (`.silemb v1`):**
+  - Mined **`481,085`** strictly eval-disjoint human `(query, positive, source)` pairs (`F:\shale-data\embedder\contrastive_pairs.jsonl`, `272.3 MB`, SHA-256 `14498e9c...`, **`eval_collisions=0`** across `38,289` keys / `53` eval files): `enwiki26_lead=250,000`, `stackexchange=150,000`, `squad_v2_train=70,000`, `sciq_train=9,693`, `coqa_train=1,392`.
+  - Added header-only pure C99 `src/runtime/rag_embed.h` (bidirectional RMSNorm+RoPE+QKNorm+SwiGLU encoder + mean-pool + L2 norm, `SILEMB` v1 format, `sil_emb_run_self_test`), `sil_rag_get_doc_text()` in `rag_index.c`, `--self-test-rag-embed` and `--build-rag-v2` CLI commands, and `scripts/desktop/train_shale_embedder.py` (InfoNCE + Matryoshka `128/384` + STE binary reg + stdlib `--dry-run` `.silemb` exporter).
+  - Verified: `--self-test-rag-embed` PASS on AVX2-VNNI and portable C99 (`max_err=0.00e+00`, `norm=1.000000`, bidirectional `l1_diff=3.8622`, hybrid rank #1); Python `--dry-run` `.silemb` → C99 `--build-rag-v2` with real `shale_32k_v7.silbpe` PASS.
+- **`SIEVE` 4K–16K GPU Sparse-KV Decode Prep:**
+  - Added header-only `src/runtime/sieve_gpu_plan.h` (`sil_sieve_build_active_indices`, `sil_sieve_indexed_attn_ref`, `sil_sieve_gpu_plan_self_test` wired into `--self-test-sieve`): exact gather parity **`n_active=28 | max_err=1.68e-08`** on both AVX2-VNNI and portable C99.
+  - Added standalone RDNA 3 HLSL sparse-KV Flash-Attention kernel `kernels/rdna3_hlsl/infer_sieve_attn.hlsli` (`gqa_attn_sieve_rdna3`, FP32/FP16/INT8 KV gather): compiled cleanly offline with `dxc.exe -T cs_6_6 -O3 -enable-16bit-types -WX` (0 warnings, 0 errors; live `build/dxil/*` untouched).
+- **CI Check (`493182a`, run `52638637920`):** `12/12` started jobs GREEN (Linux/Windows/Xbox UWP/WASM/Chrome/Firefox/Ladybird/Mermaid/Python); only `macOS ARM64` timed out in GitHub runner queue (0 steps).
