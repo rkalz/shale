@@ -250,8 +250,17 @@ def main() -> int:
     ap.add_argument("--cap-sec", type=int, default=35_000)
     ap.add_argument("--cap-ict", type=int, default=35_000)
     ap.add_argument("--cap-se", type=int, default=40_000)
+    ap.add_argument("--scale-1m", action="store_true", help="Use scaled caps (~900K-1M pairs) for Wave 17 GPU embedder")
+    ap.add_argument("--out", default="contrastive_pairs.jsonl", help="Output JSONL filename inside <data-dir>/embedder/")
     ap.add_argument("--seed", type=int, default=20261230)
     args = ap.parse_args()
+    if args.scale_1m:
+        args.cap_squad = 100_000
+        args.cap_sciq_coqa = 30_000
+        args.cap_simple = 140_000
+        args.cap_sec = 280_000
+        args.cap_ict = 300_000
+        args.cap_se = 180_000
 
     t0 = time.time()
     dd = Path(args.data_dir)
@@ -284,7 +293,7 @@ def main() -> int:
 
     out_dir = dd / "embedder"
     out_dir.mkdir(parents=True, exist_ok=True)
-    out_jsonl = out_dir / "contrastive_pairs.jsonl"
+    out_jsonl = out_dir / args.out
     tmp = out_jsonl.with_suffix(".jsonl.tmp")
     with tmp.open("w", encoding="utf-8", newline="\n") as f:
         for r in all_pairs:

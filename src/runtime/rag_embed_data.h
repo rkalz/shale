@@ -199,7 +199,7 @@ typedef struct {
     uint64_t*          bin_vecs;
     int8_t*            int8_vecs;
     float*             int8_scales;
-    int32_t            n_docs, dim, tid, n_thr;
+    int32_t            n_docs, dim, store_int8, tid, n_thr;
     double             t_start;
 } SilEmbEncodeCtx;
 
@@ -207,6 +207,7 @@ static inline void sil_emb_encode_range(SilEmbEncodeCtx* c) {
     SilEmbEncBuf sb;
     if (sil_emb_enc_buf_alloc(&sb, &c->emb->hdr) != 0) return;
     int cap = c->emb->hdr.max_seq, n_words = c->dim >> 6, local_done = 0;
+    int full_dim = c->emb->hdr.d_model;
     int do_low = (c->emb->hdr.flags & SIL_EMB_FLAG_LOWERCASE) ? 1 : 0;
     for (int32_t d = c->tid; d < c->n_docs; d += c->n_thr) {
         if (sil_rag_get_doc_text(c->idx, d, sb.dbuf, 4096u) >= 0) {
@@ -215,10 +216,19 @@ static inline void sil_emb_encode_range(SilEmbEncodeCtx* c) {
             int n = bpe_encode(c->bpe, src, strlen(src), sb.toks, cap);
             if (n <= 0) { sb.toks[0] = 0; n = 1; }
             float* dst = c->vecs ? (c->vecs + (size_t)d * (size_t)c->dim) : sb.vec;
-            if (sil_emb_encode_tokens_buf(c->emb, sb.toks, n, dst, &sb) == 0 && c->bin_vecs) {
-                sil_rag_quantize_bin(dst, c->dim, c->bin_vecs + (size_t)d * (size_t)n_words);
-                if (c->int8_vecs && c->int8_scales)
-                    sil_rag_quantize_int8(dst, c->dim, c->int8_vecs + (size_t)d * (size_t)c->dim, &c->int8_scales[d]);
+            float* enc_dst = (c->dim < full_dim) ? sb.vec : dst;
+            if (sil_emb_encode_tokens_buf(c->emb, sb.toks, n, enc_dst, &sb) == 0) {
+                if (c->dim < full_dim) {
+                    float ns = 0.0f;
+                    for (int i = 0; i < c->dim; i++) ns += sb.vec[i] * sb.vec[i];
+                    float inv = (ns > 1e-12f) ? (1.0f / sqrtf(ns)) : 0.0f;
+                    for (int i = 0; i < c->dim; i++) dst[i] = sb.vec[i] * inv;
+                }
+                if (c->bin_vecs) {
+                    sil_rag_quantize_bin(dst, c->dim, c->bin_vecs + (size_t)d * (size_t)n_words);
+                    if (c->store_int8 && c->int8_vecs && c->int8_scales)
+                        sil_rag_quantize_int8(dst, c->dim, c->int8_vecs + (size_t)d * (size_t)c->dim, &c->int8_scales[d]);
+                }
             }
         }
         local_done++;
@@ -253,8 +263,9 @@ static inline int sil_rag_is_binary_silrag(const char* path) {
     return (nr == sizeof(m) && m == 0x47524C53u) ? 1 : 0;
 }
 
-static inline int sil_rag_build_v2_mt(const char* src_spec, const char* emb_path,
-                                      const char* bpe_path, const char* out_path, int n_threads) {
+static inline int sil_rag_build_v2_mt_ex(const char* src_spec, const char* emb_path,
+                                         const char* bpe_path, const char* out_path,
+                                         int n_threads, int out_dim, int store_int8) {
     if (n_threads < 1) n_threads = 1;
     if (n_threads > 64) n_threads = 64;
     double t0 = sil_now_sec();
@@ -266,18 +277,18 @@ static inline int sil_rag_build_v2_mt(const char* src_spec, const char* emb_path
     SilBpe* bpe = bpe_load(bpe_path);
     if (!bpe) { fprintf(stderr, "[RAG-V2] Failed to load BPE: %s\n", bpe_path); sil_emb_free(emb); sil_rag_free(idx); return 1; }
     int32_t n_docs = sil_rag_doc_count(idx);
-    int32_t dim = emb->hdr.d_model;
+    int32_t dim = (out_dim > 0 && out_dim <= emb->hdr.d_model && (out_dim & 63) == 0) ? out_dim : emb->hdr.d_model;
     float* vecs = is_bin ? NULL : (float*)calloc((size_t)n_docs * (size_t)dim, sizeof(float));
     uint64_t* bin_vecs = is_bin ? (uint64_t*)calloc((size_t)n_docs * (size_t)(dim >> 6), sizeof(uint64_t)) : NULL;
-    int8_t* int8_vecs = is_bin ? (int8_t*)calloc((size_t)n_docs * (size_t)dim, sizeof(int8_t)) : NULL;
-    float* int8_scales = is_bin ? (float*)calloc((size_t)n_docs, sizeof(float)) : NULL;
-    if ((is_bin && (!bin_vecs || !int8_vecs || !int8_scales)) || (!is_bin && !vecs)) {
+    int8_t* int8_vecs = (is_bin && store_int8) ? (int8_t*)calloc((size_t)n_docs * (size_t)dim, sizeof(int8_t)) : NULL;
+    float* int8_scales = (is_bin && store_int8) ? (float*)calloc((size_t)n_docs, sizeof(float)) : NULL;
+    if ((is_bin && (!bin_vecs || (store_int8 && (!int8_vecs || !int8_scales)))) || (!is_bin && !vecs)) {
         free(vecs); free(bin_vecs); free(int8_vecs); free(int8_scales);
         bpe_free(bpe); sil_emb_free(emb); sil_rag_free(idx); return 1;
     }
     double t1 = sil_now_sec();
-    printf("[RAG-V2] Encoding %d docs (dim=%d, thr=%d, lower=%d, mode=%s)...\n",
-           n_docs, dim, n_threads, (emb->hdr.flags & SIL_EMB_FLAG_LOWERCASE) ? 1 : 0,
+    printf("[RAG-V2] Encoding %d docs (dim=%d, int8=%d, thr=%d, lower=%d, mode=%s)...\n",
+           n_docs, dim, store_int8 ? 1 : 0, n_threads, (emb->hdr.flags & SIL_EMB_FLAG_LOWERCASE) ? 1 : 0,
            is_bin ? "stream-v1->v2" : "mem-save-v2");
     fflush(stdout);
 #if !defined(SIL_SINGLE_THREAD)
@@ -288,7 +299,7 @@ static inline int sil_rag_build_v2_mt(const char* src_spec, const char* emb_path
             ctxs[t].idx = idx; ctxs[t].emb = emb; ctxs[t].bpe = bpe;
             ctxs[t].vecs = vecs; ctxs[t].bin_vecs = bin_vecs;
             ctxs[t].int8_vecs = int8_vecs; ctxs[t].int8_scales = int8_scales;
-            ctxs[t].n_docs = n_docs; ctxs[t].dim = dim;
+            ctxs[t].n_docs = n_docs; ctxs[t].dim = dim; ctxs[t].store_int8 = store_int8 ? 1 : 0;
             ctxs[t].tid = t; ctxs[t].n_thr = n_threads; ctxs[t].t_start = t1;
             ths[t] = sil_thread_create(sil_emb_encode_worker, &ctxs[t]);
         }
@@ -296,7 +307,7 @@ static inline int sil_rag_build_v2_mt(const char* src_spec, const char* emb_path
     } else
 #endif
     {
-        SilEmbEncodeCtx c0 = { idx, emb, bpe, vecs, bin_vecs, int8_vecs, int8_scales, n_docs, dim, 0, 1, t1 };
+        SilEmbEncodeCtx c0 = { idx, emb, bpe, vecs, bin_vecs, int8_vecs, int8_scales, n_docs, dim, store_int8 ? 1 : 0, 0, 1, t1 };
         sil_emb_encode_range(&c0);
     }
     double t2 = sil_now_sec();
@@ -305,16 +316,21 @@ static inline int sil_rag_build_v2_mt(const char* src_spec, const char* emb_path
         sil_rag_free(idx); idx = NULL;
         rc = sil_rag_upgrade_v1_to_v2(src_spec, out_path, bin_vecs, int8_vecs, int8_scales, dim, 60u);
     } else {
-        rc = sil_rag_save_v2(idx, out_path, vecs, dim, 1, 60u);
+        rc = sil_rag_save_v2(idx, out_path, vecs, dim, store_int8 ? 1 : 0, 60u);
         sil_rag_free(idx); idx = NULL;
     }
     free(vecs); free(bin_vecs); free(int8_vecs); free(int8_scales);
     bpe_free(bpe); sil_emb_free(emb);
     if (rc != 0) { fprintf(stderr, "[RAG-V2] Failed to save %s (rc=%d)\n", out_path, rc); return 1; }
     double enc_s = t2 - t1;
-    printf("[RAG-V2] Built %s | docs=%d dim=%d thr=%d | load=%.2fs enc=%.2fs (%.0f docs/s) save=%.2fs\n",
-           out_path, n_docs, dim, n_threads, t1 - t0, enc_s, (enc_s > 0.0) ? ((double)n_docs / enc_s) : 0.0, sil_now_sec() - t2);
+    printf("[RAG-V2] Built %s | docs=%d dim=%d int8=%d thr=%d | load=%.2fs enc=%.2fs (%.0f docs/s) save=%.2fs\n",
+           out_path, n_docs, dim, store_int8 ? 1 : 0, n_threads, t1 - t0, enc_s, (enc_s > 0.0) ? ((double)n_docs / enc_s) : 0.0, sil_now_sec() - t2);
     return 0;
+}
+
+static inline int sil_rag_build_v2_mt(const char* src_spec, const char* emb_path,
+                                      const char* bpe_path, const char* out_path, int n_threads) {
+    return sil_rag_build_v2_mt_ex(src_spec, emb_path, bpe_path, out_path, n_threads, 0, 1);
 }
 
 static inline int sil_rag_query_tsv_hybrid(const char* index_path, const char* in_tsv,

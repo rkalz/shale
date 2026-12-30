@@ -83,6 +83,7 @@ struct SilD3d12PcState {
     ID3D12PipelineState* pso_rope_kv = nullptr;
     ID3D12PipelineState* pso_kv_pack = nullptr;
     ID3D12PipelineState* pso_gqa_attn = nullptr;
+    ID3D12PipelineState* pso_gqa_attn_sieve = nullptr;
     ID3D12PipelineState* pso_softcap = nullptr;
     ID3D12PipelineState* pso_argmax = nullptr;
     ID3D12PipelineState* pso_moe_route = nullptr;
@@ -112,6 +113,9 @@ struct SilD3d12PcState {
     GpuBufPc    px, pxb, pxb2, phb, phb2, pqkv, pv0, par_pool, par_p;
     GpuBufPc*   k_caches = nullptr;
     GpuBufPc*   v_caches = nullptr;
+    GpuBufPc    sieve_active_pos;
+    uint32_t    sieve_active_stride = 0;
+    int         sieve_n_active = 0;
 
     /* Lazy batched decode (B <= 8) buffers */
     int             batch_max_b = 0;

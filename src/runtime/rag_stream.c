@@ -35,7 +35,7 @@ SilRagIndex* sil_rag_open_stream(const char* path) {
     if (!f) return NULL;
     SilRagHeader hdr;
     if (fread(&hdr, 1, sizeof(hdr), f) != sizeof(hdr) ||
-        hdr.magic != SIL_RAG_MAGIC || hdr.version != SIL_RAG_VERSION ||
+        hdr.magic != SIL_RAG_MAGIC || (hdr.version != SIL_RAG_VERSION && hdr.version != SIL_RAG_VERSION_V2) ||
         hdr.n_docs <= 0 || hdr.fence_stride == 0u) {
         fclose(f);
         return NULL;
@@ -88,7 +88,120 @@ SilRagIndex* sil_rag_open_stream(const char* path) {
             idx->fence_keys[fi][kl] = '\0';
         }
     }
+    if (hdr.version == SIL_RAG_VERSION_V2) {
+        uint64_t v1_end = ((hdr.off_arena + hdr.arena_len) + 7ULL) & ~7ULL;
+        SilRagV2Ext ext;
+        if (rag_fseek64(f, v1_end) == 0 && fread(&ext, 1, sizeof(ext), f) == sizeof(ext) &&
+            ext.vec_dim > 0u && (ext.vec_dim & 63u) == 0u && ext.off_bin_vecs > 0ULL) {
+            idx->vec_dim = ext.vec_dim;
+            idx->vec_flags = ext.vec_flags;
+            idx->rrf_k = (ext.rrf_k > 0u) ? ext.rrf_k : 60u;
+            idx->off_bin_vecs = ext.off_bin_vecs;
+            idx->off_int8_vecs = ext.off_int8_vecs;
+            idx->off_int8_scales = ext.off_int8_scales;
+        }
+    }
     return idx;
+}
+
+/* Low-RAM streaming hybrid search: 256 KB chunked Hamming scan + on-demand int8 row seeks. */
+int sil_rag_stream_hybrid_fuse(const SilRagIndex* idx, const float* q_vec,
+                               const int32_t* bm_ids, const float* bm_sc, int nb,
+                               float bm25_w, float alpha, float tau_rescue, float rescue_w,
+                               uint32_t rrf_k, int use_rrf,
+                               int out_k, int32_t* out_ids, float* out_scores) {
+    if (!idx || !idx->fp || !q_vec || idx->vec_dim == 0u || idx->off_bin_vecs == 0ULL) return 0;
+    const int dim = (int)idx->vec_dim, n_words = dim >> 6;
+    const int has_i8 = ((idx->vec_flags & SIL_RAG_VEC_HAS_INT8) && idx->off_int8_vecs > 0ULL && idx->off_int8_scales > 0ULL);
+    const int coarse_k = (idx->n_docs < 512) ? idx->n_docs : 512;
+    const int nd_max = (idx->n_docs < 64) ? idx->n_docs : 64;
+    int32_t dn_ids[64];
+    float dn_cos[64];
+    int nd = 0;
+
+    if (alpha > 0.0f) {
+        const size_t row_b = (size_t)n_words * sizeof(uint64_t);
+        const size_t chunk_docs = (262144u / row_b > 0u) ? (262144u / row_b) : 1u;
+        uint64_t* q_bin = (uint64_t*)malloc(row_b);
+        uint64_t* cbuf = (uint64_t*)malloc(chunk_docs * row_b);
+        SilRagRankItem* cands = (SilRagRankItem*)malloc((size_t)coarse_k * sizeof(SilRagRankItem));
+        if (q_bin && cbuf && cands && rag_fseek64(idx->fp, idx->off_bin_vecs) == 0) {
+            sil_rag_quantize_bin(q_vec, dim, q_bin);
+            int n_cand = 0, worst_i = 0;
+            uint32_t worst_dist = 0u;
+            for (int32_t base = 0; base < idx->n_docs; base += (int32_t)chunk_docs) {
+                size_t want = (size_t)(idx->n_docs - base);
+                if (want > chunk_docs) want = chunk_docs;
+                if (fread(cbuf, row_b, want, idx->fp) != want) break;
+                for (size_t k = 0; k < want; k++) {
+                    uint32_t dist = 0u;
+                    const uint64_t* db = cbuf + k * (size_t)n_words;
+                    for (int w = 0; w < n_words; w++) dist += sil_rag_popcnt64(q_bin[w] ^ db[w]);
+                    if (n_cand == coarse_k && dist >= worst_dist) continue;
+                    float sc = (float)(dim - (int)dist);
+                    if (n_cand < coarse_k) {
+                        cands[n_cand].doc_id = base + (int32_t)k; cands[n_cand].score = sc;
+                        if (n_cand == 0 || dist > worst_dist) { worst_dist = dist; worst_i = n_cand; }
+                        n_cand++;
+                    } else {
+                        cands[worst_i].doc_id = base + (int32_t)k; cands[worst_i].score = sc;
+                        worst_dist = (uint32_t)(dim - (int)cands[0].score); worst_i = 0;
+                        for (int i = 1; i < coarse_k; i++) {
+                            uint32_t di = (uint32_t)(dim - (int)cands[i].score);
+                            if (di > worst_dist) { worst_dist = di; worst_i = i; }
+                        }
+                    }
+                }
+            }
+            if (has_i8 && n_cand > 0) {
+                int8_t* q_i8 = (int8_t*)malloc((size_t)dim);
+                int8_t* d_i8 = (int8_t*)malloc((size_t)dim);
+                if (q_i8 && d_i8) {
+                    float q_sc = 0.0f, d_sc = 0.0f;
+                    sil_rag_quantize_int8(q_vec, dim, q_i8, &q_sc);
+                    for (int i = 0; i < n_cand; i++) {
+                        int32_t d = cands[i].doc_id;
+                        if (rag_fseek64(idx->fp, idx->off_int8_vecs + (uint64_t)d * (uint64_t)dim) == 0 &&
+                            fread(d_i8, 1, (size_t)dim, idx->fp) == (size_t)dim &&
+                            rag_fseek64(idx->fp, idx->off_int8_scales + (uint64_t)d * sizeof(float)) == 0 &&
+                            fread(&d_sc, sizeof(float), 1, idx->fp) == 1) {
+                            cands[i].score = sil_rag_cos_i8(q_i8, q_sc, d_i8, d_sc, dim);
+                        } else cands[i].score = 0.0f;
+                    }
+                }
+                free(q_i8); free(d_i8);
+            }
+            if (n_cand > 1) qsort(cands, (size_t)n_cand, sizeof(SilRagRankItem), sil_rag_rank_cmp_desc);
+            nd = (n_cand < nd_max) ? n_cand : nd_max;
+            for (int i = 0; i < nd; i++) { dn_ids[i] = cands[i].doc_id; dn_cos[i] = cands[i].score; }
+        }
+        free(q_bin); free(cbuf); free(cands);
+    }
+    if (use_rrf || !has_i8)
+        return sil_rag_rrf_fuse_w(bm_ids, nb, dn_ids, nd, rrf_k, bm25_w, alpha, out_k, out_ids, out_scores);
+    float bm_cos[64];
+    memset(bm_cos, 0, sizeof(bm_cos));
+    if (nb > 0 && alpha > 0.0f) {
+        int8_t* q_i8 = (int8_t*)malloc((size_t)dim);
+        int8_t* d_i8 = (int8_t*)malloc((size_t)dim);
+        if (q_i8 && d_i8) {
+            float q_sc = 0.0f, d_sc = 0.0f;
+            sil_rag_quantize_int8(q_vec, dim, q_i8, &q_sc);
+            for (int i = 0; i < nb && i < 64; i++) {
+                int32_t d = bm_ids[i];
+                if (d >= 0 && d < idx->n_docs &&
+                    rag_fseek64(idx->fp, idx->off_int8_vecs + (uint64_t)d * (uint64_t)dim) == 0 &&
+                    fread(d_i8, 1, (size_t)dim, idx->fp) == (size_t)dim &&
+                    rag_fseek64(idx->fp, idx->off_int8_scales + (uint64_t)d * sizeof(float)) == 0 &&
+                    fread(&d_sc, sizeof(float), 1, idx->fp) == 1) {
+                    bm_cos[i] = sil_rag_cos_i8(q_i8, q_sc, d_i8, d_sc, dim);
+                }
+            }
+        }
+        free(q_i8); free(d_i8);
+    }
+    return sil_rag_score_fuse(bm_ids, bm_sc, bm_cos, nb, dn_ids, dn_cos, nd,
+                              bm25_w, alpha, tau_rescue, rescue_w, out_k, out_ids, out_scores);
 }
 
 SilRagIndex* sil_rag_load_mmap(const char* path) {

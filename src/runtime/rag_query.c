@@ -447,8 +447,8 @@ int sil_rag_query_hybrid(const SilRagIndex* idx, const char* query,
     out_buf[0] = '\0';
     if (!idx || !query || idx->n_docs <= 0 || top_k <= 0) return 0;
     if (top_k > 8) top_k = 8;
-    if (!q_vec || idx->vec_dim == 0u || (uint32_t)q_dim != idx->vec_dim ||
-        (!idx->bin_vecs && !idx->int8_vecs)) {
+    int has_vec = (idx->bin_vecs || idx->int8_vecs || (idx->fmt == RAG_FMT_STREAM && idx->off_bin_vecs > 0ULL));
+    if (!q_vec || idx->vec_dim == 0u || (uint32_t)q_dim != idx->vec_dim || !has_vec) {
         return sil_rag_query(idx, query, top_k, out_buf, out_cap);
     }
 
@@ -479,8 +479,10 @@ int sil_rag_query_hybrid(const SilRagIndex* idx, const char* query,
     }
     int32_t fused_ids[32];
     float fused_sc[32];
-    int nf = sil_rag_hybrid_fuse_vecs(idx->n_docs, (int)idx->vec_dim, idx->bin_vecs, idx->int8_vecs, idx->int8_scales,
-                                      q_vec, bm_ids, bm_sc, nb, bm25_w, alpha, tau, rescue_w, rrf_k, use_rrf, 32, fused_ids, fused_sc);
+    int nf = (idx->fmt == RAG_FMT_STREAM)
+        ? sil_rag_stream_hybrid_fuse(idx, q_vec, bm_ids, bm_sc, nb, bm25_w, alpha, tau, rescue_w, rrf_k, use_rrf, 32, fused_ids, fused_sc)
+        : sil_rag_hybrid_fuse_vecs(idx->n_docs, (int)idx->vec_dim, idx->bin_vecs, idx->int8_vecs, idx->int8_scales,
+                                   q_vec, bm_ids, bm_sc, nb, bm25_w, alpha, tau, rescue_w, rrf_k, use_rrf, 32, fused_ids, fused_sc);
     RagHit pool[32];
     memset(pool, 0, sizeof(pool));
     for (int i = 0; i < nf; i++) { pool[i].doc_id = fused_ids[i]; pool[i].score = fused_sc[i]; }

@@ -64,6 +64,7 @@ extern "C" SilD3d12PcState* d3d12_pc_state_create_kv(const SilModel* m, SilD3d12
     g->pso_rope_kv         = load("rope_qk_kv_rdna3");
     g->pso_kv_pack         = load("kv_pack_rdna3");
     g->pso_gqa_attn        = load("gqa_attn_rdna3");
+    g->pso_gqa_attn_sieve  = load("gqa_attn_sieve_rdna3"); /* optional */
     g->pso_softcap         = load("softcap_rdna3");
     g->pso_argmax          = load("argmax_rdna3");
     g->pso_moe_route       = load("moe_route_rdna3");
@@ -231,7 +232,7 @@ extern "C" void d3d12_pc_state_free(SilD3d12PcState* g) {
 }
 
 extern "C" void d3d12_pc_state_reset_kv(SilD3d12PcState* g) {
-    (void)g; /* Causal attention only reads positions [0..pos] which are overwritten */
+    if (g) g->sieve_n_active = 0;
 }
 
 extern "C" const char* d3d12_pc_device_name(const SilD3d12PcState* g) {

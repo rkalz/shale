@@ -320,11 +320,13 @@ int cli_cmd_self_test_rag_embed(void) {
 }
 
 int cli_cmd_build_rag_v2(int argc, char** argv) {
-    int threads = 8;
+    int threads = 8, out_dim = 0, store_int8 = 1;
     for (int i = 6; i < argc; i++) {
         if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) threads = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--dim") == 0 && i + 1 < argc) out_dim = atoi(argv[++i]);
+        else if (strcmp(argv[i], "--binary-only") == 0) store_int8 = 0;
     }
-    return sil_rag_build_v2_mt(argv[2], argv[3], argv[4], argv[5], threads);
+    return sil_rag_build_v2_mt_ex(argv[2], argv[3], argv[4], argv[5], threads, out_dim, store_int8);
 }
 
 int cli_cmd_rag_query_tsv(int argc, char** argv) {

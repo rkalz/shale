@@ -304,3 +304,30 @@ Recipe tables were split cleanly into `scripts/desktop/_desktop_lib/siltok_recip
   - **FP32:** `n_active=28 | max_err=1.68e-08` · **FP16:** `n_active=28 | max_err=1.54e-08` · **INT8:** `n_active=28 | max_err=7.45e-09` (all `PASS` on both AVX2 & portable C99).
 - **CI polish (`.github/workflows/ci.yml`):** bumped verified release tags (`actions/setup-node@v7`, `actions/cache@v6`, `actions/setup-python@v7`) to clear Node 20 deprecation warnings, and added `continue-on-error: true` + `timeout-minutes: 30` on `macos-arm64` hosted runner.
 - **Note:** Wave 16 Leg 2 (`task-13639`) hit a new best **`val_loss=2.5412 / ppl=12.69`** at `step 44,500` (`45,250/55,000` running cleanly).
+
+---
+
+## 12. Wave 16 Leg 2 Completion, `S=4096` Cooldown & Score-Aware Hybrid RAG v2 (`2039796`)
+
+- **Wave 16 Leg 2 Completed Cleanly (`55,000 / 55,000`):**
+  - Duration `34h 42m 17s`, `10,520.7 tok/s`, final **`val_loss=2.5227 / val_ppl=12.46`** (monotonic drop: `54,000` `2.5269/12.51` → `54,500` `2.5237/12.47` → `55,000` `2.5227/12.46`).
+  - Exported: `shale_moe15b_v7_w16_p2_fp32.sil` (`5,777.8 MB`), `_q4.sil` (`842.1 MB`), `_t158.sil` (`350.9 MB`), `.silckpt` (`8,974.7 MB`).
+- **`S=4096` Cooldown VRAM OOM Fix & Fail-Fast Alloc Guard (`dc9f848`):**
+  - Initial `B=2, S=4096` launch (`BS=8192, C_cap=1280`) hit `23.69 / 24.00 GB` dedicated VRAM and silently failed a `64 MB` allocation (`ctx.f16_A`).
+  - Auto-defaulted `--cooldown-batch 1` for `S >= 4096` in `run_posttrain_pipeline.py` (`BS=4096, C_cap=640, 65,536 tok/step`) and added `alloc_failed`/`alloc_bytes` fail-fast abort in `vk_train_ctx.h`, `vk_train_mem.cpp`, and `vk_train_loop.cpp`.
+  - Relaunched Wave 16 cooldown + full post-training (`--stages cooldown,wsm,sft,branch_chat,branch_think,ties_merge,hybrid_tune,eval --fs-opsd`): **21.62 / 24.00 GB VRAM**, zero alloc errors; hit **`step 250 val_loss=2.4590 / ppl=11.69`** and **`step 500 val_loss=2.4364 / ppl=11.43`** (new all-time best, already ahead of Wave 15 cooldown step 1,000's `2.4663 / 11.78`).
+- **Final `shale_emb_v1.silemb` (Lowercase + `[Tag | Title]` + BM25 Hard-Negative Triplets):**
+  - Mined `256,085` natural-QA / Simple↔Full / section / ICT / SE `?` pairs (`eval_collisions=0`) + `184,725` BM25 hard negatives (`72.1%`, `skipped=0`) → `triplets_v2_{train,val}_32k.bin`.
+  - Trained `10,000` iters (`2.5` epochs, `2h 48m`, peak `iter 9,500`): **`val_mrr10=0.8043 | r@1=74.8% | hn_acc=92.4%`**.
+  - Rebuilt `rag_open_v7_hybrid.silrag` (`2,505,261` docs, `dim=256`, `lower=1`, `2.366 GB`, `46m 25s`, `914 docs/s`).
+- **Score-Aware Cosine Rerank + Gated Rescue (`2039796`):**
+  - Diagnostic probe revealed **`+0.102` median `int8` cosine gap** inside BM25's candidate pool (HIT median **`0.334`** vs. MISS **`0.232`**), with `+14.0 pp` headroom on NQ-Open (`41.5% → 55.5%` inside `BM25@64`) and `+5.3 pp` on HotpotQA (`50.0% → 55.3%`). Fixed-weight RRF threw away both signals (`-1.08` to `-1.61 pp`).
+  - Added `sil_rag_cos_i8()`, `sil_rag_score_fuse()`, and `sil_rag_hybrid_fuse_vecs()` (`src/runtime/rag_hybrid.h`), wired into `sil_rag_query_hybrid()` (`src/runtime/rag_query.c`, defaults: `SIL_RAG_ALPHA=0.5, SIL_RAG_TAU=0.55, SIL_RAG_RESCUE_W=0.6`, `SIL_RAG_FUSION=rrf` fallback):
+
+    | Eval Set | Mode | `R@2` | `R@3` | `R@8` | `Gated@8` | Warm Latency |
+    | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+    | `nq_open_val_200` | BM25F | `34.5%` | `37.5%` | `42.0%` | 2 | `34.0–36.8 ms/q` |
+    | `nq_open_val_200` | Old RRF (`a=0.5, k=60`) | `32.5%` | `36.0%` | `39.0%` | 0 | `40.2 ms/q` |
+    | `nq_open_val_200` | **Score-aware (`a=0.5`)** | `33.5%` | `37.0%` | **`43.0%`** | **0** | `41.1–43.1 ms/q` |
+    | `hotpot_distractor_val_150` | BM25F (gold title) | `40.7%` | `44.7%` | `50.7%` | 7 | `59.6–60.3 ms/q` |
+    | `hotpot_distractor_val_150` | **Score-aware (`a=0.5`)** | `41.3%` | **`46.0%`** | `50.7%` | **0** | `69.3–71.5 ms/q` |

@@ -121,10 +121,13 @@ struct SilRagIndex {
     char**       fence_keys;
     uint16_t*    fence_klens;
 
-    /* Optional SILRAG v2 dense vector sections (zero-copy mmap/slab pointers) */
+    /* Optional SILRAG v2 dense vector sections (zero-copy mmap/slab or stream offsets) */
     uint32_t        vec_dim;
     uint32_t        vec_flags;
     uint32_t        rrf_k;
+    uint64_t        off_bin_vecs;
+    uint64_t        off_int8_vecs;
+    uint64_t        off_int8_scales;
     const uint64_t* bin_vecs;
     const int8_t*   int8_vecs;
     const float*    int8_scales;
@@ -190,6 +193,11 @@ int          rag_write_v1_or_v2(const SilRagIndex* idx, const char* path,
 
 /* rag_stream.c */
 int      rag_fseek64(FILE* f, uint64_t off);
+int      sil_rag_stream_hybrid_fuse(const SilRagIndex* idx, const float* q_vec,
+                                    const int32_t* bm_ids, const float* bm_sc, int nb,
+                                    float bm25_w, float alpha, float tau_rescue, float rescue_w,
+                                    uint32_t rrf_k, int use_rrf,
+                                    int out_k, int32_t* out_ids, float* out_scores);
 
 /* rag_rerank.c */
 int      rag_elev_cmp(const void* a, const void* b);

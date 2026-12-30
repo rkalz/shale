@@ -359,6 +359,7 @@ SilD3d12PcState::~SilD3d12PcState() {
     x.release(); xb.release(); xb2.release(); hb.release(); hb2.release();
     qkv.release(); q_rot.release(); k_tmp.release(); v_tmp.release();
     v0_cur.release(); ar_pool.release(); ar_p.release(); logits.release(); out_tok.release(); moe_route_buf.release();
+    sieve_active_pos.release();
     px.release(); pxb.release(); pxb2.release(); phb.release(); phb2.release();
     pqkv.release(); pv0.release(); par_pool.release(); par_p.release();
     release_batch_buffers();
@@ -366,7 +367,7 @@ SilD3d12PcState::~SilD3d12PcState() {
         &pso_embed, &pso_rmsnorm, &pso_attnres, &pso_gemv_fp32, &pso_gemv_fp16, &pso_gemv_q4, &pso_gemv_t158,
         &pso_gemv_glu_q4, &pso_gemv_glu_t158,
         &pso_gemm_fp32, &pso_gemm_fp16, &pso_gemm_q4, &pso_gemm_t158, &pso_ffn_act, &pso_vec_add,
-        &pso_rope_kv, &pso_kv_pack, &pso_gqa_attn, &pso_softcap, &pso_argmax, &pso_moe_route,
+        &pso_rope_kv, &pso_kv_pack, &pso_gqa_attn, &pso_gqa_attn_sieve, &pso_softcap, &pso_argmax, &pso_moe_route,
         &pso_embed_batch, &pso_rope_kv_batch, &pso_gqa_attn_batch, &pso_moe_route_batch,
         &pso_gemm_t158_moe, &pso_gemm_fp32_moe, &pso_moe_accum_batch, &pso_argmax_batch
     };
@@ -377,4 +378,23 @@ SilD3d12PcState::~SilD3d12PcState() {
     if (alloc) alloc->Release();
     if (queue) queue->Release();
     if (info.dev) info.dev->Release();
+}
+
+extern "C" int d3d12_pc_set_sieve_active_pos(SilD3d12PcState* g, const uint32_t* active_pos,
+                                             int n_kv, int active_stride, int n_active) {
+    if (!g) return -1;
+    if (!active_pos || n_active <= 0 || n_kv <= 0 || active_stride <= 0) {
+        g->sieve_n_active = 0;
+        return 0;
+    }
+    if (!g->pso_gqa_attn_sieve) return -1;
+    uint64_t bytes = (uint64_t)n_kv * (uint64_t)active_stride * 4ULL;
+    if (!g->sieve_active_pos.res || g->sieve_active_pos.bytes < bytes) {
+        g->sieve_active_pos.release();
+        if (!g->init_buf(&g->sieve_active_pos, bytes)) { g->sieve_n_active = 0; return -1; }
+    }
+    if (!g->upload_bytes(&g->sieve_active_pos, active_pos, bytes)) { g->sieve_n_active = 0; return -1; }
+    g->sieve_active_stride = (uint32_t)active_stride;
+    g->sieve_n_active = n_active;
+    return 0;
 }

@@ -32,6 +32,8 @@ int              d3d12_pc_forward_burst_batch(SilD3d12PcState* g, const int32_t*
                                               int32_t start_pos, int batch_b, int n_steps,
                                               int copy_prefix_kv, float temp, float min_p,
                                               uint32_t rng_seed, int32_t* out_toks);
+int              d3d12_pc_set_sieve_active_pos(SilD3d12PcState* g, const uint32_t* active_pos,
+                                               int n_kv, int active_stride, int n_active);
 const char*      d3d12_pc_device_name(const SilD3d12PcState* g);
 int              d3d12_pc_is_available(SilD3d12PcTarget target);
 
