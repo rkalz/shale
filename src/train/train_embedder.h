@@ -287,7 +287,8 @@ static inline int sil_emb_train_self_test(void) {
             if (hn8[i]) sil_emb_fwd_cache(m, n8, 4, &pn[i]);
         }
         float lv = sil_emb_triplet_loss_and_grads(pq, pp, pn, hn8, 8, 16, 0.1f, 0.5f, 0.05f, pdQ, pdP, pdN);
-        if (it == 1) l_init = lv; l_end = lv;
+        if (it == 1) l_init = lv;
+        l_end = lv;
         sil_emb_bwd_batch_mt(m, pq, pp, pn, hn8, pdQ, pdP, pdN, 8, g, tw, 4, seen, touched, &n_touched);
         for (int i = 0; i < 8; i++) { sil_emb_cache_free(&pq[i]); sil_emb_cache_free(&pp[i]); if (hn8[i]) sil_emb_cache_free(&pn[i]); }
         sil_emb_adamw_update_mt(m, g, a1, a2, touched, n_touched, it, 0.03f, 0.0f, 1.0f, 2);
