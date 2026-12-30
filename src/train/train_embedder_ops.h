@@ -92,6 +92,22 @@ static inline void sil_emb_rmsnorm_bwd(const float* x, const float* w, const flo
     }
 }
 
+static inline void sil_emb_rope_bwd_tab(float* dv, int nh, int hd, int pos,
+                                        const float* cos_t, const float* sin_t) {
+    int half = hd >> 1;
+    const float* cp = cos_t + (size_t)pos * (size_t)half;
+    const float* sp = sin_t + (size_t)pos * (size_t)half;
+    for (int h = 0; h < nh; h++) {
+        float* vh = dv + (size_t)h * (size_t)hd;
+        for (int i = 0; i < half; i++) {
+            float cs = cp[i], sn = sp[i];
+            float r0 = vh[i], r1 = vh[i + half];
+            vh[i] = r0 * cs + r1 * sn;
+            vh[i + half] = -r0 * sn + r1 * cs;
+        }
+    }
+}
+
 static inline void sil_emb_rope_bwd(float* dv, int nh, int hd, int pos, float theta) {
     int half = hd >> 1;
     for (int h = 0; h < nh; h++) {
@@ -182,8 +198,13 @@ static inline int sil_emb_fwd_cache(const SilEmbModel* m, const int32_t* toks, i
             sil_emb_matvec(wq, nt, d, d, qrt);
             sil_emb_matvec(wk, nt, d, d, krt);
             sil_emb_matvec(wv, nt, d, d, vt);
-            sil_emb_rope(qrt, nh, hd, t, h->rope_theta);
-            sil_emb_rope(krt, nh, hd, t, h->rope_theta);
+            if (m->rope_cos && m->rope_sin) {
+                sil_emb_rope_tab(qrt, nh, hd, t, m->rope_cos, m->rope_sin);
+                sil_emb_rope_tab(krt, nh, hd, t, m->rope_cos, m->rope_sin);
+            } else {
+                sil_emb_rope(qrt, nh, hd, t, h->rope_theta);
+                sil_emb_rope(krt, nh, hd, t, h->rope_theta);
+            }
             if (h->flags & 1u) {
                 for (int hi = 0; hi < nh; hi++) {
                     sil_emb_rmsnorm(qrt + (size_t)hi * (size_t)hd, NULL, hd, h->rms_eps, qt + (size_t)hi * (size_t)hd);
@@ -203,7 +224,14 @@ static inline int sil_emb_fwd_cache(const SilEmbModel* m, const int32_t* toks, i
                 for (int j = 0; j < T; j++) {
                     const float* kh = kl + (size_t)j * (size_t)d + (size_t)hi * (size_t)hd;
                     float dot = 0.0f;
-                    for (int i = 0; i < hd; i++) dot += qh[i] * kh[i];
+                    int i = 0;
+#if defined(__AVX2__) && !defined(SIL_NO_X86_SIMD)
+                    __m256 vd = _mm256_setzero_ps();
+                    for (; i + 8 <= hd; i += 8)
+                        vd = _mm256_fmadd_ps(_mm256_loadu_ps(qh + i), _mm256_loadu_ps(kh + i), vd);
+                    dot = sil_emb_hsum256(vd);
+#endif
+                    for (; i < hd; i++) dot += qh[i] * kh[i];
                     pr[j] = dot * inv_sqrt;
                     if (pr[j] > mx) mx = pr[j];
                 }
@@ -216,7 +244,13 @@ static inline int sil_emb_fwd_cache(const SilEmbModel* m, const int32_t* toks, i
                 for (int j = 0; j < T; j++) {
                     const float* vh = vl + (size_t)j * (size_t)d + (size_t)hi * (size_t)hd;
                     float w = pr[j];
-                    for (int i = 0; i < hd; i++) ah[i] += w * vh[i];
+                    int i = 0;
+#if defined(__AVX2__) && !defined(SIL_NO_X86_SIMD)
+                    __m256 vw = _mm256_set1_ps(w);
+                    for (; i + 8 <= hd; i += 8)
+                        _mm256_storeu_ps(ah + i, _mm256_fmadd_ps(vw, _mm256_loadu_ps(vh + i), _mm256_loadu_ps(ah + i)));
+#endif
+                    for (; i < hd; i++) ah[i] += w * vh[i];
                 }
             }
             sil_emb_matvec(wo, at, d, d, tmp);
@@ -250,7 +284,7 @@ static inline int sil_emb_fwd_cache(const SilEmbModel* m, const int32_t* toks, i
     return 0;
 }
 
-static inline void sil_emb_bwd_cache(const SilEmbModel* m, const SilEmbCache* c,
+static inline void sil_emb_bwd_cache(const SilEmbModel* m, SilEmbCache* c,
                                      const float* d_vec, SilEmbModel* g) {
     const SilEmbHeader* h = &m->hdr;
     int T = c->T, L = c->L, d = c->d, ff = c->ff, nh = c->nh, hd = c->hd;
@@ -352,7 +386,17 @@ static inline void sil_emb_bwd_cache(const SilEmbModel* m, const SilEmbCache* c,
                     const float* vh = vl + (size_t)j * (size_t)d + (size_t)hi * (size_t)hd;
                     float* dvh = dv + (size_t)j * (size_t)d + (size_t)hi * (size_t)hd;
                     float pj = pr[j], s = 0.0f;
-                    for (int i = 0; i < hd; i++) { s += ah[i] * vh[i]; dvh[i] += pj * ah[i]; }
+                    int i = 0;
+#if defined(__AVX2__) && !defined(SIL_NO_X86_SIMD)
+                    __m256 vs = _mm256_setzero_ps(), vpj = _mm256_set1_ps(pj);
+                    for (; i + 8 <= hd; i += 8) {
+                        __m256 vah = _mm256_loadu_ps(ah + i);
+                        vs = _mm256_fmadd_ps(vah, _mm256_loadu_ps(vh + i), vs);
+                        _mm256_storeu_ps(dvh + i, _mm256_fmadd_ps(vpj, vah, _mm256_loadu_ps(dvh + i)));
+                    }
+                    s = sil_emb_hsum256(vs);
+#endif
+                    for (; i < hd; i++) { s += ah[i] * vh[i]; dvh[i] += pj * ah[i]; }
                     dp[j] = s; dot_p += pj * s;
                 }
                 float* dqh = dq + (size_t)t * (size_t)d + (size_t)hi * (size_t)hd;
@@ -361,7 +405,15 @@ static inline void sil_emb_bwd_cache(const SilEmbModel* m, const SilEmbCache* c,
                     float ds = pr[j] * (dp[j] - dot_p) * inv_sqrt;
                     const float* kh = kl + (size_t)j * (size_t)d + (size_t)hi * (size_t)hd;
                     float* dkh = dk + (size_t)j * (size_t)d + (size_t)hi * (size_t)hd;
-                    for (int i = 0; i < hd; i++) { dqh[i] += ds * kh[i]; dkh[i] += ds * qh[i]; }
+                    int i = 0;
+#if defined(__AVX2__) && !defined(SIL_NO_X86_SIMD)
+                    __m256 vds = _mm256_set1_ps(ds);
+                    for (; i + 8 <= hd; i += 8) {
+                        _mm256_storeu_ps(dqh + i, _mm256_fmadd_ps(vds, _mm256_loadu_ps(kh + i), _mm256_loadu_ps(dqh + i)));
+                        _mm256_storeu_ps(dkh + i, _mm256_fmadd_ps(vds, _mm256_loadu_ps(qh + i), _mm256_loadu_ps(dkh + i)));
+                    }
+#endif
+                    for (; i < hd; i++) { dqh[i] += ds * kh[i]; dkh[i] += ds * qh[i]; }
                 }
             }
         }
@@ -383,8 +435,13 @@ static inline void sil_emb_bwd_cache(const SilEmbModel* m, const SilEmbCache* c,
                 memcpy(dqr, dqt, (size_t)d * sizeof(float));
                 memcpy(dkr, dkt, (size_t)d * sizeof(float));
             }
-            sil_emb_rope_bwd(dqr, nh, hd, t, h->rope_theta);
-            sil_emb_rope_bwd(dkr, nh, hd, t, h->rope_theta);
+            if (m->rope_cos && m->rope_sin) {
+                sil_emb_rope_bwd_tab(dqr, nh, hd, t, m->rope_cos, m->rope_sin);
+                sil_emb_rope_bwd_tab(dkr, nh, hd, t, m->rope_cos, m->rope_sin);
+            } else {
+                sil_emb_rope_bwd(dqr, nh, hd, t, h->rope_theta);
+                sil_emb_rope_bwd(dkr, nh, hd, t, h->rope_theta);
+            }
             memset(dnx, 0, (size_t)d * sizeof(float));
             const float* nt = n1l + (size_t)t * (size_t)d;
             sil_emb_matvec_bwd(wq, nt, dqr, d, d, gwq, dnx);
@@ -395,10 +452,14 @@ static inline void sil_emb_bwd_cache(const SilEmbModel* m, const SilEmbCache* c,
         }
         memcpy(dx, dx_prev, (size_t)T * (size_t)d * sizeof(float));
     }
-    for (int t = 0; t < T; t++) {
-        float* dte = g->tok_emb + (size_t)c->toks[t] * (size_t)d;
-        const float* dxt = dx + (size_t)t * (size_t)d;
-        for (int i = 0; i < d; i++) dte[i] += dxt[i];
+    if (g->tok_emb) {
+        for (int t = 0; t < T; t++) {
+            float* dte = g->tok_emb + (size_t)c->toks[t] * (size_t)d;
+            const float* dxt = dx + (size_t)t * (size_t)d;
+            for (int i = 0; i < d; i++) dte[i] += dxt[i];
+        }
+    } else {
+        memcpy(c->x_out, dx, (size_t)T * (size_t)d * sizeof(float));
     }
     free(du); free(dx); free(dx_prev); free(dq); free(dk); free(dv);
     free(dqr); free(dkr); free(dnx); free(dao); free(dglu); free(dg1); free(dg3); free(dp); free(dsc);

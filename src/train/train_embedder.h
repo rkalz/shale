@@ -3,46 +3,20 @@
 
 /* Pure ISO C99 + multi-threaded AVX2 trainer for Shale's bidirectional contrastive
  * embedder (.silemb v1). ZERO PyTorch, ZERO external ML libraries, ZERO external weights.
- * Loss: symmetric in-batch InfoNCE + Matryoshka (d/2 & d) + STE binary sign reg. */
+ * Loss: symmetric in-batch InfoNCE + Matryoshka (d/2 & d) + unit-sphere binary reg. */
 
-#include "runtime/rag_embed_data.h"
-#include "train/train_embedder_ops.h"
+#include "train/train_embedder_opt.h"
 
 typedef struct {
-    int   n_layers, d_model, n_heads, d_ff, max_seq, batch, n_iters, eval_every, n_threads;
-    float lr, wd, temp, mat_w, bin_w;
-    uint32_t seed;
+    int         n_layers, d_model, n_heads, d_ff, max_seq, batch, n_iters, eval_every, n_threads;
+    float       lr, wd, temp, mat_w, bin_w;
+    uint32_t    seed;
+    const char* resume_path;
 } SilEmbTrainCfg;
 
 static inline void sil_emb_zero_model(SilEmbModel* m) {
-    const SilEmbHeader* h = &m->hdr;
-    size_t L = (size_t)h->n_layers, d = (size_t)h->d_model, ff = (size_t)h->d_ff, V = (size_t)h->vocab_size;
-    memset(m->tok_emb, 0, V * d * sizeof(float));
-    memset(m->ln1, 0, L * d * sizeof(float));
-    memset(m->wq,  0, L * d * d * sizeof(float));
-    memset(m->wk,  0, L * d * d * sizeof(float));
-    memset(m->wv,  0, L * d * d * sizeof(float));
-    memset(m->wo,  0, L * d * d * sizeof(float));
-    memset(m->ln2, 0, L * d * sizeof(float));
-    memset(m->w1,  0, L * ff * d * sizeof(float));
-    memset(m->w3,  0, L * ff * d * sizeof(float));
-    memset(m->w2,  0, L * d * ff * sizeof(float));
-    memset(m->ln_f, 0, d * sizeof(float));
-}
-
-static inline void sil_emb_accum_model(SilEmbModel* dst, const SilEmbModel* src) {
-    const SilEmbHeader* h = &dst->hdr;
-    size_t L = (size_t)h->n_layers, d = (size_t)h->d_model, ff = (size_t)h->d_ff, V = (size_t)h->vocab_size;
-    for (size_t i = 0; i < V * d; i++) dst->tok_emb[i] += src->tok_emb[i];
-    for (size_t i = 0; i < L * d; i++) { dst->ln1[i] += src->ln1[i]; dst->ln2[i] += src->ln2[i]; }
-    for (size_t i = 0; i < L * d * d; i++) {
-        dst->wq[i] += src->wq[i]; dst->wk[i] += src->wk[i];
-        dst->wv[i] += src->wv[i]; dst->wo[i] += src->wo[i];
-    }
-    for (size_t i = 0; i < L * ff * d; i++) {
-        dst->w1[i] += src->w1[i]; dst->w3[i] += src->w3[i]; dst->w2[i] += src->w2[i];
-    }
-    for (size_t i = 0; i < d; i++) dst->ln_f[i] += src->ln_f[i];
+    memset(m->tok_emb, 0, (size_t)m->hdr.vocab_size * (size_t)m->hdr.d_model * sizeof(float));
+    sil_emb_zero_layers(m);
 }
 
 static inline SilEmbModel* sil_emb_clone_zero(const SilEmbModel* src) {
@@ -53,60 +27,23 @@ static inline SilEmbModel* sil_emb_clone_zero(const SilEmbModel* src) {
     return z;
 }
 
-static inline float sil_emb_grad_norm_sq(const SilEmbModel* g) {
-    const SilEmbHeader* h = &g->hdr;
-    size_t L = (size_t)h->n_layers, d = (size_t)h->d_model, ff = (size_t)h->d_ff, V = (size_t)h->vocab_size;
-    double ss = 0.0;
-    for (size_t i = 0; i < V * d; i++) ss += (double)g->tok_emb[i] * g->tok_emb[i];
-    for (size_t i = 0; i < L * d; i++) ss += (double)g->ln1[i] * g->ln1[i] + (double)g->ln2[i] * g->ln2[i];
-    for (size_t i = 0; i < L * d * d; i++) {
-        ss += (double)g->wq[i] * g->wq[i] + (double)g->wk[i] * g->wk[i]
-            + (double)g->wv[i] * g->wv[i] + (double)g->wo[i] * g->wo[i];
-    }
-    for (size_t i = 0; i < L * ff * d; i++) {
-        ss += (double)g->w1[i] * g->w1[i] + (double)g->w3[i] * g->w3[i] + (double)g->w2[i] * g->w2[i];
-    }
-    for (size_t i = 0; i < d; i++) ss += (double)g->ln_f[i] * g->ln_f[i];
-    return (float)ss;
+static inline uint32_t sil_emb_xorshift32(uint32_t* st) {
+    uint32_t x = *st;
+    x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+    *st = x;
+    return x;
 }
 
-static inline void sil_emb_adamw_buf(float* w, const float* g, float* m1, float* m2,
-                                     size_t n, float lr, float wd, float bc1, float bc2, float gscale) {
-    const float b1 = 0.9f, b2 = 0.999f, eps = 1e-8f;
-    for (size_t i = 0; i < n; i++) {
-        float gi = g[i] * gscale;
-        m1[i] = b1 * m1[i] + (1.0f - b1) * gi;
-        m2[i] = b2 * m2[i] + (1.0f - b2) * gi * gi;
-        float mh = m1[i] / bc1;
-        float vh = m2[i] / bc2;
-        if (wd > 0.0f) w[i] *= (1.0f - lr * wd);
-        w[i] -= lr * mh / (sqrtf(vh) + eps);
+static inline void sil_emb_shuffle_u32(uint32_t* arr, uint32_t n, uint32_t* rng) {
+    for (uint32_t i = n; i > 1u; i--) {
+        uint32_t j = sil_emb_xorshift32(rng) % i;
+        uint32_t tmp = arr[i - 1u];
+        arr[i - 1u] = arr[j];
+        arr[j] = tmp;
     }
 }
 
-static inline void sil_emb_adamw_update(SilEmbModel* m, const SilEmbModel* g,
-                                        SilEmbModel* a1, SilEmbModel* a2,
-                                        int iter_idx, float lr, float wd, float max_norm) {
-    float gnorm = sqrtf(sil_emb_grad_norm_sq(g));
-    float gs = (max_norm > 0.0f && gnorm > max_norm) ? (max_norm / gnorm) : 1.0f;
-    float bc1 = 1.0f - powf(0.9f, (float)iter_idx);
-    float bc2 = 1.0f - powf(0.999f, (float)iter_idx);
-    const SilEmbHeader* h = &m->hdr;
-    size_t L = (size_t)h->n_layers, d = (size_t)h->d_model, ff = (size_t)h->d_ff, V = (size_t)h->vocab_size;
-    sil_emb_adamw_buf(m->tok_emb, g->tok_emb, a1->tok_emb, a2->tok_emb, V * d, lr, wd, bc1, bc2, gs);
-    sil_emb_adamw_buf(m->ln1, g->ln1, a1->ln1, a2->ln1, L * d, lr, 0.0f, bc1, bc2, gs);
-    sil_emb_adamw_buf(m->ln2, g->ln2, a1->ln2, a2->ln2, L * d, lr, 0.0f, bc1, bc2, gs);
-    sil_emb_adamw_buf(m->ln_f, g->ln_f, a1->ln_f, a2->ln_f, d, lr, 0.0f, bc1, bc2, gs);
-    sil_emb_adamw_buf(m->wq, g->wq, a1->wq, a2->wq, L * d * d, lr, wd, bc1, bc2, gs);
-    sil_emb_adamw_buf(m->wk, g->wk, a1->wk, a2->wk, L * d * d, lr, wd, bc1, bc2, gs);
-    sil_emb_adamw_buf(m->wv, g->wv, a1->wv, a2->wv, L * d * d, lr, wd, bc1, bc2, gs);
-    sil_emb_adamw_buf(m->wo, g->wo, a1->wo, a2->wo, L * d * d, lr, wd, bc1, bc2, gs);
-    sil_emb_adamw_buf(m->w1, g->w1, a1->w1, a2->w1, L * ff * d, lr, wd, bc1, bc2, gs);
-    sil_emb_adamw_buf(m->w3, g->w3, a1->w3, a2->w3, L * ff * d, lr, wd, bc1, bc2, gs);
-    sil_emb_adamw_buf(m->w2, g->w2, a1->w2, a2->w2, L * d * ff, lr, wd, bc1, bc2, gs);
-}
-
-/* Symmetric InfoNCE + optional Matryoshka (d/2) + optional STE binary reg. */
+/* Symmetric InfoNCE + optional Matryoshka (d/2) + optional unit-sphere binary reg. */
 static inline float sil_emb_infonce_grad(const float* Q, const float* P, int B, int d,
                                          float temp, float weight, float* dQ, float* dP) {
     float inv_t = 1.0f / temp;
@@ -193,88 +130,57 @@ static inline float sil_emb_batch_loss_and_grads(const SilEmbCache* qcs, const S
         free(Qm); free(Pm); free(dQm); free(dPm); free(nq); free(np);
     }
     if (bin_w > 0.0f) {
-        float bs = 2.0f * bin_w / (float)(B * d);
+        float inv_sd = 1.0f / sqrtf((float)d);
+        float bw = bin_w / (float)B;
+        float bs = 2.0f * bw;
         for (int i = 0; i < B * d; i++) {
-            float sq = (Q[i] >= 0.0f) ? 1.0f : -1.0f;
-            float sp = (P[i] >= 0.0f) ? 1.0f : -1.0f;
-            loss += (bin_w / (float)(B * d)) * ((Q[i] - sq) * (Q[i] - sq) + (P[i] - sp) * (P[i] - sp));
-            dQ[i] += bs * (Q[i] - sq);
-            dP[i] += bs * (P[i] - sp);
+            float sq = (Q[i] >= 0.0f) ? inv_sd : -inv_sd;
+            float sp = (P[i] >= 0.0f) ? inv_sd : -inv_sd;
+            float eq = Q[i] - sq, ep = P[i] - sp;
+            loss += bw * (eq * eq + ep * ep);
+            dQ[i] += bs * eq;
+            dP[i] += bs * ep;
         }
     }
     free(Q); free(P);
     return loss;
 }
 
-typedef struct {
-    const SilEmbModel* m;
-    const SilEmbCache* qcs;
-    const SilEmbCache* pcs;
-    const float*       dQ;
-    const float*       dP;
-    SilEmbModel*       grad;
-    int                B, d, tid, n_thr;
-} SilEmbBwdCtx;
-
-static inline void sil_emb_bwd_range(SilEmbBwdCtx* c) {
-    sil_emb_zero_model(c->grad);
-    for (int i = c->tid; i < c->B; i += c->n_thr) {
-        sil_emb_bwd_cache(c->m, &c->qcs[i], c->dQ + (size_t)i * (size_t)c->d, c->grad);
-        sil_emb_bwd_cache(c->m, &c->pcs[i], c->dP + (size_t)i * (size_t)c->d, c->grad);
+static inline float sil_emb_max_diff_model(const SilEmbModel* a, const SilEmbModel* b) {
+    const SilEmbHeader* h = &a->hdr;
+    size_t L = (size_t)h->n_layers, d = (size_t)h->d_model, ff = (size_t)h->d_ff, V = (size_t)h->vocab_size;
+    float mx = 0.0f, df;
+    for (size_t i = 0; i < V * d; i++) if ((df = fabsf(a->tok_emb[i] - b->tok_emb[i])) > mx) mx = df;
+    for (size_t i = 0; i < L * d; i++) {
+        if ((df = fabsf(a->ln1[i] - b->ln1[i])) > mx) mx = df;
+        if ((df = fabsf(a->ln2[i] - b->ln2[i])) > mx) mx = df;
     }
-}
-
-#if !defined(SIL_SINGLE_THREAD)
-static SilThreadRet SIL_THREAD_CALL sil_emb_bwd_worker(void* arg) {
-    sil_emb_bwd_range((SilEmbBwdCtx*)arg);
-    return 0;
-}
-#endif
-
-static inline void sil_emb_eval_mrr(const SilEmbModel* m, const SilEmbDataSet* val, int max_n,
-                                    float* out_mrr10, float* out_r1) {
-    int N = (int)val->hdr.n_pairs;
-    if (max_n > 0 && N > max_n) N = max_n;
-    if (N <= 1) { *out_mrr10 = 0.0f; *out_r1 = 0.0f; return; }
-    int d = m->hdr.d_model, ms = (int)val->hdr.max_seq;
-    float* Q = (float*)malloc((size_t)N * (size_t)d * sizeof(float));
-    float* P = (float*)malloc((size_t)N * (size_t)d * sizeof(float));
-    int32_t* tok = (int32_t*)malloc((size_t)ms * sizeof(int32_t));
-    if (!Q || !P || !tok) { free(Q); free(P); free(tok); *out_mrr10 = 0.0f; *out_r1 = 0.0f; return; }
-    for (int i = 0; i < N; i++) {
-        const uint16_t* r = val->data + (size_t)i * val->rec_u16;
-        int nq = r[0], np = r[1];
-        if (nq > ms) nq = ms;
-        if (np > ms) np = ms;
-        for (int k = 0; k < nq; k++) tok[k] = (int32_t)r[2 + k];
-        sil_emb_encode_tokens(m, tok, nq > 0 ? nq : 1, Q + (size_t)i * (size_t)d);
-        for (int k = 0; k < np; k++) tok[k] = (int32_t)r[2 + ms + k];
-        sil_emb_encode_tokens(m, tok, np > 0 ? np : 1, P + (size_t)i * (size_t)d);
+    for (size_t i = 0; i < L * d * d; i++) {
+        if ((df = fabsf(a->wq[i] - b->wq[i])) > mx) mx = df;
+        if ((df = fabsf(a->wk[i] - b->wk[i])) > mx) mx = df;
+        if ((df = fabsf(a->wv[i] - b->wv[i])) > mx) mx = df;
+        if ((df = fabsf(a->wo[i] - b->wo[i])) > mx) mx = df;
     }
-    float mrr = 0.0f, r1 = 0.0f;
-    for (int i = 0; i < N; i++) {
-        float gold = 0.0f;
-        for (int k = 0; k < d; k++) gold += Q[i * d + k] * P[i * d + k];
-        int rank = 1;
-        for (int j = 0; j < N; j++) {
-            if (j == i) continue;
-            float s = 0.0f;
-            for (int k = 0; k < d; k++) s += Q[i * d + k] * P[j * d + k];
-            if (s >= gold) rank++;
-        }
-        if (rank == 1) r1 += 1.0f;
-        if (rank <= 10) mrr += 1.0f / (float)rank;
+    for (size_t i = 0; i < L * ff * d; i++) {
+        if ((df = fabsf(a->w1[i] - b->w1[i])) > mx) mx = df;
+        if ((df = fabsf(a->w3[i] - b->w3[i])) > mx) mx = df;
+        if ((df = fabsf(a->w2[i] - b->w2[i])) > mx) mx = df;
     }
-    free(Q); free(P); free(tok);
-    *out_mrr10 = mrr / (float)N;
-    *out_r1 = r1 / (float)N;
+    for (size_t i = 0; i < d; i++) if ((df = fabsf(a->ln_f[i] - b->ln_f[i])) > mx) mx = df;
+    return mx;
 }
 
 static inline int sil_emb_train_self_test(void) {
-    printf("  [GRAD-CHECK] Running central finite-difference + synthetic overfit checks...\n");
+    printf("  [GRAD-CHECK] Running central finite-diff + overfit + MT/ST parity checks...\n");
     SilEmbModel* m = sil_emb_create_synthetic(2, 16, 2, 32, 64, 16, 99u);
     SilEmbModel* g = sil_emb_clone_zero(m);
-    if (!m || !g) { sil_emb_free(m); sil_emb_free(g); return 1; }
+    SilEmbModel* g_mt = sil_emb_clone_zero(m);
+    SilEmbModel* tw[4];
+    for (int t = 0; t < 4; t++) tw[t] = m ? sil_emb_clone_layer_grads(m) : NULL;
+    if (!m || !g || !g_mt || !tw[0] || !tw[1] || !tw[2] || !tw[3]) {
+        for (int t = 0; t < 4; t++) sil_emb_free(tw[t]);
+        sil_emb_free(m); sil_emb_free(g); sil_emb_free(g_mt); return 1;
+    }
     int32_t qt[2][4] = { { 3, 7, 11, 15 }, { 21, 25, 29, 33 } };
     int32_t pt[2][4] = { { 4, 8, 12, 16 }, { 22, 26, 30, 34 } };
     SilEmbCache qcs[2], pcs[2];
@@ -283,7 +189,7 @@ static inline int sil_emb_train_self_test(void) {
         sil_emb_fwd_cache(m, qt[i], 4, &qcs[i]);
         sil_emb_fwd_cache(m, pt[i], 4, &pcs[i]);
     }
-    (void)sil_emb_batch_loss_and_grads(qcs, pcs, 2, 16, 0.1f, 0.5f, 0.0f, dQ, dP);
+    (void)sil_emb_batch_loss_and_grads(qcs, pcs, 2, 16, 0.1f, 0.5f, 0.05f, dQ, dP);
     for (int i = 0; i < 2; i++) {
         sil_emb_bwd_cache(m, &qcs[i], dQ + i * 16, g);
         sil_emb_bwd_cache(m, &pcs[i], dP + i * 16, g);
@@ -293,15 +199,14 @@ static inline int sil_emb_train_self_test(void) {
     float* ptrs[4] = { &m->tok_emb[3 * 16 + 2], &m->wq[5], &m->w1[7], &m->ln_f[1] };
     float  agrs[4] = { g->tok_emb[3 * 16 + 2],  g->wq[5],  g->w1[7],  g->ln_f[1] };
     for (int p = 0; p < 4; p++) {
-        float orig = *ptrs[p];
-        float lp = 0.0f, lm = 0.0f;
+        float orig = *ptrs[p], lp = 0.0f, lm = 0.0f;
         for (int sg = -1; sg <= 1; sg += 2) {
             *ptrs[p] = orig + (float)sg * eps;
             for (int i = 0; i < 2; i++) {
                 sil_emb_fwd_cache(m, qt[i], 4, &qcs[i]);
                 sil_emb_fwd_cache(m, pt[i], 4, &pcs[i]);
             }
-            float lv = sil_emb_batch_loss_and_grads(qcs, pcs, 2, 16, 0.1f, 0.5f, 0.0f, dQ, dP);
+            float lv = sil_emb_batch_loss_and_grads(qcs, pcs, 2, 16, 0.1f, 0.5f, 0.05f, dQ, dP);
             for (int i = 0; i < 2; i++) { sil_emb_cache_free(&qcs[i]); sil_emb_cache_free(&pcs[i]); }
             if (sg > 0) lp = lv; else lm = lv;
         }
@@ -315,34 +220,58 @@ static inline int sil_emb_train_self_test(void) {
     printf("  [%s] finite-diff gradient check (tok_emb,wq,w1,ln_f) | max_rel_err=%.2e\n",
            ok_grad ? "PASS" : "FAIL", max_rel);
 
+    /* MT (nt=4, sparse tok_emb) vs ST (direct tok_emb) gradient parity check */
+    SilEmbCache pq[8], pp[8];
+    float pdQ[128], pdP[128];
+    uint8_t seen[64] = { 0 };
+    int32_t touched[64];
+    int n_touched = 0;
+    sil_emb_zero_model(g);
+    sil_emb_zero_model(g_mt);
+    for (int i = 0; i < 8; i++) {
+        int32_t q8[4] = { 1 + i * 3, 2 + i * 3, 3 + i * 3, 4 + i * 3 };
+        int32_t p8[4] = { 30 + i * 3, 31 + i * 3, 32 + i * 3, 33 + i * 3 };
+        sil_emb_fwd_cache(m, q8, 4, &pq[i]);
+        sil_emb_fwd_cache(m, p8, 4, &pp[i]);
+    }
+    (void)sil_emb_batch_loss_and_grads(pq, pp, 8, 16, 0.1f, 0.5f, 0.05f, pdQ, pdP);
+    for (int i = 0; i < 8; i++) {
+        sil_emb_bwd_cache(m, &pq[i], pdQ + i * 16, g);
+        sil_emb_bwd_cache(m, &pp[i], pdP + i * 16, g);
+    }
+    sil_emb_bwd_batch_mt(m, pq, pp, pdQ, pdP, 8, g_mt, tw, 4, seen, touched, &n_touched);
+    for (int i = 0; i < 8; i++) { sil_emb_cache_free(&pq[i]); sil_emb_cache_free(&pp[i]); }
+    float mt_diff = sil_emb_max_diff_model(g, g_mt);
+    int ok_mt = (mt_diff < 1e-5f);
+    printf("  [%s] MT(4 thr) vs ST sparse grad parity | max_abs_diff=%.2e touched=%d\n",
+           ok_mt ? "PASS" : "FAIL", mt_diff, n_touched);
+
     /* 8-pair synthetic contrastive overfit check */
     SilEmbModel* a1 = sil_emb_clone_zero(m);
     SilEmbModel* a2 = sil_emb_clone_zero(m);
-    SilEmbCache oq[8], op[8];
-    float odQ[128], odP[128], l_init = 0.0f, l_end = 0.0f;
+    float l_init = 0.0f, l_end = 0.0f;
     for (int it = 1; it <= 30; it++) {
         sil_emb_zero_model(g);
         for (int i = 0; i < 8; i++) {
             int32_t q8[4] = { 1 + i * 3, 2 + i * 3, 3 + i * 3, 4 + i * 3 };
             int32_t p8[4] = { 30 + i * 3, 31 + i * 3, 32 + i * 3, 33 + i * 3 };
-            sil_emb_fwd_cache(m, q8, 4, &oq[i]);
-            sil_emb_fwd_cache(m, p8, 4, &op[i]);
+            sil_emb_fwd_cache(m, q8, 4, &pq[i]);
+            sil_emb_fwd_cache(m, p8, 4, &pp[i]);
         }
-        float lv = sil_emb_batch_loss_and_grads(oq, op, 8, 16, 0.1f, 0.5f, 0.05f, odQ, odP);
+        float lv = sil_emb_batch_loss_and_grads(pq, pp, 8, 16, 0.1f, 0.5f, 0.05f, pdQ, pdP);
         if (it == 1) l_init = lv;
         l_end = lv;
-        for (int i = 0; i < 8; i++) {
-            sil_emb_bwd_cache(m, &oq[i], odQ + i * 16, g);
-            sil_emb_bwd_cache(m, &op[i], odP + i * 16, g);
-            sil_emb_cache_free(&oq[i]); sil_emb_cache_free(&op[i]);
-        }
-        sil_emb_adamw_update(m, g, a1, a2, it, 0.03f, 0.0f, 1.0f);
+        sil_emb_bwd_batch_mt(m, pq, pp, pdQ, pdP, 8, g, tw, 4, seen, touched, &n_touched);
+        for (int i = 0; i < 8; i++) { sil_emb_cache_free(&pq[i]); sil_emb_cache_free(&pp[i]); }
+        sil_emb_adamw_update_mt(m, g, a1, a2, touched, n_touched, it, 0.03f, 0.0f, 1.0f, 2);
+        sil_emb_zero_touched_tok(g->tok_emb, 16, seen, touched, n_touched);
     }
     int ok_ovf = (l_end < 0.25f * l_init);
     printf("  [%s] synthetic 8-pair InfoNCE overfit | init=%.3f final=%.3f\n",
            ok_ovf ? "PASS" : "FAIL", l_init, l_end);
-    sil_emb_free(m); sil_emb_free(g); sil_emb_free(a1); sil_emb_free(a2);
-    return (ok_grad && ok_ovf) ? 0 : 1;
+    for (int t = 0; t < 4; t++) sil_emb_free(tw[t]);
+    sil_emb_free(m); sil_emb_free(g); sil_emb_free(g_mt); sil_emb_free(a1); sil_emb_free(a2);
+    return (ok_grad && ok_mt && ok_ovf) ? 0 : 1;
 }
 
 static inline int sil_emb_train_run(const char* train_bin, const char* val_bin,
@@ -358,79 +287,89 @@ static inline int sil_emb_train_run(const char* train_bin, const char* val_bin,
     int B = (cfg->batch > 0 && (uint32_t)cfg->batch <= tr.hdr.n_pairs) ? cfg->batch : 16;
     int nt = (cfg->n_threads > 0) ? cfg->n_threads : 1;
     if (nt > 32) nt = 32;
-    SilEmbModel* m = sil_emb_create_synthetic(cfg->n_layers, cfg->d_model, cfg->n_heads, cfg->d_ff, vsz, ms, cfg->seed);
+    SilEmbModel* m = NULL;
+    if (cfg->resume_path && cfg->resume_path[0]) {
+        m = sil_emb_load(cfg->resume_path);
+        if (!m || m->hdr.vocab_size != vsz || m->hdr.max_seq < ms) {
+            fprintf(stderr, "[EMB-TRAIN] Invalid --resume checkpoint: %s\n", cfg->resume_path);
+            sil_emb_free(m); sil_embd_free(&tr); if (has_val) sil_embd_free(&va);
+            return 1;
+        }
+        ms = (ms < m->hdr.max_seq) ? ms : m->hdr.max_seq;
+        printf("[EMB-TRAIN] Resumed %s (L=%d d=%d h=%d ff=%d)\n",
+               cfg->resume_path, m->hdr.n_layers, m->hdr.d_model, m->hdr.n_heads, m->hdr.d_ff);
+    } else {
+        m = sil_emb_create_synthetic(cfg->n_layers, cfg->d_model, cfg->n_heads, cfg->d_ff, vsz, ms, cfg->seed);
+    }
+    int dm = m ? m->hdr.d_model : cfg->d_model;
     SilEmbModel* g = m ? sil_emb_clone_zero(m) : NULL;
     SilEmbModel* a1 = m ? sil_emb_clone_zero(m) : NULL;
     SilEmbModel* a2 = m ? sil_emb_clone_zero(m) : NULL;
     SilEmbModel* tg[32];
     memset(tg, 0, sizeof(tg));
-    if (!m || !g || !a1 || !a2) {
+    int tw_ok = 1;
+    if (m) { for (int t = 0; t < nt; t++) { tg[t] = sil_emb_clone_layer_grads(m); if (!tg[t]) tw_ok = 0; } }
+    uint32_t* perm = (uint32_t*)malloc((size_t)tr.hdr.n_pairs * sizeof(uint32_t));
+    uint32_t* bidx = (uint32_t*)malloc((size_t)B * sizeof(uint32_t));
+    uint8_t* seen = (uint8_t*)calloc((size_t)vsz, 1u);
+    int32_t* touched = (int32_t*)malloc((size_t)vsz * sizeof(int32_t));
+    SilEmbCache* qcs = (SilEmbCache*)calloc((size_t)B, sizeof(SilEmbCache));
+    SilEmbCache* pcs = (SilEmbCache*)calloc((size_t)B, sizeof(SilEmbCache));
+    float* dQ = (float*)calloc((size_t)B * (size_t)dm, sizeof(float));
+    float* dP = (float*)calloc((size_t)B * (size_t)dm, sizeof(float));
+    if (!m || !g || !a1 || !a2 || !tw_ok || !perm || !bidx || !seen || !touched || !qcs || !pcs || !dQ || !dP) {
+        for (int t = 0; t < nt; t++) sil_emb_free(tg[t]);
+        free(perm); free(bidx); free(seen); free(touched); free(qcs); free(pcs); free(dQ); free(dP);
         sil_emb_free(m); sil_emb_free(g); sil_emb_free(a1); sil_emb_free(a2);
         sil_embd_free(&tr); if (has_val) sil_embd_free(&va);
         return 1;
     }
-    for (int t = 0; t < nt; t++) tg[t] = (t == 0) ? g : sil_emb_clone_zero(m);
-    SilEmbCache* qcs = (SilEmbCache*)calloc((size_t)B, sizeof(SilEmbCache));
-    SilEmbCache* pcs = (SilEmbCache*)calloc((size_t)B, sizeof(SilEmbCache));
-    float* dQ = (float*)calloc((size_t)B * (size_t)cfg->d_model, sizeof(float));
-    float* dP = (float*)calloc((size_t)B * (size_t)cfg->d_model, sizeof(float));
-    int32_t* tok = (int32_t*)calloc((size_t)ms, sizeof(int32_t));
     uint32_t rng = cfg->seed ? cfg->seed : 2026u;
-    float best_mrr = -1.0f;
-    int warmup = (cfg->n_iters / 10 > 0) ? (cfg->n_iters / 10) : 1;
+    for (uint32_t i = 0; i < tr.hdr.n_pairs; i++) perm[i] = i;
+    sil_emb_shuffle_u32(perm, tr.hdr.n_pairs, &rng);
+    uint32_t cursor = 0u;
+    int epoch = 1, warmup = (cfg->n_iters / 20 > 0) ? (cfg->n_iters / 20) : 1;
+    if (warmup > 200) warmup = 200;
+    float best_mrr = -1.0f, min_lr = cfg->lr * 0.05f;
     double t0 = sil_now_sec();
-    printf("[EMB-TRAIN] Pure C99 | L=%d d=%d h=%d ff=%d V=%d S=%d | B=%d iters=%d thr=%d | tr=%u va=%u\n",
-           cfg->n_layers, cfg->d_model, cfg->n_heads, cfg->d_ff, vsz, ms, B, cfg->n_iters, nt,
+    printf("[EMB-TRAIN] Pure C99 AVX2 | L=%d d=%d h=%d ff=%d V=%d S=%d | B=%d iters=%d thr=%d | lr=%.2e wd=%.3f temp=%.3f mat=%.2f bin=%.2f | tr=%u va=%u\n",
+           m->hdr.n_layers, dm, m->hdr.n_heads, m->hdr.d_ff, vsz, ms, B, cfg->n_iters, nt,
+           cfg->lr, cfg->wd, cfg->temp, cfg->mat_w, cfg->bin_w,
            tr.hdr.n_pairs, has_val ? va.hdr.n_pairs : 0u);
+    fflush(stdout);
     for (int it = 1; it <= cfg->n_iters; it++) {
         float lr_now = (it <= warmup)
             ? (cfg->lr * (float)it / (float)warmup)
-            : (cfg->lr * 0.5f * (1.0f + cosf(3.14159265f * (float)(it - warmup) / (float)(cfg->n_iters - warmup + 1))));
-        for (int i = 0; i < B; i++) {
-            rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
-            uint32_t idx = rng % tr.hdr.n_pairs;
-            const uint16_t* r = tr.data + (size_t)idx * tr.rec_u16;
-            int nq = (r[0] > ms) ? ms : (r[0] > 0 ? r[0] : 1);
-            int np = (r[1] > ms) ? ms : (r[1] > 0 ? r[1] : 1);
-            for (int k = 0; k < nq; k++) tok[k] = (int32_t)r[2 + k];
-            sil_emb_fwd_cache(m, tok, nq, &qcs[i]);
-            for (int k = 0; k < np; k++) tok[k] = (int32_t)r[2 + tr.hdr.max_seq + k];
-            sil_emb_fwd_cache(m, tok, np, &pcs[i]);
+            : (min_lr + 0.5f * (cfg->lr - min_lr) *
+               (1.0f + cosf(3.14159265f * (float)(it - warmup) / (float)(cfg->n_iters - warmup + 1))));
+        if (cursor + (uint32_t)B > tr.hdr.n_pairs) {
+            sil_emb_shuffle_u32(perm, tr.hdr.n_pairs, &rng);
+            cursor = 0u;
+            epoch++;
         }
-        float loss = sil_emb_batch_loss_and_grads(qcs, pcs, B, cfg->d_model, cfg->temp, cfg->mat_w, cfg->bin_w, dQ, dP);
-#if !defined(SIL_SINGLE_THREAD)
-        if (nt > 1) {
-            SilEmbBwdCtx ctxs[32];
-            SilThread ths[32];
-            for (int t = 0; t < nt; t++) {
-                ctxs[t].m = m; ctxs[t].qcs = qcs; ctxs[t].pcs = pcs; ctxs[t].dQ = dQ; ctxs[t].dP = dP;
-                ctxs[t].grad = tg[t]; ctxs[t].B = B; ctxs[t].d = cfg->d_model; ctxs[t].tid = t; ctxs[t].n_thr = nt;
-                ths[t] = sil_thread_create(sil_emb_bwd_worker, &ctxs[t]);
-            }
-            for (int t = 0; t < nt; t++) sil_thread_join(ths[t]);
-            for (int t = 1; t < nt; t++) sil_emb_accum_model(g, tg[t]);
-        } else
-#endif
-        {
-            SilEmbBwdCtx c0 = { m, qcs, pcs, dQ, dP, g, B, cfg->d_model, 0, 1 };
-            sil_emb_bwd_range(&c0);
-        }
+        for (int i = 0; i < B; i++) bidx[i] = perm[cursor++];
+        sil_emb_fwd_batch_mt(m, &tr, bidx, qcs, pcs, B, ms, nt);
+        float loss = sil_emb_batch_loss_and_grads(qcs, pcs, B, dm, cfg->temp, cfg->mat_w, cfg->bin_w, dQ, dP);
+        int n_touched = 0;
+        sil_emb_bwd_batch_mt(m, qcs, pcs, dQ, dP, B, g, tg, nt, seen, touched, &n_touched);
         for (int i = 0; i < B; i++) { sil_emb_cache_free(&qcs[i]); sil_emb_cache_free(&pcs[i]); }
-        sil_emb_adamw_update(m, g, a1, a2, it, lr_now, cfg->wd, 1.0f);
+        sil_emb_adamw_update_mt(m, g, a1, a2, touched, n_touched, it, lr_now, cfg->wd, 1.0f, nt);
+        sil_emb_zero_touched_tok(g->tok_emb, dm, seen, touched, n_touched);
         if (it == 1 || it == cfg->n_iters || (cfg->eval_every > 0 && (it % cfg->eval_every) == 0)) {
             float mrr = 0.0f, r1 = 0.0f;
-            if (has_val) sil_emb_eval_mrr(m, &va, 128, &mrr, &r1);
-            printf("  [EMB-IT] %4d/%d | loss=%.4f | lr=%.2e | val_mrr10=%.4f r@1=%.3f | %.1fs\n",
-                   it, cfg->n_iters, loss, lr_now, mrr, r1, sil_now_sec() - t0);
+            if (has_val) sil_emb_eval_mrr_mt(m, &va, 500, nt, &mrr, &r1);
+            double dt = sil_now_sec() - t0;
+            printf("  [EMB-IT] %5d/%d ep=%d | loss=%.4f | lr=%.2e | val_mrr10=%.4f r@1=%.3f | %.2f it/s | %.1fs\n",
+                   it, cfg->n_iters, epoch, loss, lr_now, mrr, r1, (dt > 0.0) ? ((double)it / dt) : 0.0, dt);
             fflush(stdout);
             if (!has_val || mrr >= best_mrr) {
                 best_mrr = mrr;
-                sil_emb_save(m, out_path);
+                sil_emb_save_atomic(m, out_path);
             }
         }
     }
-    for (int t = 1; t < nt; t++) sil_emb_free(tg[t]);
-    free(qcs); free(pcs); free(dQ); free(dP); free(tok);
+    for (int t = 0; t < nt; t++) sil_emb_free(tg[t]);
+    free(perm); free(bidx); free(seen); free(touched); free(qcs); free(pcs); free(dQ); free(dP);
     sil_emb_free(m); sil_emb_free(g); sil_emb_free(a1); sil_emb_free(a2);
     sil_embd_free(&tr); if (has_val) sil_embd_free(&va);
     return 0;

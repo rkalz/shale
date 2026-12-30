@@ -348,7 +348,7 @@ int cli_cmd_tokenize_pairs(int argc, char** argv) {
 }
 
 int cli_cmd_train_embedder(int argc, char** argv) {
-    SilEmbTrainCfg cfg = { 4, 256, 4, 768, 64, 32, 2000, 200, 8, 3e-4f, 0.01f, 0.05f, 0.5f, 0.1f, 2026u };
+    SilEmbTrainCfg cfg = { 4, 256, 4, 768, 64, 32, 2000, 200, 8, 3e-4f, 0.01f, 0.05f, 0.5f, 0.1f, 2026u, NULL };
     for (int i = 5; i < argc; i++) {
         if (strcmp(argv[i], "--layers") == 0 && i + 1 < argc) cfg.n_layers = atoi(argv[++i]);
         else if (strcmp(argv[i], "--d-model") == 0 && i + 1 < argc) cfg.d_model = atoi(argv[++i]);
@@ -358,9 +358,14 @@ int cli_cmd_train_embedder(int argc, char** argv) {
         else if (strcmp(argv[i], "--batch") == 0 && i + 1 < argc) cfg.batch = atoi(argv[++i]);
         else if (strcmp(argv[i], "--iters") == 0 && i + 1 < argc) cfg.n_iters = atoi(argv[++i]);
         else if (strcmp(argv[i], "--lr") == 0 && i + 1 < argc) cfg.lr = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--wd") == 0 && i + 1 < argc) cfg.wd = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--temp") == 0 && i + 1 < argc) cfg.temp = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--mat-w") == 0 && i + 1 < argc) cfg.mat_w = (float)atof(argv[++i]);
+        else if (strcmp(argv[i], "--bin-w") == 0 && i + 1 < argc) cfg.bin_w = (float)atof(argv[++i]);
         else if (strcmp(argv[i], "--eval-every") == 0 && i + 1 < argc) cfg.eval_every = atoi(argv[++i]);
         else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) cfg.n_threads = atoi(argv[++i]);
         else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) cfg.seed = (uint32_t)strtoul(argv[++i], NULL, 10);
+        else if (strcmp(argv[i], "--resume") == 0 && i + 1 < argc) cfg.resume_path = argv[++i];
     }
     return sil_emb_train_run(argv[2], argv[3], argv[4], &cfg);
 }
