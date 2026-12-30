@@ -159,6 +159,7 @@ def main() -> int:
     ap.add_argument("--stages", default="posttrain", help="Comma-separated subset, 'posttrain', or 'all'")
     ap.add_argument("--cooldown-steps", type=int, default=2250)
     ap.add_argument("--cooldown-seq-len", type=int, default=4096)
+    ap.add_argument("--cooldown-batch", type=int, default=0, help="0 = auto (1 for S>=4096, 2 otherwise)")
     ap.add_argument("--cooldown-rope-theta", type=float, default=150000.0)
     ap.add_argument("--posttrain-rope-theta", type=float, default=0.0, help="0 = inherit --cooldown-rope-theta")
     ap.add_argument("--sft-steps", type=int, default=650)
@@ -281,12 +282,13 @@ def main() -> int:
         )
 
     if "cooldown" in stages:
+        cd_batch = args.cooldown_batch if args.cooldown_batch > 0 else (1 if args.cooldown_seq_len >= 4096 else 2)
         _run_cmd(
-            f"cooldown ({args.cooldown_steps} steps, sqrt_decay, S={args.cooldown_seq_len})",
+            f"cooldown ({args.cooldown_steps} steps, sqrt_decay, B={cd_batch}, S={args.cooldown_seq_len})",
             [
                 shale, "--train", w(str(anneal_tok)), w(str(bpe)), w(str(anneal_pfx)),
                 "--tok-cache", w(str(anneal_tok)),
-                "--size", "moe1.5b", "--batch", "2", "--seq-len", str(args.cooldown_seq_len), "--grad-accum", "16",
+                "--size", "moe1.5b", "--batch", str(cd_batch), "--seq-len", str(args.cooldown_seq_len), "--grad-accum", "16",
                 "--rope-theta", f"{args.cooldown_rope_theta:g}", "--steps", str(args.cooldown_steps),
                 "--eval-every", "250", "--ckpt-every", "250", "--ckpt-keep", "5",
                 "--eval-corpus", w(str(val_bal)),

@@ -122,6 +122,8 @@ struct VkTrCtx {
     uint32_t qfam = 0;
     VkPhysicalDeviceMemoryProperties mem_props = {};
     VkPhysicalDeviceProperties dev_props = {};
+    bool alloc_failed = false;
+    uint64_t alloc_bytes = 0;
 
     VkDescriptorSetLayout dsl_wmma = VK_NULL_HANDLE;
     VkPipelineLayout pl_wmma = VK_NULL_HANDLE;

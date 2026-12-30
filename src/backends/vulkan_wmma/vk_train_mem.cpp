@@ -52,7 +52,7 @@ bool VkTrCtx::alloc_buf(VkTBuf* b, VkDeviceSize sz, bool host_visible) {
     bci.size = sz;
     bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    if (vkCreateBuffer(dev, &bci, nullptr, &b->buf) != VK_SUCCESS) return false;
+    if (vkCreateBuffer(dev, &bci, nullptr, &b->buf) != VK_SUCCESS) { alloc_failed = true; return false; }
     VkMemoryRequirements mr = {};
     vkGetBufferMemoryRequirements(dev, b->buf, &mr);
     VkMemoryPropertyFlags flags = host_visible
@@ -63,10 +63,13 @@ bool VkTrCtx::alloc_buf(VkTBuf* b, VkDeviceSize sz, bool host_visible) {
     mai.allocationSize = mr.size;
     mai.memoryTypeIndex = find_mem(mr.memoryTypeBits, flags);
     if (vkAllocateMemory(dev, &mai, nullptr, &b->mem) != VK_SUCCESS) {
-        fprintf(stderr, "[VK-TRAIN] vkAllocateMemory FAILED (%llu bytes)\n", (unsigned long long)mr.size);
+        alloc_failed = true;
+        fprintf(stderr, "[VK-TRAIN] vkAllocateMemory FAILED (%llu bytes, total allocated=%.1f MB)\n",
+                (unsigned long long)mr.size, (double)alloc_bytes / (1024.0 * 1024.0));
         return false;
     }
     vkBindBufferMemory(dev, b->buf, b->mem, 0);
+    alloc_bytes += mr.size;
     return true;
 }
 
@@ -150,7 +153,7 @@ VkDescriptorSet VkTrCtx::get_ds(bool is_wmma, const VkTBuf* const* bufs, uint32_
 
 void VkTrCtx::free_buf(VkTBuf* b) {
     if (b->buf) { reset_ds_cache(); vkDestroyBuffer(dev, b->buf, nullptr); b->buf = VK_NULL_HANDLE; }
-    if (b->mem) { vkFreeMemory(dev, b->mem, nullptr); b->mem = VK_NULL_HANDLE; }
+    if (b->mem) { vkFreeMemory(dev, b->mem, nullptr); b->mem = VK_NULL_HANDLE; if (alloc_bytes >= b->bytes) alloc_bytes -= b->bytes; }
     b->bytes = 0;
 }
 
