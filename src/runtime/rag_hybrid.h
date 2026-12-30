@@ -290,4 +290,101 @@ static inline int sil_rag_rrf_fuse(
     return sil_rag_rrf_fuse_w(bm25_ids, n_bm25, dense_ids, n_dense, rrf_k, 1.0f, alpha, out_k, out_ids, out_scores);
 }
 
+static inline float sil_rag_cos_i8(
+    const int8_t* q_i8, float q_scale,
+    const int8_t* doc_i8, float doc_scale, int dim
+) {
+    int32_t dot = sil_rag_dot_i8(q_i8, doc_i8, dim);
+    return (float)dot * q_scale * doc_scale;
+}
+
+/* Score-aware hybrid fusion:
+ *   - BM25 pool (n_bm25 > 0): bm25_w * (bm_score / bm_max) + dense_w * max(0, cos)
+ *   - Global dense-only candidates: enter if n_bm25 == 0 (BM25 gated empty) or cos >= tau_rescue
+ * Preserves BM25 score margins and uses exact int8 cosine separation across the BM25 pool. */
+static inline int sil_rag_score_fuse(
+    const int32_t* bm25_ids, const float* bm25_scores, const float* bm25_cos, int n_bm25,
+    const int32_t* dense_ids, const float* dense_cos, int n_dense,
+    float bm25_w, float dense_w, float tau_rescue, float rescue_w,
+    int out_k, int32_t* out_ids, float* out_scores
+) {
+    if (out_k <= 0 || !out_ids) return 0;
+    int max_u = ((bm25_w > 0.0f) ? n_bm25 : 0) + ((dense_w > 0.0f) ? n_dense : 0);
+    if (max_u <= 0) return 0;
+    SilRagRankItem* fused = (SilRagRankItem*)malloc((size_t)max_u * sizeof(SilRagRankItem));
+    if (!fused) return 0;
+    int n_u = 0;
+    float bm_max = (bm25_w > 0.0f && n_bm25 > 0 && bm25_scores && bm25_scores[0] > 1e-6f) ? bm25_scores[0] : 1.0f;
+    if (bm25_w > 0.0f) {
+        for (int i = 0; i < n_bm25; i++) {
+            float c = (bm25_cos && bm25_cos[i] > 0.0f) ? bm25_cos[i] : 0.0f;
+            float bm_n = bm25_scores ? (bm25_scores[i] / bm_max) : 0.0f;
+            fused[n_u].doc_id = bm25_ids[i];
+            fused[n_u].score = bm25_w * bm_n + dense_w * c;
+            n_u++;
+        }
+    }
+    if (dense_w > 0.0f && dense_ids) {
+        int bm_empty = (bm25_w <= 0.0f || n_bm25 == 0);
+        for (int j = 0; j < n_dense; j++) {
+            int32_t d = dense_ids[j];
+            float c = dense_cos ? dense_cos[j] : 0.0f;
+            int dup = 0;
+            for (int i = 0; i < n_u; i++) { if (fused[i].doc_id == d) { dup = 1; break; } }
+            if (dup) continue;
+            if (bm_empty) {
+                fused[n_u].doc_id = d;
+                fused[n_u].score = (c > 0.0f) ? c : 0.0f;
+                n_u++;
+            } else if (c >= tau_rescue && rescue_w > 0.0f) {
+                fused[n_u].doc_id = d;
+                fused[n_u].score = rescue_w * (c - tau_rescue);
+                n_u++;
+            }
+        }
+    }
+    if (n_u > 1) qsort(fused, (size_t)n_u, sizeof(SilRagRankItem), sil_rag_rank_cmp_desc);
+    int keep = (n_u < out_k) ? n_u : out_k;
+    for (int i = 0; i < keep; i++) {
+        out_ids[i] = fused[i].doc_id;
+        if (out_scores) out_scores[i] = fused[i].score;
+    }
+    free(fused);
+    return keep;
+}
+
+static inline int sil_rag_hybrid_fuse_vecs(
+    int32_t n_docs, int dim,
+    const uint64_t* bin_vecs, const int8_t* int8_vecs, const float* int8_scales,
+    const float* q_vec,
+    const int32_t* bm_ids, const float* bm_scores, int nb,
+    float bm25_w, float alpha, float tau_rescue, float rescue_w,
+    uint32_t rrf_k, int use_rrf,
+    int out_k, int32_t* out_ids, float* out_scores
+) {
+    int32_t dn_ids[64];
+    float dn_cos[64];
+    int nd = (alpha > 0.0f) ? sil_rag_dense_search_bin_int8(
+        n_docs, dim, bin_vecs, int8_vecs, int8_scales, q_vec, 512, 64, dn_ids, dn_cos) : 0;
+    if (use_rrf || !int8_vecs || !int8_scales)
+        return sil_rag_rrf_fuse_w(bm_ids, nb, dn_ids, nd, rrf_k, bm25_w, alpha, out_k, out_ids, out_scores);
+    float bm_cos[64];
+    memset(bm_cos, 0, sizeof(bm_cos));
+    if (nb > 0 && alpha > 0.0f) {
+        int8_t* q_i8 = (int8_t*)malloc((size_t)dim);
+        if (q_i8) {
+            float q_sc = 0.0f;
+            sil_rag_quantize_int8(q_vec, dim, q_i8, &q_sc);
+            for (int i = 0; i < nb && i < 64; i++) {
+                int32_t d = bm_ids[i];
+                if (d >= 0 && d < n_docs)
+                    bm_cos[i] = sil_rag_cos_i8(q_i8, q_sc, int8_vecs + (size_t)d * (size_t)dim, int8_scales[d], dim);
+            }
+            free(q_i8);
+        }
+    }
+    return sil_rag_score_fuse(bm_ids, bm_scores, bm_cos, nb, dn_ids, dn_cos, nd,
+                              bm25_w, alpha, tau_rescue, rescue_w, out_k, out_ids, out_scores);
+}
+
 #endif

@@ -452,32 +452,35 @@ int sil_rag_query_hybrid(const SilRagIndex* idx, const char* query,
         return sil_rag_query(idx, query, top_k, out_buf, out_cap);
     }
 
-    float alpha = 1.0f, bm25_w = 1.0f;
+    float alpha = 0.5f, bm25_w = 1.0f, tau = 0.55f, rescue_w = 0.6f;
     uint32_t rrf_k = idx->rrf_k;
+    int use_rrf = 0;
 #if !defined(SIL_XBOX_UWP) && (!defined(WINAPI_FAMILY) || WINAPI_FAMILY == WINAPI_FAMILY_DESKTOP_APP)
     const char* ea = getenv("SIL_RAG_ALPHA");
     const char* eb = getenv("SIL_RAG_BM25_WEIGHT");
     const char* ek = getenv("SIL_RAG_RRF_K");
+    const char* et = getenv("SIL_RAG_TAU");
+    const char* er = getenv("SIL_RAG_RESCUE_W");
+    const char* ef = getenv("SIL_RAG_FUSION");
     if (ea && ea[0]) alpha = (float)atof(ea);
     if (eb && eb[0]) bm25_w = (float)atof(eb);
     if (ek && ek[0]) { int v = atoi(ek); if (v > 0) rrf_k = (uint32_t)v; }
+    if (et && et[0]) tau = (float)atof(et);
+    if (er && er[0]) rescue_w = (float)atof(er);
+    if (ef && strcmp(ef, "rrf") == 0) use_rrf = 1;
 #endif
-
     RagHit hb[64];
     int nb = 0;
     int32_t bm_ids[64];
+    float bm_sc[64];
     if (bm25_w > 0.0f) {
         rag_score_candidates(idx, query, hb, 64, &nb);
-        for (int i = 0; i < nb; i++) bm_ids[i] = hb[i].doc_id;
+        for (int i = 0; i < nb; i++) { bm_ids[i] = hb[i].doc_id; bm_sc[i] = hb[i].score; }
     }
-    int32_t dn_ids[64];
-    int nd = (alpha > 0.0f) ? sil_rag_dense_search_bin_int8(
-        idx->n_docs, (int)idx->vec_dim, idx->bin_vecs, idx->int8_vecs, idx->int8_scales,
-        q_vec, 512, 64, dn_ids, NULL) : 0;
-
     int32_t fused_ids[32];
     float fused_sc[32];
-    int nf = sil_rag_rrf_fuse_w(bm_ids, nb, dn_ids, nd, rrf_k, bm25_w, alpha, 32, fused_ids, fused_sc);
+    int nf = sil_rag_hybrid_fuse_vecs(idx->n_docs, (int)idx->vec_dim, idx->bin_vecs, idx->int8_vecs, idx->int8_scales,
+                                      q_vec, bm_ids, bm_sc, nb, bm25_w, alpha, tau, rescue_w, rrf_k, use_rrf, 32, fused_ids, fused_sc);
     RagHit pool[32];
     memset(pool, 0, sizeof(pool));
     for (int i = 0; i < nf; i++) { pool[i].doc_id = fused_ids[i]; pool[i].score = fused_sc[i]; }
