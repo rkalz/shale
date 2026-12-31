@@ -443,7 +443,7 @@ void SilD3d12PcState::record_forward_step(int32_t token, int32_t pos, int read_t
         }
     }
 
-    if (skip_lm) return;
+    if (skip_lm == 1) return;
 
     if (use_ar) dispatch_attnres(&ar_final, ar_n_comp, 0u, 0u, 0u, &x);
     dispatch_rmsnorm(&x, &rms_final, &xb, d, 1);
@@ -458,18 +458,19 @@ void SilD3d12PcState::record_forward_step(int32_t token, int32_t pos, int read_t
         sil_d3d12_pc_uav_barrier(cl);
     }
 
-    cl->SetPipelineState(pso_argmax);
-    uint32_t pam[16] = {
-        (uint32_t)cfg.vocab_size,
-        out_slot,
-        (temp > 0.0f) ? as_u32(temp) : 0u,
-        (min_p > 0.0f) ? as_u32(min_p) : 0u,
-        rng_seed
-    };
-    set_consts(pam);
-    set_srv(0, logits.va);
-    set_uav(0, out_tok.va);
-    cl->Dispatch(1, 1, 1);
-    sil_d3d12_pc_uav_barrier(cl);
+    if (skip_lm == 0) {
+        cl->SetPipelineState(pso_argmax);
+        uint32_t pam[16] = {
+            (uint32_t)cfg.vocab_size, out_slot,
+            (temp > 0.0f) ? as_u32(temp) : 0u,
+            (min_p > 0.0f) ? as_u32(min_p) : 0u,
+            rng_seed
+        };
+        set_consts(pam);
+        set_srv(0, logits.va);
+        set_uav(0, out_tok.va);
+        cl->Dispatch(1, 1, 1);
+        sil_d3d12_pc_uav_barrier(cl);
+    }
 }
 

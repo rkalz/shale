@@ -67,6 +67,7 @@ extern "C" SilD3d12PcState* d3d12_pc_state_create_kv(const SilModel* m, SilD3d12
     g->pso_gqa_attn_sieve  = load("gqa_attn_sieve_rdna3"); /* optional */
     g->pso_softcap         = load("softcap_rdna3");
     g->pso_argmax          = load("argmax_rdna3");
+    g->pso_score_lp_ent    = load("score_tok_lp_ent_rdna3"); /* optional */
     g->pso_moe_route       = load("moe_route_rdna3");
     g->pso_embed_batch     = load("embed_lookup_batch_rdna3");
     g->pso_rope_kv_batch   = load("rope_qk_kv_batch_rdna3");

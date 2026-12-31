@@ -73,10 +73,17 @@ static int fs_opsd_score_pass(SilEngine* eng, FsOpsdRow* rows, size_t n_rows, in
         }
         float* out_lp = is_priv ? rr->lp_prv : rr->lp_stu;
         float* out_h  = is_priv ? NULL : rr->h_norm;
-        for (int32_t j = 0; j < nr; j++) {
-            out_lp[j] = eval_compute_logprob_and_ranks(logits, V, rr->rtoks[j], NULL, NULL);
-            if (out_h) out_h[j] = sil_fs_opsd_norm_entropy(logits, V);
-            if (j + 1 < nr) sil_engine_forward_token(eng, rr->rtoks[j], pos++, logits);
+        if (nr > 0) {
+            out_lp[0] = eval_compute_logprob_and_ranks(logits, V, rr->rtoks[0], NULL, NULL);
+            if (out_h) out_h[0] = sil_fs_opsd_norm_entropy(logits, V);
+            if (nr > 1 && sil_engine_score_tokens(eng, rr->rtoks, rr->rtoks + 1, nr - 1, pos,
+                                                  out_lp + 1, out_h ? (out_h + 1) : NULL) != 0) {
+                for (int32_t j = 1; j < nr; j++) {
+                    sil_engine_forward_token(eng, rr->rtoks[j - 1], pos++, logits);
+                    out_lp[j] = eval_compute_logprob_and_ranks(logits, V, rr->rtoks[j], NULL, NULL);
+                    if (out_h) out_h[j] = sil_fs_opsd_norm_entropy(logits, V);
+                }
+            }
         }
         toks_done += (size_t)nr;
         if (((i + 1u) % 25u) == 0u || i + 1u == n_rows) {

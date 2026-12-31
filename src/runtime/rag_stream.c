@@ -161,7 +161,17 @@ static int rag_stream_read_cos_i8(const SilRagIndex* idx, int32_t doc_id, int di
     return 1;
 }
 
-/* Low-RAM streaming hybrid search: 256 KB chunked Hamming scan or IVF + on-demand int8 row seeks. */
+static int rag_stream_read_cos_bin(const SilRagIndex* idx, int32_t doc_id, int dim,
+                                   const uint64_t* q_bin, uint64_t* tmp, float* out_cos) {
+    size_t row_b = (size_t)(dim >> 6) * sizeof(uint64_t);
+    if (doc_id < 0 || doc_id >= idx->n_docs ||
+        rag_fseek64(idx->fp, idx->off_bin_vecs + (uint64_t)doc_id * row_b) != 0 ||
+        fread(tmp, 1, row_b, idx->fp) != row_b) return 0;
+    *out_cos = sil_rag_cos_bin(q_bin, tmp, dim);
+    return 1;
+}
+
+/* Low-RAM streaming hybrid search: 256 KB chunked Hamming scan or IVF + on-demand int8/bin row seeks. */
 int sil_rag_stream_hybrid_fuse(const SilRagIndex* idx, const float* q_vec,
                                const int32_t* bm_ids, const float* bm_sc, int nb,
                                float bm25_w, float alpha, float tau_rescue, float rescue_w,
@@ -172,16 +182,16 @@ int sil_rag_stream_hybrid_fuse(const SilRagIndex* idx, const float* q_vec,
     const int has_i8 = ((idx->vec_flags & SIL_RAG_VEC_HAS_INT8) && idx->off_int8_vecs > 0ULL && idx->off_int8_scales > 0ULL);
     const int coarse_k = (idx->n_docs < 512) ? idx->n_docs : 512;
     const int nd_max = (idx->n_docs < 64) ? idx->n_docs : 64;
+    const size_t row_b = (size_t)n_words * sizeof(uint64_t);
     int32_t dn_ids[64]; float dn_cos[64]; int nd = 0;
+    uint64_t* q_bin = (uint64_t*)malloc(row_b);
+    if (q_bin) sil_rag_quantize_bin(q_vec, dim, q_bin);
 
-    if (alpha > 0.0f) {
-        const size_t row_b = (size_t)n_words * sizeof(uint64_t);
+    if (alpha > 0.0f && q_bin) {
         const size_t chunk_docs = (262144u / row_b > 0u) ? (262144u / row_b) : 1u;
-        uint64_t* q_bin = (uint64_t*)malloc(row_b);
         uint64_t* cbuf = (uint64_t*)malloc(chunk_docs * row_b);
         SilRagRankItem* cands = (SilRagRankItem*)malloc((size_t)coarse_k * sizeof(SilRagRankItem));
-        if (q_bin && cbuf && cands) {
-            sil_rag_quantize_bin(q_vec, dim, q_bin);
+        if (cbuf && cands) {
             int n_cand = 0;
             if (idx->ivf_n_lists > 0u && idx->off_ivf_centroids > 0ULL) {
                 int n_probe = 16;
@@ -209,22 +219,30 @@ int sil_rag_stream_hybrid_fuse(const SilRagIndex* idx, const float* q_vec,
             }
             if (n_cand > 1) qsort(cands, (size_t)n_cand, sizeof(SilRagRankItem), sil_rag_rank_cmp_desc);
             nd = (n_cand < nd_max) ? n_cand : nd_max;
-            for (int i = 0; i < nd; i++) { dn_ids[i] = cands[i].doc_id; dn_cos[i] = cands[i].score; }
+            for (int i = 0; i < nd; i++) {
+                dn_ids[i] = cands[i].doc_id;
+                dn_cos[i] = has_i8 ? cands[i].score : sil_rag_hamming_to_cos((uint32_t)(dim - (int)lrintf(cands[i].score)), dim);
+            }
         }
-        free(q_bin); free(cbuf); free(cands);
+        free(cbuf); free(cands);
     }
-    if (use_rrf || !has_i8)
-        return sil_rag_rrf_fuse_w(bm_ids, nb, dn_ids, nd, rrf_k, bm25_w, alpha, out_k, out_ids, out_scores);
+    if (use_rrf) { free(q_bin); return sil_rag_rrf_fuse_w(bm_ids, nb, dn_ids, nd, rrf_k, bm25_w, alpha, out_k, out_ids, out_scores); }
     float bm_cos[64]; memset(bm_cos, 0, sizeof(bm_cos));
     if (nb > 0 && alpha > 0.0f) {
-        int8_t* q_i8 = (int8_t*)malloc((size_t)dim), *d_i8 = (int8_t*)malloc((size_t)dim);
-        if (q_i8 && d_i8) {
-            float q_sc = 0.0f; sil_rag_quantize_int8(q_vec, dim, q_i8, &q_sc);
-            for (int i = 0; i < nb && i < 64; i++)
-                (void)rag_stream_read_cos_i8(idx, bm_ids[i], dim, q_i8, q_sc, d_i8, &bm_cos[i]);
+        if (has_i8) {
+            int8_t* q_i8 = (int8_t*)malloc((size_t)dim), *d_i8 = (int8_t*)malloc((size_t)dim);
+            if (q_i8 && d_i8) {
+                float q_sc = 0.0f; sil_rag_quantize_int8(q_vec, dim, q_i8, &q_sc);
+                for (int i = 0; i < nb && i < 64; i++) (void)rag_stream_read_cos_i8(idx, bm_ids[i], dim, q_i8, q_sc, d_i8, &bm_cos[i]);
+            }
+            free(q_i8); free(d_i8);
+        } else if (q_bin) {
+            uint64_t* t_bin = (uint64_t*)malloc(row_b);
+            if (t_bin) for (int i = 0; i < nb && i < 64; i++) (void)rag_stream_read_cos_bin(idx, bm_ids[i], dim, q_bin, t_bin, &bm_cos[i]);
+            free(t_bin);
         }
-        free(q_i8); free(d_i8);
     }
+    free(q_bin);
     return sil_rag_score_fuse(bm_ids, bm_sc, bm_cos, nb, dn_ids, dn_cos, nd,
                               bm25_w, alpha, tau_rescue, rescue_w, out_k, out_ids, out_scores);
 }
@@ -305,23 +323,11 @@ SilRagIndex* sil_rag_load(const char* path) {
 int sil_rag_query_tsv(const char* index_path, const char* in_tsv, const char* out_tsv, int top_k) {
     if (!index_path || !in_tsv || !out_tsv || top_k < 1) return -1;
     SilRagIndex* idx = sil_rag_load(index_path);
-    if (!idx) {
-        fprintf(stderr, "[RAG] Failed to load index: %s\n", index_path);
-        return -1;
-    }
+    if (!idx) { fprintf(stderr, "[RAG] Failed to load index: %s\n", index_path); return -1; }
     FILE* fin = fopen(in_tsv, "rb");
-    if (!fin) {
-        fprintf(stderr, "[RAG] Failed to open input TSV: %s\n", in_tsv);
-        sil_rag_free(idx);
-        return -1;
-    }
+    if (!fin) { fprintf(stderr, "[RAG] Failed to open input TSV: %s\n", in_tsv); sil_rag_free(idx); return -1; }
     FILE* fout = fopen(out_tsv, "wb");
-    if (!fout) {
-        fprintf(stderr, "[RAG] Failed to open output TSV: %s\n", out_tsv);
-        fclose(fin);
-        sil_rag_free(idx);
-        return -1;
-    }
+    if (!fout) { fprintf(stderr, "[RAG] Failed to open output TSV: %s\n", out_tsv); fclose(fin); sil_rag_free(idx); return -1; }
     char line[16384];
     char ctx[4096];
     int rows = 0;
@@ -350,11 +356,9 @@ int sil_rag_query_tsv(const char* index_path, const char* in_tsv, const char* ou
         fputc('\n', fout);
         rows++;
     }
-    int ferr = ferror(fout);
-    fclose(fin);
+    int ferr = ferror(fout); fclose(fin);
     if (fclose(fout) != 0) ferr = 1;
-    sil_rag_free(idx);
-    if (ferr) return -1;
+    sil_rag_free(idx); if (ferr) return -1;
     printf("[RAG] Queried %d rows from %s -> %s (top-k=%d)\n", rows, in_tsv, out_tsv, top_k);
     return 0;
 }

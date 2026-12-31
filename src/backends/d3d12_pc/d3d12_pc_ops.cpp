@@ -367,7 +367,7 @@ SilD3d12PcState::~SilD3d12PcState() {
         &pso_embed, &pso_rmsnorm, &pso_attnres, &pso_gemv_fp32, &pso_gemv_fp16, &pso_gemv_q4, &pso_gemv_t158,
         &pso_gemv_glu_q4, &pso_gemv_glu_t158,
         &pso_gemm_fp32, &pso_gemm_fp16, &pso_gemm_q4, &pso_gemm_t158, &pso_ffn_act, &pso_vec_add,
-        &pso_rope_kv, &pso_kv_pack, &pso_gqa_attn, &pso_gqa_attn_sieve, &pso_softcap, &pso_argmax, &pso_moe_route,
+        &pso_rope_kv, &pso_kv_pack, &pso_gqa_attn, &pso_gqa_attn_sieve, &pso_softcap, &pso_argmax, &pso_score_lp_ent, &pso_moe_route,
         &pso_embed_batch, &pso_rope_kv_batch, &pso_gqa_attn_batch, &pso_moe_route_batch,
         &pso_gemm_t158_moe, &pso_gemm_fp32_moe, &pso_moe_accum_batch, &pso_argmax_batch
     };

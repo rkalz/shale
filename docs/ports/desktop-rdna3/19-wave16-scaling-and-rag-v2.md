@@ -392,3 +392,37 @@ Recipe tables were split cleanly into `scripts/desktop/_desktop_lib/siltok_recip
 - **ORPO Refusal Audit & `REFUSAL_RE` Diagnosis:**
   - Audited `F:\shale-data\v7\orpo_v7_v7.jsonl` (`22,992` rows): `chosen_refusal=349 (1.52%)` vs. `rejected_refusal=2,424 (10.54%)`. Root cause: **`63 / 150 (42%)`** of `false_premise_no_refuse_orpo` rows contain refusal phrasing in `chosen` (plus `286` `unknown` rows) — queued for purification in Wave 17 `orpo_v7_v8`.
   - Diagnosed `scripts/eval/run_qa_eval.py` `REFUSAL_RE` blind spot (missing `not in the provided context|cannot determine|not stated there|no information in the`): true broad-regex `FR_given_hit` on Wave 16 `branch_chat` NQ is **`14/68 (20.6%)`** (HotpotQA and CoQA remain genuinely **`0/150 (0.0%)`** under both regexes). `run_qa_eval.py` is held untouched until Wave 16 completes to keep stage gates apples-to-apples.
+
+---
+
+## 16. Burst GPU FS-OPSD Scorer, `orpo_v7_v8.jsonl` Purification, Score-Aware 1-Bit Binary Fusion & NQ Miss Audit
+
+- **CI (`a43704b`, run `52897644216`):** ALL GREEN (`completed / success`, `5m 18s`).
+- **Wave 16 `branch_chat` NQ-Open `36` Non-Refusal Miss Audit (`w16_branch_chat_qa.json`, `68` RAG hits: `18` contains, `14` broad refusal, `36` reader misses):**
+  - **`21/36 (58%)` wrong entity / distractor date** (e.g., movie year `2012` vs. book `2008`, NFC Championship `2023` vs. Super Bowl `1995`, Man City vs. Man Utd stadium).
+  - **`9/36 (25%)` title / entity echoing** (e.g., echoing `"Nala."`, `"He Ain't Heavy, He's My Brother"`, `"Rock You Like a Hurricane"`).
+  - **`5/36 (14%)` near-miss / format mismatch** (`1991` vs. `June 1991`, `200` vs. `more than 200`, `1946` vs. `1947`, verbose intro instead of list/roles).
+  - **`1/36 (3%)` generic header word** (`"Couples"`).
+- **Purified `F:\shale-data\v7\orpo_v7_v8.jsonl` (`scripts/desktop/purify_orpo_v8.py` + `test_purify_orpo_v8.py`, `2/2` PASS):**
+  - Verified exact root cause in `orpo_v7_v7.jsonl`: the `63` `false_premise_no_refuse_orpo` rows are legitimate corrections (`"Actually, ... Instead, it states: ..."` — preserved), while **`140`** synthetic `Context+Question` rows had hard refusals in `chosen` (`65` `"given passage"`, `60` `"not in the provided context"`, `15` `<think>` unanswerable refusals) that overlapped zero times with `rejected` refusal phrasing.
+  - Dropped `140` poisoned `chosen` rows + `3` cross-boundary eval-shingle collisions (`npm ERR!`, `autohotkey context menu`, `Nginx -> Flask`), diversified `300` answerable `rejected` refusal rows across the exact drifted phrasings, and wrote `orpo_v7_v8.jsonl` (`22,992 → 22,849` rows, `remaining_poisoned=0`, **`eval_collisions=0`**, `3.57s`, live `orpo_v7_v7.jsonl` untouched).
+- **Score-Aware 1-Bit Binary Hybrid Fusion (`src/runtime/rag_hybrid.h`, `src/runtime/rag_stream.c`):**
+  - Previously both `sil_rag_hybrid_fuse_vecs()` and `sil_rag_stream_hybrid_fuse()` forced binary-only (`!has_i8`) indexes onto old RRF. Added `sil_rag_hamming_to_cos()` (`cos(pi * dist / dim)`), `sil_rag_cos_bin()`, and `rag_stream_read_cos_bin()` so binary-only indexes use score-aware fusion directly (`SIL_RAG_FUSION=rrf` fallback preserved; `int8` path unchanged).
+  - **200-query `nq_open_val_200` sweep across real `d128` 1-bit binary+IVF retro packs (`shale_emb_v1_q8.silemb`, `2.57 MB` resident RAM):**
+
+    | Preset (`d128+bin+ivf`) | Mode | `R@2` | `R@3` | `R@8` | `Gated` | Warm Latency |
+    | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+    | `tiny` (`87.20 MB`) | BM25F / Old RRF | `14.5%` / `14.0%` | `15.5%` / `15.0%` | `23.5%` / `23.5%` | 15 / 0 | — / `7.5 ms/q` |
+    | `tiny` (`87.20 MB`) | **Score-Aware (`a=0.5, t=0.55`)** | **`14.5%`** | **`16.0%`** | **`24.0%`** | **0** | **`7.3 ms/q`** |
+    | `compact` (`239.55 MB`) | BM25F / Old RRF | `18.0%` / `16.5%` | `20.0%` / `18.5%` | `29.0%` / `27.0%` | 6 / 0 | — / `14.4 ms/q` |
+    | `compact` (`239.55 MB`) | **Score-Aware (`a=0.5, t=0.55`)** | **`19.0%`** | **`21.0%`** | `27.0%` | **0** | **`11.7 ms/q`** |
+    | `cd` (`654.08 MB`) | BM25F / Old RRF | `25.0%` / `23.5%` | `28.0%` / `28.0%` | `35.0%` / `34.0%` | 3 / 0 | — / `27.1 ms/q` |
+    | `cd` (`654.08 MB`) | **Score-Aware (`a=0.5, t=0.55`)** | `24.0%` | **`29.5%`** | **`36.5%`** | **0** | **`15.5 ms/q`** |
+    | `cd` (`654.08 MB`) | **Score-Aware (`a=0.5, t=0.65`)** | **`25.0%`** | **`30.5%`** | **`37.5%`** | **0** | **`15.4 ms/q`** |
+    | `cd` (`654.08 MB`) | **Score-Aware (`a=0.35, t=0.65`)** | **`26.0%`** | **`30.0%`** | **`36.5%`** | **0** | **`15.6 ms/q`** |
+
+  - Zero extra disk size: at `SIL_RAG_TAU=0.65`, the single `654.08 MB` CD-ROM pack beats BM25F by **`+2.5 pp` `R@3`** and **`+2.5 pp` `R@8`** (`+3.5 pp` vs. old RRF) at **`15.4 ms/q`**.
+- **Burst GPU Teacher-Forced FS-OPSD Scorer (`kernels/rdna3_hlsl/infer_score_opsd.hlsli`, `d3d12_pc_*`, `backend.*`, `eval_fs_opsd.c`):**
+  - Added 1-threadgroup SM 6.6 HLSL reduction shader `score_tok_lp_ent_rdna3` returning **`8 B/tok` (`[logprob, H_norm]`)** instead of `128 KB/tok` logit readback + CPU `expf()`, wired `d3d12_pc_score_tokens()` (chunked up to `128` tokens per command list/fence, reusing `out_tok`/`rb_tok`) and `sil_engine_score_tokens()` (`skip_lm=2` bypasses `pso_argmax`), and wired `eval_fs_opsd.c` with exact token-by-token CPU fallback.
+  - Offline-verified (`build\*` & GPU untouched): DXC `-WX` Wave32 + wave-agnostic `PASS`, all 4 `d3d12_pc_*.cpp` units `-Wall -Wextra -Werror` `PASS`, `verify_fs_opsd_{c99,avx2}.exe` **`PASS` (`prefix_hits stu=4 prv=4`, `max_abs_diff=0.00e+00`)**, 2-pass `log(Z) - sum(d*e)/Z` vs. reference **`max_d_lp=1.07e-14, max_d_hn=6.66e-16`**.
+- **Wave 16 Live Note:** `branch_think` CREMA+FS-OPSD RLVR completed **Round 3/5** (`loss 0.7673 → 0.6465, kl=0.3686, 11,557 tok/s`), updated EMA, cleaned up Round 2, and started **Round 4/5**.

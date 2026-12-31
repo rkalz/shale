@@ -86,6 +86,7 @@ struct SilD3d12PcState {
     ID3D12PipelineState* pso_gqa_attn_sieve = nullptr;
     ID3D12PipelineState* pso_softcap = nullptr;
     ID3D12PipelineState* pso_argmax = nullptr;
+    ID3D12PipelineState* pso_score_lp_ent = nullptr;
     ID3D12PipelineState* pso_moe_route = nullptr;
     ID3D12PipelineState* pso_embed_batch = nullptr;
     ID3D12PipelineState* pso_rope_kv_batch = nullptr;

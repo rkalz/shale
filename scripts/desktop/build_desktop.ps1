@@ -26,7 +26,7 @@ $inferEntries = @(
     "embed_lookup_rdna3", "rmsnorm_rdna3", "attnres_rdna3", "gemv_fp32_rdna3", "gemv_fp16_rdna3", "gemv_q4_0_rdna3", "gemv_t158_rdna3",
     "gemv_glu_q4_0_rdna3", "gemv_glu_t158_rdna3",
     "gemm_fp32_rdna3", "gemm_fp16_rdna3", "gemm_q4_0_rdna3", "gemm_t158_rdna3", "ffn_act_rdna3", "vec_add_rdna3",
-    "rope_qk_kv_rdna3", "kv_pack_rdna3", "gqa_attn_rdna3", "gqa_attn_sieve_rdna3", "moe_route_rdna3", "softcap_rdna3", "argmax_rdna3",
+    "rope_qk_kv_rdna3", "kv_pack_rdna3", "gqa_attn_rdna3", "gqa_attn_sieve_rdna3", "moe_route_rdna3", "softcap_rdna3", "argmax_rdna3", "score_tok_lp_ent_rdna3",
     "embed_lookup_batch_rdna3", "rope_qk_kv_batch_rdna3", "gqa_attn_batch_rdna3", "moe_route_batch_rdna3",
     "gemm_t158_moe_rdna3", "gemm_fp32_moe_rdna3", "moe_accum_batch_rdna3", "argmax_batch_rdna3"
 )

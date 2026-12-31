@@ -310,3 +310,49 @@ extern "C" int d3d12_pc_prefill_tokens(SilD3d12PcState* g, const int32_t* tokens
     g->fence.wait(g->queue);
     return 0;
 }
+
+extern "C" int d3d12_pc_score_tokens(SilD3d12PcState* g, const int32_t* in_toks,
+                                     const int32_t* tgt_toks, int n_steps, int32_t start_pos,
+                                     float* out_lp, float* out_h) {
+    if (!g || !g->pso_score_lp_ent || !in_toks || !tgt_toks || !out_lp || n_steps <= 0) return -1;
+    if (start_pos < 0 || start_pos + n_steps > g->cfg.max_seq_len) return -1;
+    for (int off = 0; off < n_steps; ) {
+        int chunk = n_steps - off;
+        if (chunk > 128) chunk = 128;
+        g->alloc->Reset();
+        g->cl->Reset(g->alloc, nullptr);
+        g->cl->SetComputeRootSignature(g->rs);
+        for (int i = 0; i < chunk; i++) {
+            g->record_forward_step(in_toks[off + i], start_pos + off + i, 0, 0, 2);
+            g->cl->SetPipelineState(g->pso_score_lp_ent);
+            uint32_t ps[16] = {
+                (uint32_t)g->cfg.vocab_size, (uint32_t)tgt_toks[off + i],
+                (uint32_t)i, out_h ? 1u : 0u
+            };
+            g->set_consts(ps);
+            g->set_srv(0, g->logits.va);
+            g->set_uav(0, g->out_tok.va);
+            g->cl->Dispatch(1, 1, 1);
+            sil_d3d12_pc_uav_barrier(g->cl);
+        }
+        uint64_t rb_bytes = (uint64_t)chunk * 8ULL;
+        g->cl->CopyBufferRegion(g->rb_tok, 0, g->out_tok.res, 0, rb_bytes);
+        g->cl->Close();
+        ID3D12CommandList* lists[1] = { g->cl };
+        g->queue->ExecuteCommandLists(1, lists);
+        g->fence.wait(g->queue);
+
+        void* p = nullptr;
+        D3D12_RANGE rr = {0, (SIZE_T)rb_bytes};
+        if (FAILED(g->rb_tok->Map(0, &rr, &p))) return -1;
+        const float* fp = (const float*)p;
+        for (int i = 0; i < chunk; i++) {
+            out_lp[off + i] = fp[i * 2];
+            if (out_h) out_h[off + i] = fp[i * 2 + 1];
+        }
+        D3D12_RANGE wr = {0, 0};
+        g->rb_tok->Unmap(0, &wr);
+        off += chunk;
+    }
+    return 0;
+}
