@@ -369,7 +369,26 @@ Recipe tables were split cleanly into `scripts/desktop/_desktop_lib/siltok_recip
     | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
     | **`tiny`** | `100,806` | `99.89 MB` | `87.20 MB` | **`200/200`** | **`14.8×`** / `75.6%` (`probe=32`: `7.9×` / `86.6%`) | `14.5% / 15.5% / 23.5%` (15) | **`15.0% / 16.5% / 23.5%` (0)** | **`13.6 ms/q`** |
     | **`compact`** | `280,876` | `274.91 MB` | `239.55 MB` | **`200/200`** | **`14.1×`** / `79.0%` (`probe=32`: `7.1×` / `87.7%`) | `18.0% / 20.0% / 29.0%` (6) | **`19.5% / 22.0% / 28.5%` (0)** | **`14.4 ms/q`** |
+    | **`cd`** | `842,883` | `—` (`>700 MB` CD) | **`654.08 MB`** | **`200/200`** | **`14.0×`** / `77.0%` (`probe=32`: `7.1×` / `88.3%`) | `25.0% / 28.0% / 35.0%` (3) | **`23.5% / 28.0% / 34.0%` (0)** | **`16.3 ms/q`** |
 
 - **Portable C99 scalar verifier (`task-16026`):** `ALL PASSED` matching AVX2+FMA exactly (`mean_cos=0.999931`, DAAT `50/50`, IVF `8.4×` at `probe=16` on `rag_shale_code_v7`).
 - **Verification:** `0` files `> 500` lines across `src/` & `scripts/`, `31/31` Python unit tests PASS (`1.856s`).
 - **Wave 16 Live Note:** `branch_chat` ORPO scored **`Hotpot EM 20.0% / F1 28.6% / FR 0.0%`** & **`CoQA EM 26.7% / F1 34.9% / FR 0.0%`** & **`NQ FR-given-hit 0.0%`**; `branch_think` CREMA+FS-OPSD RLVR completed **Round 1/5** (`loss 0.7437 → 0.5444, kl=0.2440, 11,563 tok/s`).
+
+---
+
+## 15. `--preset cd` CD-ROM Retro Pack, Exact FS-OPSD KV-Prefix Reuse, RL-Diff Byte Decoding & ORPO Refusal Audit
+
+- **`--preset cd` Single-CD Retro Pack (`F:\shale-data\presets\`):**
+  - Source pack: `rag_wiki_cd.txt` — **`842,883` passages, `494.97 MB`** (`sha256=223d8af5...`).
+  - Encoded index: `rag_wiki_cd_d128_bin_ivf.silrag` — **`654.08 MB`** (`dim=128`, 1-bit binary + 256-centroid IVF; fits on a single 700 MB CD-ROM; `enc=990.95s` at `851 docs/s`, `save=13.51s`), queried with streaming `shale_emb_v1_q8.silemb` (`2.57 MB` resident RAM).
+  - **200-query `nq_open_val_200` results:** DAAT exact parity **`200/200 (100.0%)`**, IVF-16 **`14.0×` I/O reduction** (`964,484 B/q` vs. `13,486,128 B/q` linear, `77.0%` R@8-in-512), IVF-32 **`7.1×` reduction** (`1,887,508 B/q`, `88.3%` R@8-in-512), avg E2E latency **`16.3 ms/q`**.
+  - Recall (true `\n(?=\[)` passage splits): BM25F **`R@2=25.0% / R@3=28.0% / R@8=35.0%` (`gated=3`)** vs. Stream Hybrid+IVF (1-bit binary) **`R@2=23.5% / R@3=28.0% / R@8=34.0%` (`gated=0`)**. Re-encoding with the Wave 17 `6L / d=384` Multi-Dim Matryoshka (`64/128/256`) embedder is expected to lift the 1-bit `d=128` prefix above BM25F.
+- **Exact FS-OPSD KV-Prefix Reuse & `--kv fp16` (`src/eval/eval_fs_opsd.c`, `scripts/rlvr/_rlvr_lib/fs_opsd_helper.py`):**
+  - Added exact **two-pass consecutive KV-prefix reuse** (computes effective truncated prompt before matching so long clips never corrupt KV) + live progress logging every 25 rows with ETA in `eval_fs_opsd.c` (`300`L), and added `--kv fp16` in `fs_opsd_helper.py`.
+  - Verified bit-exact against isolated single-row scoring under `-Wall -Wextra -Werror` on both Portable C99 and AVX2+FMA: **`prefix_hits stu=4 prv=4`**, **`max_abs_diff=0.00e+00`**. Wave 17 will layer a batched GPU logprob+entropy forward to cut the remaining `~30 min/round` scoring phase another `~6–8×`.
+- **RL-Diff GPT-2 Byte Decoding (`scripts/eval/audit_rl_diff.py`):**
+  - Added GPT-2 byte-level inverse Unicode decoder (`_decode_bpe_token()`) so promoted/suppressed tokens print cleanly. Re-ran on Wave 16 `branch_chat` → refreshed `w16_branch_chat_rl_diff.json` (`rel_drift=0.013373`, `svd1_acc=71.4%`, `len_corr=0.013`).
+- **ORPO Refusal Audit & `REFUSAL_RE` Diagnosis:**
+  - Audited `F:\shale-data\v7\orpo_v7_v7.jsonl` (`22,992` rows): `chosen_refusal=349 (1.52%)` vs. `rejected_refusal=2,424 (10.54%)`. Root cause: **`63 / 150 (42%)`** of `false_premise_no_refuse_orpo` rows contain refusal phrasing in `chosen` (plus `286` `unknown` rows) — queued for purification in Wave 17 `orpo_v7_v8`.
+  - Diagnosed `scripts/eval/run_qa_eval.py` `REFUSAL_RE` blind spot (missing `not in the provided context|cannot determine|not stated there|no information in the`): true broad-regex `FR_given_hit` on Wave 16 `branch_chat` NQ is **`14/68 (20.6%)`** (HotpotQA and CoQA remain genuinely **`0/150 (0.0%)`** under both regexes). `run_qa_eval.py` is held untouched until Wave 16 completes to keep stage gates apples-to-apples.

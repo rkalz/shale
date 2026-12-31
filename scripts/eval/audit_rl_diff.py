@@ -48,6 +48,31 @@ def load_sil_token_emb(path: Path) -> Tuple[Dict[str, int], array.array]:
     return {"vocab_size": int(vocab), "d_model": int(d_model), "n_layers": int(n_layers), "tied": int(tied)}, arr
 
 
+def _build_gpt2_byte_decoder() -> Dict[str, int]:
+    bs = list(range(ord("!"), ord("~") + 1)) + list(range(ord("¡"), ord("¬") + 1)) + list(range(ord("®"), ord("ÿ") + 1))
+    cs = bs[:]
+    n = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    return {chr(c): b for b, c in zip(bs, cs)}
+
+
+_GPT2_BYTE_DEC = _build_gpt2_byte_decoder()
+
+
+def _decode_bpe_token(raw: bytes) -> str:
+    s = raw.decode("utf-8", errors="replace")
+    if not s or not all(ch in _GPT2_BYTE_DEC for ch in s):
+        return s
+    try:
+        return bytes(_GPT2_BYTE_DEC[ch] for ch in s).decode("utf-8", errors="replace")
+    except Exception:
+        return s
+
+
 def load_silbpe_tokens(path: Path) -> Tuple[List[bytes], Dict[bytes, int]]:
     with path.open("rb") as f:
         magic_b = f.read(4)
@@ -280,7 +305,7 @@ def main() -> int:
     k = max(1, min(args.top_k, vocab))
     top_prom = sorted(range(vocab), key=lambda i: radial[i], reverse=True)[:k]
     top_supp = sorted(range(vocab), key=lambda i: radial[i])[:k]
-    rows_fmt = lambda idxs, vals: [{"id": i, "tok": repr(toks[i].decode("utf-8", errors="replace")), "val": round(vals[i], 6)} for i in idxs]
+    rows_fmt = lambda idxs, vals: [{"id": i, "tok": repr(_decode_bpe_token(toks[i])), "val": round(vals[i], 6)} for i in idxs]
 
     report: Dict[str, object] = {
         "pre": args.pre, "post": args.post, "vocab_size": vocab, "d_model": d,

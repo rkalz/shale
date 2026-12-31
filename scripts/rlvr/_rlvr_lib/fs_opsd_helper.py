@@ -102,6 +102,7 @@ def score_rows_fs_opsd(
         to_bin_path(fs_in, is_win_exe),
         to_bin_path(fs_out, is_win_exe),
         "--backend", backend,
+        "--kv", "fp16",
         "--threads", str(threads),
         "--ctx", str(ctx),
         "--tau", f"{tau:g}",
