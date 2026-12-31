@@ -183,7 +183,7 @@ bool VkEmbCtx::alloc_model(const SilEmbHeader& h, int max_sc) {
     alloc_buf(a_dvec, (VkDeviceSize)max_sc * d * 4, true);
     alloc_buf(a_tok_ids, (VkDeviceSize)bs_pad * 4, true);
     alloc_buf(a_seq_lens, (VkDeviceSize)max_sc * 4, true);
-    alloc_buf(t_dx, sz_bsd); alloc_buf(t_dxp, sz_bsd);
+    alloc_buf(t_dx, sz_bsd); alloc_buf(t_dxp, sz_bsd); alloc_buf(t_drow, sz_bsh);
     alloc_buf(t_dq, sz_bsd); alloc_buf(t_dk, sz_bsd); alloc_buf(t_dv, sz_bsd);
     alloc_buf(t_dqr, sz_bsd); alloc_buf(t_dkr, sz_bsd);
     alloc_buf(t_dnx, sz_bsd); alloc_buf(t_dao, sz_bsd);
@@ -213,7 +213,7 @@ void VkEmbCtx::free_model() {
     emb_del_arr(this, a_nx2, L); emb_del_arr(this, a_inv2, L); emb_del_arr(this, a_g1, L); emb_del_arr(this, a_g3, L); emb_del_arr(this, a_glu, L);
     free_buf(a_xout); free_buf(a_xfin); free_buf(a_finv); free_buf(a_vec); free_buf(a_nrm); free_buf(a_dvec);
     free_buf(a_tok_ids); free_buf(a_seq_lens);
-    free_buf(t_dx); free_buf(t_dxp); free_buf(t_dq); free_buf(t_dk); free_buf(t_dv);
+    free_buf(t_dx); free_buf(t_dxp); free_buf(t_drow); free_buf(t_dq); free_buf(t_dk); free_buf(t_dv);
     free_buf(t_dqr); free_buf(t_dkr); free_buf(t_dnx); free_buf(t_dao);
     free_buf(t_dglu); free_buf(t_dg1); free_buf(t_dg3);
     free_buf(h_a); free_buf(h_b); free_buf(s_partials); free_buf(s_gsum); free_buf(s_dummy);
@@ -300,8 +300,12 @@ void VkEmbCtx::barrier() {
 void VkEmbCtx::end_submit_wait() {
     vk.vkEndCommandBuffer(cmd);
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cmd, 0, nullptr };
-    vk.vkQueueSubmit(vk.queue, 1, &si, VK_NULL_HANDLE);
-    vk.vkQueueWaitIdle(vk.queue);
+    VkResult sr = vk.vkQueueSubmit(vk.queue, 1, &si, VK_NULL_HANDLE);
+    VkResult wr = (sr == VK_SUCCESS) ? vk.vkQueueWaitIdle(vk.queue) : sr;
+    if (sr != VK_SUCCESS || wr != VK_SUCCESS) {
+        fprintf(stderr, "[VK-EMB] FATAL: Vulkan submit/wait failed (sr=%d wr=%d)\n", (int)sr, (int)wr);
+        alloc_failed = 1;
+    }
 }
 
 void VkEmbCtx::d_op(VkPipeline p, uint32_t gx, uint32_t gy, uint32_t gz,

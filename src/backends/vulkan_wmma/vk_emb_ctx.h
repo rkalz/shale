@@ -54,7 +54,7 @@ struct VkEmbCtx {
     VkEmbBuf a_xout, a_xfin, a_finv, a_vec, a_nrm, a_dvec, a_tok_ids, a_seq_lens;
 
     /* Scratch & WMMA FP16 staging */
-    VkEmbBuf t_dx, t_dxp, t_dq, t_dk, t_dv, t_dqr, t_dkr, t_dnx, t_dao, t_dglu, t_dg1, t_dg3;
+    VkEmbBuf t_dx, t_dxp, t_dq, t_dk, t_dv, t_dqr, t_dkr, t_dnx, t_dao, t_dglu, t_dg1, t_dg3, t_drow;
     VkEmbBuf h_a, h_b, s_partials, s_gsum, s_dummy;
 
     bool init_device(const char* spv_dir);

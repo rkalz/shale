@@ -162,6 +162,13 @@ extern "C" int vk_emb_train_run(const char* train_bin, const char* val_bin, cons
         ctx.upload_f32(ctx.a_dvec, dvecs, (size_t)wi * (size_t)dm);
         ctx.bwd_packed(wi);
         ctx.adamw_step(it, lr_now, cfg->wd, 1.0f);
+        if (ctx.alloc_failed) {
+            fprintf(stderr, "[VK-EMB] Aborting due to GPU fault at iter %d\n", it);
+            free(perm); free(ids); free(lens); free(vecs); free(dvecs); free(dQ); free(dP); free(dN);
+            free(qcs); free(pcs); free(ncs); free(has_n); free(nslot);
+            sil_emb_free(m); sil_embd_free(&tr); if (has_val) sil_embd_free(&va);
+            return 1;
+        }
         if (it == 1 || it == cfg->n_iters || (cfg->eval_every > 0 && (it % cfg->eval_every) == 0)) {
             ctx.sync_model_from_gpu(m);
             float mrr = 0.0f, r1 = 0.0f, hn_acc = -1.0f;

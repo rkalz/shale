@@ -208,11 +208,12 @@ void main() {
 /* ============================================================================
  * 5. OP_EMB_ATTN_BWD_DQ: Bidirectional attention backward for dQ[seq, t, h, :]
  *    p0 = N_seq, p1 = S, p2 = nh, p3 = hd, p4 = asuint(inv_sqrt_hd)
- *    b0 = dAO, b1 = K, b2 = V, b3 = P, b4 = seq_len, b5 = dQ
+ *    b0 = dAO, b1 = K, b2 = V, b3 = P, b4 = seq_len, b5 = dQ, b6 = row_dot[N_seq*nh*S]
  *    Dispatch: (S, N_seq * nh, 1)
  * ============================================================================ */
 #elif defined(OP_EMB_ATTN_BWD_DQ)
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+shared float s_dp[256];
 void main() {
     uint N_seq = pc.p0, S = pc.p1, nh = pc.p2, hd = pc.p3;
     float inv_sq = uintBitsToFloat(pc.p4);
@@ -226,6 +227,7 @@ void main() {
     uint slen = b4.u[seq];
     uint row_base = ((seq * S + t) * d) + h * hd;
     if (t >= slen) {
+        if (tid == 0u) ST_F(b6, bh * S + t, 0.0);
         for (uint i = tid; i < hd; i += 64u) ST_F(b5, row_base + i, 0.0);
         return;
     }
@@ -235,16 +237,21 @@ void main() {
         uint v_base = ((seq * S + j) * d) + h * hd;
         float dp = 0.0;
         for (uint i = 0u; i < hd; i++) dp += LD_F(b0, row_base + i) * LD_F(b2, v_base + i);
+        if (j < 256u) s_dp[j] = dp;
         dot_ps += LD_F(b3, p_base + j) * dp;
     }
     float row_dot = wg_sum(dot_ps, tid, 64u);
+    if (tid == 0u) ST_F(b6, bh * S + t, row_dot);
     for (uint i = tid; i < hd; i += 64u) {
         float acc = 0.0;
         for (uint j = 0u; j < slen; j++) {
             uint k_base = ((seq * S + j) * d) + h * hd;
-            uint v_base = k_base;
             float dp = 0.0;
-            for (uint c = 0u; c < hd; c++) dp += LD_F(b0, row_base + c) * LD_F(b2, v_base + c);
+            if (j < 256u) {
+                dp = s_dp[j];
+            } else {
+                for (uint c = 0u; c < hd; c++) dp += LD_F(b0, row_base + c) * LD_F(b2, k_base + c);
+            }
             float ds = LD_F(b3, p_base + j) * (dp - row_dot) * inv_sq;
             acc += ds * LD_F(b1, k_base + i);
         }
@@ -255,11 +262,12 @@ void main() {
 /* ============================================================================
  * 6. OP_EMB_ATTN_BWD_DKV: Bidirectional attention backward for dK, dV (zero atomics!)
  *    p0 = N_seq, p1 = S, p2 = nh, p3 = hd, p4 = asuint(inv_sqrt_hd)
- *    b0 = dAO, b1 = Q, b2 = V, b3 = P, b4 = seq_len, b5 = dK, b6 = dV
+ *    b0 = dAO, b1 = Q, b2 = V, b3 = P, b4 = seq_len, b5 = dK, b6 = dV, b7 = row_dot[N_seq*nh*S]
  *    Dispatch: (S, N_seq * nh, 1)  (workgroup owns key/value index j!)
  * ============================================================================ */
 #elif defined(OP_EMB_ATTN_BWD_DKV)
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+shared float s_dp[256];
 void main() {
     uint N_seq = pc.p0, S = pc.p1, nh = pc.p2, hd = pc.p3;
     float inv_sq = uintBitsToFloat(pc.p4);
@@ -276,6 +284,13 @@ void main() {
         for (uint i = tid; i < hd; i += 64u) { ST_F(b5, kv_base + i, 0.0); ST_F(b6, kv_base + i, 0.0); }
         return;
     }
+    for (uint t = tid; t < slen; t += 64u) {
+        uint t_base = ((seq * S + t) * d) + h * hd;
+        float dp_t = 0.0;
+        for (uint c = 0u; c < hd; c++) dp_t += LD_F(b0, t_base + c) * LD_F(b2, kv_base + c);
+        if (t < 256u) s_dp[t] = dp_t;
+    }
+    barrier();
     for (uint i = tid; i < hd; i += 64u) {
         float dk_acc = 0.0, dv_acc = 0.0;
         for (uint t = 0u; t < slen; t++) {
@@ -284,15 +299,12 @@ void main() {
             uint t_base = ((seq * S + t) * d) + h * hd;
             dv_acc += ptj * LD_F(b0, t_base + i);
             float dp_j = 0.0;
-            for (uint c = 0u; c < hd; c++) dp_j += LD_F(b0, t_base + c) * LD_F(b2, kv_base + c);
-            float dot_t = 0.0;
-            for (uint m = 0u; m < slen; m++) {
-                float pm = LD_F(b3, p_base + m);
-                uint m_base = ((seq * S + m) * d) + h * hd;
-                float dpm = 0.0;
-                for (uint c = 0u; c < hd; c++) dpm += LD_F(b0, t_base + c) * LD_F(b2, m_base + c);
-                dot_t += pm * dpm;
+            if (t < 256u) {
+                dp_j = s_dp[t];
+            } else {
+                for (uint c = 0u; c < hd; c++) dp_j += LD_F(b0, t_base + c) * LD_F(b2, kv_base + c);
             }
+            float dot_t = LD_F(b7, bh * S + t);
             float ds = ptj * (dp_j - dot_t) * inv_sq;
             dk_acc += ds * LD_F(b1, t_base + i);
         }

@@ -120,7 +120,7 @@ void VkEmbCtx::bwd_packed(int N_seq) {
     for (int l = L - 1; l >= 0; l--) {
         d_cast_f16(t_dx.buf, h_a.buf, BS, du, BSp, du);
         d_cast_f16(a_glu[l].buf, h_b.buf, BS, fu, BSp, fu); barrier();
-        d_wmma(2, du, fu, BSp, 1u, h_a.buf, h_b.buf, g_w2[l].buf);
+        d_wmma(2, du, fu, BSp, 1u, h_a.buf, h_b.buf, g_w2[l].buf); barrier();
         d_cast_f16(w_w2[l].buf, h_b.buf, du, fu, du, fu); barrier();
         d_wmma(0, BSp, fu, du, 0u, h_a.buf, h_b.buf, t_dglu.buf); barrier();
         {
@@ -131,12 +131,12 @@ void VkEmbCtx::bwd_packed(int N_seq) {
         }
         d_cast_f16(a_nx2[l].buf, h_b.buf, BS, du, BSp, du);
         d_cast_f16(t_dg1.buf, h_a.buf, BS, fu, BSp, fu); barrier();
-        d_wmma(2, fu, du, BSp, 1u, h_a.buf, h_b.buf, g_w1[l].buf);
+        d_wmma(2, fu, du, BSp, 1u, h_a.buf, h_b.buf, g_w1[l].buf); barrier();
         d_cast_f16(w_w1[l].buf, h_b.buf, fu, du, fu, du); barrier();
         d_wmma(0, BSp, du, fu, 0u, h_a.buf, h_b.buf, t_dnx.buf); barrier();
         d_cast_f16(a_nx2[l].buf, h_b.buf, BS, du, BSp, du);
         d_cast_f16(t_dg3.buf, h_a.buf, BS, fu, BSp, fu); barrier();
-        d_wmma(2, fu, du, BSp, 1u, h_a.buf, h_b.buf, g_w3[l].buf);
+        d_wmma(2, fu, du, BSp, 1u, h_a.buf, h_b.buf, g_w3[l].buf); barrier();
         d_cast_f16(w_w3[l].buf, h_b.buf, fu, du, fu, du); barrier();
         d_wmma(0, BSp, du, fu, 1u, h_a.buf, h_b.buf, t_dnx.buf); barrier();
         {
@@ -153,15 +153,16 @@ void VkEmbCtx::bwd_packed(int N_seq) {
         }
         d_cast_f16(t_dxp.buf, h_a.buf, BS, du, BSp, du);
         d_cast_f16(a_ao[l].buf, h_b.buf, BS, du, BSp, du); barrier();
-        d_wmma(2, du, du, BSp, 1u, h_a.buf, h_b.buf, g_wo[l].buf);
+        d_wmma(2, du, du, BSp, 1u, h_a.buf, h_b.buf, g_wo[l].buf); barrier();
         d_cast_f16(w_wo[l].buf, h_b.buf, du, du, du, du); barrier();
         d_wmma(0, BSp, du, du, 0u, h_a.buf, h_b.buf, t_dao.buf); barrier();
         {
-            VkBuffer bq[6] = { t_dao.buf, a_k[l].buf, a_v[l].buf, a_p[l].buf, a_seq_lens.buf, t_dq.buf };
-            VkBuffer bk[7] = { t_dao.buf, a_q[l].buf, a_v[l].buf, a_p[l].buf, a_seq_lens.buf, t_dk.buf, t_dv.buf };
+            VkBuffer bq[7] = { t_dao.buf, a_k[l].buf, a_v[l].buf, a_p[l].buf, a_seq_lens.buf, t_dq.buf, t_drow.buf };
+            VkBuffer bk[8] = { t_dao.buf, a_q[l].buf, a_v[l].buf, a_p[l].buf, a_seq_lens.buf, t_dk.buf, t_dv.buf, t_drow.buf };
             uint32_t pc[5] = { (uint32_t)N_seq, (uint32_t)S, nhu, hdu, isq_u };
-            d_op(p_attn_bwd_dq, (uint32_t)S, (uint32_t)N_seq * nhu, 1u, bq, 6u, pc, 5u);
-            d_op(p_attn_bwd_dkv, (uint32_t)S, (uint32_t)N_seq * nhu, 1u, bk, 7u, pc, 5u);
+            d_op(p_attn_bwd_dq, (uint32_t)S, (uint32_t)N_seq * nhu, 1u, bq, 7u, pc, 5u);
+            barrier();
+            d_op(p_attn_bwd_dkv, (uint32_t)S, (uint32_t)N_seq * nhu, 1u, bk, 8u, pc, 5u);
             barrier();
             VkBuffer bnq[4] = { t_dq.buf, a_qr[l].buf, a_qinv[l].buf, t_dqr.buf };
             VkBuffer bnk[4] = { t_dk.buf, a_kr[l].buf, a_kinv[l].buf, t_dkr.buf };
@@ -178,17 +179,17 @@ void VkEmbCtx::bwd_packed(int N_seq) {
         }
         d_cast_f16(a_nx1[l].buf, h_b.buf, BS, du, BSp, du);
         d_cast_f16(t_dqr.buf, h_a.buf, BS, du, BSp, du); barrier();
-        d_wmma(2, du, du, BSp, 1u, h_a.buf, h_b.buf, g_wq[l].buf);
+        d_wmma(2, du, du, BSp, 1u, h_a.buf, h_b.buf, g_wq[l].buf); barrier();
         d_cast_f16(w_wq[l].buf, h_b.buf, du, du, du, du); barrier();
         d_wmma(0, BSp, du, du, 0u, h_a.buf, h_b.buf, t_dnx.buf); barrier();
         d_cast_f16(a_nx1[l].buf, h_b.buf, BS, du, BSp, du);
         d_cast_f16(t_dkr.buf, h_a.buf, BS, du, BSp, du); barrier();
-        d_wmma(2, du, du, BSp, 1u, h_a.buf, h_b.buf, g_wk[l].buf);
+        d_wmma(2, du, du, BSp, 1u, h_a.buf, h_b.buf, g_wk[l].buf); barrier();
         d_cast_f16(w_wk[l].buf, h_b.buf, du, du, du, du); barrier();
         d_wmma(0, BSp, du, du, 1u, h_a.buf, h_b.buf, t_dnx.buf); barrier();
         d_cast_f16(a_nx1[l].buf, h_b.buf, BS, du, BSp, du);
         d_cast_f16(t_dv.buf, h_a.buf, BS, du, BSp, du); barrier();
-        d_wmma(2, du, du, BSp, 1u, h_a.buf, h_b.buf, g_wv[l].buf);
+        d_wmma(2, du, du, BSp, 1u, h_a.buf, h_b.buf, g_wv[l].buf); barrier();
         d_cast_f16(w_wv[l].buf, h_b.buf, du, du, du, du); barrier();
         d_wmma(0, BSp, du, du, 1u, h_a.buf, h_b.buf, t_dnx.buf); barrier();
         {
