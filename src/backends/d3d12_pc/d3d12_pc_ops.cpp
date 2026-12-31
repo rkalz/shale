@@ -359,6 +359,7 @@ SilD3d12PcState::~SilD3d12PcState() {
     x.release(); xb.release(); xb2.release(); hb.release(); hb2.release();
     qkv.release(); q_rot.release(); k_tmp.release(); v_tmp.release();
     v0_cur.release(); ar_pool.release(); ar_p.release(); logits.release(); out_tok.release(); moe_route_buf.release();
+    sieve_active_pos.release();
     px.release(); pxb.release(); pxb2.release(); phb.release(); phb2.release();
     pqkv.release(); pv0.release(); par_pool.release(); par_p.release();
     release_batch_buffers();
@@ -366,7 +367,7 @@ SilD3d12PcState::~SilD3d12PcState() {
         &pso_embed, &pso_rmsnorm, &pso_attnres, &pso_gemv_fp32, &pso_gemv_fp16, &pso_gemv_q4, &pso_gemv_t158,
         &pso_gemv_glu_q4, &pso_gemv_glu_t158,
         &pso_gemm_fp32, &pso_gemm_fp16, &pso_gemm_q4, &pso_gemm_t158, &pso_ffn_act, &pso_vec_add,
-        &pso_rope_kv, &pso_kv_pack, &pso_gqa_attn, &pso_softcap, &pso_argmax, &pso_moe_route,
+        &pso_rope_kv, &pso_kv_pack, &pso_gqa_attn, &pso_gqa_attn_sieve, &pso_softcap, &pso_argmax, &pso_score_lp_ent, &pso_moe_route,
         &pso_embed_batch, &pso_rope_kv_batch, &pso_gqa_attn_batch, &pso_moe_route_batch,
         &pso_gemm_t158_moe, &pso_gemm_fp32_moe, &pso_moe_accum_batch, &pso_argmax_batch
     };
@@ -377,4 +378,63 @@ SilD3d12PcState::~SilD3d12PcState() {
     if (alloc) alloc->Release();
     if (queue) queue->Release();
     if (info.dev) info.dev->Release();
+}
+
+bool SilD3d12PcState::can_batch_moe_prefill() const {
+    if (!(cfg.arch_flags & SIL_FLAG_MOE)) return false;
+    if (moe.n_experts <= 0 || moe.n_experts > 32 || moe.top_k < 1 || moe.top_k > 4) return false;
+    for (int32_t l = 0; l < cfg.n_layers; l++) {
+        const GpuLayerPc* L = &layers[l];
+        if (!L->is_moe) continue;
+        int q1 = L->exp_w1.quant_type, q3 = L->exp_w3.quant_type, q2 = L->exp_w2.quant_type;
+        if ((q1 != SIL_QUANT_T158 && q1 != SIL_QUANT_FP32) ||
+            (q3 != SIL_QUANT_T158 && q3 != SIL_QUANT_FP32) ||
+            (q2 != SIL_QUANT_T158 && q2 != SIL_QUANT_FP32)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool SilD3d12PcState::ensure_moe_batch_scratch(int need_b) {
+    if (need_b <= 0) return false;
+    if (b_moe_route_buf.res && b_moe_hb.res && b_moe_hb2.res && b_moe_out.res && b_sh_out.res &&
+        b_moe_route_buf.bytes >= (uint64_t)need_b * 32ULL) {
+        return true;
+    }
+    int max_b = (need_b > 8) ? need_b : 8;
+    uint64_t d = (uint64_t)cfg.d_model;
+    uint64_t K = (uint64_t)(moe.top_k > 0 ? moe.top_k : 1);
+    uint64_t d_ex = (uint64_t)(moe.d_ff_expert > 0 ? moe.d_ff_expert : 1);
+    b_moe_route_buf.release(); b_moe_hb.release(); b_moe_hb2.release();
+    b_moe_out.release(); b_sh_out.release();
+    if (!init_buf(&b_moe_route_buf, (uint64_t)max_b * 32ULL) ||
+        !init_buf(&b_moe_hb, (uint64_t)max_b * K * d_ex * 4ULL) ||
+        !init_buf(&b_moe_hb2, (uint64_t)max_b * K * d_ex * 4ULL) ||
+        !init_buf(&b_moe_out, (uint64_t)max_b * K * d * 4ULL) ||
+        !init_buf(&b_sh_out, (uint64_t)max_b * d * 4ULL)) {
+        b_moe_route_buf.release(); b_moe_hb.release(); b_moe_hb2.release();
+        b_moe_out.release(); b_sh_out.release();
+        return false;
+    }
+    return true;
+}
+
+extern "C" int d3d12_pc_set_sieve_active_pos(SilD3d12PcState* g, const uint32_t* active_pos,
+                                             int n_kv, int active_stride, int n_active) {
+    if (!g) return -1;
+    if (!active_pos || n_active <= 0 || n_kv <= 0 || active_stride <= 0) {
+        g->sieve_n_active = 0;
+        return 0;
+    }
+    if (!g->pso_gqa_attn_sieve) return -1;
+    uint64_t bytes = (uint64_t)n_kv * (uint64_t)active_stride * 4ULL;
+    if (!g->sieve_active_pos.res || g->sieve_active_pos.bytes < bytes) {
+        g->sieve_active_pos.release();
+        if (!g->init_buf(&g->sieve_active_pos, bytes)) { g->sieve_n_active = 0; return -1; }
+    }
+    if (!g->upload_bytes(&g->sieve_active_pos, active_pos, bytes)) { g->sieve_n_active = 0; return -1; }
+    g->sieve_active_stride = (uint32_t)active_stride;
+    g->sieve_n_active = n_active;
+    return 0;
 }

@@ -158,16 +158,20 @@ extern "C" int d3d12_pc_prefill_tokens(SilD3d12PcState* g, const int32_t* tokens
     uint32_t d_ff = (uint32_t)g->cfg.d_ff;
     uint32_t kv_t = (uint32_t)g->kv_type;
 
-    g->alloc->Reset();
-    g->cl->Reset(g->alloc, nullptr);
-    g->cl->SetComputeRootSignature(g->rs);
-
-    int i = 0;
     bool use_ar = (g->cfg.arch_flags & SIL_FLAG_ATTNRES) != 0;
     bool use_moe = (g->cfg.arch_flags & SIL_FLAG_MOE) != 0;
+    const uint32_t B = use_moe ? 8u : 16u;
+    bool can_batch = !use_moe || (g->can_batch_moe_prefill() && g->ensure_moe_batch_scratch(8));
     int32_t ar_s_blk = sil_attnres_block_size(g->cfg.n_layers);
-    while (!use_moe && i + 16 <= n_tokens) {
-        const uint32_t B = 16u;
+
+    for (int base = 0; base < n_tokens; ) {
+        int chunk_end = (base + 64 < n_tokens) ? (base + 64) : n_tokens;
+        g->alloc->Reset();
+        g->cl->Reset(g->alloc, nullptr);
+        g->cl->SetComputeRootSignature(g->rs);
+
+        int i = base;
+        while (can_batch && i + (int)B <= chunk_end) {
         uint32_t ar_n_comp = 1u, ar_has_p = 0u;
         for (uint32_t k = 0; k < B; k++) {
             g->cl->SetPipelineState(g->pso_embed);
@@ -271,42 +275,144 @@ extern "C" int d3d12_pc_prefill_tokens(SilD3d12PcState* g, const int32_t* tokens
             }
 
             g->dispatch_rmsnorm(&g->px, &L->rms_ffn, &g->pxb, d, B);
-            g->dispatch_gemm(&L->w1, &g->pxb, &g->phb, B, d_ff, d);
-            g->dispatch_gemm(&L->w3, &g->pxb, &g->phb2, B, d_ff, d);
-
-            g->cl->SetPipelineState(g->pso_ffn_act);
-            uint32_t pf[16] = { d_ff, (g->cfg.arch_flags & SIL_FLAG_SILU) ? 1u : 0u, B };
-            g->set_consts(pf);
-            g->set_srv(0, g->phb.va);
-            g->set_srv(1, g->phb2.va);
-            g->set_uav(0, g->phb.va);
-            g->cl->Dispatch((B * d_ff + 255u) / 256u, 1, 1);
-            sil_d3d12_pc_uav_barrier(g->cl);
-
-            if (g->cfg.use_subln) g->dispatch_rmsnorm(&g->phb, &L->rms_sub_ffn, &g->phb, d_ff, B);
-            g->dispatch_gemm(&L->w2, &g->phb, &g->pxb, B, d, d_ff);
-            g->cl->SetPipelineState(g->pso_vec_add);
-            g->set_consts(pva);
-            g->set_srv(0, g->pxb.va);
-            g->set_uav(0, use_ar ? g->par_p.va : g->px.va);
-            g->cl->Dispatch((B * d + 255u) / 256u, 1, 1);
-            sil_d3d12_pc_uav_barrier(g->cl);
+            GpuBufPc* ffn_dst = use_ar ? &g->par_p : &g->px;
+            uint32_t is_silu = (g->cfg.arch_flags & SIL_FLAG_SILU) ? 1u : 0u;
+            if (!L->is_moe) {
+                g->dispatch_gemm(&L->w1, &g->pxb, &g->phb, B, d_ff, d);
+                g->dispatch_gemm(&L->w3, &g->pxb, &g->phb2, B, d_ff, d);
+                g->cl->SetPipelineState(g->pso_ffn_act);
+                uint32_t pf[16] = { d_ff, is_silu, B };
+                g->set_consts(pf);
+                g->set_srv(0, g->phb.va);
+                g->set_srv(1, g->phb2.va);
+                g->set_uav(0, g->phb.va);
+                g->cl->Dispatch((B * d_ff + 255u) / 256u, 1, 1);
+                sil_d3d12_pc_uav_barrier(g->cl);
+                if (g->cfg.use_subln) g->dispatch_rmsnorm(&g->phb, &L->rms_sub_ffn, &g->phb, d_ff, B);
+                g->dispatch_gemm(&L->w2, &g->phb, &g->pxb, B, d, d_ff);
+                g->cl->SetPipelineState(g->pso_vec_add);
+                g->set_consts(pva);
+                g->set_srv(0, g->pxb.va);
+                g->set_uav(0, ffn_dst->va);
+                g->cl->Dispatch((B * d + 255u) / 256u, 1, 1);
+                sil_d3d12_pc_uav_barrier(g->cl);
+            } else {
+                if (g->moe.d_ff_shared > 0) {
+                    uint32_t d_sh = (uint32_t)g->moe.d_ff_shared;
+                    g->dispatch_gemm(&L->w1, &g->pxb, &g->phb, B, d_sh, d);
+                    g->dispatch_gemm(&L->w3, &g->pxb, &g->phb2, B, d_sh, d);
+                    g->cl->SetPipelineState(g->pso_ffn_act);
+                    uint32_t pf[16] = { d_sh, is_silu, B };
+                    g->set_consts(pf);
+                    g->set_srv(0, g->phb.va);
+                    g->set_srv(1, g->phb2.va);
+                    g->set_uav(0, g->phb.va);
+                    g->cl->Dispatch((B * d_sh + 255u) / 256u, 1, 1);
+                    sil_d3d12_pc_uav_barrier(g->cl);
+                    g->dispatch_gemm(&L->w2, &g->phb, &g->b_sh_out, B, d, d_sh);
+                    g->cl->SetPipelineState(g->pso_vec_add);
+                    g->set_consts(pva);
+                    g->set_srv(0, g->b_sh_out.va);
+                    g->set_uav(0, ffn_dst->va);
+                    g->cl->Dispatch((B * d + 255u) / 256u, 1, 1);
+                    sil_d3d12_pc_uav_barrier(g->cl);
+                }
+                uint32_t K = (uint32_t)g->moe.top_k, ne = (uint32_t)g->moe.n_experts, d_ex = (uint32_t)g->moe.d_ff_expert;
+                g->cl->SetPipelineState(g->pso_moe_route_batch);
+                uint32_t pm[16] = { d, ne, K, B };
+                g->set_consts(pm);
+                g->set_srv(0, g->pxb.va);
+                g->set_srv(1, L->router_w.va);
+                g->set_srv(2, L->router_bias.va);
+                g->set_uav(0, g->b_moe_route_buf.va);
+                g->cl->Dispatch(B, 1, 1);
+                sil_d3d12_pc_uav_barrier(g->cl);
+                g->dispatch_moe_gemm_batch(&L->exp_w1, &g->pxb, &g->b_moe_hb, B, K, ne, d_ex, d,
+                                           L->exp13_q_stride, L->exp13_s_stride, 0u, 0u, &g->b_moe_route_buf);
+                g->dispatch_moe_gemm_batch(&L->exp_w3, &g->pxb, &g->b_moe_hb2, B, K, ne, d_ex, d,
+                                           L->exp13_q_stride, L->exp13_s_stride, 0u, 0u, &g->b_moe_route_buf);
+                g->cl->SetPipelineState(g->pso_ffn_act);
+                uint32_t pfm[16] = { d_ex, is_silu, B * K };
+                g->set_consts(pfm);
+                g->set_srv(0, g->b_moe_hb.va);
+                g->set_srv(1, g->b_moe_hb2.va);
+                g->set_uav(0, g->b_moe_hb.va);
+                g->cl->Dispatch((B * K * d_ex + 255u) / 256u, 1, 1);
+                sil_d3d12_pc_uav_barrier(g->cl);
+                g->dispatch_moe_gemm_batch(&L->exp_w2, &g->b_moe_hb, &g->b_moe_out, B, K, ne, d, d_ex,
+                                           L->exp2_q_stride, L->exp2_s_stride, 1u, 1u, &g->b_moe_route_buf);
+                g->cl->SetPipelineState(g->pso_moe_accum_batch);
+                uint32_t pac[16] = { d, B, K };
+                g->set_consts(pac);
+                g->set_srv(0, g->b_moe_out.va);
+                g->set_uav(0, ffn_dst->va);
+                g->cl->Dispatch((B * d + 255u) / 256u, 1, 1);
+                sil_d3d12_pc_uav_barrier(g->cl);
+            }
             if (use_ar && (((l + 1) % ar_s_blk == 0) || (l == g->cfg.n_layers - 1))) {
                 g->dispatch_attnres(nullptr, 0u, 0u, ar_n_comp * B * d, 2u, &g->par_pool, B, &g->par_pool, &g->par_p);
                 ar_n_comp++;
                 ar_has_p = 0u;
             }
         }
-        i += 16;
+        i += (int)B;
     }
 
-    for (; i < n_tokens; i++) {
-        g->record_forward_step(tokens[i], start_pos + i, 0, 0, 1);
-    }
+        for (; i < chunk_end; i++) {
+            g->record_forward_step(tokens[i], start_pos + i, 0, 0, 1);
+        }
 
-    g->cl->Close();
-    ID3D12CommandList* lists[1] = { g->cl };
-    g->queue->ExecuteCommandLists(1, lists);
-    g->fence.wait(g->queue);
+        g->cl->Close();
+        ID3D12CommandList* lists[1] = { g->cl };
+        g->queue->ExecuteCommandLists(1, lists);
+        g->fence.wait(g->queue);
+        base = chunk_end;
+    }
+    return 0;
+}
+
+extern "C" int d3d12_pc_score_tokens(SilD3d12PcState* g, const int32_t* in_toks,
+                                     const int32_t* tgt_toks, int n_steps, int32_t start_pos,
+                                     float* out_lp, float* out_h) {
+    if (!g || !g->pso_score_lp_ent || !in_toks || !tgt_toks || !out_lp || n_steps <= 0) return -1;
+    if (start_pos < 0 || start_pos + n_steps > g->cfg.max_seq_len) return -1;
+    for (int off = 0; off < n_steps; ) {
+        int chunk = n_steps - off;
+        if (chunk > 128) chunk = 128;
+        g->alloc->Reset();
+        g->cl->Reset(g->alloc, nullptr);
+        g->cl->SetComputeRootSignature(g->rs);
+        for (int i = 0; i < chunk; i++) {
+            g->record_forward_step(in_toks[off + i], start_pos + off + i, 0, 0, 2);
+            g->cl->SetPipelineState(g->pso_score_lp_ent);
+            uint32_t ps[16] = {
+                (uint32_t)g->cfg.vocab_size, (uint32_t)tgt_toks[off + i],
+                (uint32_t)i, out_h ? 1u : 0u
+            };
+            g->set_consts(ps);
+            g->set_srv(0, g->logits.va);
+            g->set_uav(0, g->out_tok.va);
+            g->cl->Dispatch(1, 1, 1);
+            sil_d3d12_pc_uav_barrier(g->cl);
+        }
+        uint64_t rb_bytes = (uint64_t)chunk * 8ULL;
+        g->cl->CopyBufferRegion(g->rb_tok, 0, g->out_tok.res, 0, rb_bytes);
+        g->cl->Close();
+        ID3D12CommandList* lists[1] = { g->cl };
+        g->queue->ExecuteCommandLists(1, lists);
+        g->fence.wait(g->queue);
+
+        void* p = nullptr;
+        D3D12_RANGE rr = {0, (SIZE_T)rb_bytes};
+        if (FAILED(g->rb_tok->Map(0, &rr, &p))) return -1;
+        const float* fp = (const float*)p;
+        for (int i = 0; i < chunk; i++) {
+            out_lp[off + i] = fp[i * 2];
+            if (out_h) out_h[off + i] = fp[i * 2 + 1];
+        }
+        D3D12_RANGE wr = {0, 0};
+        g->rb_tok->Unmap(0, &wr);
+        off += chunk;
+    }
     return 0;
 }

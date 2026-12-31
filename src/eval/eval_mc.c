@@ -1,9 +1,9 @@
 #include "eval/eval_internal.h"
 
-int eval_score_mc_tsv(const char* model_path, const char* bpe_path,
-                      const char* in_tsv_path, const char* out_tsv_path,
-                      const char* backend_name, int num_threads,
-                      int max_items, int ctx_override) {
+int eval_score_mc_tsv_ex(const char* model_path, const char* bpe_path,
+                         const char* in_tsv_path, const char* out_tsv_path,
+                         const char* backend_name, int num_threads,
+                         int max_items, int ctx_override, SilKvType kv_type) {
     double t0 = sil_now_sec();
     SilModel* m = sil_model_load(model_path);
     SilBpe* bpe = bpe_load(bpe_path);
@@ -18,7 +18,7 @@ int eval_score_mc_tsv(const char* model_path, const char* bpe_path,
     }
     const char* be = (backend_name && backend_name[0]) ? backend_name : "avx2_vnni";
     int nt = (num_threads > 0) ? num_threads : 8;
-    SilEngine* eng = sil_engine_create_ex(m, be, nt, 0, SIL_KV_FP32, "kernels");
+    SilEngine* eng = sil_engine_create_ex(m, be, nt, 0, kv_type, "kernels");
     if (!eng) {
         fprintf(stderr, "[SCORE-MC] Failed to create backend '%s'\n", be);
         bpe_free(bpe);
@@ -203,5 +203,13 @@ int eval_score_mc_tsv(const char* model_path, const char* bpe_path,
     bpe_free(bpe);
     sil_model_free(m);
     return 0;
+}
+
+int eval_score_mc_tsv(const char* model_path, const char* bpe_path,
+                      const char* in_tsv_path, const char* out_tsv_path,
+                      const char* backend_name, int num_threads,
+                      int max_items, int ctx_override) {
+    return eval_score_mc_tsv_ex(model_path, bpe_path, in_tsv_path, out_tsv_path,
+                                backend_name, num_threads, max_items, ctx_override, SIL_KV_FP32);
 }
 

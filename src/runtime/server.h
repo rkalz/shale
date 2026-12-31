@@ -19,6 +19,7 @@ typedef struct {
     int         ctx_override;  /* 0 = model default; valid [64, 8192] */
     int         fast_int8;     /* default 0 */
     const char* rag_path;      /* optional .silrag / .txt kept resident in memory */
+    const char* rag_embed_path;/* optional .silemb v1 encoder for hybrid BM25F+Dense */
     int         rag_k;         /* default 1 */
 } SilServeConfig;
 

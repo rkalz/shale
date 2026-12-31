@@ -1,4 +1,7 @@
 #include "bench/bench_internal.h"
+#include "runtime/sieve_attn.h"
+#include "runtime/kvbits_cache.h"
+#include "train/fs_opsd.h"
 
 void st_run_scalar(const SilModel* m, SilKvType kv, const int32_t* toks, int n_toks,
                           float* out_logits, int32_t* out_next) {
@@ -446,6 +449,22 @@ int cmd_self_test(void) {
     }
 
     if (failures == 0) {
+        int sfail = sil_sieve_run_ablation_test(0);
+        printf("  [%s] %-34s\n", sfail == 0 ? "PASS" : "FAIL", "SIEVE Query-Induced Sparse Attn");
+        if (sfail != 0) failures++;
+    }
+
+    if (failures == 0) {
+        int kfail = sil_kvbits_run_ablation_test(0);
+        printf("  [%s] %-34s\n", kfail == 0 ? "PASS" : "FAIL", "KVBits INT4 Code-Space Attn");
+        if (kfail != 0) failures++;
+    }
+    if (failures == 0) {
+        int ffail = sil_fs_opsd_run_ablation_test(0);
+        printf("  [%s] %-34s\n", ffail == 0 ? "PASS" : "FAIL", "FS-OPSD Fork/Lock Self-Distill");
+        if (ffail != 0) failures++;
+    }
+    if (failures == 0) {
         int gok = 1;
         SilGrammarState gs;
         const char* js_ok = "{\"a\":1,\"b\":[true,null,\"hi\\n\"]}";
@@ -470,16 +489,8 @@ int cmd_self_test(void) {
         printf("  [%s] %-34s\n", gok ? "PASS" : "FAIL", "Constrained grammar (JSON + SEARCH/REPLACE)");
         if (!gok) failures++;
     }
-
-    if (failures == 0) {
-        int kv_fail = cmd_self_test_kv();
-        if (kv_fail != 0) failures += kv_fail;
-    }
-
-    if (failures == 0) {
-        printf("[SELF-TEST] ALL CHECKS PASSED\n");
-        return 0;
-    }
+    if (failures == 0) { int kv_fail = cmd_self_test_kv(); if (kv_fail != 0) failures += kv_fail; }
+    if (failures == 0) { printf("[SELF-TEST] ALL CHECKS PASSED\n"); return 0; }
     printf("[SELF-TEST] FAILED (%d check(s))\n", failures);
     return 1;
 }

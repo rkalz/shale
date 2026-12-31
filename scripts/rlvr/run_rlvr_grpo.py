@@ -30,6 +30,7 @@ if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
 
 import verifiers as V  # noqa: E402
+from _rlvr_lib.fs_opsd_helper import score_rows_fs_opsd  # noqa: E402
 from _rlvr_lib.grpo_rollout import (  # noqa: E402, F401
     _DEFAULT_HONEYPOTS,
     _to_bin_path,
@@ -79,6 +80,15 @@ def main() -> int:
                     help="EMA update factor theta_ema <- (1-a)*theta_ema + a*theta per round")
     ap.add_argument("--crema-kl-clip", type=float, default=10.0,
                     help="Per-token log-ratio clamp [-clip, +clip] for CREMA")
+    ap.add_argument("--fs-opsd", action="store_true",
+                    help="Score per-token fork/lock advantages via shale --score-fs-opsd (arXiv:2612.42611)")
+    ap.add_argument("--fs-opsd-tau", type=float, default=0.0,
+                    help="Normalized entropy gate midpoint (0 = quantile auto-tau at p75)")
+    ap.add_argument("--fs-opsd-sharp", type=float, default=0.0,
+                    help="Entropy gate sigmoid width (0 = auto 0.25*(p90-p10))")
+    ap.add_argument("--fs-opsd-blend", type=float, default=0.25)
+    ap.add_argument("--freeze-router", action="store_true",
+                    help="Pass --freeze-router to shale --train to prevent MoE load drift during RLVR")
     ap.add_argument("--include-expanded", action="store_true",
                     help="Also load & deduplicate math_rlvr_expanded.jsonl and python_rlvr_expanded.jsonl")
     ap.add_argument("--honeypot-frac", type=float, default=0.05,
@@ -95,6 +105,14 @@ def main() -> int:
                     help="Fraction of each round allocated to Abstain-R1 multi-passage RAG RLVR tasks")
     ap.add_argument("--rag-rlvr-file", default="rag_abstain_rlvr.jsonl",
                     help="JSONL filename (under --rlvr-dir) or absolute path for Abstain-R1 RAG RLVR tasks")
+    ap.add_argument("--hint-faith-frac", type=float, default=0.0,
+                    help="Fraction of each round allocated to Think-Say hint-faithfulness MC RLVR tasks")
+    ap.add_argument("--hint-faith-file", default="hint_faith_rlvr.jsonl",
+                    help="JSONL filename (under --rlvr-dir) or absolute path for hint-faithfulness tasks")
+    ap.add_argument("--ifeval-frac", type=float, default=0.0,
+                    help="Fraction of each round allocated to IFEval constraint RLVR tasks")
+    ap.add_argument("--ifeval-file", default="ifeval_constraints_rlvr.jsonl",
+                    help="JSONL filename (under --rlvr-dir) or absolute path for IFEval constraint tasks")
     ap.add_argument("--trace-audit-out", default="",
                     help="Optional JSONL path recording safety violations and <think> concealment flags")
     ap.add_argument("--rollout-backend", default="rdna3_burst")
@@ -159,11 +177,27 @@ def main() -> int:
         for item in load_jsonl(rag_path):
             if item.get("prompt") and "answerable" in item:
                 rag_pool.append(("rag_abstain", item))
+    hf_path = Path(args.hint_faith_file)
+    if not hf_path.is_absolute():
+        hf_path = rlvr_dir / hf_path
+    hf_pool: List[Tuple[str, Dict[str, Any]]] = []
+    if args.hint_faith_frac > 0.0 and hf_path.exists():
+        for item in load_jsonl(hf_path):
+            if item.get("prompt") and item.get("choices") and "gold_choice_idx" in item:
+                hf_pool.append(("hint_faith", item))
+    if_path = Path(args.ifeval_file)
+    if not if_path.is_absolute():
+        if_path = rlvr_dir / if_path
+    if_pool: List[Tuple[str, Dict[str, Any]]] = []
+    if args.ifeval_frac > 0.0 and if_path.exists():
+        for item in load_jsonl(if_path):
+            if item.get("prompt") and item.get("instruction_id_list"):
+                if_pool.append(("ifeval_c", item))
     rng = random.Random(args.seed)
     print(
         f"[GRPO-POOL] math={len(math_pool)} | python={len(py_pool)} | edit_repair={len(er_pool)} "
-        f"| rag_abstain={len(rag_pool)} | honeypots={len(hp_pool)} | claim_tf={len(claim_pool)} "
-        f"| include_expanded={args.include_expanded}"
+        f"| rag_abstain={len(rag_pool)} | hint_faith={len(hf_pool)} | ifeval={len(if_pool)} | honeypots={len(hp_pool)} "
+        f"| claim_tf={len(claim_pool)} | include_expanded={args.include_expanded}"
     )
 
     cur_fp32 = args.model_init_fp32
@@ -180,12 +214,11 @@ def main() -> int:
         py_avail = list(py_pool)
         er_avail = list(er_pool)
         rag_avail = list(rag_pool)
+        hf_avail = list(hf_pool)
+        if_avail = list(if_pool)
         hp_avail = list(hp_pool)
-        rng.shuffle(math_avail)
-        rng.shuffle(py_avail)
-        rng.shuffle(er_avail)
-        rng.shuffle(rag_avail)
-        rng.shuffle(hp_avail)
+        rng.shuffle(math_avail); rng.shuffle(py_avail); rng.shuffle(er_avail)
+        rng.shuffle(rag_avail); rng.shuffle(hf_avail); rng.shuffle(if_avail); rng.shuffle(hp_avail)
         tf_by_pair: Dict[str, List[Tuple[str, Dict[str, Any]]]] = {}
         tf_singles: List[Tuple[str, Dict[str, Any]]] = []
         for dom_it in claim_pool:
@@ -201,14 +234,10 @@ def main() -> int:
         for grp in tf_groups:
             tf_avail.extend(grp)
         tf_avail.extend(tf_singles)
-        math_cursor = 0
-        py_cursor = 0
-        er_cursor = 0
-        rag_cursor = 0
-        hp_cursor = 0
-        tf_cursor = 0
+        math_cursor = py_cursor = er_cursor = rag_cursor = hf_cursor = if_cursor = hp_cursor = tf_cursor = 0
 
         tsv_rows: List[str] = []
+        fs_entries: List[Dict[str, Any]] = []
         audit_rows: List[Dict[str, Any]] = []
         kept_groups = 0
         total_pass = 0
@@ -250,10 +279,7 @@ def main() -> int:
         try:
             for wave in range(max_waves):
                 need_prompts = args.prompts_per_round if wave == 0 else max(2, (target_groups - kept_groups) * 2)
-                n_hp = 0
-                n_tf = 0
-                n_er = 0
-                n_rag = 0
+                n_hp = n_tf = n_er = n_rag = n_hf = n_if = 0
                 if wave == 0 and args.honeypot_frac > 0.0 and hp_avail:
                     n_hp = max(1, min(len(hp_avail), round(need_prompts * args.honeypot_frac)))
                 if wave == 0 and args.claim_pair_frac > 0.0 and tf_avail:
@@ -265,7 +291,11 @@ def main() -> int:
                     n_er = max(1, min(len(er_avail) - er_cursor, round(need_prompts * args.edit_repair_frac), max(0, need_prompts - n_hp - n_tf)))
                 if wave == 0 and args.rag_frac > 0.0 and rag_avail:
                     n_rag = max(1, min(len(rag_avail) - rag_cursor, round(need_prompts * args.rag_frac), max(0, need_prompts - n_hp - n_tf - n_er)))
-                rem = max(0, need_prompts - n_hp - n_tf - n_er - n_rag)
+                if wave == 0 and args.hint_faith_frac > 0.0 and hf_avail:
+                    n_hf = max(1, min(len(hf_avail) - hf_cursor, round(need_prompts * args.hint_faith_frac), max(0, need_prompts - n_hp - n_tf - n_er - n_rag)))
+                if wave == 0 and args.ifeval_frac > 0.0 and if_avail:
+                    n_if = max(1, min(len(if_avail) - if_cursor, round(need_prompts * args.ifeval_frac), max(0, need_prompts - n_hp - n_tf - n_er - n_rag - n_hf)))
+                rem = max(0, need_prompts - n_hp - n_tf - n_er - n_rag - n_hf - n_if)
                 n_math = rem // 2
                 n_py = rem - n_math
                 batch: List[Tuple[str, Dict[str, Any]]] = []
@@ -273,34 +303,33 @@ def main() -> int:
                 take_m = min(n_py, len(py_avail) - py_cursor)
                 take_er = min(n_er, len(er_avail) - er_cursor)
                 take_rag = min(n_rag, len(rag_avail) - rag_cursor)
+                take_hf = min(n_hf, len(hf_avail) - hf_cursor)
+                take_if = min(n_if, len(if_avail) - if_cursor)
                 take_h = min(n_hp, len(hp_avail) - hp_cursor)
                 take_tf = min(n_tf, len(tf_avail) - tf_cursor)
-                batch.extend(math_avail[math_cursor : math_cursor + take_g])
-                math_cursor += take_g
-                batch.extend(py_avail[py_cursor : py_cursor + take_m])
-                py_cursor += take_m
-                batch.extend(er_avail[er_cursor : er_cursor + take_er])
-                er_cursor += take_er
-                batch.extend(rag_avail[rag_cursor : rag_cursor + take_rag])
-                rag_cursor += take_rag
-                batch.extend(hp_avail[hp_cursor : hp_cursor + take_h])
-                hp_cursor += take_h
-                batch.extend(tf_avail[tf_cursor : tf_cursor + take_tf])
-                tf_cursor += take_tf
+                batch.extend(math_avail[math_cursor : math_cursor + take_g]); math_cursor += take_g
+                batch.extend(py_avail[py_cursor : py_cursor + take_m]); py_cursor += take_m
+                batch.extend(er_avail[er_cursor : er_cursor + take_er]); er_cursor += take_er
+                batch.extend(rag_avail[rag_cursor : rag_cursor + take_rag]); rag_cursor += take_rag
+                batch.extend(hf_avail[hf_cursor : hf_cursor + take_hf]); hf_cursor += take_hf
+                batch.extend(if_avail[if_cursor : if_cursor + take_if]); if_cursor += take_if
+                batch.extend(hp_avail[hp_cursor : hp_cursor + take_h]); hp_cursor += take_h
+                batch.extend(tf_avail[tf_cursor : tf_cursor + take_tf]); tf_cursor += take_tf
                 if not batch:
                     print(f"  [DAPO] wave={wave} pool exhausted (kept_groups={kept_groups}/{target_groups})")
                     break
 
                 if wave == 0:
                     print(
-                        f"[GRPO] Round {rnd}/{args.rounds} | prompts={len(batch)} (math={take_g}, py={take_m}, edit_repair={take_er}, rag_abstain={take_rag}, honeypot={take_h}, tf={take_tf}) "
+                        f"[GRPO] Round {rnd}/{args.rounds} | prompts={len(batch)} (math={take_g}, py={take_m}, edit_repair={take_er}, rag_abstain={take_rag}, hint_faith={take_hf}, ifeval={take_if}, honeypot={take_h}, tf={take_tf}) "
                         f"| G={args.group_size} | target_groups={target_groups}"
                     )
                 else:
                     print(f"  [DAPO] wave={wave} top-up sampling {len(batch)} prompts (math={take_g}, py={take_m})")
 
                 w_rows, w_kept, w_pass, w_comp, w_viol, w_audit = rollout_and_verify_batch(
-                    batch, args, cur_rollout, rnd, wave, gen_server=gen_server
+                    batch, args, cur_rollout, rnd, wave, gen_server=gen_server,
+                    fs_out=fs_entries if args.fs_opsd else None,
                 )
                 tsv_rows.extend(w_rows)
                 audit_rows.extend(w_audit)
@@ -327,6 +356,16 @@ def main() -> int:
             with audit_path.open("a", encoding="utf-8") as af:
                 for ar in audit_rows:
                     af.write(json.dumps(ar) + "\n")
+
+        if args.fs_opsd and fs_entries:
+            tsv_rows = score_rows_fs_opsd(
+                shale=args.shale, model_path=cur_rollout, bpe_path=args.bpe,
+                out_dir=out_dir, rnd=rnd, entries=fs_entries,
+                backend=args.rollout_backend, threads=args.threads, ctx=args.seq_len,
+                tau=args.fs_opsd_tau, sharp=args.fs_opsd_sharp,
+                clip=args.grpo_clip, blend=args.fs_opsd_blend,
+                to_bin_path=_to_bin_path, dry_run=args.dry_run,
+            )
 
         anchor_added = 0
         if args.sft_anchor_file and args.sft_anchor_count > 0:
@@ -365,6 +404,8 @@ def main() -> int:
         ]
         if cur_fp32:
             train_cmd += ["--init-from", _to_bin_path(Path(cur_fp32), is_win_exe)]
+        if args.freeze_router:
+            train_cmd.append("--freeze-router")
         if args.crema:
             train_cmd += ["--crema-beta", f"{args.crema_beta:g}", "--crema-kl-clip", f"{args.crema_kl_clip:g}"]
             if cur_ema_fp32:

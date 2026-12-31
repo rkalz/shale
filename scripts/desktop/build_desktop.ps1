@@ -26,7 +26,7 @@ $inferEntries = @(
     "embed_lookup_rdna3", "rmsnorm_rdna3", "attnres_rdna3", "gemv_fp32_rdna3", "gemv_fp16_rdna3", "gemv_q4_0_rdna3", "gemv_t158_rdna3",
     "gemv_glu_q4_0_rdna3", "gemv_glu_t158_rdna3",
     "gemm_fp32_rdna3", "gemm_fp16_rdna3", "gemm_q4_0_rdna3", "gemm_t158_rdna3", "ffn_act_rdna3", "vec_add_rdna3",
-    "rope_qk_kv_rdna3", "kv_pack_rdna3", "gqa_attn_rdna3", "moe_route_rdna3", "softcap_rdna3", "argmax_rdna3",
+    "rope_qk_kv_rdna3", "kv_pack_rdna3", "gqa_attn_rdna3", "gqa_attn_sieve_rdna3", "moe_route_rdna3", "softcap_rdna3", "argmax_rdna3", "score_tok_lp_ent_rdna3",
     "embed_lookup_batch_rdna3", "rope_qk_kv_batch_rdna3", "gqa_attn_batch_rdna3", "moe_route_batch_rdna3",
     "gemm_t158_moe_rdna3", "gemm_fp32_moe_rdna3", "moe_accum_batch_rdna3", "argmax_batch_rdna3"
 )
@@ -93,6 +93,17 @@ foreach ($p in $vkOps) {
     & $glslang -V --target-env vulkan1.3 "-D$($p[0])" kernels\rdna3_vk_train_ops.comp -o "$spvDir\$($p[1]).spv" | Out-Null
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
+$vkEmbOps = @(
+    @("OP_EMB_ROPE_BIDIR","emb_rope_bidir"),
+    @("OP_EMB_QKNORM_FWD","emb_qknorm_fwd"), @("OP_EMB_QKNORM_BWD","emb_qknorm_bwd"),
+    @("OP_EMB_ATTN_FWD","emb_attn_fwd"), @("OP_EMB_ATTN_BWD_DQ","emb_attn_bwd_dq"), @("OP_EMB_ATTN_BWD_DKV","emb_attn_bwd_dkv"),
+    @("OP_EMB_SWIGLU_FWD","emb_swiglu_fwd"), @("OP_EMB_SWIGLU_BWD","emb_swiglu_bwd"),
+    @("OP_EMB_POOL_FWD","emb_pool_fwd"), @("OP_EMB_POOL_BWD","emb_pool_bwd")
+)
+foreach ($p in $vkEmbOps) {
+    & $glslang -V --target-env vulkan1.3 "-D$($p[0])" kernels\rdna3_vk_embed.comp -o "$spvDir\$($p[1]).spv" | Out-Null
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
 $faModes = @(@(0,"fwd"), @(1,"dq"), @(2,"dkv"))
 $faHds   = @(32, 64, 128)
 foreach ($fm in $faModes) {
@@ -101,7 +112,7 @@ foreach ($fm in $faModes) {
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
 }
-Write-Host "  Compiled $(8 + $vkOps.Count + 9) SPIR-V shader objects -> build\spv\"
+Write-Host "  Compiled $(8 + $vkOps.Count + $vkEmbOps.Count + 9) SPIR-V shader objects -> build\spv\"
 
 # 3. Compile C/C++ objects (-O3 -march=<raptorlake|haswell> -Werror)
 $march = if ($env:SHALE_MARCH) { $env:SHALE_MARCH } else { "raptorlake" }

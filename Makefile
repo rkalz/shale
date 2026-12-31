@@ -69,7 +69,7 @@ web-ts:
 web-fixtures:
 	@mkdir -p build/web/fixtures
 	$(CC) -O2 -std=c99 -Wall -Wextra -Isrc -DSIL_NO_OPENCL -DSIL_NO_X86_SIMD -DSIL_SINGLE_THREAD \
-	  scripts/web/gen_reference.c src/core/silicon_format.c src/core/silicon_synth.c src/core/silicon_io.c src/backends/cpu/cpu_scalar.c -o build/web/gen_reference -lm
+	  scripts/web/gen_reference.c src/core/silicon_format.c src/core/silicon_synth.c src/core/silicon_io.c src/backends/cpu/cpu_scalar.c src/backends/cpu/cpu_scalar_ops.c -o build/web/gen_reference -lm
 	build/web/gen_reference build/web/fixtures
 
 web-test: web-wasm web-fixtures web-ts

@@ -4,6 +4,15 @@
 #include <math.h>
 #include <stdint.h>
 
+/* Optional read-only post-RoPE/QKNorm/VRes attention observer (NULL = zero overhead). */
+typedef struct {
+    void (*on_qkv)(int32_t layer, int32_t pos,
+                   const float* q, const float* k, const float* v,
+                   int32_t n_heads, int32_t n_kv_heads, int32_t head_dim,
+                   void* user);
+    void* user;
+} SilAttnObserver;
+
 /* Symmetric per-head INT8 KV cache quantization */
 static inline void sil_layer_kv_quant_i8(const float* src, int32_t n_kv, int32_t hd,
                                          int8_t* dst, float* scales) {

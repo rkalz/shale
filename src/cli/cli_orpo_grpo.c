@@ -301,7 +301,7 @@ static size_t unescape_tsv_field(const char* src, size_t slen, char* dst, size_t
     return j;
 }
 
-/* Format per line: <advantage_float>\t<prompt_esc>\t<response_esc> */
+/* Format per line: <advantage_float>\t<prompt_esc>\t<response_esc>[\t<csv_tok_advs>] */
 int load_grpo_dataset(const SilBpe* bpe, const char* path, int32_t S,
                              int32_t** out_in, int32_t** out_tgt,
                              float** out_adv, float** out_tok_adv, size_t* out_n) {
@@ -310,10 +310,9 @@ int load_grpo_dataset(const SilBpe* bpe, const char* path, int32_t S,
 
     typedef struct {
         float  adv;
-        char*  prompt;
-        size_t plen;
-        char*  resp;
-        size_t rlen;
+        char*  prompt; size_t plen;
+        char*  resp;   size_t rlen;
+        float* tok_adv; int n_tok_adv;
     } GrpoRec;
 
     size_t rcap = 128u, n_recs = 0u;
@@ -350,8 +349,9 @@ int load_grpo_dataset(const SilBpe* bpe, const char* path, int32_t S,
         char* t1 = strchr(line, '\t');
         char* t2 = t1 ? strchr(t1 + 1, '\t') : NULL;
         if (!t1 || !t2) continue;
-        *t1 = '\0';
-        *t2 = '\0';
+        *t1 = '\0'; *t2 = '\0';
+        char* t3 = strchr(t2 + 1, '\t');
+        if (t3) *t3++ = '\0';
         char* endp = NULL;
         float adv = (float)strtod(line, &endp);
         if (endp == line || !isfinite(adv)) continue;
@@ -379,11 +379,22 @@ int load_grpo_dataset(const SilBpe* bpe, const char* path, int32_t S,
         char* rc = (char*)malloc(rlen + 1u);
         memcpy(pc, pbuf, plen + 1u);
         memcpy(rc, rbuf, rlen + 1u);
-        recs[n_recs].adv    = adv;
-        recs[n_recs].prompt = pc;
-        recs[n_recs].plen   = plen;
-        recs[n_recs].resp   = rc;
-        recs[n_recs].rlen   = rlen;
+        float* ta = NULL; int n_ta = 0, ta_cap = 0;
+        for (const char* p = (t3 && *t3) ? t3 : NULL; p && *p; ) {
+            char* ep = NULL; float v = (float)strtod(p, &ep);
+            if (ep == p || !isfinite(v)) break;
+            if (n_ta >= ta_cap) {
+                ta_cap = ta_cap ? ta_cap * 2 : 64;
+                float* nta = (float*)realloc(ta, (size_t)ta_cap * sizeof(float));
+                if (!nta) { free(ta); ta = NULL; n_ta = 0; break; }
+                ta = nta;
+            }
+            ta[n_ta++] = v;
+            p = (*ep == ',') ? (ep + 1) : NULL;
+        }
+        recs[n_recs].adv = adv; recs[n_recs].prompt = pc; recs[n_recs].plen = plen;
+        recs[n_recs].resp = rc; recs[n_recs].rlen = rlen;
+        recs[n_recs].tok_adv = ta; recs[n_recs].n_tok_adv = n_ta;
         n_recs++;
     }
     fclose(f);
@@ -399,7 +410,7 @@ int load_grpo_dataset(const SilBpe* bpe, const char* path, int32_t S,
         recs[j] = tmp;
     }
 
-    size_t cap = 64u, count = 0u, packed_rollouts = 0u;
+    size_t cap = 64u, count = 0u, packed_rollouts = 0u, tok_weighted = 0u;
     uint64_t total_real_toks = 0ULL;
     int32_t* in_arr      = (int32_t*)malloc(cap * (size_t)S * sizeof(int32_t));
     int32_t* tgt_arr     = (int32_t*)malloc(cap * (size_t)S * sizeof(int32_t));
@@ -446,14 +457,19 @@ int load_grpo_dataset(const SilBpe* bpe, const char* path, int32_t S,
         int32_t* dt = tgt_arr     + count * (size_t)S + cur_pos;
         float*   da = tok_adv_arr + count * (size_t)S + cur_pos;
         float adv = recs[ri].adv;
+        const float* ta = recs[ri].tok_adv;
+        int n_ta = recs[ri].n_tok_adv;
+        if (n_ta > 0) tok_weighted++;
         for (int32_t k = 0; k < np - 1; k++) { di[k] = ptoks[k]; dt[k] = -1; da[k] = 0.0f; }
-        di[np - 1] = ptoks[np - 1]; dt[np - 1] = rtoks[0]; da[np - 1] = adv;
+        di[np - 1] = ptoks[np - 1]; dt[np - 1] = rtoks[0];
+        da[np - 1] = (n_ta > 0) ? ta[0] : adv;
         for (int32_t j = 0; j < nr - 1; j++) {
             di[np + j] = rtoks[j];
             dt[np + j] = rtoks[j + 1];
-            da[np + j] = adv;
+            da[np + j] = (j + 1 < n_ta) ? ta[j + 1] : adv;
         }
-        di[np + nr - 1] = rtoks[nr - 1]; dt[np + nr - 1] = BPE_EOS_ID; da[np + nr - 1] = adv;
+        di[np + nr - 1] = rtoks[nr - 1]; dt[np + nr - 1] = BPE_EOS_ID;
+        da[np + nr - 1] = (nr < n_ta) ? ta[nr] : adv;
         di[np + nr]     = BPE_EOS_ID;    dt[np + nr]     = -1;         da[np + nr]     = 0.0f;
 
         cur_pos += need;
@@ -462,12 +478,12 @@ int load_grpo_dataset(const SilBpe* bpe, const char* path, int32_t S,
     }
     if (have_row && cur_pos > 0) count++;
 
-    printf("[GRPO] Packed %zu rollouts -> %zu rows (S=%d, fill=%.1f%%, eot_sep=%d)\n",
+    printf("[GRPO] Packed %zu rollouts -> %zu rows (S=%d, fill=%.1f%%, eot_sep=%d, tok_weighted=%zu)\n",
            packed_rollouts, count, S,
            count ? (100.0 * (double)total_real_toks / ((double)count * (double)S)) : 0.0,
-           BPE_EOS_ID);
+           BPE_EOS_ID, tok_weighted);
 
-    for (size_t ri = 0; ri < n_recs; ri++) { free(recs[ri].prompt); free(recs[ri].resp); }
+    for (size_t ri = 0; ri < n_recs; ri++) { free(recs[ri].prompt); free(recs[ri].resp); free(recs[ri].tok_adv); }
     free(recs);
     free(rtoks); free(ptoks);
     *out_in      = in_arr;

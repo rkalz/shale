@@ -83,8 +83,10 @@ struct SilD3d12PcState {
     ID3D12PipelineState* pso_rope_kv = nullptr;
     ID3D12PipelineState* pso_kv_pack = nullptr;
     ID3D12PipelineState* pso_gqa_attn = nullptr;
+    ID3D12PipelineState* pso_gqa_attn_sieve = nullptr;
     ID3D12PipelineState* pso_softcap = nullptr;
     ID3D12PipelineState* pso_argmax = nullptr;
+    ID3D12PipelineState* pso_score_lp_ent = nullptr;
     ID3D12PipelineState* pso_moe_route = nullptr;
     ID3D12PipelineState* pso_embed_batch = nullptr;
     ID3D12PipelineState* pso_rope_kv_batch = nullptr;
@@ -112,6 +114,9 @@ struct SilD3d12PcState {
     GpuBufPc    px, pxb, pxb2, phb, phb2, pqkv, pv0, par_pool, par_p;
     GpuBufPc*   k_caches = nullptr;
     GpuBufPc*   v_caches = nullptr;
+    GpuBufPc    sieve_active_pos;
+    uint32_t    sieve_active_stride = 0;
+    int         sieve_n_active = 0;
 
     /* Lazy batched decode (B <= 8) buffers */
     int             batch_max_b = 0;
@@ -161,6 +166,8 @@ struct SilD3d12PcState {
                                  const GpuBufPc* route_buf);
     void release_batch_buffers();
     bool ensure_batch_buffers(int need_b, int need_gen);
+    bool can_batch_moe_prefill() const;
+    bool ensure_moe_batch_scratch(int need_b);
     void record_forward_step_batch(const int32_t* first_tokens, uint32_t B, int32_t pos,
                                    int read_tok_from_gpu, uint32_t step_idx,
                                    float temp, float min_p, uint32_t rng_seed);

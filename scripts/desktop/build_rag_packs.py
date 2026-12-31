@@ -267,6 +267,14 @@ def build_rag_shale_repo(repo_dir: Path) -> Tuple[Dict[str, object], Dict[str, o
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--wiki-mb", type=float, default=12.0, help="Target size in MB for rag_wiki_2026.txt")
+    ap.add_argument("--t2-cap", type=int, default=800_000, help="Max Tier 2 enwiki26 leads")
+    ap.add_argument("--t2c-cap", type=int, default=1_200_000, help="Max Tier 2c wikimedia/wikipedia 20231101.en leads")
+    ap.add_argument("--t3-cap", type=int, default=220_000, help="Max Tier 3 Simple English Wikipedia leads")
+    ap.add_argument("--sec-cap", type=int, default=80_000, help="Max articles for infobox/key-section enrichment")
+    ap.add_argument("--preset", choices=["", "full", "cd", "compact", "tiny"], default="",
+                    help="Storage-tier cap preset (full=~2.4GB, cd=~550-600MB, compact=~150-200MB, tiny=~30-50MB)")
+    ap.add_argument("--preset-dir", default="",
+                    help="Non-destructive output dir for --preset (writes only rag_wiki_<preset>.txt)")
     ap.add_argument("--wiki-only", action="store_true", help="Only rebuild rag_wiki_2026.txt (keep other packs intact)")
     ap.add_argument("--cli-dev-only", action="store_true", help="Only rebuild rag_cli_dev.txt (keep other packs intact)")
     ap.add_argument("--shale-repo-only", action="store_true", help="Only rebuild rag_shale_docs.txt + rag_shale_codebase.txt from git ls-files")
@@ -275,6 +283,25 @@ def main() -> int:
     ap.add_argument("--build-silrag", action="store_true", help="Build rag_wiki_2026.silrag, rag_all_v7.silrag, rag_open_v7.silrag, and rag_shale_code_v7.silrag")
     ap.add_argument("--shale-bin", default="", help="Path to shale binary with --build-rag-index")
     args = ap.parse_args()
+    presets = {
+        "full": (800_000, 1_200_000, 220_000, 80_000),
+        "cd": (300_000, 250_000, 150_000, 25_000),
+        "compact": (100_000, 50_000, 50_000, 10_000),
+        "tiny": (25_000, 0, 25_000, 3_000),
+    }
+    if args.preset:
+        args.t2_cap, args.t2c_cap, args.t3_cap, args.sec_cap = presets[args.preset]
+        log(f"[PRESET] {args.preset}: t2={args.t2_cap:,} t2c={args.t2c_cap:,} t3={args.t3_cap:,} sec={args.sec_cap:,}")
+        if args.preset_dir:
+            pdir = Path(args.preset_dir)
+            pdir.mkdir(parents=True, exist_ok=True)
+            out_p = pdir / f"rag_wiki_{args.preset}.txt"
+            info = build_rag_wiki_2026_v2(
+                args.wiki_mb, t2_cap=args.t2_cap, t2c_cap=args.t2c_cap, t3_cap=args.t3_cap,
+                sec_article_cap=args.sec_cap, out_path=out_p,
+            )
+            log(f"[PRESET-DONE] {out_p} | passages={info['passages']:,} | bytes={info['bytes']/MB:.2f} MB | sha256={info['sha256']}")
+            return 0
 
     t0 = time.time()
     packs: Dict[str, Dict[str, object]] = {}
@@ -294,7 +321,9 @@ def main() -> int:
     elif args.cli_dev_only:
         packs["rag_cli_dev.txt"] = build_rag_cli_dev()
     if args.wiki_only or not partial:
-        packs["rag_wiki_2026.txt"] = build_rag_wiki_2026_v2(args.wiki_mb)
+        packs["rag_wiki_2026.txt"] = build_rag_wiki_2026_v2(
+            args.wiki_mb, t2_cap=args.t2_cap, t2c_cap=args.t2c_cap, t3_cap=args.t3_cap, sec_article_cap=args.sec_cap,
+        )
     if args.shale_repo_only or not partial:
         d_info, c_info = build_rag_shale_repo(Path(args.repo_dir))
         packs["rag_shale_docs.txt"] = d_info

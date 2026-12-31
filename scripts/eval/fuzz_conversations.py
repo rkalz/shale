@@ -25,6 +25,7 @@ if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
 
 import run_qa_eval as RQE  # noqa: E402
+from _eval_lib.serve_client import detect_wsl_gateway  # noqa: E402
 
 ROLE_ECHO_RE = re.compile(r"(?:^|\n|\s)(?:User|Assistant|Question)\s*:", re.IGNORECASE)
 HEADER_ECHO_RE = re.compile(r"^\s*\[(?:Wiki|Retro-SDK|Frontier-Blog|Shale Docs|Man\()[^\]]*\]\s*$", re.IGNORECASE)
@@ -250,11 +251,15 @@ def main() -> int:
             if not (args.shale and args.model and args.bpe):
                 raise SystemExit("--shale, --model, and --bpe are required with --spawn-server.")
             is_win_exe = args.shale.lower().endswith(".exe")
+            bind_host = "0.0.0.0" if is_win_exe else "127.0.0.1"
+            conn_host = detect_wsl_gateway() if is_win_exe else "127.0.0.1"
+            base_url = f"http://{conn_host}:{args.port}"
+            repo_cwd = str(Path(__file__).resolve().parents[2]) if is_win_exe else None
             cmd = [
                 args.shale, "--serve",
                 RQE.to_bin_path(args.model, is_win_exe),
                 RQE.to_bin_path(args.bpe, is_win_exe),
-                "--host", "127.0.0.1",
+                "--host", bind_host,
                 "--port", str(args.port),
                 "--backend", args.backend,
                 "--threads", str(args.threads),
@@ -262,8 +267,16 @@ def main() -> int:
             ]
             if args.rag:
                 cmd += ["--rag", RQE.to_bin_path(args.rag, is_win_exe), "--rag-k", str(args.rag_k)]
-            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
-            wait_for_health(base_url, timeout_sec=60.0)
+            proc = subprocess.Popen(cmd, cwd=repo_cwd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            try:
+                wait_for_health(base_url, timeout_sec=120.0)
+            except Exception:
+                err_txt = ""
+                if proc.poll() is not None and proc.stderr is not None:
+                    err_txt = proc.stderr.read() or ""
+                if err_txt.strip():
+                    print(f"[FUZZ-SERVER-STDERR]\n{err_txt.strip()}", file=sys.stderr, flush=True)
+                raise
 
         convs = build_conversations(Path(args.eval_dir), args.n_nq, args.n_coqa, args.n_hotpot, args.n_stress)
         t0 = time.time()

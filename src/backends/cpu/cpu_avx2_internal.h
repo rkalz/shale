@@ -9,6 +9,7 @@
 #include "layers/activation.h"
 #include "layers/attnres.h"
 #include "layers/moe.h"
+#include "runtime/sieve_kv_runtime.h"
 
 #if SIL_HAVE_X86_AVX2
 
@@ -95,7 +96,9 @@ struct SilAvx2State {
     float* ar_p;
     float* moe_tmp;
     float* moe_obs_prev;
-    const SilMoeObserver* moe_obs;
+    const SilMoeObserver*  moe_obs;
+    const SilAttnObserver* attn_obs;
+    SilSieveKvRt*          sieve_kv;
     float* att;          /* [n_heads * max_seq_len] */
     float* logits;
 

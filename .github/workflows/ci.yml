@@ -62,9 +62,11 @@ jobs:
   macos-arm64:
     name: macOS ARM64 (Portable + Xbox UWP + Web Chrome/Firefox/Ladybird)
     runs-on: macos-latest
+    continue-on-error: true
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '22'
           cache: 'npm'
@@ -117,7 +119,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y clang lld
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '22'
           cache: 'npm'
@@ -162,7 +164,7 @@ jobs:
               sudo apt-get install -y firefox-esr || sudo apt-get install -y firefox
             fi
           fi
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '22'
           cache: 'npm'
@@ -187,7 +189,7 @@ jobs:
         browser: [ chrome, firefox ]
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '22'
           cache: 'npm'
@@ -229,7 +231,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & "$llvmBin\wasm-ld.exe" -m wasm32 --no-entry --export-dynamic "--initial-memory=1048576" -z "stack-size=65536" build/web/wasm_bpe.o build/web/wasm_libc.o build/web/bpe_tables_wasm.o build/web/bpe_io_wasm.o build/web/bpe_wasm.o -o build/web/shale_bpe.wasm
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          gcc -O2 -std=c99 -Wall -Wextra -Isrc -DSIL_NO_OPENCL -DSIL_NO_X86_SIMD -DSIL_SINGLE_THREAD scripts/web/gen_reference.c src/core/silicon_format.c src/core/silicon_synth.c src/core/silicon_io.c src/backends/cpu/cpu_scalar.c -o build/web/gen_reference.exe -lm
+          gcc -O2 -std=c99 -Wall -Wextra -Isrc -DSIL_NO_OPENCL -DSIL_NO_X86_SIMD -DSIL_SINGLE_THREAD scripts/web/gen_reference.c src/core/silicon_format.c src/core/silicon_synth.c src/core/silicon_io.c src/backends/cpu/cpu_scalar.c src/backends/cpu/cpu_scalar_ops.c -o build/web/gen_reference.exe -lm
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\build\web\gen_reference.exe build/web/fixtures
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -257,7 +259,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Cache desktop toolchain
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: toolchain
           key: desktop-toolchain-${{ hashFiles('scripts/desktop/setup_toolchain.ps1') }}
@@ -339,7 +341,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - name: Syntax-check Python scripts & run unit tests

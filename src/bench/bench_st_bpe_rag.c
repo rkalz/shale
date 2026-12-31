@@ -230,6 +230,105 @@ void st_test_bpe_rag(int* failures_out) {
             failures++;
         }
     }
+
+    /* 6c. Stemming, primary-vs-section boost, case-preserving X-vs-Y anchoring, and 2-pass diversity */
+    {
+        size_t cap = 32768u, len = 0u;
+        char* buf = (char*)malloc(cap);
+        int ok6c = 0;
+        if (buf) {
+            buf[0] = '\0';
+            static const char* const DOCS_6C[] = {
+                "[Wiki | PlayStation 2] The PlayStation 2 (PS2) was released in March 2000 as Sony's second home video game console.\n\n",
+                "[Wiki | Australia] Australia is a country and continent whose capital city is Canberra.\n\n",
+                "[Wiki | Severe storms in Australia \xE2\x80\x94 Australian Capital Territory] Severe storms in Australia affected the Australian Capital Territory region with hail and wind.\n\n",
+                "[Wiki | x86] The x86 family describes complex instruction set microarchitectures originating from Intel processors.\n\n",
+                "[Wiki | ARM architecture] ARM architecture describes reduced instruction set CPU microarchitectures designed for high power efficiency.\n\n",
+                "[Wiki | Microarchitecture] Microarchitecture is the physical organization of a processor microarchitecture pipeline and caches.\n\n",
+                "[RFC 9293 | TCP] Transmission Control Protocol TCP provides reliable ordered byte-stream delivery across IP networks.\n\n",
+                "[RFC 9293 | TCP] Transmission Control Protocol TCP uses three-way handshakes and congestion control windows over IP.\n\n",
+                "[Wiki | TCP] TCP is a core transport protocol enabling reliable host-to-host communication across the Internet.\n\n",
+                "[Handheld | Nintendo 3DS] The Nintendo 3DS handheld console supports stereoscopic graphics and ARM11 processing.\n\n"
+            };
+            for (size_t i = 0; i < sizeof(DOCS_6C) / sizeof(DOCS_6C[0]); i++) {
+                size_t dl = strlen(DOCS_6C[i]);
+                if (len + dl + 1u < cap) { memcpy(buf + len, DOCS_6C[i], dl); len += dl; buf[len] = '\0'; }
+            }
+            for (int i = 0; i < 64; i++) {
+                char filler[160];
+                int fl = snprintf(filler, sizeof(filler),
+                    "[Almanac | Entry %d] Filler archival record number %d with unrelated cataloging metadata %d.\n\n",
+                    i, i, 2000 + i);
+                if (fl > 0 && len + (size_t)fl + 1u < cap) {
+                    memcpy(buf + len, filler, (size_t)fl);
+                    len += (size_t)fl;
+                    buf[len] = '\0';
+                }
+            }
+            SilRagIndex* idx = sil_rag_load_buffer(buf, len);
+            const char* tmp_rag3 = "shale_selftest_rag3.silrag";
+            int save_ok = idx ? (sil_rag_save(idx, tmp_rag3) == 0) : 0;
+            SilRagIndex* immap = save_ok ? sil_rag_load(tmp_rag3) : NULL;
+            SilRagIndex* istream = save_ok ? sil_rag_open_stream(tmp_rag3) : NULL;
+
+            char r1[512]={0}, m1[512]={0}, s1[512]={0};
+            char r2[512]={0}, m2[512]={0}, s2[512]={0};
+            char r3[1024]={0}, m3[1024]={0}, s3[1024]={0};
+            char r4[1024]={0}, m4[1024]={0}, s4[1024]={0};
+            char r5[512]={0}, m5[512]={0}, s5[512]={0};
+
+            int h1 = idx ? sil_rag_query(idx, "PS2 release date USA", 1, r1, sizeof(r1)) : 0;
+            int hm1 = immap ? sil_rag_query(immap, "PS2 release date USA", 1, m1, sizeof(m1)) : 0;
+            int hs1 = istream ? sil_rag_query(istream, "PS2 release date USA", 1, s1, sizeof(s1)) : 0;
+
+            int h2 = idx ? sil_rag_query(idx, "capital of Australia", 1, r2, sizeof(r2)) : 0;
+            int hm2 = immap ? sil_rag_query(immap, "capital of Australia", 1, m2, sizeof(m2)) : 0;
+            int hs2 = istream ? sil_rag_query(istream, "capital of Australia", 1, s2, sizeof(s2)) : 0;
+
+            int h3 = idx ? sil_rag_query(idx, "x86 vs ARM microarchitectures", 2, r3, sizeof(r3)) : 0;
+            int hm3 = immap ? sil_rag_query(immap, "x86 vs ARM microarchitectures", 2, m3, sizeof(m3)) : 0;
+            int hs3 = istream ? sil_rag_query(istream, "x86 vs ARM microarchitectures", 2, s3, sizeof(s3)) : 0;
+
+            int h4 = idx ? sil_rag_query(idx, "TCP", 2, r4, sizeof(r4)) : 0;
+            int hm4 = immap ? sil_rag_query(immap, "TCP", 2, m4, sizeof(m4)) : 0;
+            int hs4 = istream ? sil_rag_query(istream, "TCP", 2, s4, sizeof(s4)) : 0;
+
+            int h5 = idx ? sil_rag_query(idx, "3DS console", 1, r5, sizeof(r5)) : 0;
+            int hm5 = immap ? sil_rag_query(immap, "3DS console", 1, m5, sizeof(m5)) : 0;
+            int hs5 = istream ? sil_rag_query(istream, "3DS console", 1, s5, sizeof(s5)) : 0;
+
+            int stem_ok = (h1 == 1 && hm1 == 1 && hs1 == 1 && strstr(m1, "[Wiki | PlayStation 2]") != NULL &&
+                           strcmp(r1, m1) == 0 && strcmp(m1, s1) == 0 &&
+                           h5 == 1 && hm5 == 1 && hs5 == 1 && strstr(m5, "[Handheld | Nintendo 3DS]") != NULL &&
+                           strcmp(r5, m5) == 0 && strcmp(m5, s5) == 0);
+            int sec_ok = (h2 == 1 && hm2 == 1 && hs2 == 1 && strstr(m2, "[Wiki | Australia]") != NULL &&
+                          strcmp(r2, m2) == 0 && strcmp(m2, s2) == 0);
+            int cmp_ok = (h3 == 2 && hm3 == 2 && hs3 == 2 &&
+                          strstr(m3, "[Wiki | x86]") != NULL && strstr(m3, "[Wiki | ARM architecture]") != NULL &&
+                          strcmp(r3, m3) == 0 && strcmp(m3, s3) == 0);
+            int div_ok = (h4 == 2 && hm4 == 2 && hs4 == 2 &&
+                          strstr(m4, "[RFC 9293 | TCP]") != NULL && strstr(m4, "[Wiki | TCP]") != NULL &&
+                          strcmp(r4, m4) == 0 && strcmp(m4, s4) == 0);
+
+            ok6c = (idx && immap && istream && stem_ok && sec_ok && cmp_ok && div_ok);
+            printf("  [%s] %-34s | stem=%d sec=%d xvy=%d div=%d\n",
+                   ok6c ? "PASS" : "FAIL", "RAG stem/sec/head/diversity parity",
+                   stem_ok, sec_ok, cmp_ok, div_ok);
+            if (!ok6c) {
+                printf("      diag: q1=%d:%s | q2=%d:%s | q3=%d:%s | q4=%d:%s | q5=%d:%s\n",
+                       hm1, m1, hm2, m2, hm3, m3, hm4, m4, hm5, m5);
+                failures++;
+            }
+            sil_rag_free(istream);
+            sil_rag_free(immap);
+            sil_rag_free(idx);
+            remove(tmp_rag3);
+            free(buf);
+        } else {
+            printf("  [FAIL] RAG stem/sec/head/diversity alloc failed\n");
+            failures++;
+        }
+    }
     *failures_out = failures;
 }
 

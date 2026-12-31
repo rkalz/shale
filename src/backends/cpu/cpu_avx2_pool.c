@@ -39,9 +39,17 @@ void avx2_attn_head(SilAvx2State* st, int32_t l, int32_t pos, int32_t h) {
     size_t layer_off = (size_t)l * (size_t)c->max_seq_len * (size_t)kv_dim;
     const float* qh = st->q + (size_t)h * (size_t)hd;
     float* ah = st->att + (size_t)h * (size_t)c->max_seq_len;
+    int32_t sel_stack[512];
+    int32_t* sel_buf = (c->max_seq_len <= 512) ? sel_stack : (int32_t*)malloc((size_t)(pos + 1) * sizeof(int32_t));
+    int sel_cap = (c->max_seq_len <= 512) ? 512 : (pos + 1);
+    int n_sel = (st->sieve_kv && sel_buf)
+        ? sil_sieve_rt_select_keys(st->sieve_kv, l, kvh, qh, pos, sel_buf, sel_cap)
+        : 0;
+    int n_att = (n_sel > 0) ? n_sel : (pos + 1);
     float max_s = -1e30f;
 
-    for (int32_t t = 0; t <= pos; t++) {
+    for (int32_t ii = 0; ii < n_att; ii++) {
+        int32_t t = (n_sel > 0) ? sel_buf[ii] : ii;
         size_t toff = layer_off + (size_t)t * (size_t)kv_dim + (size_t)kvh * (size_t)hd;
         float dot = 0.0f;
         if (st->kv_type == SIL_KV_FP16) {
@@ -78,23 +86,24 @@ void avx2_attn_head(SilAvx2State* st, int32_t l, int32_t pos, int32_t h) {
             for (; i < hd; i++) dot += qh[i] * kh[i];
             dot *= inv_sqrt_hd;
         }
-        ah[t] = dot;
+        ah[ii] = dot;
         if (dot > max_s) max_s = dot;
     }
 
     float sum_e = 0.0f;
-    for (int32_t t = 0; t <= pos; t++) {
-        float e = expf(ah[t] - max_s);
-        ah[t] = e;
+    for (int32_t ii = 0; ii < n_att; ii++) {
+        float e = expf(ah[ii] - max_s);
+        ah[ii] = e;
         sum_e += e;
     }
     float inv_e = 1.0f / sum_e;
-    for (int32_t t = 0; t <= pos; t++) ah[t] *= inv_e;
+    for (int32_t ii = 0; ii < n_att; ii++) ah[ii] *= inv_e;
 
     float* oh = st->xb2 + (size_t)h * (size_t)hd;
     memset(oh, 0, (size_t)hd * sizeof(float));
-    for (int32_t t = 0; t <= pos; t++) {
-        float a = ah[t];
+    for (int32_t ii = 0; ii < n_att; ii++) {
+        int32_t t = (n_sel > 0) ? sel_buf[ii] : ii;
+        float a = ah[ii];
         size_t toff = layer_off + (size_t)t * (size_t)kv_dim + (size_t)kvh * (size_t)hd;
         if (st->kv_type == SIL_KV_FP16) {
             const uint16_t* vh = st->v_cache_f16 + toff;
@@ -125,6 +134,7 @@ void avx2_attn_head(SilAvx2State* st, int32_t l, int32_t pos, int32_t h) {
             for (; i < hd; i++) oh[i] += a * vh[i];
         }
     }
+    if (sel_buf != sel_stack) free(sel_buf);
 }
 
 /* ---------------- Worker Thread Pool & Spin Barrier ---------------- */

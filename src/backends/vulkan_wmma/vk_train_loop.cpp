@@ -273,6 +273,12 @@ extern "C" SilModel* vk_wmma_train_model(const SilConfig* cfg, const int32_t* to
     s.cfg = cfg; s.tokens = tokens; s.n_tokens = n_tokens; s.opts = opts;
     if (!vk_train_parse_and_init_weights(s, spv_dir)) return nullptr;
     vk_train_alloc_buffers(s);
+    if (s.ctx.alloc_failed) {
+        fprintf(stderr, "[VK-TRAIN] FATAL: GPU allocation failed (allocated %.1f MB). Reduce --batch or --seq-len.\n",
+                (double)s.ctx.alloc_bytes / (1024.0 * 1024.0));
+        vk_train_state_release(s);
+        return nullptr;
+    }
     vk_train_build_ckpt_list(s);
     if (!vk_train_resume_ckpt(s)) { vk_train_state_release(s); return nullptr; }
     if (!vk_train_crema_precompute(s)) { vk_train_state_release(s); return nullptr; }

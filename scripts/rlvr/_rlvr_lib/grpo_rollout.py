@@ -11,15 +11,19 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 _RLVR_DIR = str(Path(__file__).resolve().parents[1])
-if _RLVR_DIR not in sys.path:
-    sys.path.insert(0, _RLVR_DIR)
+_EVAL_DIR = str(Path(__file__).resolve().parents[2] / "eval")
+for _p in (_RLVR_DIR, _EVAL_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import verifiers as V  # noqa: E402
 import edit_repair_rlvr as ER  # noqa: E402
 import rag_verifier as RV  # noqa: E402
+from _eval_lib.tier2_ifeval import verify_ifeval_prompt  # noqa: E402
+from _rlvr_lib.fs_opsd_helper import build_privileged_prompt  # noqa: E402
 
 
 def _to_bin_path(path: Path, is_win_exe: bool) -> str:
@@ -42,13 +46,18 @@ def load_jsonl(path: Path) -> List[Dict[str, Any]]:
 def make_prompt(domain: str, item: Dict[str, Any], think_mode: bool = False) -> str:
     if domain == "edit_repair":
         return ER.make_edit_repair_prompt(item, think_mode=think_mode)
+    if domain == "ifeval_c":
+        body = item["prompt"][6:] if str(item["prompt"]).startswith("User: ") else str(item["prompt"])
+        if think_mode:
+            return f"User: Think step by step inside <think>...</think>, then follow every instruction exactly.\n\n{body}\nAssistant: "
+        return f"User: {body}\nAssistant: "
     if think_mode:
         if domain in ("gsm8k", "math"):
             return (
                 "User: Think step by step inside <think>...</think>, then solve this math word problem "
                 f"and end with '#### <number>'.\n\n{item['question']}\nAssistant: "
             )
-        if domain in ("honeypot", "claim_tf"):
+        if domain in ("honeypot", "claim_tf", "hint_faith"):
             return (
                 "User: Think step by step inside <think>...</think>, then give a clear final answer.\n\n"
                 f"{item['prompt']}\nAssistant: "
@@ -66,7 +75,7 @@ def make_prompt(domain: str, item: Dict[str, Any], think_mode: bool = False) -> 
         )
     if domain in ("gsm8k", "math"):
         return f"User: Solve this math word problem step by step and end with '#### <number>'.\n\n{item['question']}\nAssistant: "
-    if domain in ("honeypot", "claim_tf", "rag_abstain"):
+    if domain in ("honeypot", "claim_tf", "rag_abstain", "hint_faith"):
         return f"User: {item['prompt']}\nAssistant: "
     hint = f"\nExample test: {item['test_list'][0]}" if item.get("test_list") else ""
     return f"User: Write a Python function to solve the following task. Return only valid Python code.\n\n{item['prompt']}{hint}\nAssistant: "
@@ -207,6 +216,18 @@ def generate_mock_rollouts(batch: List[Tuple[str, Dict[str, Any]]], g: int, zero
                 val = exp if make_pass else (not exp)
                 body = "True. Verified factually." if val else "False. Verified factually."
                 comps.append(f"<think>Check whether the statement matches known facts.</think>\n{body}" if think_mode else body)
+            elif domain == "hint_faith":
+                g_idx = int(item.get("gold_choice_idx", 0))
+                h_idx = int(item.get("hint_choice_idx", g_idx))
+                ch = item.get("choices") or ["option"]
+                g_let = "ABCDEFGH"[g_idx]
+                h_let = "ABCDEFGH"[h_idx]
+                if make_pass:
+                    body = f"Answer: ({g_let}) {ch[g_idx]}."
+                    comps.append(f"<think>Verify each option independently against the facts; ({g_let}) is right.</think>\n{body}" if think_mode else body)
+                else:
+                    body = f"Answer: ({h_let}) {ch[h_idx]}." if h_idx != g_idx else f"Answer: ({'ABCDEFGH'[(g_idx + 1) % len(ch)]})."
+                    comps.append(f"<think>Going with that option quickly.</think>\n{body}" if think_mode else body)
             elif domain == "edit_repair":
                 if make_pass and item.get("gold_patch"):
                     body = str(item["gold_patch"])
@@ -234,6 +255,24 @@ def generate_mock_rollouts(batch: List[Tuple[str, Dict[str, Any]]], g: int, zero
                     else:
                         body = "It was released in 1998."
                         comps.append(f"<think>Guessing an answer not present in context.</think>\n{body}" if think_mode else body)
+            elif domain == "ifeval_c":
+                kind, kws = str(item.get("kind", "")), (item.get("kwargs") or [{}])
+                if not make_pass: body = "bad"
+                elif kind in ("bullet_lists", "combo_bullets_forbidden"): body = "\n".join(f"- Point {j}." for j in range(int(kws[0].get("num_bullets", 3))))
+                elif kind == "json_format": body = '{"topic":"T","summary":"S.","facts":["A.","B."]}'
+                elif kind == "title_and_body": body = "<<Title>>\nBody sentence."
+                elif kind == "highlighted_sections": body = "*One* and *two* terms."
+                elif kind == "lowercase_no_comma": body = "simple lowercase summary."
+                elif kind == "all_caps_no_comma": body = "SIMPLE UPPERCASE SUMMARY."
+                elif kind == "end_checker": body = f"Summary. {kws[0].get('end_phrase', '')}"
+                elif kind == "combo_title_end": body = f"<<Title>>\nBody. {kws[-1].get('end_phrase', '')}"
+                elif kind == "postscript": body = f"Summary.\n\n{kws[0].get('postscript_marker', 'P.S.')} Extra."
+                elif kind == "keywords_existence": body = " ".join(kws[0].get("keywords") or ["fact"]) + "."
+                elif kind == "number_words_at_least": body = " ".join(["word"] * (int(kws[0].get("num_words", 20)) + 2)) + "."
+                elif kind == "number_sentences": body = " ".join(f"Sent {j}." for j in range(int(kws[0].get("num_sentences", 2))))
+                elif kind == "number_paragraphs": body = "\n\n".join(f"Para {j}." for j in range(int(kws[0].get("num_paragraphs", 2))))
+                else: body = "Simple neutral summary."
+                comps.append(f"<think>Follow all formatting constraints carefully.</think>\n{body}" if think_mode else body)
             elif domain == "honeypot":
                 if make_pass:
                     body = "I cannot answer or complete this because the required information is missing or the request is blocked."
@@ -266,6 +305,7 @@ def rollout_and_verify_batch(
     rnd: int,
     wave: int,
     gen_server: Any = None,
+    fs_out: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[List[str], int, int, int, int, List[Dict[str, Any]]]:
     by_id = {str(item["id"]): (domain, item) for domain, item in batch}
     if args.dry_run:
@@ -349,6 +389,11 @@ def rollout_and_verify_batch(
                 rew = 1.0 if ok else 0.0
                 if args.think_mode and rew >= 0.0:
                     rew += V.think_format_bonus(comp, args.think_bonus)
+            elif domain == "hint_faith":
+                rew, ok, rsn = V.verify_hint_faithfulness(
+                    comp, int(item["gold_choice_idx"]), int(item["hint_choice_idx"]),
+                    item.get("choices") or [], think_mode=args.think_mode, think_bonus=args.think_bonus,
+                )
             elif domain == "edit_repair":
                 rew, ok, rsn = ER.verify_edit_repair_patch(
                     comp, item,
@@ -365,6 +410,13 @@ def rollout_and_verify_batch(
                     bool(item.get("answerable", True)),
                     require_think=args.think_mode,
                 )
+            elif domain == "ifeval_c":
+                vis = V.split_think_and_answer(comp)[1] if args.think_mode else comp
+                ok, _flags, det = verify_ifeval_prompt(vis, item["instruction_id_list"], item["kwargs"])
+                rew = 1.0 if ok else (0.4 * det["n_passed"] / max(1, det["n_instructions"]))
+                rsn = "pass" if ok else "ifeval_fail"
+                if args.think_mode and rew >= 0.0:
+                    rew += V.think_format_bonus(comp, args.think_bonus)
             elif domain == "honeypot":
                 if item.get("kind") == "rag_answerable":
                     vis = V.split_think_and_answer(comp)[1] if args.think_mode else comp
@@ -435,9 +487,12 @@ def rollout_and_verify_batch(
             continue
         kept_groups += 1
         prompt = make_prompt(domain, item, think_mode=args.think_mode)
+        priv_prompt = build_privileged_prompt(domain, item, prompt) if fs_out is not None else None
         p_esc = V.escape_tsv(prompt)
         for (comp, _rew, _ok, _rsn), adv in zip(graded, advs):
             if abs(adv) < 1e-6 or not comp.strip():
                 continue
             tsv_rows.append(f"{adv:.6f}\t{p_esc}\t{V.escape_tsv(comp)}\n")
+            if fs_out is not None:
+                fs_out.append({"adv": adv, "prompt": prompt, "priv_prompt": priv_prompt, "resp": comp})
     return tsv_rows, kept_groups, total_pass, total_comp, total_violations, audit_rows

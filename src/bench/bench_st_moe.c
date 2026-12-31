@@ -1,4 +1,5 @@
 #include "bench/bench_internal.h"
+#include "runtime/crosslink.h"
 
 void st_test_moe_and_features(int* failures_out) {
     int failures = *failures_out;
@@ -262,6 +263,11 @@ void st_test_moe_and_features(int* failures_out) {
         remove(p_mod); remove(p_spl); remove(p_bpe); remove(p_tsv); remove(p_js);
         if (tbpe) bpe_free(tbpe);
         if (fm) sil_model_free(fm);
+    }
+    {
+        int cl_ok = (sil_crosslink_run_ablation_test(0) == 0);
+        printf("  [%s] %-34s\n", cl_ok ? "PASS" : "FAIL", "CrossLink frozen-backbone bridge");
+        if (!cl_ok) failures++;
     }
     *failures_out = failures;
 }

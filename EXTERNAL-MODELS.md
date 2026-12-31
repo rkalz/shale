@@ -1,6 +1,6 @@
 # External Pretrained GGUF Models on Shale (`--import-gguf`)
 
-> **Shale can directly import and execute real open-weight GGUF language models** (`F32`, `F16`, `BF16`, `Q4_0` lossless repack, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`) on **CPU AVX1**, **NVIDIA GeForce GT 740M**, and **Intel HD Graphics 4000**, with **zero external runtime dependencies** and **`100% EXACT` cross-backend parity**.
+> **Shale can directly import and execute real open-weight GGUF language models** (`F32`, `F16`, `BF16`, `Q4_0` lossless repack, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`) across **Desktop PC (`AVX2/VNNI`, `RX 7900 XTX RDNA 3`, `Intel UHD 770`)**, **Web (`WASM SIMD128`, `WebGPU`, `WebNN`)**, **Xbox One S (`UWP GCN 1.1` + `Jaguar`)**, and **2013 Laptop (`AVX1`, `GT 740M`, `HD 4000`)**, with **zero external runtime dependencies** and **`100% EXACT` cross-backend parity**.
 > Binary weights (`.gguf`, `.sil`, `.silbpe`) stay local and untracked (`models/` is in `.gitignore`). Follow the copy-pasteable commands below to fetch, convert, verify, benchmark, and chat with any supported GGUF model.
 
 ---
@@ -44,8 +44,8 @@ curl -L -o models/tinyllama-1.1b-chat-v1.0.Q4_0.gguf "https://huggingface.co/The
 ## 2. Import, Verify, Benchmark & Chat Commands
 
 ```powershell
-# 1. Build Shale (or `make` on POSIX)
-powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1
+# 1. Build Shale (Desktop Win: scripts\desktop\build_desktop.ps1 | WSL2: build_desktop.sh | Legacy laptop: build.ps1 | Portable: make PORTABLE=1)
+powershell -ExecutionPolicy Bypass -File .\scripts\desktop\build_desktop.ps1
 
 # 2. Import GGUF -> Split-SoA .sil + BPE2 .silbpe (safe to delete the .gguf afterward)
 .\build\shale.exe --import-gguf models\SmolLM2-135M-Instruct-Q8_0.gguf models\smollm2_135m_q4.sil models\smollm2_135m.silbpe --quant q4_0 --ctx 512
@@ -74,7 +74,19 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1
 
 ---
 
-## 3. Observed Parity & Speed Results (2013 Toshiba Laptop)
+## 3. Cross-Platform Speed Summary & 2013 Laptop Parity Details
+
+### Cross-Platform External GGUF Peaks (See Port Docs for Full Sweeps)
+
+| Model | [Desktop RDNA 3](docs/ports/desktop-rdna3.md) | [Web (WASM / WebGPU / WebNN)](docs/ports/web.md) | [Xbox One S (UWP)](docs/ports/xbox-one-s.md) | 2013 Laptop (`GT 740M`) |
+| :--- | :---: | :---: | :---: | :---: |
+| **`SmolLM2-135M-Instruct`** (`Q4_0`) | **`747.2 tok/s`** (`56.6 GB/s`) | **`563.9 tok/s`** (`10T SAB`) / `244.0` WebGPU | **`341.4 tok/s`** (`T158`) / `237.3` (`Q4_0`) | **`60.4 tok/s`** (`Mega`) |
+| **`SmolLM2-360M-Instruct`** (`Q4_0`) | **`795.5 tok/s`** (`162.1 GB/s`) | **`269.4 tok/s`** (`10T SAB`) / `171.2` WebGPU | **`189.7 tok/s`** (`T158`) / `116.8` (`Q4_0`) | **`24.2 tok/s`** (`Mega`) |
+| **`Qwen2.5-0.5B`** (`Q4_0`) | **`1,097.6 tok/s`** (`305.2 GB/s`) | — | **`152.8 tok/s`** (`T158`) / `97.5` (`Q4_0`) | **`37.2 tok/s`** (`Fused`, shape) |
+| **`TinyLlama-1.1B-Chat-v1.0`** (`Q4_0`) | **`696.1 tok/s`** (`405.3 GB/s`) | **`120.2 tok/s`** (`70.0 GB/s`) | **`86.1 tok/s`** (`T158`) / `49.7` (`Q4_0`) | **`15.8 tok/s`** (`Fused`) |
+| **`Llama-3.2-3B` / `Mistral-7B`** (`T158` / stream) | — | **`>2 GiB` streaming** (`1.7B` & `3.2B`) | **`29.1 tok/s`** (`3B`) / **`15.0 tok/s`** (`7B`) | — |
+
+### 2013 Laptop Observed Parity & Speed Results
 
 Tested sequentially on **Intel Core i5-3337U** (2C/4T Ivy Bridge `AVX1`+`F16C`), **NVIDIA GeForce GT 740M** (GK208 `sm_35`, `12.83 GB/s`), and **Intel HD Graphics 4000** (16 EUs `12.59 GB/s` 4 KB zero-copy):
 
@@ -111,7 +123,7 @@ xychart-beta
 
 ### C. Multi-Domain Quality Comparison (`--eval`: `Organic`, `WikiText-103`, `TinyStories`, `GenBench 64`) vs. Native Shale
 
-Compare native **Shale** (`T158` `1.60 bpw`, trained on-silicon) directly against imported pretrained **GGUF (`Q4_0`)** weights (`2024–2026`) using tokenizer-invariant **`BPB` (bits/byte)** plus zero-shot **`BLiMP (24)`**, **`StoryCloze (24)`**, and **`GenBench (64)`** (full 11-model table in [`MODEL-QUALITY.md`](MODEL-QUALITY.md#2-shale-vs-20242026-open-weight-llms-bpb-blimp-storycloze-genbench-64)):
+Compare native **Shale** (`T158` `1.60 bpw`, trained on-silicon) directly against imported pretrained **GGUF (`Q4_0`)** weights (`2024–2026`) using tokenizer-invariant **`BPB` (bits/byte)** plus zero-shot **`BLiMP (24)`**, **`StoryCloze (24)`**, and **`GenBench (64)`** (full ledger including **`Shale-125M`**, **`Shale-300M`**, and **`Shale-MoE-1.5B`** in [`MODEL-QUALITY.md`](MODEL-QUALITY.md)):
 
 | Model & Quantization | Size (`Active`) | **Organic `BPB`** *(lower=better)* | **WikiText-103 `BPB`** | **TinyStories `BPB`** | **`BLiMP (24)`** | **`StoryCloze (24)`** | **`GenBench (64)`** |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -157,7 +169,7 @@ To keep Shale's native advantages cleanly readable alongside standard-LLM suppor
 | [`src/core/`](src/core/) | **Shale-bespoke engine** | `SIL1` Split-SoA format, `T158` `1.60 bpw` LUT-GEMM, exact `ReLU^2` zero-skipping (`*_ffn_shale_sparse_relu2`), `SubLN`, `QKNorm`/`VRes`, `BPE1`/`BPE2`. |
 | [`src/layers/`](src/layers/) | **Portable shared layer headers** | [`norm.h`](src/layers/norm.h), [`rope.h`](src/layers/rope.h), [`kv_cache.h`](src/layers/kv_cache.h), [`attention.h`](src/layers/attention.h), [`activation.h`](src/layers/activation.h). **Deferral Rule**: backends with superior native intrinsics (`AVX1`/`F16C`/`SSE4.1`/`SSSE3` in `cpu_avx1.c`, inline Kepler PTX, HD 4000 SLM) always override generic shared C99 helpers. |
 | [`src/compat/`](src/compat/) | **External model compatibility** | [`gguf.h`](src/compat/gguf.h) / [`gguf.c`](src/compat/gguf.c) (`--import-gguf` v2/v3 parser, `F32/F16/BF16/Q4_0/Q5_0/Q8_0/Q4_K/Q5_K/Q6_K` decode, `llama` RoPE unpermutation) + `SIL_FLAG_SILU` SwiGLU FFN helpers (`*_ffn_compat_silu`). |
-| [`src/bench/`](src/bench/) | **Verify & benchmark harness** | [`bench.h`](src/bench/bench.h) / [`bench.c`](src/bench/bench.c) (`--self-test`, `--verify`, `--bench`, `--bench-power`, `--bench-shapes`), cleanly extracted from `src/cli/main.c`. |
+| [`src/bench/`](src/bench/) | **Verify & benchmark harness** | `bench.h` / `bench.c` (`--self-test`, `--verify`, `--bench`, `--bench-power`, `--bench-shapes`), cleanly extracted from `src/cli/`. |
 
 ### Can OpenCL Kernels Share `layers/` Too? (~15–20% Yes, ~80% Silicon-Bespoke)
 

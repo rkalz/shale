@@ -250,6 +250,7 @@ void avx2_state_free(SilAvx2State* st) {
     sil_os_free_aligned(st->v_cache_i8);
     sil_os_free_aligned(st->k_scales);
     sil_os_free_aligned(st->v_scales);
+    sil_sieve_rt_free(st->sieve_kv);
     sil_os_free_aligned(st);
 }
 
@@ -264,6 +265,7 @@ void avx2_state_reset_kv(SilAvx2State* st) {
         memset(st->k_cache_i8, 0, kv_elems); memset(st->v_cache_i8, 0, kv_elems);
         memset(st->k_scales, 0, s_elems * sizeof(float)); memset(st->v_scales, 0, s_elems * sizeof(float));
     }
+    sil_sieve_rt_reset(st->sieve_kv);
     st->ffn_zero_count = 0;
     st->ffn_total_count = 0;
 }
@@ -291,6 +293,21 @@ int avx2_state_load_kv(SilAvx2State* st, const char* path, int32_t* out_n_tokens
 
 void avx2_set_moe_observer(SilAvx2State* st, const SilMoeObserver* obs) {
     if (st) st->moe_obs = obs;
+}
+
+void avx2_set_attn_observer(SilAvx2State* st, const SilAttnObserver* obs) {
+    if (st) st->attn_obs = obs;
+}
+
+int avx2_set_sieve_kv(SilAvx2State* st, int budget, int recent_win, int n_clusters,
+                      float imp_temp, int dense_layers, int use_iso) {
+    if (!st) return -1;
+    sil_sieve_rt_free(st->sieve_kv);
+    st->sieve_kv = NULL;
+    if (budget <= 0) return 0;
+    st->sieve_kv = sil_sieve_rt_create(&st->m->cfg, budget, recent_win, n_clusters,
+                                       imp_temp, dense_layers, use_iso);
+    return st->sieve_kv ? 0 : -1;
 }
 
 double avx2_get_ffn_sparsity(const SilAvx2State* st) {

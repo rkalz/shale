@@ -149,3 +149,5 @@ void rmsnorm_rdna3(uint3 gtid : SV_GroupThreadID, uint3 gpid : SV_GroupID) {
 #include "rdna3_hlsl/infer_gemm_attn.hlsli"
 #include "rdna3_hlsl/infer_batch_attn.hlsli"
 #include "rdna3_hlsl/infer_batch_moe.hlsli"
+#include "rdna3_hlsl/infer_sieve_attn.hlsli"
+#include "rdna3_hlsl/infer_score_opsd.hlsli"

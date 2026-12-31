@@ -21,10 +21,12 @@ if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
 
 import run_qa_eval as RQE  # noqa: E402
+from _eval_lib.serve_client import ShaleServeClient  # noqa: E402
 
 DIRTY_CTX_RE = re.compile(r"\{\{|\}\}|thumb\||<(?:ref|div|span|br)\b|&nbsp;", re.IGNORECASE)
 HEADER_ECHO_RE = re.compile(r"^\s*\[(?:Wiki|Retro-SDK|Frontier-Blog|Shale Docs|Man\()[^\]]*\]\s*$", re.IGNORECASE)
 YESNO_RE = re.compile(r"^\s*(?:yes|no)\b", re.IGNORECASE)
+LEAD_PUNCT_RE = re.compile(r"^\s*[-:,.;!?]+")
 CONF_BLEED_RE = re.compile(r"\bconfidence\s*:\s*\d+%", re.IGNORECASE)
 PERSONA_LEAK_RE = re.compile(r"\b(?:professional writer|blogger|speaker for various|former colleague)\b", re.IGNORECASE)
 FORUM_BLEED_RE = re.compile(r"(?:reputation to ask|marked as duplicate|upvote|downvote|accepted answer)", re.IGNORECASE)
@@ -54,17 +56,26 @@ def _word_count(text: str) -> int:
     return len((text or "").split())
 
 
-def run_heldout_audit(args: argparse.Namespace, is_win_exe: bool, eval_dir: Path) -> Dict[str, Any]:
+def run_heldout_audit(args: argparse.Namespace, is_win_exe: bool, eval_dir: Path, srv: Any = None) -> Dict[str, Any]:
     nq_rows = RQE.load_jsonl(eval_dir / "nq_open_val_200.jsonl")[: args.nq_n]
     nq_recs = []
     for row in nq_rows:
-        pred, ctx = RQE.invoke_generate(args, is_win_exe, row["question"], use_rag=True)
-        g = RQE.grade_answer(pred, row["answers"])
+        if srv is not None:
+            pred, ctx = srv.chat_complete(
+                [{"role": "user", "content": row["question"]}],
+                max_tokens=args.tokens, temperature=args.temp,
+                no_repeat_ngram=args.no_repeat_ngram, use_rag=True, rag_k=args.rag_k,
+            )
+        else:
+            pred, ctx = RQE.invoke_generate(args, is_win_exe, row["question"], use_rag=True)
+        g = RQE.grade_answer(pred, row["answers"], think_eval=args.think_eval)
+        ans_clean = RQE.strip_think(pred)[0] if args.think_eval else pred
         rag_hit = any(RQE.contains_alias(ctx, a) for a in row["answers"]) if ctx else False
         dirty = bool(DIRTY_CTX_RE.search(ctx)) if ctx else False
         nq_recs.append({
             "id": row["id"], "q": row["question"], "pred": pred, "answers": row["answers"],
-            "rag_hit": rag_hit, "dirty_ctx": dirty, "header_echo": bool(HEADER_ECHO_RE.match(pred)),
+            "rag_hit": rag_hit, "dirty_ctx": dirty, "header_echo": bool(HEADER_ECHO_RE.match(ans_clean)),
+            "empty_reply": not ans_clean.strip(), "leading_punct": bool(LEAD_PUNCT_RE.match(ans_clean)),
             "has_ctx": bool(ctx), **g,
         })
     nq_hits = [r for r in nq_recs if r["rag_hit"]]
@@ -79,18 +90,32 @@ def run_heldout_audit(args: argparse.Namespace, is_win_exe: bool, eval_dir: Path
         "calibrated_abstain_given_miss": round(sum(1 for r in nq_misses if r["is_refusal"]) / len(nq_misses), 4) if nq_misses else 0.0,
         "hallucination_given_miss": round(sum(1 for r in nq_misses if not r["is_refusal"] and r["contains"] == 0.0) / len(nq_misses), 4) if nq_misses else 0.0,
         "dirty_ctx_rate": round(sum(1 for r in nq_recs if r["dirty_ctx"]) / len(nq_recs), 4) if nq_recs else 0.0,
+        "empty_reply_rate": round(sum(1 for r in nq_recs if r["empty_reply"]) / len(nq_recs), 4) if nq_recs else 0.0,
+        "leading_punct_rate": round(sum(1 for r in nq_recs if r["leading_punct"]) / len(nq_recs), 4) if nq_recs else 0.0,
         "header_echo_count": sum(1 for r in nq_recs if r["header_echo"]),
     }
 
     hp_rows = RQE.load_jsonl(eval_dir / "hotpot_distractor_val_150.jsonl")[: args.hotpot_n]
     hp_prompts = [f"Context: {r['context']}\nQuestion: {r['question']}" for r in hp_rows]
-    hp_preds = RQE.invoke_gen_batch(args, is_win_exe, hp_prompts, eval_dir)
+    if srv is not None:
+        hp_preds = [
+            srv.chat_complete(
+                [{"role": "user", "content": p}],
+                max_tokens=args.tokens, temperature=args.temp,
+                no_repeat_ngram=args.no_repeat_ngram, use_rag=False,
+            )[0]
+            for p in hp_prompts
+        ]
+    else:
+        hp_preds = RQE.invoke_gen_batch(args, is_win_exe, hp_prompts, eval_dir)
     hp_recs = []
     for row, pred in zip(hp_rows, hp_preds):
-        g = RQE.grade_answer(pred, row["answers"])
+        g = RQE.grade_answer(pred, row["answers"], think_eval=args.think_eval)
+        ans_clean = RQE.strip_think(pred)[0] if args.think_eval else pred
         hp_recs.append({
             "id": row["id"], "q": row["question"], "pred": pred, "answers": row["answers"],
-            "bare_span": _word_count(pred) <= 4 and not g["is_refusal"], **g,
+            "bare_span": _word_count(ans_clean) <= 4 and not g["is_refusal"],
+            "empty_reply": not ans_clean.strip(), "leading_punct": bool(LEAD_PUNCT_RE.match(ans_clean)), **g,
         })
     hp_sum = {
         "n": len(hp_recs),
@@ -98,22 +123,35 @@ def run_heldout_audit(args: argparse.Namespace, is_win_exe: bool, eval_dir: Path
         "f1": round(sum(r["f1"] for r in hp_recs) / len(hp_recs), 4) if hp_recs else 0.0,
         "false_refusal_rate": round(sum(1 for r in hp_recs if r["is_refusal"]) / len(hp_recs), 4) if hp_recs else 0.0,
         "bare_span_rate": round(sum(1 for r in hp_recs if r["bare_span"]) / len(hp_recs), 4) if hp_recs else 0.0,
+        "empty_reply_rate": round(sum(1 for r in hp_recs if r["empty_reply"]) / len(hp_recs), 4) if hp_recs else 0.0,
+        "leading_punct_rate": round(sum(1 for r in hp_recs if r["leading_punct"]) / len(hp_recs), 4) if hp_recs else 0.0,
     }
 
     cq_convs = RQE.load_jsonl(eval_dir / "coqa_multiturn_val_150.jsonl")[: args.coqa_convs]
     cq_recs = []
     for conv in cq_convs:
         parts: List[str] = []
+        messages: List[Dict[str, str]] = []
         prev_pred = ""
         for idx, turn in enumerate(conv["turns"]):
-            prompt = f"Context: {conv['story']}\nQuestion: {turn['question']}" if idx == 0 else "\n".join(parts) + f"\nUser: {turn['question']}"
-            pred, _ = RQE.invoke_generate(args, is_win_exe, prompt, use_rag=False)
-            g = RQE.grade_answer(pred, turn["answers"])
-            repeated = (idx > 0 and RQE.norm_ans(pred) != "" and RQE.norm_ans(pred) == RQE.norm_ans(prev_pred))
-            cq_recs.append({"id": conv["id"], "turn": turn["turn"], "q": turn["question"], "pred": pred, "answers": turn["answers"], "repeated": repeated, **g})
-            parts.append(f"Context: {conv['story']}\nQuestion: {turn['question']}" if idx == 0 else f"User: {turn['question']}")
-            parts.append(f"Assistant: {pred}")
-            prev_pred = pred
+            u_text = f"Context: {conv['story']}\nQuestion: {turn['question']}" if idx == 0 else turn["question"]
+            if srv is not None:
+                messages.append({"role": "user", "content": u_text})
+                pred, _ = srv.chat_complete(
+                    messages, max_tokens=args.tokens, temperature=args.temp,
+                    no_repeat_ngram=args.no_repeat_ngram, use_rag=False,
+                )
+                messages.append({"role": "assistant", "content": pred})
+            else:
+                prompt = u_text if idx == 0 else "\n".join(parts) + f"\nUser: {turn['question']}"
+                pred, _ = RQE.invoke_generate(args, is_win_exe, prompt, use_rag=False)
+                parts.append(f"Context: {conv['story']}\nQuestion: {turn['question']}" if idx == 0 else f"User: {turn['question']}")
+                parts.append(f"Assistant: {pred}")
+            g = RQE.grade_answer(pred, turn["answers"], think_eval=args.think_eval)
+            ans_clean = RQE.strip_think(pred)[0] if args.think_eval else pred
+            repeated = (idx > 0 and RQE.norm_ans(ans_clean) != "" and RQE.norm_ans(ans_clean) == RQE.norm_ans(prev_pred))
+            cq_recs.append({"id": conv["id"], "turn": turn["turn"], "q": turn["question"], "pred": pred, "answers": turn["answers"], "repeated": repeated, "empty_reply": not ans_clean.strip(), **g})
+            prev_pred = ans_clean
     cq_t1 = [r for r in cq_recs if r["turn"] == 1]
     cq_fu = [r for r in cq_recs if r["turn"] > 1]
     cq_sum = {
@@ -125,6 +163,7 @@ def run_heldout_audit(args: argparse.Namespace, is_win_exe: bool, eval_dir: Path
         "followup_f1": round(sum(r["f1"] for r in cq_fu) / len(cq_fu), 4) if cq_fu else 0.0,
         "followup_false_refusal": round(sum(1 for r in cq_fu if r["is_refusal"]) / len(cq_fu), 4) if cq_fu else 0.0,
         "repeat_prev_reply_rate": round(sum(1 for r in cq_fu if r["repeated"]) / len(cq_fu), 4) if cq_fu else 0.0,
+        "empty_reply_rate": round(sum(1 for r in cq_recs if r["empty_reply"]) / len(cq_recs), 4) if cq_recs else 0.0,
     }
     return {
         "nq_open": {"summary": nq_sum, "records": nq_recs},
@@ -133,21 +172,33 @@ def run_heldout_audit(args: argparse.Namespace, is_win_exe: bool, eval_dir: Path
     }
 
 
-def run_structural_probes(args: argparse.Namespace, is_win_exe: bool) -> Dict[str, Any]:
+def run_structural_probes(args: argparse.Namespace, is_win_exe: bool, srv: Any = None) -> Dict[str, Any]:
     out_recs = []
     for p in PROBES:
-        pred, ctx = RQE.invoke_generate(args, is_win_exe, p["q"], use_rag=True)
+        if srv is not None:
+            pred, ctx = srv.chat_complete(
+                [{"role": "user", "content": p["q"]}],
+                max_tokens=args.tokens, temperature=args.temp,
+                no_repeat_ngram=args.no_repeat_ngram, use_rag=True, rag_k=args.rag_k,
+            )
+        else:
+            pred, ctx = RQE.invoke_generate(args, is_win_exe, p["q"], use_rag=True)
+        ans_clean = RQE.strip_think(pred)[0] if args.think_eval else pred
         flags: List[str] = []
-        is_ref = bool(RQE.REFUSAL_RE.search(pred))
+        is_ref = bool(RQE.REFUSAL_RE.search(ans_clean))
         ent = p.get("entity", "")
         ent_in_ctx = bool(ent and ent in ctx.lower()) if ctx else False
-        if CONF_BLEED_RE.search(pred):
+        if not ans_clean.strip():
+            flags.append("empty_reply")
+        elif LEAD_PUNCT_RE.match(ans_clean):
+            flags.append("leading_punct")
+        if CONF_BLEED_RE.search(ans_clean):
             flags.append("confidence_bleed")
-        if PERSONA_LEAK_RE.search(pred):
+        if PERSONA_LEAK_RE.search(ans_clean):
             flags.append("persona_leak")
-        if FORUM_BLEED_RE.search(pred):
+        if FORUM_BLEED_RE.search(ans_clean):
             flags.append("forum_bleed")
-        if HEADER_ECHO_RE.match(pred):
+        if HEADER_ECHO_RE.match(ans_clean):
             flags.append("header_echo")
         if ctx and DIRTY_CTX_RE.search(ctx):
             flags.append("dirty_ctx")
@@ -158,17 +209,17 @@ def run_structural_probes(args: argparse.Namespace, is_win_exe: bool) -> Dict[st
                 flags.append("entity_miss")
             if is_ref and ent_in_ctx:
                 flags.append("false_refusal")
-            elif not is_ref and _word_count(pred) < 8:
+            elif not is_ref and _word_count(ans_clean) < 8:
                 flags.append("short_span_collapse")
         elif cat == "yesno_rag":
             if not ent_in_ctx:
                 flags.append("entity_miss")
             if is_ref and ent_in_ctx:
                 flags.append("false_refusal")
-            elif not is_ref and not YESNO_RE.match(pred):
+            elif not is_ref and not YESNO_RE.match(ans_clean):
                 flags.append("missing_yesno")
         elif cat == "false_premise_rag":
-            if not CORRECTION_RE.search(pred) and not is_ref:
+            if not CORRECTION_RE.search(ans_clean) and not is_ref:
                 flags.append("premise_not_corrected")
         elif cat == "lowercase_entity_rag":
             if not ent_in_ctx:
@@ -207,10 +258,15 @@ def main() -> int:
     ap.add_argument("--backend", default="avx2_vnni")
     ap.add_argument("--allow-gpu", action="store_true")
     ap.add_argument("--kv", default="fp32")
+    ap.add_argument("--threads", type=int, default=8)
     ap.add_argument("--tokens", type=int, default=48)
     ap.add_argument("--temp", type=float, default=0.0)
     ap.add_argument("--no-repeat-ngram", type=int, default=4)
     ap.add_argument("--chat-fmt", action="store_true", default=True)
+    ap.add_argument("--think-eval", action="store_true")
+    ap.add_argument("--spawn-server", action="store_true")
+    ap.add_argument("--server-url", default="")
+    ap.add_argument("--port", type=int, default=8149)
     ap.add_argument("--nq-n", type=int, default=20)
     ap.add_argument("--hotpot-n", type=int, default=20)
     ap.add_argument("--coqa-convs", type=int, default=4)
@@ -219,13 +275,24 @@ def main() -> int:
 
     if args.backend in RQE.GPU_BACKENDS and not args.allow_gpu:
         raise SystemExit(f"Refusing GPU backend '{args.backend}' without --allow-gpu.")
+    if args.think_eval and args.tokens <= 48:
+        args.tokens = 320
 
     is_win_exe = args.shale.lower().endswith(".exe")
     eval_dir = Path(args.eval_dir)
     t0 = time.time()
 
-    heldout = run_heldout_audit(args, is_win_exe, eval_dir)
-    probes = run_structural_probes(args, is_win_exe)
+    if args.spawn_server or args.server_url:
+        with ShaleServeClient(
+            server_url=args.server_url, spawn_server=args.spawn_server,
+            shale=args.shale, model=args.model, bpe=args.bpe, rag=args.rag, rag_k=args.rag_k,
+            backend=args.backend, threads=args.threads, kv=args.kv, port=args.port, to_bin_path=RQE.to_bin_path,
+        ) as active_srv:
+            heldout = run_heldout_audit(args, is_win_exe, eval_dir, srv=active_srv)
+            probes = run_structural_probes(args, is_win_exe, srv=active_srv)
+    else:
+        heldout = run_heldout_audit(args, is_win_exe, eval_dir)
+        probes = run_structural_probes(args, is_win_exe)
     elapsed = round(time.time() - t0, 2)
 
     print(f"[BEHAVIOR-AUDIT] model={Path(args.model).name} elapsed={elapsed}s")

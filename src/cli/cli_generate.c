@@ -1,4 +1,5 @@
 #include "cli/cli_internal.h"
+#include "runtime/rag_embed.h"
 
 static char* format_chat_prompt_alloc(const SilBpe* bpe, const char* prompt, int is_first) {
     size_t fl = strlen(prompt) + 160u;
@@ -106,76 +107,21 @@ static int stream_chat_chunk(const SilBpe* bpe, char* hold, int* hold_len, int h
     return 0;
 }
 
-static int rag_has_noninitial_cap(const char* q) {
-    int word_idx = 0;
-    int in_word = 0;
-    for (size_t i = 0u; q[i]; i++) {
-        unsigned char c = (unsigned char)q[i];
-        int is_alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
-        if (is_alnum) {
-            if (!in_word) {
-                if (word_idx > 0 && c >= 'A' && c <= 'Z') return 1;
-                in_word = 1;
-            }
-        } else {
-            if (in_word) { word_idx++; in_word = 0; }
-            if (c == '.' || c == '?' || c == '!' || c == '\n') word_idx = 0;
-        }
-    }
-    return 0;
+static int   g_gen_kv_budget = 0;
+static int   g_gen_kv_recent = 32;
+static int   g_gen_kv_clusters = 32;
+static float g_gen_kv_imp_temp = 0.50f;
+static const SilEmbModel* g_gen_rag_emb = NULL;
+
+void cli_set_generate_rag_embed(const void* emb_ptr) {
+    g_gen_rag_emb = (const SilEmbModel*)emb_ptr;
 }
 
-static int rag_should_skip_query(const char* q) {
-    if (!q) return 1;
-    while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
-    if (!*q) return 1;
-    char low[256];
-    size_t len = 0u;
-    while (q[len] && len + 1u < sizeof(low)) {
-        unsigned char c = (unsigned char)q[len];
-        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + ('a' - 'A'));
-        low[len++] = (char)c;
-    }
-    while (len > 0u && (low[len - 1u] == ' ' || low[len - 1u] == '\t' ||
-                        low[len - 1u] == '\r' || low[len - 1u] == '\n' ||
-                        low[len - 1u] == '?' || low[len - 1u] == '!' || low[len - 1u] == '.')) {
-        len--;
-    }
-    low[len] = '\0';
-
-    /* 1. Short greetings / acknowledgements */
-    static const char* const GREETINGS[] = {
-        "hi", "hello", "hey", "thanks", "thank you", "ok", "okay", "bye",
-        "good morning", "good night"
-    };
-    for (size_t i = 0u; i < sizeof(GREETINGS) / sizeof(GREETINGS[0]); i++) {
-        if (strcmp(low, GREETINGS[i]) == 0) return 1;
-    }
-
-    /* 2. Assistant / conversation self-reference */
-    if (strcmp(low, "who are you") == 0 || strcmp(low, "what are you") == 0 ||
-        strstr(low, "our chat") || strstr(low, "this chat") ||
-        strstr(low, "our conversation") || strstr(low, "this conversation")) {
-        return 1;
-    }
-
-    /* 3. Pure creative-generation imperative without a named topic entity */
-    static const char* const CREATIVE_VERBS[] = {
-        "write ", "compose ", "draft ", "make up ", "tell me a "
-    };
-    static const char* const CREATIVE_FORMS[] = {
-        "poem", "haiku", "sonnet", "limerick", "story", "song", "lyrics", "joke", "riddle"
-    };
-    int has_verb = 0;
-    for (size_t i = 0u; i < sizeof(CREATIVE_VERBS) / sizeof(CREATIVE_VERBS[0]); i++) {
-        if (strncmp(low, CREATIVE_VERBS[i], strlen(CREATIVE_VERBS[i])) == 0) { has_verb = 1; break; }
-    }
-    if (has_verb && !rag_has_noninitial_cap(q)) {
-        for (size_t i = 0u; i < sizeof(CREATIVE_FORMS) / sizeof(CREATIVE_FORMS[0]); i++) {
-            if (strstr(low, CREATIVE_FORMS[i]) != NULL) return 1;
-        }
-    }
-    return 0;
+void cli_set_generate_sieve_kv(int budget, int recent_win, int n_clusters, float imp_temp) {
+    g_gen_kv_budget = budget;
+    g_gen_kv_recent = recent_win;
+    g_gen_kv_clusters = n_clusters;
+    g_gen_kv_imp_temp = imp_temp;
 }
 
 void run_generate(const SilModel* m, const SilBpe* bpe, const char* backend_str,
@@ -204,7 +150,7 @@ void run_generate(const SilModel* m, const SilBpe* bpe, const char* backend_str,
                 }
             }
             const char* rq = (rag_query && rag_query[0]) ? rag_query : (last_u ? (last_u + 7) : prompt);
-            if (!rag_should_skip_query(rq) && sil_rag_query(rag, rq, rag_k, rdoc, rcap) > 0) {
+            if (!sil_rag_should_skip_query(rq) && sil_rag_query_auto(rag, g_gen_rag_emb, bpe, rq, rag_k, rdoc, rcap) > 0) {
                 size_t rl = strlen(rdoc) + strlen(prompt) + 32u;
                 rag_comb = (char*)malloc(rl);
                 if (rag_comb) {
@@ -267,6 +213,13 @@ void run_generate(const SilModel* m, const SilBpe* bpe, const char* backend_str,
         fprintf(stderr, "\n[GEN] Failed to initialize backend '%s'.\n", backend_str);
         free(ptoks);
         return;
+    }
+    if (g_gen_kv_budget > 0) {
+        if (sil_engine_set_sieve_kv(eng, g_gen_kv_budget, g_gen_kv_recent,
+                                    g_gen_kv_clusters, g_gen_kv_imp_temp, 1, 0) != 0) {
+            fprintf(stderr, "\n[GEN] Note: --kv-budget ignored (backend '%s' has no CPU SIEVE hook).\n",
+                    sil_engine_name(eng));
+        }
     }
 
     int need_logits = (temp > 1e-5f || rep_pen > 1.0001f || no_rep_n >= 2);
@@ -390,7 +343,7 @@ void run_chat_session(const SilModel* m, const SilBpe* bpe, const char* backend_
             if (rcap < 440u) rcap = 440u;
             char* rdoc = (char*)malloc(rcap);
             if (rdoc) {
-                if (!rag_should_skip_query(line) && sil_rag_query(rag, line, rag_k, rdoc, rcap) > 0) {
+                if (!sil_rag_should_skip_query(line) && sil_rag_query_auto(rag, g_gen_rag_emb, bpe, line, rag_k, rdoc, rcap) > 0) {
                     size_t rl = strlen(rdoc) + l + 32u;
                     rag_comb = (char*)malloc(rl);
                     if (rag_comb) {

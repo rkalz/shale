@@ -263,6 +263,18 @@ int sil_serve_run(const SilServeConfig* cfg) {
             return 1;
         }
     }
+    SilEmbModel* rag_emb = NULL;
+    if (cfg->rag_embed_path && cfg->rag_embed_path[0]) {
+        rag_emb = sil_emb_load(cfg->rag_embed_path);
+        if (!rag_emb) {
+            fprintf(stderr, "[SERVE] Failed to load RAG embedder '%s'.\n", cfg->rag_embed_path);
+            if (rag) sil_rag_free(rag);
+            sil_engine_free(eng);
+            bpe_free(bpe);
+            sil_model_free(m);
+            return 1;
+        }
+    }
 
     SrvState st;
     memset(&st, 0, sizeof(st));
@@ -270,6 +282,7 @@ int sil_serve_run(const SilServeConfig* cfg) {
     st.bpe     = bpe;
     st.eng     = eng;
     st.rag     = rag;
+    st.rag_emb = rag_emb;
     st.kv_name = srv_kv_name(cfg->kv_type);
     st.V       = m->cfg.vocab_size;
     st.max_seq = m->cfg.max_seq_len;
@@ -290,6 +303,7 @@ int sil_serve_run(const SilServeConfig* cfg) {
         free(st.kv_toks); free(st.ptoks); free(st.history);
         free(st.logits); free(st.first_logits); free(st.work_logits);
         free(st.probs); free(st.cands);
+        if (rag_emb) sil_emb_free(rag_emb);
         if (rag) sil_rag_free(rag);
         sil_engine_free(eng);
         bpe_free(bpe);
@@ -349,9 +363,9 @@ int sil_serve_run(const SilServeConfig* cfg) {
         return 1;
     }
 
-    printf("[SHALE-SERVE] Listening on http://%s:%d | model=%s | backend=%s | kv=%s | ctx=%d | rag=%d\n",
+    printf("[SHALE-SERVE] Listening on http://%s:%d | model=%s | backend=%s | kv=%s | ctx=%d | rag=%d | emb=%d\n",
            host, port, st.model_id, sil_engine_name(eng), st.kv_name, st.max_seq,
-           rag ? sil_rag_doc_count(rag) : 0);
+           rag ? sil_rag_doc_count(rag) : 0, rag_emb ? rag_emb->hdr.d_model : 0);
     fflush(stdout);
 
     SrvBuf body;
@@ -416,6 +430,7 @@ int sil_serve_run(const SilServeConfig* cfg) {
     free(st.kv_toks); free(st.ptoks); free(st.history);
     free(st.logits); free(st.first_logits); free(st.work_logits);
     free(st.probs); free(st.cands);
+    if (rag_emb) sil_emb_free(rag_emb);
     if (rag) sil_rag_free(rag);
     sil_engine_free(eng);
     bpe_free(bpe);

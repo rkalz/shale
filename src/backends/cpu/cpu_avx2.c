@@ -54,8 +54,18 @@ static int32_t avx2_forward_token_internal(SilAvx2State* st, int32_t token, int3
         if (c->arch_flags & SIL_FLAG_VRES) {
             sil_layer_vres_apply(st->v, st->v0_cur, kv_dim, l);
         }
+        if (st->attn_obs && st->attn_obs->on_qkv) {
+            st->attn_obs->on_qkv(l, pos, st->q, st->k, st->v,
+                                 c->n_heads, c->n_kv_heads, c->head_dim,
+                                 st->attn_obs->user);
+        }
 
         avx2_kv_store(st, l, pos, st->k, st->v);
+        if (st->sieve_kv) {
+            sil_sieve_rt_record_q(st->sieve_kv, l, st->q, c->n_heads, c->head_dim);
+            sil_sieve_rt_ensure_index(st->sieve_kv, l, pos, st->kv_type,
+                                      st->k_cache, st->k_cache_f16, st->k_cache_i8, st->k_scales);
+        }
 
         st->task_layer = l;
         st->task_pos = pos;

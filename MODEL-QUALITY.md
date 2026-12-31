@@ -1,12 +1,38 @@
 # Shale Model Quality Benchmarks
 
-> **Latest active model quality ledger (`Waves 14–23`, organic + synthetic + cross-model 2024–2026 suite)** alongside **Wave 1 initial baselines**, evaluated via `--eval` across held-out validation/test splits (**`Organic Valid`**, **`WikiText-103 Valid`**, frozen **`WikiText-103 Test`**, and **`TinyStories Valid`**), `--eval-useful` (`InBPB / OodBPB / ECE / RealUse / Rep4 / Noise`), zero-shot **`BLiMP (24)`**, **`StoryCloze (24)`**, and **`GenBench (64)`**.
+> **Living cross-platform model quality ledger** spanning **Desktop RDNA 3 (`Shale-125M` -> `Shale-300M` -> `Shale-MoE-1.5B` Wave 15 + active Wave 16)** and **legacy 2013 laptop baselines (`Wave 1` -> `Wave 23`)**, evaluated via `--eval`, `--eval-useful`, `--score-mc`, `--gen-batch`, `run_qa_eval.py`, `run_tier2_eval.py`, and `audit_rag_recall.py`.
 > - **Superseded intermediate checkpoints (`Waves 2–13`) and controlled `2M` ablations** are preserved verbatim in [`docs/QUALITY-ARCHIVE.md`](docs/QUALITY-ARCHIVE.md).
 > - For raw kernel/backend inference and training speeds, see [`HARDWARE-BENCHMARKS.md`](HARDWARE-BENCHMARKS.md) ([`docs/BENCHMARKS-ARCHIVE.md`](docs/BENCHMARKS-ARCHIVE.md) for historical waves).
+> - Detailed Wave 15/16 trackers: [`docs/ports/desktop-rdna3/18-wave15-rag-hygiene-and-posttraining.md`](docs/ports/desktop-rdna3/18-wave15-rag-hygiene-and-posttraining.md) · [`docs/ports/desktop-rdna3/19-wave16-scaling-and-rag-v2.md`](docs/ports/desktop-rdna3/19-wave16-scaling-and-rag-v2.md).
 
 ---
 
-## 1. Native Shale Progress: Wave 1 Baselines -> Latest Active Models (`T158` `1.60 bpw`)
+## 1. Latest Flagship: `Shale-MoE-1.5B` (`v7`, Wave 15 Release Candidate & Wave 16 Progress)
+
+- **Pretraining & Cooldown (`RX 7900 XTX`, `S=2048, V=32K, NorMuon + RelaxQAT + Rho-1 + MTP`):**
+  - Wave 15 Leg 1 (`35,000` steps): `val_loss=2.6300 / val_ppl=13.87` → `1,500`-step cooldown: **`val_ppl=11.54`**.
+  - Wave 16 Leg 2 (`35,000 → 55,000`, **running**): best observed **`val_loss=2.5360 / val_ppl=12.63`** at `step 47,000` (`10,515+ tok/s`).
+
+| Benchmark (`Shale-MoE-1.5B v7`, `T158`) | W14 Baseline | **W15 Merged (`t158` RC)** | W15 Hybrid (`t158`) | Notes |
+| :--- | :---: | :---: | :---: | :--- |
+| Base `--eval` (`ValLoss / PPL / Top-1`) | — | `3.4344 / 31.01` / **`38.2%`** | **`3.4170 / 30.48`** / `37.5%` | Both **`BLiMP=24/24`**, **`Cloze=24/24`**, **`Gen64=60/64 (93.8%)`** |
+| `--eval-useful --rag` (`RealUse / Rep4 / Noise`) | — | `28/32 (87.5%)` / `11.4%` / `0/12` | **`29/32 (90.6%)`** / **`2.4%`** / `0/12` | Both `RC=15/16` |
+| `arc_easy` (`acc_norm`, `N=250`) | `44.8%` | `45.2%` (`52.0%` raw) | **`45.6%`** (`52.0%` raw) | `+0.4`–`+0.8` pts vs. W14 |
+| `piqa` (`acc_norm`, `N=250`) | `57.2%` | **`60.8%`** (`57.2%` raw) | `60.0%` (`57.2%` raw) | **`+3.6` pts** vs. W14 |
+| `hellaswag` (`acc_norm`, `N=250`) | `31.2%` | `34.0%` (`35.6%` raw) | **`35.2%`** (`36.8%` raw) | **`+2.8`–`+4.0` pts** vs. W14 |
+| `gsm8k` (`no-think` / `--think-mode`, `N=100`) | `3.0%` / `8.0%` | **`3.0%`** / `4.0%` (`wf=96%`) | `0.0%` / **`4.0%`** (`wf=98%`) | `100/100` emitted `<think>` when prompted |
+| `mbpp` / `mbpp_plus` (`no-think`, `N=100`) | `1.0%–4.0%` / `3.0%` | `4.0%` / **`5.0%`** | **`6.0%`** / `4.0%` | New `mbpp_plus` high on W15 Merged |
+| Tier-2 `ifeval` (`N=150`) / `math500` (`N=100`) | `10.7%` / `1.0%` | **`13.3%`** / `2.0%` | `12.0%` / **`3.0%`** | New `ifeval` high on W15 Merged |
+| Tier-2 `niah2048` (`N=20`) | `50.0%` | **`30.0%`** (`6/20`) | `10.0%` (`2/20`) | **3×** better than Hybrid |
+| `hotpot_distractor` (`contains / f1 / false_refusal`) | — | **`28.0% / 21.0% / 2.7%`** | `19.3% / 13.9% / 5.3%` | `false_premise` `0/2` failed (vs `2/2` Hybrid) |
+| `coqa_multiturn` (`contains / f1`) | — | **`18.7% / 16.8%`** | `14.0% / 10.6%` | `repeat_prev_turn` **`6.46%`** vs `9.85%` |
+| 100-Conv Fuzz (`think_tag_bleed / forum_bp`) | `0.00% / 0.62%` | **`0.00% / 0.00%`** | `17.23% / 0.00%` | **Verdict: `w15_merged_t158` promoted as W15 RC** |
+
+- **Full-English-Wikipedia `.silrag` Recall (`nq_open_val_200`, `rag_open_v7.silrag`, `2,505,261` docs):** BM25F `recall@2` `16.5%` (W15 `348K`) → **`34.5% (69/200)`**, **`recall@3=37.5% (75/200)`**, **`recall@8=39.5% (79/200)`**, `gated_empty=2`, theoretical ceiling **`79.0% (158/200)`**, warm `6.62s` (`33 ms/q`). Dense-only `shale_emb` first pass (`2.366 GB` `.silrag` v2) achieved `8.0 ms/q` (**4× faster than BM25F**) and is currently being retrained with lowercase + header-aligned + BM25 hard-negative triplets to close the lexical miss gap.
+
+---
+
+## 2. Native Shale Progress: Wave 1 Baselines -> `Shale-300M` (`T158` `1.60 bpw`)
 
 | Model (`T158` `1.60 bpw`) | Wave | Domain & Training Data | **Organic** (`ValLoss / PPL / BPB`) | **WikiText-103** (`ValLoss / PPL / BPB`) | **TinyStories** (`ValLoss / PPL / BPB`) | `BLiMP (24)` | `StoryCloze (24)` | **`GenBench (64)`** |
 | :--- | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -40,9 +66,9 @@
 
 ---
 
-## 2. Shale vs. 2024–2026 Open-Weight LLMs (`BPB`, `BLiMP`, `StoryCloze`, `GenBench 64`)
+## 3. Shale (`2M`–`300M`) vs. 2024–2026 Open-Weight LLMs (`BPB`, `BLiMP`, `StoryCloze`, `GenBench 64`)
 
-Direct `--eval` comparison across **all 18 models** on held-out **Organic**, **WikiText-103**, and **TinyStories** using tokenizer-invariant **`BPB` (Bits per UTF-8 Byte)** alongside zero-shot **`BLiMP (24)`**, **`StoryCloze (24)`**, and **`GenBench (64)`**:
+Direct `--eval` comparison across **25 model checkpoints** on held-out **Organic**, **WikiText-103**, and **TinyStories** using tokenizer-invariant **`BPB` (Bits per UTF-8 Byte)** alongside zero-shot **`BLiMP (24)`**, **`StoryCloze (24)`**, and **`GenBench (64)`**:
 
 | Model & Quantization | Active Size | Tokenizer (`Vocab`) | **Organic `BPB`** *(lower=better)* | **WT-103 `BPB`** | **TinyStories `BPB`** | **`BLiMP (24)`** | **`StoryCloze (24)`** | **`GenBench (64)`** |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -93,7 +119,7 @@ xychart-beta
 
 ---
 
-## 3. Latest `SSSE3` INT8 LUT (`--fast-int8`) vs. Exact Inference Quality
+## 4. Latest `SSSE3` INT8 LUT (`--fast-int8`) vs. Exact Inference Quality
 
 Measuring dynamic per-80-column INT8 activation quantization (`SSSE3` `pshufb` 16-way LUT) on Wave 14–20 native Shale models (`--eval ... --fast-int8`; earlier Waves 9–13 runs archived in [`docs/QUALITY-ARCHIVE.md`](docs/QUALITY-ARCHIVE.md#2-earlier-ssse3-int8-lut---fast-int8-vs-exact-inference-parity-waves-913)):
 
@@ -109,7 +135,7 @@ Measuring dynamic per-80-column INT8 activation quantization (`SSSE3` `pshufb` 1
 
 ---
 
-## 4. Anti-Overfitting & Practical Usefulness Suite (`--eval-useful`, Waves 22–23)
+## 5. Anti-Overfitting & Practical Usefulness Suite (`--eval-useful`, Waves 22–23 & Desktop `125M`)
 
 Direct measurement of generalization gap (`InBPB = organic_valid.txt` vs frozen out-of-distribution `OodBPB = wikitext103_test.txt`), `10`-bin calibration (`ECE`), length-normalized Reading Comprehension (`16`) + Practical Helpfulness (`16`), and greedy `12`-prompt generation quality (`D2%`, `D3%`, `Rep4%`, `Noise/12`):
 
@@ -140,7 +166,7 @@ Direct measurement of generalization gap (`InBPB = organic_valid.txt` vs frozen 
 
 ---
 
-## 5. `13M` Ternary Quality Progression Overview
+## 6. `13M` Ternary Quality Progression Overview
 
 ```mermaid
 xychart-beta
@@ -153,7 +179,7 @@ xychart-beta
 
 ---
 
-## 6. Benchmark & Evaluation Citations
+## 7. Benchmark & Evaluation Citations
 
 | Benchmark / Metric | Reference & Source | What It Measures in Shale (`src/eval/eval.c`) |
 | :--- | :--- | :--- |
