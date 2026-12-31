@@ -128,6 +128,12 @@ struct SilRagIndex {
     uint64_t        off_bin_vecs;
     uint64_t        off_int8_vecs;
     uint64_t        off_int8_scales;
+    uint32_t        ivf_n_lists;
+    uint32_t        ivf_n_words;
+    uint64_t        off_ivf_centroids;
+    uint64_t        off_ivf_list_off;
+    uint64_t        off_ivf_list_ids;
+    uint64_t        off_ivf_list_bins;
     const uint64_t* bin_vecs;
     const int8_t*   int8_vecs;
     const float*    int8_scales;
@@ -190,6 +196,11 @@ SilRagIndex* rag_bind_buffer(const uint8_t* base, uint64_t fsz, int is_mmap,
                              const SilMmapFile* mf, uint8_t* slab);
 int          rag_write_v1_or_v2(const SilRagIndex* idx, const char* path,
                                 const float* doc_vecs, int dim, int store_int8, uint32_t rrf_k);
+int          rag_write_v1_or_v2_ex(const SilRagIndex* idx, const char* path,
+                                   const float* doc_vecs, int dim, int store_int8, uint32_t rrf_k, int build_ivf);
+int          sil_rag_upgrade_v1_to_v2_ivf(const char* src_path, const char* dst_path,
+                                          const uint64_t* bin_vecs, const int8_t* int8_vecs,
+                                          const float* int8_scales, int dim, uint32_t rrf_k, int build_ivf);
 
 /* rag_stream.c */
 int      rag_fseek64(FILE* f, uint64_t off);

@@ -1,0 +1,396 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+/* Shale Pure Native Vulkan 1.3 Bidirectional Embedder Training Ops (RDNA 3 / gfx1100)
+ * Multi-op shader compiled with -DOP_EMB_<NAME> -> build/spv/emb_<name>.spv.
+ * Matches train_ops.comp descriptor layout: set 0 bindings 0..8 (uint[]), 16 x uint32 push constants.
+ * All ops handle packed sequences [N_seq, S, d] with per-sequence valid length seq_len[b] in [1, S]. */
+
+layout(push_constant) uniform Push {
+    uint p0, p1, p2, p3;
+    uint p4, p5, p6, p7;
+    uint p8, p9, p10, p11;
+    uint p12, p13, p14, p15;
+} pc;
+
+layout(std430, set = 0, binding = 0) buffer B0 { uint u[]; } b0;
+layout(std430, set = 0, binding = 1) buffer B1 { uint u[]; } b1;
+layout(std430, set = 0, binding = 2) buffer B2 { uint u[]; } b2;
+layout(std430, set = 0, binding = 3) buffer B3 { uint u[]; } b3;
+layout(std430, set = 0, binding = 4) buffer B4 { uint u[]; } b4;
+layout(std430, set = 0, binding = 5) buffer B5 { uint u[]; } b5;
+layout(std430, set = 0, binding = 6) buffer B6 { uint u[]; } b6;
+layout(std430, set = 0, binding = 7) buffer B7 { uint u[]; } b7;
+layout(std430, set = 0, binding = 8) buffer B8 { uint u[]; } b8;
+
+#define LD_F(buf, idx) uintBitsToFloat(buf.u[idx])
+#define ST_F(buf, idx, val) buf.u[idx] = floatBitsToUint(val)
+
+shared float g_wave[16];
+
+float wg_sum(float v, uint tid, uint nthreads) {
+    float ws = subgroupAdd(v);
+    if (subgroupElect()) g_wave[gl_SubgroupID] = ws;
+    barrier();
+    uint nw = (nthreads + gl_SubgroupSize - 1u) / gl_SubgroupSize;
+    if (tid == 0u) {
+        float t = 0.0;
+        for (uint i = 0u; i < nw; i++) t += g_wave[i];
+        g_wave[0] = t;
+    }
+    barrier();
+    return g_wave[0];
+}
+
+float wg_max(float v, uint tid, uint nthreads) {
+    float wm = subgroupMax(v);
+    if (subgroupElect()) g_wave[gl_SubgroupID] = wm;
+    barrier();
+    uint nw = (nthreads + gl_SubgroupSize - 1u) / gl_SubgroupSize;
+    if (tid == 0u) {
+        float mx = -1e30;
+        for (uint i = 0u; i < nw; i++) mx = max(mx, g_wave[i]);
+        g_wave[0] = mx;
+    }
+    barrier();
+    return g_wave[0];
+}
+
+/* ============================================================================
+ * 1. OP_EMB_ROPE_BIDIR: In-place bidirectional RoPE fwd/bwd on [N_seq, S, nh, hd]
+ *    p0 = N_seq*S, p1 = S, p2 = nh, p3 = hd, p4 = asuint(theta), p5 = is_bwd (0/1)
+ *    b0 = QK tensor (in/out)
+ *    Dispatch: ((N_seq * S * nh * (hd/2) + 255) / 256, 1, 1)
+ * ============================================================================ */
+#if defined(OP_EMB_ROPE_BIDIR)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+void main() {
+    uint BS = pc.p0, S = pc.p1, nh = pc.p2, hd = pc.p3, is_bwd = pc.p5;
+    float theta = uintBitsToFloat(pc.p4);
+    uint half_d = hd >> 1;
+    uint gid = gl_GlobalInvocationID.x;
+    uint total = BS * nh * half_d;
+    if (gid >= total) return;
+    uint i = gid % half_d;
+    uint tmp = gid / half_d;
+    uint h = tmp % nh;
+    uint row = tmp / nh;
+    uint pos = row % S;
+    float freq = pow(theta, -2.0 * float(i) / float(hd));
+    float ang = float(pos) * freq;
+    float cs = cos(ang), sn = sin(ang);
+    uint base = (row * nh + h) * hd;
+    float a = LD_F(b0, base + i);
+    float b = LD_F(b0, base + i + half_d);
+    if (is_bwd == 0u) {
+        ST_F(b0, base + i,          a * cs - b * sn);
+        ST_F(b0, base + i + half_d, a * sn + b * cs);
+    } else {
+        ST_F(b0, base + i,          a * cs + b * sn);
+        ST_F(b0, base + i + half_d, -a * sn + b * cs);
+    }
+}
+
+/* ============================================================================
+ * 2. OP_EMB_QKNORM_FWD: Weightless per-head RMSNorm fwd on [N_seq*S, nh, hd]
+ *    p0 = N_seq*S, p1 = nh, p2 = hd, p3 = asuint(eps)
+ *    b0 = X_raw, b1 = X_norm, b2 = inv_rms[N_seq*S*nh]
+ *    Dispatch: (N_seq * S * nh, 1, 1)
+ * ============================================================================ */
+#elif defined(OP_EMB_QKNORM_FWD)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+void main() {
+    uint BS = pc.p0, nh = pc.p1, hd = pc.p2;
+    float eps = uintBitsToFloat(pc.p3);
+    uint row = gl_WorkGroupID.x;
+    if (row >= BS * nh) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint base = row * hd;
+    float ss = 0.0;
+    for (uint i = tid; i < hd; i += 64u) {
+        float v = LD_F(b0, base + i);
+        ss += v * v;
+    }
+    float inv = inversesqrt(wg_sum(ss, tid, 64u) / float(hd) + eps);
+    if (tid == 0u) ST_F(b2, row, inv);
+    for (uint i = tid; i < hd; i += 64u) {
+        ST_F(b1, base + i, LD_F(b0, base + i) * inv);
+    }
+}
+
+/* ============================================================================
+ * 3. OP_EMB_QKNORM_BWD: Weightless per-head RMSNorm bwd on [N_seq*S, nh, hd]
+ *    p0 = N_seq*S, p1 = nh, p2 = hd
+ *    b0 = dY, b1 = X_raw, b2 = inv_rms, b3 = dX
+ *    Dispatch: (N_seq * S * nh, 1, 1)
+ * ============================================================================ */
+#elif defined(OP_EMB_QKNORM_BWD)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+void main() {
+    uint BS = pc.p0, nh = pc.p1, hd = pc.p2;
+    uint row = gl_WorkGroupID.x;
+    if (row >= BS * nh) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint base = row * hd;
+    float inv = LD_F(b2, row);
+    float dot_s = 0.0;
+    for (uint i = tid; i < hd; i += 64u) {
+        dot_s += LD_F(b0, base + i) * (LD_F(b1, base + i) * inv);
+    }
+    float mean_d = wg_sum(dot_s, tid, 64u) / float(hd);
+    for (uint i = tid; i < hd; i += 64u) {
+        float dy = LD_F(b0, base + i);
+        float xv = LD_F(b1, base + i);
+        ST_F(b3, base + i, inv * (dy - (xv * inv) * mean_d));
+    }
+}
+
+/* ============================================================================
+ * 4. OP_EMB_ATTN_FWD: Bidirectional masked attention on [N_seq, S, d]
+ *    p0 = N_seq, p1 = S, p2 = nh, p3 = hd, p4 = asuint(inv_sqrt_hd)
+ *    b0 = Q, b1 = K, b2 = V, b3 = seq_len[N_seq], b4 = AO, b5 = P[N_seq, nh, S, S]
+ *    Dispatch: (S, N_seq * nh, 1)
+ * ============================================================================ */
+#elif defined(OP_EMB_ATTN_FWD)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+void main() {
+    uint N_seq = pc.p0, S = pc.p1, nh = pc.p2, hd = pc.p3;
+    float inv_sq = uintBitsToFloat(pc.p4);
+    uint t = gl_WorkGroupID.x;
+    uint bh = gl_WorkGroupID.y;
+    uint seq = bh / nh;
+    uint h = bh % nh;
+    if (seq >= N_seq || t >= S) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint d = nh * hd;
+    uint slen = b3.u[seq];
+    uint ao_base = ((seq * S + t) * d) + h * hd;
+    uint p_base = (bh * S + t) * S;
+    if (t >= slen) {
+        for (uint i = tid; i < hd; i += 64u) ST_F(b4, ao_base + i, 0.0);
+        for (uint j = tid; j < S; j += 64u) ST_F(b5, p_base + j, 0.0);
+        return;
+    }
+    uint q_base = ao_base;
+    float lm = -1e30;
+    for (uint j = tid; j < slen; j += 64u) {
+        uint k_base = ((seq * S + j) * d) + h * hd;
+        float dot = 0.0;
+        for (uint i = 0u; i < hd; i++) dot += LD_F(b0, q_base + i) * LD_F(b1, k_base + i);
+        float sc = dot * inv_sq;
+        ST_F(b5, p_base + j, sc);
+        lm = max(lm, sc);
+    }
+    float mx = wg_max(lm, tid, 64u);
+    float ls = 0.0;
+    for (uint j = tid; j < slen; j += 64u) {
+        float ev = exp(LD_F(b5, p_base + j) - mx);
+        ST_F(b5, p_base + j, ev);
+        ls += ev;
+    }
+    float inv_se = 1.0 / max(wg_sum(ls, tid, 64u), 1e-12);
+    for (uint j = tid; j < S; j += 64u) {
+        float pv = (j < slen) ? (LD_F(b5, p_base + j) * inv_se) : 0.0;
+        ST_F(b5, p_base + j, pv);
+    }
+    barrier();
+    for (uint i = tid; i < hd; i += 64u) {
+        float acc = 0.0;
+        for (uint j = 0u; j < slen; j++) {
+            uint v_base = ((seq * S + j) * d) + h * hd;
+            acc += LD_F(b5, p_base + j) * LD_F(b2, v_base + i);
+        }
+        ST_F(b4, ao_base + i, acc);
+    }
+}
+
+/* ============================================================================
+ * 5. OP_EMB_ATTN_BWD_DQ: Bidirectional attention backward for dQ[seq, t, h, :]
+ *    p0 = N_seq, p1 = S, p2 = nh, p3 = hd, p4 = asuint(inv_sqrt_hd)
+ *    b0 = dAO, b1 = K, b2 = V, b3 = P, b4 = seq_len, b5 = dQ
+ *    Dispatch: (S, N_seq * nh, 1)
+ * ============================================================================ */
+#elif defined(OP_EMB_ATTN_BWD_DQ)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+void main() {
+    uint N_seq = pc.p0, S = pc.p1, nh = pc.p2, hd = pc.p3;
+    float inv_sq = uintBitsToFloat(pc.p4);
+    uint t = gl_WorkGroupID.x;
+    uint bh = gl_WorkGroupID.y;
+    uint seq = bh / nh;
+    uint h = bh % nh;
+    if (seq >= N_seq || t >= S) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint d = nh * hd;
+    uint slen = b4.u[seq];
+    uint row_base = ((seq * S + t) * d) + h * hd;
+    if (t >= slen) {
+        for (uint i = tid; i < hd; i += 64u) ST_F(b5, row_base + i, 0.0);
+        return;
+    }
+    uint p_base = (bh * S + t) * S;
+    float dot_ps = 0.0;
+    for (uint j = tid; j < slen; j += 64u) {
+        uint v_base = ((seq * S + j) * d) + h * hd;
+        float dp = 0.0;
+        for (uint i = 0u; i < hd; i++) dp += LD_F(b0, row_base + i) * LD_F(b2, v_base + i);
+        dot_ps += LD_F(b3, p_base + j) * dp;
+    }
+    float row_dot = wg_sum(dot_ps, tid, 64u);
+    for (uint i = tid; i < hd; i += 64u) {
+        float acc = 0.0;
+        for (uint j = 0u; j < slen; j++) {
+            uint k_base = ((seq * S + j) * d) + h * hd;
+            uint v_base = k_base;
+            float dp = 0.0;
+            for (uint c = 0u; c < hd; c++) dp += LD_F(b0, row_base + c) * LD_F(b2, v_base + c);
+            float ds = LD_F(b3, p_base + j) * (dp - row_dot) * inv_sq;
+            acc += ds * LD_F(b1, k_base + i);
+        }
+        ST_F(b5, row_base + i, acc);
+    }
+}
+
+/* ============================================================================
+ * 6. OP_EMB_ATTN_BWD_DKV: Bidirectional attention backward for dK, dV (zero atomics!)
+ *    p0 = N_seq, p1 = S, p2 = nh, p3 = hd, p4 = asuint(inv_sqrt_hd)
+ *    b0 = dAO, b1 = Q, b2 = V, b3 = P, b4 = seq_len, b5 = dK, b6 = dV
+ *    Dispatch: (S, N_seq * nh, 1)  (workgroup owns key/value index j!)
+ * ============================================================================ */
+#elif defined(OP_EMB_ATTN_BWD_DKV)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+void main() {
+    uint N_seq = pc.p0, S = pc.p1, nh = pc.p2, hd = pc.p3;
+    float inv_sq = uintBitsToFloat(pc.p4);
+    uint j = gl_WorkGroupID.x;
+    uint bh = gl_WorkGroupID.y;
+    uint seq = bh / nh;
+    uint h = bh % nh;
+    if (seq >= N_seq || j >= S) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint d = nh * hd;
+    uint slen = b4.u[seq];
+    uint kv_base = ((seq * S + j) * d) + h * hd;
+    if (j >= slen) {
+        for (uint i = tid; i < hd; i += 64u) { ST_F(b5, kv_base + i, 0.0); ST_F(b6, kv_base + i, 0.0); }
+        return;
+    }
+    for (uint i = tid; i < hd; i += 64u) {
+        float dk_acc = 0.0, dv_acc = 0.0;
+        for (uint t = 0u; t < slen; t++) {
+            uint p_base = (bh * S + t) * S;
+            float ptj = LD_F(b3, p_base + j);
+            uint t_base = ((seq * S + t) * d) + h * hd;
+            dv_acc += ptj * LD_F(b0, t_base + i);
+            float dp_j = 0.0;
+            for (uint c = 0u; c < hd; c++) dp_j += LD_F(b0, t_base + c) * LD_F(b2, kv_base + c);
+            float dot_t = 0.0;
+            for (uint m = 0u; m < slen; m++) {
+                float pm = LD_F(b3, p_base + m);
+                uint m_base = ((seq * S + m) * d) + h * hd;
+                float dpm = 0.0;
+                for (uint c = 0u; c < hd; c++) dpm += LD_F(b0, t_base + c) * LD_F(b2, m_base + c);
+                dot_t += pm * dpm;
+            }
+            float ds = ptj * (dp_j - dot_t) * inv_sq;
+            dk_acc += ds * LD_F(b1, t_base + i);
+        }
+        ST_F(b5, kv_base + i, dk_acc);
+        ST_F(b6, kv_base + i, dv_acc);
+    }
+}
+
+/* ============================================================================
+ * 7. OP_EMB_SWIGLU_FWD: glu[i] = silu(g1[i]) * g3[i]
+ *    p0 = N. b0 = g1, b1 = g3, b2 = glu
+ * ============================================================================ */
+#elif defined(OP_EMB_SWIGLU_FWD)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.p0) return;
+    float a = LD_F(b0, i);
+    float b = LD_F(b1, i);
+    float sg = 1.0 / (1.0 + exp(-a));
+    ST_F(b2, i, (a * sg) * b);
+}
+
+/* ============================================================================
+ * 8. OP_EMB_SWIGLU_BWD: exact SwiGLU backward
+ *    p0 = N. b0 = dglu, b1 = g1, b2 = g3, b3 = dg1, b4 = dg3
+ * ============================================================================ */
+#elif defined(OP_EMB_SWIGLU_BWD)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.p0) return;
+    float dgl = LD_F(b0, i);
+    float a = LD_F(b1, i);
+    float b = LD_F(b2, i);
+    float sg = 1.0 / (1.0 + exp(-a));
+    ST_F(b4, i, dgl * (a * sg));
+    ST_F(b3, i, dgl * b * sg * (1.0 + a * (1.0 - sg)));
+}
+
+/* ============================================================================
+ * 9. OP_EMB_POOL_FWD: Masked mean-pool over [0..seq_len[b]-1] + L2 normalize
+ *    p0 = N_seq, p1 = S, p2 = d
+ *    b0 = X_norm_final[N_seq, S, d], b1 = seq_len[N_seq], b2 = vec[N_seq, d], b3 = norm_u[N_seq]
+ *    Dispatch: (N_seq, 1, 1)
+ * ============================================================================ */
+#elif defined(OP_EMB_POOL_FWD)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+void main() {
+    uint N_seq = pc.p0, S = pc.p1, d = pc.p2;
+    uint seq = gl_WorkGroupID.x;
+    if (seq >= N_seq) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint slen = max(b1.u[seq], 1u);
+    float inv_l = 1.0 / float(slen);
+    float ss = 0.0;
+    for (uint i = tid; i < d; i += 256u) {
+        float acc = 0.0;
+        for (uint t = 0u; t < slen; t++) acc += LD_F(b0, (seq * S + t) * d + i);
+        float u = acc * inv_l;
+        ST_F(b2, seq * d + i, u);
+        ss += u * u;
+    }
+    float nrm = sqrt(wg_sum(ss, tid, 256u));
+    if (tid == 0u) ST_F(b3, seq, nrm);
+    float inv_n = (nrm > 1e-12) ? (1.0 / nrm) : 0.0;
+    for (uint i = tid; i < d; i += 256u) {
+        ST_F(b2, seq * d + i, LD_F(b2, seq * d + i) * inv_n);
+    }
+}
+
+/* ============================================================================
+ * 10. OP_EMB_POOL_BWD: L2-norm + masked mean-pool backward -> dX_out[N_seq, S, d]
+ *     p0 = N_seq, p1 = S, p2 = d
+ *     b0 = d_vec[N_seq, d], b1 = vec[N_seq, d], b2 = norm_u[N_seq], b3 = seq_len[N_seq], b4 = dX_out
+ *     Dispatch: (N_seq, 1, 1)
+ * ============================================================================ */
+#elif defined(OP_EMB_POOL_BWD)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+void main() {
+    uint N_seq = pc.p0, S = pc.p1, d = pc.p2;
+    uint seq = gl_WorkGroupID.x;
+    if (seq >= N_seq) return;
+    uint tid = gl_LocalInvocationID.x;
+    uint slen = max(b3.u[seq], 1u);
+    float nrm = LD_F(b2, seq);
+    float vd_s = 0.0;
+    for (uint i = tid; i < d; i += 256u) vd_s += LD_F(b1, seq * d + i) * LD_F(b0, seq * d + i);
+    float vd = wg_sum(vd_s, tid, 256u);
+    float inv_n = (nrm > 1e-12) ? (1.0 / (nrm * float(slen))) : 0.0;
+    for (uint i = tid; i < d; i += 256u) {
+        float du = (LD_F(b0, seq * d + i) - LD_F(b1, seq * d + i) * vd) * inv_n;
+        for (uint t = 0u; t < S; t++) {
+            ST_F(b4, (seq * S + t) * d + i, (t < slen) ? du : 0.0);
+        }
+    }
+}
+
+#else
+#error "Define one OP_EMB_* macro"
+#endif

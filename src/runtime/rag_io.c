@@ -1,4 +1,5 @@
 #include "runtime/rag_internal.h"
+#include "runtime/rag_ivf.h"
 
 size_t uleb128_encode(uint32_t v, uint8_t* out) {
     size_t n = 0;
@@ -37,6 +38,14 @@ static int rag_write_zeros(FILE* f, uint64_t n) {
         if (fwrite(z, 1, w, f) != w) return -1;
         n -= (uint64_t)w;
     }
+    return 0;
+}
+
+static int rag_write_sec(FILE* f, uint64_t off, const void* data, uint64_t sz, uint64_t* pos_io) {
+    if (rag_write_zeros(f, off - *pos_io) != 0) return -1;
+    *pos_io = off;
+    if (sz > 0ULL && fwrite(data, 1, (size_t)sz, f) != (size_t)sz) return -1;
+    *pos_io += sz;
     return 0;
 }
 
@@ -103,6 +112,25 @@ static SilRagIndex* rag_bind_flat(const uint8_t* base, uint64_t fsz, int is_mmap
             cur = rag_align8(cur + sz_q);
             if (!rag_check_section(ext.off_int8_scales, sz_s, cur, fsz)) return NULL;
             cur = rag_align8(cur + sz_s);
+        }
+        if (ext.vec_flags & SIL_RAG_VEC_HAS_IVF) {
+            SilRagIvfExt ivf;
+            if (!rag_check_section(cur, sizeof(ivf), cur, fsz)) return NULL;
+            memcpy(&ivf, base + cur, sizeof(ivf));
+            cur = rag_align8(cur + sizeof(ivf));
+            if (ivf.n_lists == 0u || ivf.n_words != (ext.vec_dim >> 6)) return NULL;
+            uint64_t sz_c = (uint64_t)ivf.n_lists * ivf.n_words * sizeof(uint64_t);
+            uint64_t sz_o = (uint64_t)(ivf.n_lists + 1u) * sizeof(uint32_t);
+            uint64_t sz_i = (uint64_t)hdr.n_docs * sizeof(int32_t);
+            uint64_t sz_b = (uint64_t)hdr.n_docs * ivf.n_words * sizeof(uint64_t);
+            if (!rag_check_section(ivf.off_centroids, sz_c, cur, fsz)) return NULL;
+            cur = rag_align8(cur + sz_c);
+            if (!rag_check_section(ivf.off_list_off, sz_o, cur, fsz)) return NULL;
+            cur = rag_align8(cur + sz_o);
+            if (!rag_check_section(ivf.off_list_ids, sz_i, cur, fsz)) return NULL;
+            cur = rag_align8(cur + sz_i);
+            if (!rag_check_section(ivf.off_list_bins, sz_b, cur, fsz)) return NULL;
+            cur = rag_align8(cur + sz_b);
         }
     }
     if (cur != fsz) return NULL;
@@ -177,8 +205,8 @@ static int rag_post_pair_cmp(const void* a, const void* b) {
     return (da < db) ? -1 : ((da > db) ? 1 : 0);
 }
 
-int rag_write_v1_or_v2(const SilRagIndex* idx, const char* path,
-                       const float* doc_vecs, int dim, int store_int8, uint32_t rrf_k) {
+int rag_write_v1_or_v2_ex(const SilRagIndex* idx, const char* path,
+                          const float* doc_vecs, int dim, int store_int8, uint32_t rrf_k, int build_ivf) {
     if (!idx || !path || !path[0] || idx->n_docs <= 0) return -1;
     if (idx->fmt != RAG_FMT_MEM) return -1;
     if (sizeof(SilRagHeader) != 128u || sizeof(RagTermDisk) != 24u || sizeof(RagFence) != 8u) return -1;
@@ -338,9 +366,15 @@ int rag_write_v1_or_v2(const SilRagIndex* idx, const char* path,
     SilRagV2Ext ext;
     memset(&ext, 0, sizeof(ext));
     uint64_t off_ext = 0ULL, sz_b = 0ULL, sz_q = 0ULL, sz_s = 0ULL;
+    SilRagIvfExt ivf_ext;
+    memset(&ivf_ext, 0, sizeof(ivf_ext));
+    SilRagIvfIndex ivf_idx;
+    memset(&ivf_idx, 0, sizeof(ivf_idx));
+    uint64_t* bbuf_pre = NULL;
+    int do_ivf = (is_v2 && build_ivf && idx->n_docs >= 16);
     if (is_v2) {
         ext.vec_dim = (uint32_t)dim;
-        ext.vec_flags = SIL_RAG_VEC_HAS_BIN | (store_int8 ? SIL_RAG_VEC_HAS_INT8 : 0u);
+        ext.vec_flags = SIL_RAG_VEC_HAS_BIN | (store_int8 ? SIL_RAG_VEC_HAS_INT8 : 0u) | (do_ivf ? SIL_RAG_VEC_HAS_IVF : 0u);
         ext.rrf_k = (rrf_k > 0u) ? rrf_k : 60u;
         off_ext = cur; cur = rag_align8(cur + sizeof(ext));
         sz_b = (uint64_t)idx->n_docs * (uint64_t)(dim >> 6) * sizeof(uint64_t);
@@ -350,6 +384,18 @@ int rag_write_v1_or_v2(const SilRagIndex* idx, const char* path,
             sz_s = (uint64_t)idx->n_docs * sizeof(float);
             ext.off_int8_vecs = cur; cur = rag_align8(cur + sz_q);
             ext.off_int8_scales = cur; cur = rag_align8(cur + sz_s);
+        }
+        if (do_ivf) {
+            bbuf_pre = (uint64_t*)malloc((size_t)sz_b);
+            if (!bbuf_pre) { free(dl16); free(tv); free(fv); free(kp_sorted); free(pbuf); return -1; }
+            for (int32_t d = 0; d < idx->n_docs; d++)
+                sil_rag_quantize_bin(doc_vecs + (size_t)d * (size_t)dim, dim, bbuf_pre + (size_t)d * (size_t)(dim >> 6));
+            if (sil_rag_ivf_build(idx->n_docs, dim, bbuf_pre, 8, &ivf_idx) != 0) {
+                free(bbuf_pre); free(dl16); free(tv); free(fv); free(kp_sorted); free(pbuf); return -1;
+            }
+            uint64_t ivf_end = cur;
+            sil_rag_ivf_plan(&ivf_idx, idx->n_docs, cur, &ivf_ext, &ivf_end);
+            cur = ivf_end;
         }
     }
     hdr.total_bytes  = cur;
@@ -368,81 +414,44 @@ int rag_write_v1_or_v2(const SilRagIndex* idx, const char* path,
         return -1;
     }
 
-    int err = 0;
-    uint64_t pos = 0ULL;
-    if (fwrite(&hdr, 1, sizeof(hdr), f) != sizeof(hdr)) err = 1;
-    pos += (uint64_t)sizeof(hdr);
-
-    if (!err && rag_write_zeros(f, hdr.off_doc_off - pos) != 0) err = 1;
-    pos = hdr.off_doc_off;
-    if (!err && sz_doc_off > 0 && fwrite(idx->doc_off, 1, (size_t)sz_doc_off, f) != (size_t)sz_doc_off) err = 1;
-    pos += sz_doc_off;
-
-    if (!err && rag_write_zeros(f, hdr.off_doc_len - pos) != 0) err = 1;
-    pos = hdr.off_doc_len;
-    if (!err && sz_doc_len > 0 && fwrite(idx->doc_len, 1, (size_t)sz_doc_len, f) != (size_t)sz_doc_len) err = 1;
-    pos += sz_doc_len;
-
-    if (!err && rag_write_zeros(f, hdr.off_doc_dl - pos) != 0) err = 1;
-    pos = hdr.off_doc_dl;
-    if (!err && sz_doc_dl > 0 && fwrite(dl16, 1, (size_t)sz_doc_dl, f) != (size_t)sz_doc_dl) err = 1;
-    pos += sz_doc_dl;
-
-    if (!err && rag_write_zeros(f, hdr.off_terms - pos) != 0) err = 1;
-    pos = hdr.off_terms;
-    if (!err && sz_terms > 0 && fwrite(tv, 1, (size_t)sz_terms, f) != (size_t)sz_terms) err = 1;
-    pos += sz_terms;
-
-    if (!err && rag_write_zeros(f, hdr.off_fences - pos) != 0) err = 1;
-    pos = hdr.off_fences;
-    if (!err && sz_fences > 0 && fwrite(fv, 1, (size_t)sz_fences, f) != (size_t)sz_fences) err = 1;
-    pos += sz_fences;
-
-    if (!err && rag_write_zeros(f, hdr.off_key_pool - pos) != 0) err = 1;
-    pos = hdr.off_key_pool;
-    if (!err && sz_key_pool > 0 && fwrite(kp_sorted, 1, (size_t)sz_key_pool, f) != (size_t)sz_key_pool) err = 1;
-    pos += sz_key_pool;
-
-    if (!err && rag_write_zeros(f, hdr.off_posts - pos) != 0) err = 1;
-    pos = hdr.off_posts;
-    if (!err && sz_posts > 0 && fwrite(pbuf, 1, (size_t)sz_posts, f) != (size_t)sz_posts) err = 1;
-    pos += sz_posts;
-
-    if (!err && rag_write_zeros(f, hdr.off_arena - pos) != 0) err = 1;
-    pos = hdr.off_arena;
-    if (!err && sz_arena > 0 && fwrite(idx->arena, 1, (size_t)sz_arena, f) != (size_t)sz_arena) err = 1;
-    pos += sz_arena;
+    int err = (fwrite(&hdr, 1, sizeof(hdr), f) != sizeof(hdr));
+    uint64_t pos = (uint64_t)sizeof(hdr);
+    if (!err) err |= (rag_write_sec(f, hdr.off_doc_off, idx->doc_off, sz_doc_off, &pos) != 0);
+    if (!err) err |= (rag_write_sec(f, hdr.off_doc_len, idx->doc_len, sz_doc_len, &pos) != 0);
+    if (!err) err |= (rag_write_sec(f, hdr.off_doc_dl, dl16, sz_doc_dl, &pos) != 0);
+    if (!err) err |= (rag_write_sec(f, hdr.off_terms, tv, sz_terms, &pos) != 0);
+    if (!err) err |= (rag_write_sec(f, hdr.off_fences, fv, sz_fences, &pos) != 0);
+    if (!err) err |= (rag_write_sec(f, hdr.off_key_pool, kp_sorted, sz_key_pool, &pos) != 0);
+    if (!err) err |= (rag_write_sec(f, hdr.off_posts, pbuf, sz_posts, &pos) != 0);
+    if (!err) err |= (rag_write_sec(f, hdr.off_arena, idx->arena, sz_arena, &pos) != 0);
 
     if (!err && is_v2) {
-        uint64_t* bbuf = (uint64_t*)malloc((size_t)sz_b);
+        uint64_t* bbuf = bbuf_pre ? bbuf_pre : (uint64_t*)malloc((size_t)sz_b);
         int8_t* qbuf = store_int8 ? (int8_t*)malloc((size_t)sz_q) : NULL;
         float* sbuf = store_int8 ? (float*)malloc((size_t)sz_s) : NULL;
         if (!bbuf || (store_int8 && (!qbuf || !sbuf))) err = 1;
         for (int32_t d = 0; !err && d < idx->n_docs; d++) {
             const float* v = doc_vecs + (size_t)d * (size_t)dim;
-            sil_rag_quantize_bin(v, dim, bbuf + (size_t)d * (size_t)(dim >> 6));
+            if (!bbuf_pre) sil_rag_quantize_bin(v, dim, bbuf + (size_t)d * (size_t)(dim >> 6));
             if (store_int8) sil_rag_quantize_int8(v, dim, qbuf + (size_t)d * (size_t)dim, &sbuf[d]);
         }
-        if (!err && rag_write_zeros(f, off_ext - pos) != 0) err = 1;
-        pos = off_ext;
-        if (!err && fwrite(&ext, 1, sizeof(ext), f) != sizeof(ext)) err = 1;
-        pos += (uint64_t)sizeof(ext);
-        if (!err && rag_write_zeros(f, ext.off_bin_vecs - pos) != 0) err = 1;
-        pos = ext.off_bin_vecs;
-        if (!err && sz_b > 0 && fwrite(bbuf, 1, (size_t)sz_b, f) != (size_t)sz_b) err = 1;
-        pos += sz_b;
-        if (store_int8) {
-            if (!err && rag_write_zeros(f, ext.off_int8_vecs - pos) != 0) err = 1;
-            pos = ext.off_int8_vecs;
-            if (!err && sz_q > 0 && fwrite(qbuf, 1, (size_t)sz_q, f) != (size_t)sz_q) err = 1;
-            pos += sz_q;
-            if (!err && rag_write_zeros(f, ext.off_int8_scales - pos) != 0) err = 1;
-            pos = ext.off_int8_scales;
-            if (!err && sz_s > 0 && fwrite(sbuf, 1, (size_t)sz_s, f) != (size_t)sz_s) err = 1;
-            pos += sz_s;
+        if (!err) err |= (rag_write_sec(f, off_ext, &ext, sizeof(ext), &pos) != 0);
+        if (!err) err |= (rag_write_sec(f, ext.off_bin_vecs, bbuf, sz_b, &pos) != 0);
+        if (!err && store_int8) {
+            err |= (rag_write_sec(f, ext.off_int8_vecs, qbuf, sz_q, &pos) != 0);
+            err |= (rag_write_sec(f, ext.off_int8_scales, sbuf, sz_s, &pos) != 0);
         }
-        free(bbuf); free(qbuf); free(sbuf);
+        if (!err && do_ivf) {
+            uint64_t ivf_start = rag_align8(pos);
+            if (rag_write_zeros(f, ivf_start - pos) != 0) err = 1;
+            pos = ivf_start;
+            if (sil_rag_ivf_write(f, &ivf_idx, idx->n_docs, &ivf_ext, &pos) != 0) err = 1;
+        }
+        if (!bbuf_pre) free(bbuf);
+        free(qbuf); free(sbuf);
     }
+    free(bbuf_pre);
+    sil_rag_ivf_free(&ivf_idx);
 
     if (!err && rag_write_zeros(f, hdr.total_bytes - pos) != 0) err = 1;
     if (fflush(f) != 0) err = 1;
@@ -458,12 +467,17 @@ int rag_write_v1_or_v2(const SilRagIndex* idx, const char* path,
     return 0;
 }
 
+int rag_write_v1_or_v2(const SilRagIndex* idx, const char* path,
+                       const float* doc_vecs, int dim, int store_int8, uint32_t rrf_k) {
+    return rag_write_v1_or_v2_ex(idx, path, doc_vecs, dim, store_int8, rrf_k, 0);
+}
+
 int sil_rag_save(const SilRagIndex* idx, const char* path) {
-    return rag_write_v1_or_v2(idx, path, NULL, 0, 0, 60u);
+    return rag_write_v1_or_v2_ex(idx, path, NULL, 0, 0, 60u, 0);
 }
 
 int sil_rag_save_v2(const SilRagIndex* idx, const char* path,
                     const float* doc_vecs, int dim, int store_int8, uint32_t rrf_k) {
-    return rag_write_v1_or_v2(idx, path, doc_vecs, dim, store_int8, rrf_k);
+    return rag_write_v1_or_v2_ex(idx, path, doc_vecs, dim, store_int8, rrf_k, 0);
 }
 

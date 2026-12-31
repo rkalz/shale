@@ -17,6 +17,16 @@
 #define SIL_RAG_VERSION_V2   2u
 #define SIL_RAG_VEC_HAS_BIN  1u
 #define SIL_RAG_VEC_HAS_INT8 2u
+#define SIL_RAG_VEC_HAS_IVF  4u
+
+typedef struct {
+    uint32_t n_lists;         /* Number of binary k-means centroids (<= 256) */
+    uint32_t n_words;         /* uint64_t words per binary vector (vec_dim / 64) */
+    uint64_t off_centroids;   /* n_lists * n_words * sizeof(uint64_t) */
+    uint64_t off_list_off;    /* (n_lists + 1) * sizeof(uint32_t) */
+    uint64_t off_list_ids;    /* n_docs * sizeof(int32_t) */
+    uint64_t off_list_bins;   /* n_docs * n_words * sizeof(uint64_t) */
+} SilRagIvfExt; /* 40 bytes */
 
 typedef struct {
     uint32_t vec_dim;         /* Embedding dimension (multiple of 64 for binary packing) */

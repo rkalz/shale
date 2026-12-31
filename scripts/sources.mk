@@ -113,6 +113,9 @@ SHALE_VK_TRAIN_CXX += src/backends/vulkan_wmma/vk_train_test_core.cpp
 SHALE_VK_TRAIN_CXX += src/backends/vulkan_wmma/vk_train_test_overfit.cpp
 SHALE_VK_TRAIN_CXX += src/backends/vulkan_wmma/vk_train_test_moe.cpp
 SHALE_VK_TRAIN_CXX += src/backends/vulkan_wmma/vk_train_reseed.cpp
+SHALE_VK_TRAIN_CXX += src/backends/vulkan_wmma/vk_emb_ctx.cpp
+SHALE_VK_TRAIN_CXX += src/backends/vulkan_wmma/vk_emb_ops.cpp
+SHALE_VK_TRAIN_CXX += src/backends/vulkan_wmma/vk_emb_train.cpp
 
 SHALE_XBOX_C += src/backends/cpu/cpu_jaguar.c
 SHALE_XBOX_C += src/ui/xbox_uwp/xbox_log.c

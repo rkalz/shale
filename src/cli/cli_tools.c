@@ -2,9 +2,11 @@
 #include "runtime/sieve_attn.h"
 #include "runtime/sieve_gpu_plan.h"
 #include "runtime/rag_embed.h"
+#include "runtime/rag_embed_q8.h"
 #include "runtime/rag_embed_data.h"
 #include "runtime/rag_embed_mine.h"
 #include "train/train_embedder.h"
+#include "backends/vulkan_wmma/vk_emb_train.h"
 #include "runtime/kvbits_cache.h"
 #include "runtime/crosslink.h"
 #include "train/fs_opsd.h"
@@ -30,9 +32,10 @@ void cli_print_usage(void) {
            "                 [--tokens 896] [--fit-tokens 512] [--ctx-tokens 256] [--code-dim 768] [--sectors 8] [--span 3] [--ridge 1e-2] [--pre-rope]\n"
            "  --train-bpe <corpus> <out_bpe> [vocab=4096] [max_mb=4]\n"
            "  --build-rag-index <in.txt[,...]> <out.silrag>\n"
-           "  --build-rag-v2 <in.txt[,...]> <embed.silemb> <bpe.silbpe> <out.silrag> [--threads N]\n"
+           "  --build-rag-v2 <in.txt[,...]> <embed.silemb> <bpe.silbpe> <out.silrag> [--threads N] [--dim D] [--binary-only] [--ivf]\n"
            "  --tokenize-pairs <in.jsonl> <bpe.silbpe> <train.bin> <val.bin> [--max-seq 128] [--val-count 1000]\n"
-           "  --train-embedder <train.bin> <val.bin> <out.silemb> [--layers 4] [--d-model 256] [--heads 4] [--iters 2000]\n"
+           "  --train-embedder <train.bin> <val.bin> <out.silemb> [--layers 4] [--d-model 256] [--heads 4] [--iters 2000] [--gpu]\n"
+           "  --quantize-embedder <in.silemb> <out_q8.silemb>\n"
            "  --rag-query-tsv <index.silrag> <in.tsv> <out.tsv> [--rag-k K] [--rag-embed m.silemb --bpe b.silbpe]\n"
            "  --train-check\n"
            "  --train-check-dual\n"
@@ -320,13 +323,24 @@ int cli_cmd_self_test_rag_embed(void) {
 }
 
 int cli_cmd_build_rag_v2(int argc, char** argv) {
-    int threads = 8, out_dim = 0, store_int8 = 1;
+    int threads = 8, out_dim = 0, store_int8 = 1, build_ivf = 0;
     for (int i = 6; i < argc; i++) {
         if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) threads = atoi(argv[++i]);
         else if (strcmp(argv[i], "--dim") == 0 && i + 1 < argc) out_dim = atoi(argv[++i]);
         else if (strcmp(argv[i], "--binary-only") == 0) store_int8 = 0;
+        else if (strcmp(argv[i], "--ivf") == 0) build_ivf = 1;
     }
-    return sil_rag_build_v2_mt_ex(argv[2], argv[3], argv[4], argv[5], threads, out_dim, store_int8);
+    return sil_rag_build_v2_mt_ex(argv[2], argv[3], argv[4], argv[5], threads, out_dim, store_int8, build_ivf);
+}
+
+int cli_cmd_quantize_embedder(const char* in_path, const char* out_path) {
+    SilEmbModel* m = sil_emb_load(in_path);
+    if (!m) { fprintf(stderr, "[EMB-Q8] Failed to load %s\n", in_path); return 1; }
+    int rc = sil_emb_quantize_save_q8(m, out_path);
+    sil_emb_free(m);
+    if (rc != 0) { fprintf(stderr, "[EMB-Q8] Failed to write %s\n", out_path); return 1; }
+    printf("[EMB-Q8] Quantized %s -> %s (per-row int8 + streaming tok_emb)\n", in_path, out_path);
+    return 0;
 }
 
 int cli_cmd_rag_query_tsv(int argc, char** argv) {
@@ -358,6 +372,7 @@ int cli_cmd_tokenize_pairs(int argc, char** argv) {
 
 int cli_cmd_train_embedder(int argc, char** argv) {
     SilEmbTrainCfg cfg = { 4, 256, 4, 768, 64, 32, 2000, 200, 8, 3e-4f, 0.01f, 0.05f, 0.5f, 0.1f, 2026u, NULL, 0 };
+    int use_gpu = 0;
     for (int i = 5; i < argc; i++) {
         if (strcmp(argv[i], "--layers") == 0 && i + 1 < argc) cfg.n_layers = atoi(argv[++i]);
         else if (strcmp(argv[i], "--d-model") == 0 && i + 1 < argc) cfg.d_model = atoi(argv[++i]);
@@ -376,6 +391,15 @@ int cli_cmd_train_embedder(int argc, char** argv) {
         else if (strcmp(argv[i], "--seed") == 0 && i + 1 < argc) cfg.seed = (uint32_t)strtoul(argv[++i], NULL, 10);
         else if (strcmp(argv[i], "--resume") == 0 && i + 1 < argc) cfg.resume_path = argv[++i];
         else if (strcmp(argv[i], "--lowercase") == 0) cfg.lowercase = 1;
+        else if (strcmp(argv[i], "--gpu") == 0) use_gpu = 1;
+    }
+    if (use_gpu) {
+#if SIL_HAVE_VULKAN_WMMA && defined(_WIN32)
+        return vk_emb_train_run(argv[2], argv[3], argv[4], &cfg, "build/spv");
+#else
+        fprintf(stderr, "[VK-EMB] --gpu requires a Windows Vulkan WMMA build.\n");
+        return 1;
+#endif
     }
     return sil_emb_train_run(argv[2], argv[3], argv[4], &cfg);
 }

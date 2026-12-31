@@ -8,7 +8,7 @@
 
 #include "core/bpe.h"
 #include "core/platform.h"
-#include "runtime/rag.h"
+#include "runtime/rag_internal.h"
 #include "runtime/rag_embed.h"
 #include "runtime/rag_hybrid.h"
 
@@ -265,7 +265,7 @@ static inline int sil_rag_is_binary_silrag(const char* path) {
 
 static inline int sil_rag_build_v2_mt_ex(const char* src_spec, const char* emb_path,
                                          const char* bpe_path, const char* out_path,
-                                         int n_threads, int out_dim, int store_int8) {
+                                         int n_threads, int out_dim, int store_int8, int build_ivf) {
     if (n_threads < 1) n_threads = 1;
     if (n_threads > 64) n_threads = 64;
     double t0 = sil_now_sec();
@@ -314,23 +314,23 @@ static inline int sil_rag_build_v2_mt_ex(const char* src_spec, const char* emb_p
     int rc = 0;
     if (is_bin) {
         sil_rag_free(idx); idx = NULL;
-        rc = sil_rag_upgrade_v1_to_v2(src_spec, out_path, bin_vecs, int8_vecs, int8_scales, dim, 60u);
+        rc = sil_rag_upgrade_v1_to_v2_ivf(src_spec, out_path, bin_vecs, int8_vecs, int8_scales, dim, 60u, build_ivf);
     } else {
-        rc = sil_rag_save_v2(idx, out_path, vecs, dim, store_int8 ? 1 : 0, 60u);
+        rc = rag_write_v1_or_v2_ex(idx, out_path, vecs, dim, store_int8 ? 1 : 0, 60u, build_ivf);
         sil_rag_free(idx); idx = NULL;
     }
     free(vecs); free(bin_vecs); free(int8_vecs); free(int8_scales);
     bpe_free(bpe); sil_emb_free(emb);
     if (rc != 0) { fprintf(stderr, "[RAG-V2] Failed to save %s (rc=%d)\n", out_path, rc); return 1; }
     double enc_s = t2 - t1;
-    printf("[RAG-V2] Built %s | docs=%d dim=%d int8=%d thr=%d | load=%.2fs enc=%.2fs (%.0f docs/s) save=%.2fs\n",
-           out_path, n_docs, dim, store_int8 ? 1 : 0, n_threads, t1 - t0, enc_s, (enc_s > 0.0) ? ((double)n_docs / enc_s) : 0.0, sil_now_sec() - t2);
+    printf("[RAG-V2] Built %s | docs=%d dim=%d int8=%d ivf=%d thr=%d | load=%.2fs enc=%.2fs (%.0f docs/s) save=%.2fs\n",
+           out_path, n_docs, dim, store_int8 ? 1 : 0, build_ivf ? 1 : 0, n_threads, t1 - t0, enc_s, (enc_s > 0.0) ? ((double)n_docs / enc_s) : 0.0, sil_now_sec() - t2);
     return 0;
 }
 
 static inline int sil_rag_build_v2_mt(const char* src_spec, const char* emb_path,
                                       const char* bpe_path, const char* out_path, int n_threads) {
-    return sil_rag_build_v2_mt_ex(src_spec, emb_path, bpe_path, out_path, n_threads, 0, 1);
+    return sil_rag_build_v2_mt_ex(src_spec, emb_path, bpe_path, out_path, n_threads, 0, 1, 0);
 }
 
 static inline int sil_rag_query_tsv_hybrid(const char* index_path, const char* in_tsv,

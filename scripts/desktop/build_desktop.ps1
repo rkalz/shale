@@ -93,6 +93,17 @@ foreach ($p in $vkOps) {
     & $glslang -V --target-env vulkan1.3 "-D$($p[0])" kernels\rdna3_vk_train_ops.comp -o "$spvDir\$($p[1]).spv" | Out-Null
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
+$vkEmbOps = @(
+    @("OP_EMB_ROPE_BIDIR","emb_rope_bidir"),
+    @("OP_EMB_QKNORM_FWD","emb_qknorm_fwd"), @("OP_EMB_QKNORM_BWD","emb_qknorm_bwd"),
+    @("OP_EMB_ATTN_FWD","emb_attn_fwd"), @("OP_EMB_ATTN_BWD_DQ","emb_attn_bwd_dq"), @("OP_EMB_ATTN_BWD_DKV","emb_attn_bwd_dkv"),
+    @("OP_EMB_SWIGLU_FWD","emb_swiglu_fwd"), @("OP_EMB_SWIGLU_BWD","emb_swiglu_bwd"),
+    @("OP_EMB_POOL_FWD","emb_pool_fwd"), @("OP_EMB_POOL_BWD","emb_pool_bwd")
+)
+foreach ($p in $vkEmbOps) {
+    & $glslang -V --target-env vulkan1.3 "-D$($p[0])" kernels\rdna3_vk_embed.comp -o "$spvDir\$($p[1]).spv" | Out-Null
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
 $faModes = @(@(0,"fwd"), @(1,"dq"), @(2,"dkv"))
 $faHds   = @(32, 64, 128)
 foreach ($fm in $faModes) {
@@ -101,7 +112,7 @@ foreach ($fm in $faModes) {
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
 }
-Write-Host "  Compiled $(8 + $vkOps.Count + 9) SPIR-V shader objects -> build\spv\"
+Write-Host "  Compiled $(8 + $vkOps.Count + $vkEmbOps.Count + 9) SPIR-V shader objects -> build\spv\"
 
 # 3. Compile C/C++ objects (-O3 -march=<raptorlake|haswell> -Werror)
 $march = if ($env:SHALE_MARCH) { $env:SHALE_MARCH } else { "raptorlake" }

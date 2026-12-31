@@ -21,6 +21,7 @@
 #define SIL_EMB_VERSION        1u
 #define SIL_EMB_FLAG_QKNORM    1u
 #define SIL_EMB_FLAG_LOWERCASE 2u
+#define SIL_EMB_FLAG_INT8      4u
 
 typedef struct {
     uint32_t magic;

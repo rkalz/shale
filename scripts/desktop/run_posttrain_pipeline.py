@@ -485,6 +485,8 @@ def main() -> int:
             tag=tag, eval_backend=args.eval_backend, eval_kv=args.eval_kv, repo=repo,
             dry_run=args.dry_run, run_think_say=not args.no_think_say_gate,
             run_niah4096=(args.cooldown_seq_len >= 4096), use_srv=use_srv, run_cmd=_run_cmd,
+            sft_fp32=sft_fp32, chat_fp32=chat_fp32, think_sft_fp32=Path(f"{think_sft_pfx}_fp32.sil"),
+            think_fp32=think_fp32, orpo_data=orpo_data,
         )
 
     print("\n[POSTTRAIN-PIPE] DONE.")

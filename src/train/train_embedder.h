@@ -115,33 +115,47 @@ static inline float sil_emb_triplet_loss_and_grads(const SilEmbCache* qcs, const
     }
     float loss = sil_emb_triplet_loss_core(Q, D, B, M, d, temp, 1.0f, dQ, dD);
     if (mat_w > 0.0f && d >= 16) {
-        int dm = d / 2;
-        float* Qm = (float*)calloc((size_t)B * (size_t)dm, sizeof(float));
-        float* Dm = (float*)calloc((size_t)M * (size_t)dm, sizeof(float));
-        float* dQm = (float*)calloc((size_t)B * (size_t)dm, sizeof(float));
-        float* dDm = (float*)calloc((size_t)M * (size_t)dm, sizeof(float));
+        int m_dims[4];
+        int n_sub = 0;
+        if (d >= 128) {
+            static const int cand[3] = { 64, 128, 256 };
+            for (int ci = 0; ci < 3; ci++) if (cand[ci] < d) m_dims[n_sub++] = cand[ci];
+        } else {
+            m_dims[n_sub++] = d / 2;
+        }
+        float sub_w = mat_w / (float)(n_sub > 0 ? n_sub : 1);
         float* nq = (float*)calloc((size_t)B, sizeof(float));
         float* nd = (float*)calloc((size_t)M, sizeof(float));
-        for (int i = 0; i < B; i++) {
-            float s = 0.0f; for (int k = 0; k < dm; k++) s += Q[i * d + k] * Q[i * d + k];
-            nq[i] = sqrtf(s);
-            for (int k = 0; k < dm; k++) Qm[i * dm + k] = (nq[i] > 1e-12f) ? (Q[i * d + k] / nq[i]) : 0.0f;
+        for (int mi = 0; mi < n_sub; mi++) {
+            int dm = m_dims[mi];
+            float* Qm = (float*)calloc((size_t)B * (size_t)dm, sizeof(float));
+            float* Dm = (float*)calloc((size_t)M * (size_t)dm, sizeof(float));
+            float* dQm = (float*)calloc((size_t)B * (size_t)dm, sizeof(float));
+            float* dDm = (float*)calloc((size_t)M * (size_t)dm, sizeof(float));
+            if (Qm && Dm && dQm && dDm && nq && nd) {
+                for (int i = 0; i < B; i++) {
+                    float s = 0.0f; for (int k = 0; k < dm; k++) s += Q[i * d + k] * Q[i * d + k];
+                    nq[i] = sqrtf(s);
+                    for (int k = 0; k < dm; k++) Qm[i * dm + k] = (nq[i] > 1e-12f) ? (Q[i * d + k] / nq[i]) : 0.0f;
+                }
+                for (int j = 0; j < M; j++) {
+                    float s = 0.0f; for (int k = 0; k < dm; k++) s += D[j * d + k] * D[j * d + k];
+                    nd[j] = sqrtf(s);
+                    for (int k = 0; k < dm; k++) Dm[j * dm + k] = (nd[j] > 1e-12f) ? (D[j * d + k] / nd[j]) : 0.0f;
+                }
+                loss += sil_emb_triplet_loss_core(Qm, Dm, B, M, dm, temp, sub_w, dQm, dDm);
+                for (int i = 0; i < B; i++) {
+                    float dot = 0.0f; for (int k = 0; k < dm; k++) dot += Qm[i * dm + k] * dQm[i * dm + k];
+                    for (int k = 0; k < dm; k++) if (nq[i] > 1e-12f) dQ[i * d + k] += (dQm[i * dm + k] - Qm[i * dm + k] * dot) / nq[i];
+                }
+                for (int j = 0; j < M; j++) {
+                    float dot = 0.0f; for (int k = 0; k < dm; k++) dot += Dm[j * dm + k] * dDm[j * dm + k];
+                    for (int k = 0; k < dm; k++) if (nd[j] > 1e-12f) dD[j * d + k] += (dDm[j * dm + k] - Dm[j * dm + k] * dot) / nd[j];
+                }
+            }
+            free(Qm); free(Dm); free(dQm); free(dDm);
         }
-        for (int j = 0; j < M; j++) {
-            float s = 0.0f; for (int k = 0; k < dm; k++) s += D[j * d + k] * D[j * d + k];
-            nd[j] = sqrtf(s);
-            for (int k = 0; k < dm; k++) Dm[j * dm + k] = (nd[j] > 1e-12f) ? (D[j * d + k] / nd[j]) : 0.0f;
-        }
-        loss += sil_emb_triplet_loss_core(Qm, Dm, B, M, dm, temp, mat_w, dQm, dDm);
-        for (int i = 0; i < B; i++) {
-            float dot = 0.0f; for (int k = 0; k < dm; k++) dot += Qm[i * dm + k] * dQm[i * dm + k];
-            for (int k = 0; k < dm; k++) if (nq[i] > 1e-12f) dQ[i * d + k] += (dQm[i * dm + k] - Qm[i * dm + k] * dot) / nq[i];
-        }
-        for (int j = 0; j < M; j++) {
-            float dot = 0.0f; for (int k = 0; k < dm; k++) dot += Dm[j * dm + k] * dDm[j * dm + k];
-            for (int k = 0; k < dm; k++) if (nd[j] > 1e-12f) dD[j * d + k] += (dDm[j * dm + k] - Dm[j * dm + k] * dot) / nd[j];
-        }
-        free(Qm); free(Dm); free(dQm); free(dDm); free(nq); free(nd);
+        free(nq); free(nd);
     }
     if (bin_w > 0.0f) {
         float inv_sd = 1.0f / sqrtf((float)d), bw = bin_w / (float)B, bs = 2.0f * bw;
@@ -250,6 +264,47 @@ static inline int sil_emb_train_self_test(void) {
     int ok_norm = (strcmp(norm_out, "united nations: the un charter.") == 0);
     printf("  [%s] header+lowercase normalize | got=\"%s\"\n", ok_norm ? "PASS" : "FAIL", norm_out);
 
+    /* Multi-dim Matryoshka finite-diff check at d=192 -> active sub-dims {64, 128} */
+    int ok_mat = 0;
+    {
+        const int dm = 192;
+        SilEmbCache mq[2], mp[2], mn[2];
+        float mdQ[2 * 192], mdP[2 * 192], mdN[2 * 192], m_eps = 1e-3f;
+        memset(mq, 0, sizeof(mq)); memset(mp, 0, sizeof(mp)); memset(mn, 0, sizeof(mn));
+        for (int i = 0; i < 2; i++) {
+            mq[i].vec = (float*)calloc((size_t)dm, sizeof(float));
+            mp[i].vec = (float*)calloc((size_t)dm, sizeof(float));
+            mn[i].vec = (float*)calloc((size_t)dm, sizeof(float));
+            float sq = 0.0f, sp = 0.0f, sn = 0.0f;
+            for (int k = 0; k < dm; k++) {
+                mq[i].vec[k] = sinf((float)(k * 3 + i * 17 + 1) * 0.19f);
+                mp[i].vec[k] = cosf((float)(k * 5 + i * 11 + 2) * 0.13f);
+                mn[i].vec[k] = sinf((float)(k * 7 + i * 23 + 3) * 0.11f);
+                sq += mq[i].vec[k] * mq[i].vec[k]; sp += mp[i].vec[k] * mp[i].vec[k]; sn += mn[i].vec[k] * mn[i].vec[k];
+            }
+            for (int k = 0; k < dm; k++) { mq[i].vec[k] /= sqrtf(sq); mp[i].vec[k] /= sqrtf(sp); mn[i].vec[k] /= sqrtf(sn); }
+        }
+        (void)sil_emb_triplet_loss_and_grads(mq, mp, mn, hn2, 2, dm, 0.1f, 0.6f, 0.05f, mdQ, mdP, mdN);
+        static const int probe[3] = { 5, 90, 160 }; /* exercises 64, 128, and full-only */
+        float m_rel = 0.0f;
+        for (int pi = 0; pi < 3; pi++) {
+            int idx = probe[pi];
+            float orig = mq[0].vec[idx], lp = 0.0f, lm = 0.0f, ag = mdQ[idx];
+            mq[0].vec[idx] = orig + m_eps;
+            lp = sil_emb_triplet_loss_and_grads(mq, mp, mn, hn2, 2, dm, 0.1f, 0.6f, 0.05f, mdP, mdN, NULL);
+            mq[0].vec[idx] = orig - m_eps;
+            lm = sil_emb_triplet_loss_and_grads(mq, mp, mn, hn2, 2, dm, 0.1f, 0.6f, 0.05f, mdP, mdN, NULL);
+            mq[0].vec[idx] = orig;
+            float num = (lp - lm) / (2.0f * m_eps), den = fabsf(num) + fabsf(ag);
+            float rel = (den > 1e-5f) ? (fabsf(num - ag) / den) : 0.0f;
+            if (rel > m_rel) m_rel = rel;
+        }
+        ok_mat = (m_rel < 1e-2f);
+        printf("  [%s] finite-diff multi-dim Matryoshka (d=192 -> {64,128}) | max_rel_err=%.2e\n",
+               ok_mat ? "PASS" : "FAIL", m_rel);
+        for (int i = 0; i < 2; i++) { free(mq[i].vec); free(mp[i].vec); free(mn[i].vec); }
+    }
+
     SilEmbCache pq[8], pp[8], pn[8];
     uint8_t hn8[8] = { 1, 0, 1, 1, 0, 1, 1, 1 }, seen[64] = { 0 };
     int32_t touched[64]; int n_touched = 0;
@@ -299,7 +354,7 @@ static inline int sil_emb_train_self_test(void) {
            ok_ovf ? "PASS" : "FAIL", l_init, l_end);
     for (int t = 0; t < 4; t++) sil_emb_free(tw[t]);
     sil_emb_free(m); sil_emb_free(g); sil_emb_free(g_mt); sil_emb_free(a1); sil_emb_free(a2);
-    return (ok_grad && ok_norm && ok_mt && ok_ovf) ? 0 : 1;
+    return (ok_grad && ok_norm && ok_mat && ok_mt && ok_ovf) ? 0 : 1;
 }
 
 static inline int sil_emb_train_run(const char* train_bin, const char* val_bin,

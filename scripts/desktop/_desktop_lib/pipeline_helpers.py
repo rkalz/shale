@@ -199,6 +199,39 @@ def select_best_candidate(
     return {"name": "merged", "model": merged_t158, "qa": merged_qa, "audit": merged_audit}
 
 
+def run_rl_diff_audit(
+    *,
+    bpe: Path,
+    eval_res_dir: Path,
+    tag: str,
+    repo: Path,
+    dry_run: bool,
+    run_cmd: Callable[[str, List[str], Path, bool], None],
+    sft_fp32: Optional[Path] = None,
+    chat_fp32: Optional[Path] = None,
+    think_sft_fp32: Optional[Path] = None,
+    think_fp32: Optional[Path] = None,
+    orpo_data: Optional[Path] = None,
+) -> None:
+    """Run pure-stdlib CPU embedding weight-diff audit (arXiv:2612.45376) on RL branches."""
+    if sft_fp32 and chat_fp32 and (dry_run or (sft_fp32.exists() and chat_fp32.exists())):
+        cmd = [
+            sys.executable, "scripts/eval/audit_rl_diff.py",
+            "--pre", str(sft_fp32), "--post", str(chat_fp32), "--bpe", str(bpe),
+            "--out", str(eval_res_dir / f"{tag}_branch_chat_rl_diff.json"),
+        ]
+        if orpo_data and (dry_run or orpo_data.exists()):
+            cmd += ["--pairs", str(orpo_data), "--max-pairs", "500"]
+        run_cmd("eval: rl-diff branch_chat (arXiv:2612.45376)", cmd, repo, dry_run)
+    if think_sft_fp32 and think_fp32 and (dry_run or (think_sft_fp32.exists() and think_fp32.exists())):
+        cmd = [
+            sys.executable, "scripts/eval/audit_rl_diff.py",
+            "--pre", str(think_sft_fp32), "--post", str(think_fp32), "--bpe", str(bpe),
+            "--out", str(eval_res_dir / f"{tag}_branch_think_rl_diff.json"),
+        ]
+        run_cmd("eval: rl-diff branch_think (arXiv:2612.45376)", cmd, repo, dry_run)
+
+
 def run_posttrain_extra_gates(
     *,
     shale: str,
@@ -214,9 +247,19 @@ def run_posttrain_extra_gates(
     run_think_say: bool,
     run_niah4096: bool = False,
     use_srv: bool = True,
+    sft_fp32: Optional[Path] = None,
+    chat_fp32: Optional[Path] = None,
+    think_sft_fp32: Optional[Path] = None,
+    think_fp32: Optional[Path] = None,
+    orpo_data: Optional[Path] = None,
     run_cmd: Callable[[str, List[str], Path, bool], None],
 ) -> None:
-    """Run optional post-training honesty/faithfulness and long-context gates."""
+    """Run optional post-training honesty/faithfulness, RL-diff, and long-context gates."""
+    run_rl_diff_audit(
+        bpe=bpe, eval_res_dir=eval_res_dir, tag=tag, repo=repo, dry_run=dry_run, run_cmd=run_cmd,
+        sft_fp32=sft_fp32, chat_fp32=chat_fp32, think_sft_fp32=think_sft_fp32,
+        think_fp32=think_fp32, orpo_data=orpo_data,
+    )
     arc_path = data / "evals" / "arc_easy_test_250.jsonl"
     if run_think_say and (arc_path.exists() or dry_run):
         ts_cmd = [

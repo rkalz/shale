@@ -99,6 +99,7 @@ int  cli_cmd_build_rag_v2(int argc, char** argv);
 int  cli_cmd_rag_query_tsv(int argc, char** argv);
 int  cli_cmd_tokenize_pairs(int argc, char** argv);
 int  cli_cmd_train_embedder(int argc, char** argv);
+int  cli_cmd_quantize_embedder(const char* in_path, const char* out_path);
 int  cli_cmd_bench_sieve(int argc, char** argv);
 int  cli_cmd_eval_sieve_ppl(int argc, char** argv);
 int  cli_cmd_bench_kvbits(int argc, char** argv);

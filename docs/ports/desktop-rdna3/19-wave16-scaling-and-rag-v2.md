@@ -331,3 +331,23 @@ Recipe tables were split cleanly into `scripts/desktop/_desktop_lib/siltok_recip
     | `nq_open_val_200` | **Score-aware (`a=0.5`)** | `33.5%` | `37.0%` | **`43.0%`** | **0** | `41.1–43.1 ms/q` |
     | `hotpot_distractor_val_150` | BM25F (gold title) | `40.7%` | `44.7%` | `50.7%` | 7 | `59.6–60.3 ms/q` |
     | `hotpot_distractor_val_150` | **Score-aware (`a=0.5`)** | `41.3%` | **`46.0%`** | `50.7%` | **0** | `69.3–71.5 ms/q` |
+
+---
+
+## 13. Mid-Flight Wave 16 Gains, 739K Triplets, Multi-Dim Matryoshka, Vulkan Embedder Trainer & `2.57 MB` Retro Stack
+
+- **Wave 16 Post-Training Progress (still running on GPU):**
+  - **Cooldown (`2,250/2,250`):** monotonic drop to **`val_loss=2.3741 | val_ppl=10.74`** (`-0.1486` loss / `-1.72` ppl vs. Leg 2 end).
+  - **SFT anchor (`650/650`):** massive jump vs. Wave 15 SFT (`CoQA EM 6.7% → 25.3%, F1 14.0% → 33.1%, FR 10.7% → 0.0%`; `Hotpot EM 8.0% → 15.3%, F1 17.8% → 24.3%, FR 3.3% → 0.0%`; `NQ recall@2 16.5% → 34.0%`).
+  - **`branch_chat` ORPO (`380/380`):** `nq_open` **`refusal_rate 16.0% → 2.5%`**, **`false_refusal_given_hit 13.2% → 0.0%`**, `contains 9.5%` (vs. Wave 15 `branch_chat`: `37.5%` refusal / `27.3%` false refusal / `5.5%` contains).
+  - **RL Diff Audit (`arXiv:2612.45376`, `w16_branch_chat_rl_diff.json`):** `rel_drift=0.013373`, `top1_sv=66.79%` (`top8=83.91%`), **blind pairwise `svd1=71.4%`**, near-zero length bias (`len_corr=0.013`, `mean_len_diff=+32.14` toks). Auto-wired into `run_posttrain_pipeline.py`'s `eval` stage via `run_rl_diff_audit()` (`pipeline_helpers.py`).
+- **1M Embedder Hard-Negative Triplets Mined (`triplets_1m_{train,val}_32k.bin`):**
+  - `739,054` eval-disjoint triplets (`737,054` train / `2,000` val, `0` skipped, **`535,593` BM25 hard negatives [72.5%]**, `0` eval collisions, `1h 12m 47s` CPU).
+- **Multi-Dim Matryoshka Loss + Pure Vulkan 1.3 WMMA GPU Embedder Trainer (`src/train/train_embedder.h`, `kernels/rdna3_vk_embed.comp`, `src/backends/vulkan_wmma/vk_emb_*.cpp`):**
+  - Upgraded `sil_emb_triplet_loss_and_grads()` to train nested prefix dims (`{64, 128, 256}` `< d`, e.g. `d=384 → {64, 128, 256}`). Verified central finite-diff at `d=192 → {64, 128}`: **`max_rel_err=2.56e-04` (AVX2) / `2.44e-05` (C99)**.
+  - Added 10 `OP_EMB_*` SPIR-V shaders (`rdna3_vk_embed.comp`) + zero-hard-import C++ WMMA trainer (`vk_emb_{ctx,ops,train}.cpp`, `--gpu` flag on `--train-embedder`), wired into `scripts/sources.mk` and `scripts/desktop/build_desktop.ps1`. Offline-verified: **10/10 SPIR-V + 3/3 C++ units compiled with `0` warnings under `-Wall -Wextra -Werror`**.
+- **Low-RAM Retro Hybrid `.silrag` v2 + Streaming `int8` `.silemb` Stack (`src/runtime/{rag_embed_q8.h,rag_daat.h,rag_ivf.h}`):**
+  - **Streaming `int8` `.silemb` (`SIL_EMB_FLAG_INT8`, `--quantize-embedder`):** keeps only quantized transformer layers in RAM and seeks `tok_emb` rows on demand. Verified on real `shale_emb_v1.silemb`: **`42.01 MB → 10.67 MB` (`3.94×` smaller)**, **resident RAM = `2.57 MB`**, **`mean_cos=0.999931, min_cos=0.999827`** across 100 real NQ queries!
+  - **DAAT k-way merge streaming BM25F (`rag_daat.h`):** eliminates the `4 * n_docs` (`~25 MB` on 2.5M docs) score arrays in `RAG_FMT_STREAM` (`O(Q)` working RAM). Verified **`50/50` exact parity** vs. mmap BM25F on `rag_shale_code_v7.silrag`.
+  - **Optional `256`-centroid binary IVF (`SIL_RAG_VEC_HAS_IVF`, `--ivf` on `--build-rag-v2`):** deterministic binary k-means (`k <= 256`, `SIL_RAG_IVF_PROBE=16`). Verified on `11,905`-doc `rag_shale_code_v7` (`--dim 128 --ivf`, `186` lists): `d128+i8+ivf=12.49 MB`, `d128+bin+ivf=11.00 MB`; **`probe=16` = `64.5%` R@8-in-512 at `22,628 B/q` vs `190,480 B/q` (`8.4×` bytes-read reduction)**, `probe=32` = `79.2%` (`4.5×` reduction), E2E streaming `int8` `.silemb` + streaming `.silrag` v2+IVF query PASS.
+- **Verification:** `0` files `> 500` lines across `src/` & `scripts/` (`rag_stream.c=486`L), `27/27` Python unit tests PASS (`1.77s`), Portable C99 & AVX2+FMA `-Wall -Wextra -Werror` verifiers green.

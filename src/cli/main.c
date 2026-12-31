@@ -75,6 +75,7 @@ int main(int argc, char** argv) {
     if (strcmp(argv[1], "--build-rag-v2") == 0 && argc >= 6) return cli_cmd_build_rag_v2(argc, argv);
     if (strcmp(argv[1], "--tokenize-pairs") == 0 && argc >= 6) return cli_cmd_tokenize_pairs(argc, argv);
     if (strcmp(argv[1], "--train-embedder") == 0 && argc >= 5) return cli_cmd_train_embedder(argc, argv);
+    if (strcmp(argv[1], "--quantize-embedder") == 0 && argc >= 4) return cli_cmd_quantize_embedder(argv[2], argv[3]);
     if (strcmp(argv[1], "--rag-query-tsv") == 0 && argc >= 5) return cli_cmd_rag_query_tsv(argc, argv);
 
     if (strcmp(argv[1], "--train-check") == 0) {
