@@ -132,11 +132,23 @@ static size_t srv_find_stop(const char* text, size_t len, const SrvReq* req, int
 
 static size_t srv_max_stop_len(const SrvReq* req) {
     size_t mx = 0;
-    for (int i = 0; i < req->n_stops; i++) {
-        size_t sl = strlen(req->stops[i]);
-        if (sl > mx) mx = sl;
-    }
+    for (int i = 0; i < req->n_stops; i++) { size_t sl = strlen(req->stops[i]); if (sl > mx) mx = sl; }
     return mx;
+}
+
+static int srv_append_burst_tok(SrvState* st, const SrvReq* req, SrvBuf* out,
+                                int32_t next, int* gen_count, int* total_gen, const char** reason) {
+    (*gen_count)++; (*total_gen)++;
+    if (bpe_is_stop(st->bpe, next)) { *reason = "stop"; return 1; }
+    int32_t piece_len = 0;
+    const char* piece = bpe_decode_token(st->bpe, next, &piece_len);
+    if (piece && piece_len > 0) {
+        sbuf_append(out, piece, (size_t)piece_len);
+        int matched = 0;
+        size_t cut = srv_find_stop(out->data, out->len, req, &matched);
+        if (matched) { out->len = cut; out->data[cut] = '\0'; *reason = "stop"; return 1; }
+    }
+    return 0;
 }
 
 /* ---------------- Chat formatting ---------------- */
@@ -251,88 +263,54 @@ void srv_handle_completion(SrvState* st, SrvSock cs, int is_chat, const SrvReq* 
         gen_counts[c] = 0;
     }
 
-    int can_burst_batch = (req.n > 1 && !req.stream &&
-                           req.grammar == SIL_GRAMMAR_NONE &&
-                           sil_engine_can_burst_batch(st->eng) &&
-                           fabsf(req.rep_pen - 1.0f) < 1e-6f &&
-                           req.no_rep_n == 0 &&
-                           (req.temp <= 1e-5f || req.min_p > 0.0f || req.top_p >= 0.999f));
+    int burst_ok_opts = (!req.stream && req.grammar == SIL_GRAMMAR_NONE &&
+                         fabsf(req.rep_pen - 1.0f) < 1e-6f && req.no_rep_n == 0 &&
+                         (req.temp <= 1e-5f || req.min_p > 0.0f || req.top_p >= 0.999f));
+    int can_burst_batch = (req.n > 1 && burst_ok_opts && sil_engine_can_burst_batch(st->eng));
+    int can_burst_single = (req.n == 1 && burst_ok_opts && sil_engine_can_burst_sample(st->eng));
 
     double t_dec0 = sil_now_sec();
     int total_gen_toks = 0;
     size_t max_sl = srv_max_stop_len(&req);
 
-    if (req.stream) {
-        if (srv_send_sse_headers(cs) != 0) {
-            for (int c = 0; c < req.n; c++) sbuf_free(&outs[c]);
-            sbuf_free(&prompt_buf);
-            return;
-        }
+    if (req.stream && srv_send_sse_headers(cs) != 0) {
+        for (int c = 0; c < req.n; c++) sbuf_free(&outs[c]);
+        sbuf_free(&prompt_buf);
+        return;
     }
 
     if (can_burst_batch) {
-        int B = req.n;
+        int B = req.n, b_stopped[SRV_MAX_CHOICES];
         int32_t b_tok[SRV_MAX_CHOICES];
-        int b_stopped[SRV_MAX_CHOICES];
-        for (int s = 0; s < B; s++) {
-            b_tok[s] = st->ptoks[n_pre];
-            b_stopped[s] = 0;
-        }
+        for (int s = 0; s < B; s++) { b_tok[s] = st->ptoks[n_pre]; b_stopped[s] = 0; }
         uint32_t grp_rng = base_seed;
         int32_t pos = n_pre;
-        for (int step = 0; step < max_gen && pos < st->max_seq - 1; ) {
+        for (int produced = 0; produced < max_gen && pos < st->max_seq - 1; ) {
             int any_active = 0;
             for (int s = 0; s < B; s++) if (!b_stopped[s]) { any_active = 1; break; }
             if (!any_active) break;
-            int chunk = max_gen - step;
+            int chunk = max_gen - produced;
             if (chunk > 32) chunk = 32;
             if (pos + chunk > st->max_seq - 1) chunk = st->max_seq - 1 - pos;
             if (chunk <= 0) break;
             grp_rng ^= grp_rng << 13; grp_rng ^= grp_rng >> 17; grp_rng ^= grp_rng << 5;
             int32_t btoks[32 * SRV_MAX_CHOICES];
             if (sil_engine_forward_burst_batch(st->eng, b_tok, pos, B, chunk,
-                                               (step == 0) ? 1 : 0,
+                                               (produced == 0) ? 1 : 0,
                                                req.temp, req.min_p, grp_rng, btoks) != 0) {
                 can_burst_batch = 0;
                 break;
             }
-            for (int bi = 0; bi < chunk; bi++) {
-                for (int s = 0; s < B; s++) {
-                    if (b_stopped[s]) continue;
-                    int32_t next = btoks[bi * B + s];
-                    gen_counts[s]++;
-                    total_gen_toks++;
-                    if (bpe_is_stop(st->bpe, next)) {
+            for (int bi = 0; bi < chunk; bi++)
+                for (int s = 0; s < B; s++)
+                    if (!b_stopped[s] && srv_append_burst_tok(st, &req, &outs[s], btoks[bi * B + s],
+                                                              &gen_counts[s], &total_gen_toks, &reasons[s]))
                         b_stopped[s] = 1;
-                        reasons[s] = "stop";
-                        continue;
-                    }
-                    int32_t piece_len = 0;
-                    const char* piece = bpe_decode_token(st->bpe, next, &piece_len);
-                    if (piece && piece_len > 0) {
-                        sbuf_append(&outs[s], piece, (size_t)piece_len);
-                        int matched = 0;
-                        size_t cut = srv_find_stop(outs[s].data, outs[s].len, &req, &matched);
-                        if (matched) {
-                            outs[s].len = cut;
-                            outs[s].data[cut] = '\0';
-                            b_stopped[s] = 1;
-                            reasons[s] = "stop";
-                        }
-                    }
-                }
-            }
             for (int s = 0; s < B; s++) b_tok[s] = btoks[(chunk - 1) * B + s];
-            pos += chunk;
-            step += chunk;
+            pos += chunk; produced += chunk;
         }
         if (!can_burst_batch) {
-            /* Reset outputs and re-establish prefix before general fallback */
-            for (int s = 0; s < B; s++) {
-                sbuf_clear(&outs[s]);
-                reasons[s] = "length";
-                gen_counts[s] = 0;
-            }
+            for (int s = 0; s < B; s++) { sbuf_clear(&outs[s]); reasons[s] = "length"; gen_counts[s] = 0; }
             total_gen_toks = 0;
             sil_engine_reset_kv(st->eng);
             if (n_pre > 0) sil_engine_prefill(st->eng, st->ptoks, n_pre, 0);
@@ -340,7 +318,39 @@ void srv_handle_completion(SrvState* st, SrvSock cs, int is_chat, const SrvReq* 
         }
     }
 
-    if (!can_burst_batch) {
+    if (can_burst_single) {
+        int32_t cur_tok = st->ptoks[n_pre], pos = n_pre;
+        uint32_t rng = base_seed ? base_seed : 1u;
+        int stopped = 0;
+        for (int produced = 0; !stopped && produced < max_gen && pos < st->max_seq - 1; ) {
+            int chunk = max_gen - produced;
+            if (chunk > 32) chunk = 32;
+            if (pos + chunk > st->max_seq - 1) chunk = st->max_seq - 1 - pos;
+            if (chunk <= 0) break;
+            rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+            int32_t btoks[32];
+            if (sil_engine_forward_burst_sample(st->eng, cur_tok, pos, chunk,
+                                                req.temp, req.min_p, rng, btoks) != 0) {
+                can_burst_single = 0;
+                break;
+            }
+            if (pos < st->max_seq) st->kv_toks[pos] = cur_tok;
+            for (int j = 0; j + 1 < chunk && pos + 1 + j < st->max_seq; j++) st->kv_toks[pos + 1 + j] = btoks[j];
+            st->kv_len = pos + chunk;
+            for (int bi = 0; bi < chunk; bi++)
+                if (srv_append_burst_tok(st, &req, &outs[0], btoks[bi],
+                                         &gen_counts[0], &total_gen_toks, &reasons[0])) { stopped = 1; break; }
+            cur_tok = btoks[chunk - 1]; pos += chunk; produced += chunk;
+        }
+        if (!can_burst_single) {
+            sbuf_clear(&outs[0]); reasons[0] = "length"; gen_counts[0] = 0; total_gen_toks = 0;
+            sil_engine_reset_kv(st->eng);
+            if (n_pre > 0) sil_engine_prefill(st->eng, st->ptoks, n_pre, 0);
+            st->kv_len = n_pre;
+        }
+    }
+
+    if (!can_burst_batch && !can_burst_single) {
         /* Cache first-token logits once when n > 1 (or step == 0 for n == 1) */
         sil_engine_forward_token(st->eng, st->ptoks[n_pre], n_pre, st->first_logits);
         st->kv_toks[n_pre] = st->ptoks[n_pre];

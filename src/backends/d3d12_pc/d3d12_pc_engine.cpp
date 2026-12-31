@@ -165,9 +165,10 @@ extern "C" int d3d12_pc_prefill_tokens(SilD3d12PcState* g, const int32_t* tokens
     int i = 0;
     bool use_ar = (g->cfg.arch_flags & SIL_FLAG_ATTNRES) != 0;
     bool use_moe = (g->cfg.arch_flags & SIL_FLAG_MOE) != 0;
+    const uint32_t B = use_moe ? 8u : 16u;
+    bool can_batch = !use_moe || (g->can_batch_moe_prefill() && g->ensure_moe_batch_scratch(8));
     int32_t ar_s_blk = sil_attnres_block_size(g->cfg.n_layers);
-    while (!use_moe && i + 16 <= n_tokens) {
-        const uint32_t B = 16u;
+    while (can_batch && i + (int)B <= n_tokens) {
         uint32_t ar_n_comp = 1u, ar_has_p = 0u;
         for (uint32_t k = 0; k < B; k++) {
             g->cl->SetPipelineState(g->pso_embed);
@@ -271,33 +272,87 @@ extern "C" int d3d12_pc_prefill_tokens(SilD3d12PcState* g, const int32_t* tokens
             }
 
             g->dispatch_rmsnorm(&g->px, &L->rms_ffn, &g->pxb, d, B);
-            g->dispatch_gemm(&L->w1, &g->pxb, &g->phb, B, d_ff, d);
-            g->dispatch_gemm(&L->w3, &g->pxb, &g->phb2, B, d_ff, d);
-
-            g->cl->SetPipelineState(g->pso_ffn_act);
-            uint32_t pf[16] = { d_ff, (g->cfg.arch_flags & SIL_FLAG_SILU) ? 1u : 0u, B };
-            g->set_consts(pf);
-            g->set_srv(0, g->phb.va);
-            g->set_srv(1, g->phb2.va);
-            g->set_uav(0, g->phb.va);
-            g->cl->Dispatch((B * d_ff + 255u) / 256u, 1, 1);
-            sil_d3d12_pc_uav_barrier(g->cl);
-
-            if (g->cfg.use_subln) g->dispatch_rmsnorm(&g->phb, &L->rms_sub_ffn, &g->phb, d_ff, B);
-            g->dispatch_gemm(&L->w2, &g->phb, &g->pxb, B, d, d_ff);
-            g->cl->SetPipelineState(g->pso_vec_add);
-            g->set_consts(pva);
-            g->set_srv(0, g->pxb.va);
-            g->set_uav(0, use_ar ? g->par_p.va : g->px.va);
-            g->cl->Dispatch((B * d + 255u) / 256u, 1, 1);
-            sil_d3d12_pc_uav_barrier(g->cl);
+            GpuBufPc* ffn_dst = use_ar ? &g->par_p : &g->px;
+            uint32_t is_silu = (g->cfg.arch_flags & SIL_FLAG_SILU) ? 1u : 0u;
+            if (!L->is_moe) {
+                g->dispatch_gemm(&L->w1, &g->pxb, &g->phb, B, d_ff, d);
+                g->dispatch_gemm(&L->w3, &g->pxb, &g->phb2, B, d_ff, d);
+                g->cl->SetPipelineState(g->pso_ffn_act);
+                uint32_t pf[16] = { d_ff, is_silu, B };
+                g->set_consts(pf);
+                g->set_srv(0, g->phb.va);
+                g->set_srv(1, g->phb2.va);
+                g->set_uav(0, g->phb.va);
+                g->cl->Dispatch((B * d_ff + 255u) / 256u, 1, 1);
+                sil_d3d12_pc_uav_barrier(g->cl);
+                if (g->cfg.use_subln) g->dispatch_rmsnorm(&g->phb, &L->rms_sub_ffn, &g->phb, d_ff, B);
+                g->dispatch_gemm(&L->w2, &g->phb, &g->pxb, B, d, d_ff);
+                g->cl->SetPipelineState(g->pso_vec_add);
+                g->set_consts(pva);
+                g->set_srv(0, g->pxb.va);
+                g->set_uav(0, ffn_dst->va);
+                g->cl->Dispatch((B * d + 255u) / 256u, 1, 1);
+                sil_d3d12_pc_uav_barrier(g->cl);
+            } else {
+                if (g->moe.d_ff_shared > 0) {
+                    uint32_t d_sh = (uint32_t)g->moe.d_ff_shared;
+                    g->dispatch_gemm(&L->w1, &g->pxb, &g->phb, B, d_sh, d);
+                    g->dispatch_gemm(&L->w3, &g->pxb, &g->phb2, B, d_sh, d);
+                    g->cl->SetPipelineState(g->pso_ffn_act);
+                    uint32_t pf[16] = { d_sh, is_silu, B };
+                    g->set_consts(pf);
+                    g->set_srv(0, g->phb.va);
+                    g->set_srv(1, g->phb2.va);
+                    g->set_uav(0, g->phb.va);
+                    g->cl->Dispatch((B * d_sh + 255u) / 256u, 1, 1);
+                    sil_d3d12_pc_uav_barrier(g->cl);
+                    g->dispatch_gemm(&L->w2, &g->phb, &g->b_sh_out, B, d, d_sh);
+                    g->cl->SetPipelineState(g->pso_vec_add);
+                    g->set_consts(pva);
+                    g->set_srv(0, g->b_sh_out.va);
+                    g->set_uav(0, ffn_dst->va);
+                    g->cl->Dispatch((B * d + 255u) / 256u, 1, 1);
+                    sil_d3d12_pc_uav_barrier(g->cl);
+                }
+                uint32_t K = (uint32_t)g->moe.top_k, ne = (uint32_t)g->moe.n_experts, d_ex = (uint32_t)g->moe.d_ff_expert;
+                g->cl->SetPipelineState(g->pso_moe_route_batch);
+                uint32_t pm[16] = { d, ne, K, B };
+                g->set_consts(pm);
+                g->set_srv(0, g->pxb.va);
+                g->set_srv(1, L->router_w.va);
+                g->set_srv(2, L->router_bias.va);
+                g->set_uav(0, g->b_moe_route_buf.va);
+                g->cl->Dispatch(B, 1, 1);
+                sil_d3d12_pc_uav_barrier(g->cl);
+                g->dispatch_moe_gemm_batch(&L->exp_w1, &g->pxb, &g->b_moe_hb, B, K, ne, d_ex, d,
+                                           L->exp13_q_stride, L->exp13_s_stride, 0u, 0u, &g->b_moe_route_buf);
+                g->dispatch_moe_gemm_batch(&L->exp_w3, &g->pxb, &g->b_moe_hb2, B, K, ne, d_ex, d,
+                                           L->exp13_q_stride, L->exp13_s_stride, 0u, 0u, &g->b_moe_route_buf);
+                g->cl->SetPipelineState(g->pso_ffn_act);
+                uint32_t pfm[16] = { d_ex, is_silu, B * K };
+                g->set_consts(pfm);
+                g->set_srv(0, g->b_moe_hb.va);
+                g->set_srv(1, g->b_moe_hb2.va);
+                g->set_uav(0, g->b_moe_hb.va);
+                g->cl->Dispatch((B * K * d_ex + 255u) / 256u, 1, 1);
+                sil_d3d12_pc_uav_barrier(g->cl);
+                g->dispatch_moe_gemm_batch(&L->exp_w2, &g->b_moe_hb, &g->b_moe_out, B, K, ne, d, d_ex,
+                                           L->exp2_q_stride, L->exp2_s_stride, 1u, 1u, &g->b_moe_route_buf);
+                g->cl->SetPipelineState(g->pso_moe_accum_batch);
+                uint32_t pac[16] = { d, B, K };
+                g->set_consts(pac);
+                g->set_srv(0, g->b_moe_out.va);
+                g->set_uav(0, ffn_dst->va);
+                g->cl->Dispatch((B * d + 255u) / 256u, 1, 1);
+                sil_d3d12_pc_uav_barrier(g->cl);
+            }
             if (use_ar && (((l + 1) % ar_s_blk == 0) || (l == g->cfg.n_layers - 1))) {
                 g->dispatch_attnres(nullptr, 0u, 0u, ar_n_comp * B * d, 2u, &g->par_pool, B, &g->par_pool, &g->par_p);
                 ar_n_comp++;
                 ar_has_p = 0u;
             }
         }
-        i += 16;
+        i += (int)B;
     }
 
     for (; i < n_tokens; i++) {

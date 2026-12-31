@@ -380,6 +380,46 @@ SilD3d12PcState::~SilD3d12PcState() {
     if (info.dev) info.dev->Release();
 }
 
+bool SilD3d12PcState::can_batch_moe_prefill() const {
+    if (!(cfg.arch_flags & SIL_FLAG_MOE)) return false;
+    if (moe.n_experts <= 0 || moe.n_experts > 32 || moe.top_k < 1 || moe.top_k > 4) return false;
+    for (int32_t l = 0; l < cfg.n_layers; l++) {
+        const GpuLayerPc* L = &layers[l];
+        if (!L->is_moe) continue;
+        int q1 = L->exp_w1.quant_type, q3 = L->exp_w3.quant_type, q2 = L->exp_w2.quant_type;
+        if ((q1 != SIL_QUANT_T158 && q1 != SIL_QUANT_FP32) ||
+            (q3 != SIL_QUANT_T158 && q3 != SIL_QUANT_FP32) ||
+            (q2 != SIL_QUANT_T158 && q2 != SIL_QUANT_FP32)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool SilD3d12PcState::ensure_moe_batch_scratch(int need_b) {
+    if (need_b <= 0) return false;
+    if (b_moe_route_buf.res && b_moe_hb.res && b_moe_hb2.res && b_moe_out.res && b_sh_out.res &&
+        b_moe_route_buf.bytes >= (uint64_t)need_b * 32ULL) {
+        return true;
+    }
+    int max_b = (need_b > 8) ? need_b : 8;
+    uint64_t d = (uint64_t)cfg.d_model;
+    uint64_t K = (uint64_t)(moe.top_k > 0 ? moe.top_k : 1);
+    uint64_t d_ex = (uint64_t)(moe.d_ff_expert > 0 ? moe.d_ff_expert : 1);
+    b_moe_route_buf.release(); b_moe_hb.release(); b_moe_hb2.release();
+    b_moe_out.release(); b_sh_out.release();
+    if (!init_buf(&b_moe_route_buf, (uint64_t)max_b * 32ULL) ||
+        !init_buf(&b_moe_hb, (uint64_t)max_b * K * d_ex * 4ULL) ||
+        !init_buf(&b_moe_hb2, (uint64_t)max_b * K * d_ex * 4ULL) ||
+        !init_buf(&b_moe_out, (uint64_t)max_b * K * d * 4ULL) ||
+        !init_buf(&b_sh_out, (uint64_t)max_b * d * 4ULL)) {
+        b_moe_route_buf.release(); b_moe_hb.release(); b_moe_hb2.release();
+        b_moe_out.release(); b_sh_out.release();
+        return false;
+    }
+    return true;
+}
+
 extern "C" int d3d12_pc_set_sieve_active_pos(SilD3d12PcState* g, const uint32_t* active_pos,
                                              int n_kv, int active_stride, int n_active) {
     if (!g) return -1;

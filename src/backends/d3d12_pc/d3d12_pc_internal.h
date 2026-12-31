@@ -166,6 +166,8 @@ struct SilD3d12PcState {
                                  const GpuBufPc* route_buf);
     void release_batch_buffers();
     bool ensure_batch_buffers(int need_b, int need_gen);
+    bool can_batch_moe_prefill() const;
+    bool ensure_moe_batch_scratch(int need_b);
     void record_forward_step_batch(const int32_t* first_tokens, uint32_t B, int32_t pos,
                                    int read_tok_from_gpu, uint32_t step_idx,
                                    float temp, float min_p, uint32_t rng_seed);
