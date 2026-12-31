@@ -351,3 +351,25 @@ Recipe tables were split cleanly into `scripts/desktop/_desktop_lib/siltok_recip
   - **DAAT k-way merge streaming BM25F (`rag_daat.h`):** eliminates the `4 * n_docs` (`~25 MB` on 2.5M docs) score arrays in `RAG_FMT_STREAM` (`O(Q)` working RAM). Verified **`50/50` exact parity** vs. mmap BM25F on `rag_shale_code_v7.silrag`.
   - **Optional `256`-centroid binary IVF (`SIL_RAG_VEC_HAS_IVF`, `--ivf` on `--build-rag-v2`):** deterministic binary k-means (`k <= 256`, `SIL_RAG_IVF_PROBE=16`). Verified on `11,905`-doc `rag_shale_code_v7` (`--dim 128 --ivf`, `186` lists): `d128+i8+ivf=12.49 MB`, `d128+bin+ivf=11.00 MB`; **`probe=16` = `64.5%` R@8-in-512 at `22,628 B/q` vs `190,480 B/q` (`8.4×` bytes-read reduction)**, `probe=32` = `79.2%` (`4.5×` reduction), E2E streaming `int8` `.silemb` + streaming `.silrag` v2+IVF query PASS.
 - **Verification:** `0` files `> 500` lines across `src/` & `scripts/` (`rag_stream.c=486`L), `27/27` Python unit tests PASS (`1.77s`), Portable C99 & AVX2+FMA `-Wall -Wextra -Werror` verifiers green.
+
+---
+
+## 14. AutoP Scaling Calculator, `--wmma-check` Embedder Parity & Real `tiny`/`compact` Retro Presets
+
+- **CI (`52879638213` on `ffbeaa0`):** ALL GREEN across every target (including all 10 `emb_*.spv` SPIR-V shaders and 3 `vk_emb_*.cpp` units).
+- **`vk_emb_train_self_test()` wired into `--wmma-check` (`src/cli/main.c`):** compiled cleanly under both Vulkan+AVX2 and Portable C99 (`-Wall -Wextra -Werror`, 0 warnings).
+- **Pure-stdlib AutoP (`arXiv:2612.46437`) scaling calculator (`scripts/desktop/autop_scale.py` + `test_autop_scale.py`, `4/4` PASS):**
+  - **`emb_w17` (`4L/d=256/B=32/S=64 → 6L/d=384/ff=1024/B=256/S=128`, `737,054` triplets):** `lr_hidden=2.58e-04`, `lr_emb=3.87e-04`, `wd=0.0930`, `suggested_iters=7,198` (`2.5 ep`, `warmup=200`), `resid_init_std=0.2887`.
+  - **`moe_8k` (`S=4096, B=1, ga=16 → S=8192, B=1, ga=8`):** `lr_hidden=1.37e-04`, `wd=0.0913`, `resid_init_std=0.1443`.
+- **Non-destructive `--preset-dir` (`build_rag_packs.py`, `rag_wiki.py`) & Real Retro Packs (`F:\shale-data\presets\`):**
+  - Installed `F:\shale-data\embedder\shale_emb_v1_q8.silemb` (`10.67 MB`, `2.57 MB` streaming resident RAM, `mean_cos=0.999931` vs. FP32).
+  - Benchmarked end-to-end streaming `int8` `.silemb` + streaming `.silrag` v2+IVF across all 200 `nq_open_val_200` queries (true `\n(?=\[)` passage splits):
+
+    | Preset | Docs | `d128+i8+ivf` | `d128+bin+ivf` | DAAT Parity | IVF-16 (I/O Red. / R@8-in-512) | BM25F `R@2/3/8` (gated) | Stream Hybrid+IVF `R@2/3/8` (gated) | Avg Latency |
+    | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+    | **`tiny`** | `100,806` | `99.89 MB` | `87.20 MB` | **`200/200`** | **`14.8×`** / `75.6%` (`probe=32`: `7.9×` / `86.6%`) | `14.5% / 15.5% / 23.5%` (15) | **`15.0% / 16.5% / 23.5%` (0)** | **`13.6 ms/q`** |
+    | **`compact`** | `280,876` | `274.91 MB` | `239.55 MB` | **`200/200`** | **`14.1×`** / `79.0%` (`probe=32`: `7.1×` / `87.7%`) | `18.0% / 20.0% / 29.0%` (6) | **`19.5% / 22.0% / 28.5%` (0)** | **`14.4 ms/q`** |
+
+- **Portable C99 scalar verifier (`task-16026`):** `ALL PASSED` matching AVX2+FMA exactly (`mean_cos=0.999931`, DAAT `50/50`, IVF `8.4×` at `probe=16` on `rag_shale_code_v7`).
+- **Verification:** `0` files `> 500` lines across `src/` & `scripts/`, `31/31` Python unit tests PASS (`1.856s`).
+- **Wave 16 Live Note:** `branch_chat` ORPO scored **`Hotpot EM 20.0% / F1 28.6% / FR 0.0%`** & **`CoQA EM 26.7% / F1 34.9% / FR 0.0%`** & **`NQ FR-given-hit 0.0%`**; `branch_think` CREMA+FS-OPSD RLVR completed **Round 1/5** (`loss 0.7437 → 0.5444, kl=0.2440, 11,563 tok/s`).

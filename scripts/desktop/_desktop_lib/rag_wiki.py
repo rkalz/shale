@@ -160,12 +160,13 @@ def build_rag_wiki_2026_v2(
     max_secs_per_article: int = 3,
     t2b_cap: int = 50_000,
     t2c_cap: int = 1_200_000,
+    out_path: Optional[Path] = None,
 ) -> Dict[str, object]:
     """Build clean Wikipedia lead + continuation + infobox + key-section pack."""
     import pyarrow.parquet as pq  # type: ignore
 
     _ = wiki_mb  # retained for CLI compatibility
-    out_p = DATA_DIR / "rag_wiki_2026.txt"
+    out_p = out_path if out_path is not None else (DATA_DIR / "rag_wiki_2026.txt")
     seen_titles: Set[str] = set()
     passages: List[str] = []
 

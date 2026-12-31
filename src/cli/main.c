@@ -1,5 +1,8 @@
 #include "cli/cli_internal.h"
 #include "runtime/rag_embed.h"
+#if SIL_HAVE_VULKAN_WMMA && defined(_WIN32)
+#include "backends/vulkan_wmma/vk_emb_train.h"
+#endif
 
 int main(int argc, char** argv) {
     if (argc < 2) {
@@ -97,7 +100,8 @@ int main(int argc, char** argv) {
 #if SIL_HAVE_VULKAN_WMMA && defined(_WIN32)
         int wrc = vk_wmma_sanity_check("build/spv");
         int wtrc = vk_wmma_train_sanity_check("build/spv");
-        return (wrc == 0 && wtrc == 0) ? 0 : 1;
+        int werc = vk_emb_train_self_test("build/spv");
+        return (wrc == 0 && wtrc == 0 && werc == 0) ? 0 : 1;
 #else
         printf("[VK-WMMA] Windows-only Vulkan VK_KHR_cooperative_matrix backend not compiled in this build.\n");
         return 1;
