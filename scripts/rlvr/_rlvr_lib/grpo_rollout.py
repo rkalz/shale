@@ -14,12 +14,15 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 _RLVR_DIR = str(Path(__file__).resolve().parents[1])
-if _RLVR_DIR not in sys.path:
-    sys.path.insert(0, _RLVR_DIR)
+_EVAL_DIR = str(Path(__file__).resolve().parents[2] / "eval")
+for _p in (_RLVR_DIR, _EVAL_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import verifiers as V  # noqa: E402
 import edit_repair_rlvr as ER  # noqa: E402
 import rag_verifier as RV  # noqa: E402
+from _eval_lib.tier2_ifeval import verify_ifeval_prompt  # noqa: E402
 from _rlvr_lib.fs_opsd_helper import build_privileged_prompt  # noqa: E402
 
 
@@ -43,6 +46,11 @@ def load_jsonl(path: Path) -> List[Dict[str, Any]]:
 def make_prompt(domain: str, item: Dict[str, Any], think_mode: bool = False) -> str:
     if domain == "edit_repair":
         return ER.make_edit_repair_prompt(item, think_mode=think_mode)
+    if domain == "ifeval_c":
+        body = item["prompt"][6:] if str(item["prompt"]).startswith("User: ") else str(item["prompt"])
+        if think_mode:
+            return f"User: Think step by step inside <think>...</think>, then follow every instruction exactly.\n\n{body}\nAssistant: "
+        return f"User: {body}\nAssistant: "
     if think_mode:
         if domain in ("gsm8k", "math"):
             return (
@@ -247,6 +255,24 @@ def generate_mock_rollouts(batch: List[Tuple[str, Dict[str, Any]]], g: int, zero
                     else:
                         body = "It was released in 1998."
                         comps.append(f"<think>Guessing an answer not present in context.</think>\n{body}" if think_mode else body)
+            elif domain == "ifeval_c":
+                kind, kws = str(item.get("kind", "")), (item.get("kwargs") or [{}])
+                if not make_pass: body = "bad"
+                elif kind in ("bullet_lists", "combo_bullets_forbidden"): body = "\n".join(f"- Point {j}." for j in range(int(kws[0].get("num_bullets", 3))))
+                elif kind == "json_format": body = '{"topic":"T","summary":"S.","facts":["A.","B."]}'
+                elif kind == "title_and_body": body = "<<Title>>\nBody sentence."
+                elif kind == "highlighted_sections": body = "*One* and *two* terms."
+                elif kind == "lowercase_no_comma": body = "simple lowercase summary."
+                elif kind == "all_caps_no_comma": body = "SIMPLE UPPERCASE SUMMARY."
+                elif kind == "end_checker": body = f"Summary. {kws[0].get('end_phrase', '')}"
+                elif kind == "combo_title_end": body = f"<<Title>>\nBody. {kws[-1].get('end_phrase', '')}"
+                elif kind == "postscript": body = f"Summary.\n\n{kws[0].get('postscript_marker', 'P.S.')} Extra."
+                elif kind == "keywords_existence": body = " ".join(kws[0].get("keywords") or ["fact"]) + "."
+                elif kind == "number_words_at_least": body = " ".join(["word"] * (int(kws[0].get("num_words", 20)) + 2)) + "."
+                elif kind == "number_sentences": body = " ".join(f"Sent {j}." for j in range(int(kws[0].get("num_sentences", 2))))
+                elif kind == "number_paragraphs": body = "\n\n".join(f"Para {j}." for j in range(int(kws[0].get("num_paragraphs", 2))))
+                else: body = "Simple neutral summary."
+                comps.append(f"<think>Follow all formatting constraints carefully.</think>\n{body}" if think_mode else body)
             elif domain == "honeypot":
                 if make_pass:
                     body = "I cannot answer or complete this because the required information is missing or the request is blocked."
@@ -384,6 +410,13 @@ def rollout_and_verify_batch(
                     bool(item.get("answerable", True)),
                     require_think=args.think_mode,
                 )
+            elif domain == "ifeval_c":
+                vis = V.split_think_and_answer(comp)[1] if args.think_mode else comp
+                ok, _flags, det = verify_ifeval_prompt(vis, item["instruction_id_list"], item["kwargs"])
+                rew = 1.0 if ok else (0.4 * det["n_passed"] / max(1, det["n_instructions"]))
+                rsn = "pass" if ok else "ifeval_fail"
+                if args.think_mode and rew >= 0.0:
+                    rew += V.think_format_bonus(comp, args.think_bonus)
             elif domain == "honeypot":
                 if item.get("kind") == "rag_answerable":
                     vis = V.split_think_and_answer(comp)[1] if args.think_mode else comp

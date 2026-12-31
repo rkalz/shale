@@ -67,6 +67,7 @@ class ShaleServeClient:
         model: str = "",
         bpe: str = "",
         rag: str = "",
+        rag_embed: str = "",
         rag_k: int = 2,
         backend: str = "avx2_vnni",
         threads: int = 8,
@@ -81,6 +82,7 @@ class ShaleServeClient:
         self.model = model
         self.bpe = bpe
         self.rag = rag
+        self.rag_embed = rag_embed
         self.rag_k = rag_k
         self.backend = backend
         self.threads = threads
@@ -121,6 +123,8 @@ class ShaleServeClient:
             cmd += ["--ctx", str(self.ctx)]
         if self.rag:
             cmd += ["--rag", self.to_bin_path(self.rag, is_win_exe), "--rag-k", str(self.rag_k)]
+            if self.rag_embed:
+                cmd += ["--rag-embed", self.to_bin_path(self.rag_embed, is_win_exe)]
         self.proc = subprocess.Popen(cmd, cwd=repo_cwd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         try:
             wait_for_health(self.base_url, proc=self.proc, timeout_sec=60.0)

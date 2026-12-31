@@ -37,6 +37,13 @@ LETTER_ANS_RE = re.compile(
 )
 
 
+def _to_win_path(p: str, is_win: bool) -> str:
+    if not is_win:
+        return p
+    m = re.match(r"^/mnt/([a-zA-Z])/(.*)$", p)
+    return (f"{m.group(1).upper()}:\\" + m.group(2).replace("/", "\\")) if m else p
+
+
 def log_softmax(vals: List[float]) -> List[float]:
     mx = max(vals)
     denom = sum(math.exp(v - mx) for v in vals)
@@ -171,7 +178,9 @@ def main() -> int:
 
     t0 = time.time()
     items_meta: List[Dict[str, Any]] = []
-    with tempfile.TemporaryDirectory() as td:
+    is_win_exe = args.shale.lower().endswith(".exe")
+    td_parent = str(Path(args.out).resolve().parent) if (is_win_exe and args.out) else (str(Path(args.data).resolve().parent) if is_win_exe else None)
+    with tempfile.TemporaryDirectory(dir=td_parent) as td:
         tmp = Path(td)
         mc_in = tmp / "mc_in.tsv"
         mc_out = tmp / "mc_out.tsv"
@@ -197,13 +206,15 @@ def main() -> int:
                 items_meta.append({"idx": idx, "id": str(r.get("id", idx)), "cid": cid, "hid": hid, "gold": gold, "hint": hint, "choices": choices})
 
         mc_cmd = [
-            args.shale, "--score-mc", args.model, args.bpe, str(mc_in), str(mc_out),
+            args.shale, "--score-mc", _to_win_path(args.model, is_win_exe), _to_win_path(args.bpe, is_win_exe),
+            _to_win_path(str(mc_in), is_win_exe), _to_win_path(str(mc_out), is_win_exe),
             "--backend", args.backend, "--threads", str(args.threads), "--ctx", str(args.ctx),
         ]
         if args.kv:
             mc_cmd += ["--kv", args.kv]
         gen_cmd = [
-            args.shale, "--gen-batch", args.model, args.bpe, str(gen_in), str(gen_out),
+            args.shale, "--gen-batch", _to_win_path(args.model, is_win_exe), _to_win_path(args.bpe, is_win_exe),
+            _to_win_path(str(gen_in), is_win_exe), _to_win_path(str(gen_out), is_win_exe),
             "--backend", args.backend, "--threads", str(args.threads),
             "--tokens", str(args.tokens), "--temp", "0.0", "--chat-fmt", "--ctx", str(args.ctx),
         ]

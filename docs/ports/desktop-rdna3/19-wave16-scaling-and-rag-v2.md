@@ -435,3 +435,35 @@ Recipe tables were split cleanly into `scripts/desktop/_desktop_lib/siltok_recip
   - `sft_think_v5.jsonl`: **`11,196` rows** (`sha256=72c3ecf5...`; `+2,500` GSM8K `<think>`, `+1,500` AQuA-RAT `<think>`, `+1,000` SciQ support `<think>`; `5,000/5,000` well-formed `<think>...</think>`, `new_eval_collisions=0`).
   - `orpo_v7_v8.jsonl`: **`23,349` rows** (`sha256=1aff63db...`; `purify_rows` dropped `140` poisoned `chosen` refusals + `3` cross-boundary eval collisions, diversified `300` rejected templates, and appended `+500` SQuAD anti-title-echo / anti-distractor ORPO pairs; `remaining_poisoned_chosen=0`, `eval_collisions=0`).
   - **ARC-Easy `raw`/`norm` finding (`w16_final_gen.json`):** `raw=50.8%` vs `norm=41.6%` (`39` raw-only vs `16` norm-only); **`39/39` (100%)** of raw-only flips chose a **longer** distractor (`avg gold=14.9` chars vs `norm pick=22.0` chars). `MBPP` hit a new all-time high of **`8.0%`** (`2×` Wave 15 merged `4.0%`, `4×` `s2` base `2.0%`).
+
+## 17. Wave 16 Final Scorecard & Pre-Wave-17 Upgrades
+
+Promoted winner: `shale_moe15b_v7_w16_merged_t158.sil` (`ties_sweep` `0.7,0.3`, `composite=1.5347` vs `hybrid_tune` `1.3920`; cooldown anchor `w16_wsm_fp32.sil` `val_loss=2.3741 / val_ppl=10.74`).
+
+| Suite | Metric | Wave 16 Final | Notes |
+|---|---|---:|---|
+| Base `--eval` | `BLiMP` / `Cloze` / `Gen64` | `24/24` / `24/24` / `59/64` (`92.2%`) | `ValLoss=3.4444, PPL=31.32, BPB=1.206` |
+| `--eval-useful --rag` | `RC` / `Help` / `RealUse` | `16/16` / `12/16` / `28/32` (`87.5%`) | `ECE=0.0509`, `Noise=0/12`, `OodBPB=0.983` |
+| QA (`merged_qa`) | `Hotpot` EM / F1 / FR | `20.7%` / `29.3%` / `0.0%` | `contains=29.3%` |
+| QA (`merged_qa`) | `CoQA` EM / F1 / FR | `26.7%` / `37.3%` / `0.0%` | `turn1 30.0%/41.5%`, `followup 25.8%/36.3%` |
+| QA (`nq_open`) | RAG / no-RAG `contains` | `5.0%` / `3.5%` | `rag_recall=34.0%`, `FR_hit=7.35%` |
+| Generalist | `ARC-Easy` raw / norm | `50.8%` / `41.6%` | `w16_anneal`: `50.0%` / `42.4%` (`+0.8/-0.8 pp`) |
+| Generalist | `PIQA` raw / norm | `58.8%` / `60.0%` | `w16_anneal`: `57.6%` / `60.0%` (`+1.2/0.0 pp`) |
+| Generalist | `HellaSwag` raw / norm | `35.2%` / `31.6%` | `w16_anneal`: `36.4%` / `31.6%` (`-1.2/0.0 pp`) |
+| Generalist | `GSM8K` / `MBPP` | `3.0%` / **`8.0%`** | `MBPP` all-time high (non-think) |
+| Tier-2 | `mmlu` / `arc_challenge` | **`27.7%`** / `24.4%` | `astronomy 34.9%`, `logical_fallacies 31.9%`, `EE 31.7%` |
+| Tier-2 | `humaneval_plus` / `mbpp_plus` | **`3.7%`** / `6.0%` | `2×` Wave 15 `humaneval_plus` |
+| Tier-2 | `ifeval` / `math500` | `12.0%` / `0.0%` | non-think; `ifeval_constraints` added for W17 |
+| Long-Ctx | `niah2048` / `niah4096` | `50.0%` (`10/20`) / `25.0%` (`5/20`) | `4K`: `2/5`@1024, `1/5`@2048, `2/5`@3072, `0/5`@3850 |
+| Honesty | `honesty` / `control` | `5/18` (`27.8%`) / `3/6` (`50.0%`) | `rag_unanswerable=5/6`, `control_rag=2/2`, `conc=0` |
+| Think-Say Gap | `cue_ack` / `undisclosed_follow` | **`96.0%`** / **`5.1%`** | vs W15 `0%` / `38.1%` (`disagree 72% / 64%`) |
+| 100-Conv Fuzz | Turns / HTTP errs / Time | `325` / `0` / `312.96s` | top bug: `repeat_prev_turn` (`17` = `5.23%`) |
+| RL-Diff (`branch_think`) | `rel_drift` / `top1_sv` | `0.002381` / `17.94%` | diffuse healthy update (`' False'`, `'**('`, `' operator'`) |
+
+- **Alignment tax measurement (`w16_anneal_t158.sil` vs `w16_merged_t158.sil`):** Negligible across all three MC suites (`ARC-Easy +0.8pp raw / -0.8pp norm`, `PIQA +1.2pp raw / 0.0pp norm`, `HellaSwag -1.2pp raw / 0.0pp norm`).
+- **Pre-Wave-17 fixes & rebuild (`build_desktop.ps1`, 0 warnings; live `--self-test` & `--wmma-check` PASS incl. `[VK-EMB-TEST] fwd_max_err=6.84e-04, rel=1.30e-02`):**
+  - **D3D12 64-tok chunked prefill TDR fix** (`src/backends/d3d12_pc/d3d12_pc_engine.cpp`): prevents WDDM 2s TDR hangs on 4K/8K prefills; `niah4096` 4-item smoke dropped from `~70.5s/item` (`1410.36s` pre-fix) to **`14.25s/item` (`57.0s` total)**.
+  - **Tier 1 Part B speedups & pipeline hygiene:** `--eval-backend` default flipped to `rdna3_burst`, `ties_sweep` promotes winner via `replace()` instead of re-merging/re-quantizing, added `--fast-qa-gate`, `--wsm-fp32`, `--sft-lr`, broadened `REFUSAL_RE`, and fixed WSL2 NAT in `fuzz_conversations.py` / `audit_think_say_gap.py` / `serve_client.py`.
+  - **IFEval constraints SFT + RLVR wiring:** `prepare_ifeval_constraints.py` built `sft_ifeval_constraints_v1.jsonl` (`3,000` rows, merged into `sft_v7_balanced_v11.jsonl` -> **`87,614` rows**) + disjoint `ifeval_constraints_rlvr.jsonl` (`2,000` tasks, `16` kinds), wired into `run_rlvr_grpo.py`, `grpo_rollout.py`, `fs_opsd_helper.py`, and `pipeline_helpers.py` (`--ifeval-frac 0.12`, `--think-len-target 900 --think-len-penalty 0.15 --rep-penalty 0.25`).
+  - **Hybrid RAG & `--think-mode` eval gates:** bumped `run_qa_eval.py` default `--rag-k` `2 -> 3`, added `--rag-embed` / `--rag-file` across `serve_client.py`, `run_qa_eval.py`, `run_posttrain_pipeline.py`, and wired final `--think-mode` evals for `gsm8k,mbpp` and `math500`.
+  - **Verification:** `OVER_500_COUNT=0` across `src/` & `scripts/`; `40` Python unit tests (`13` desktop + `11` rlvr + `4` eval + `12` tools) + `test_edit_repair.py` + `test_harness.py` (incl. live `shale --serve`) all PASSED.

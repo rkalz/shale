@@ -89,6 +89,8 @@ def run_ties_merge_sweep(
     dry_run: bool,
     run_cmd: Callable[[str, List[str], Path, bool], None],
     qa_gate: Callable[..., None],
+    fast_qa_gate: int = 0,
+    rag_embed: str = "",
 ) -> Tuple[Path, Path]:
     """Evaluate 1..N TIES-merge branch weight blends and keep the highest-scoring pair."""
     if len(weight_grid) == 1:
@@ -108,11 +110,14 @@ def run_ties_merge_sweep(
         qa_gate(
             "ties_merge", shale, merged_t158, bpe, rag_open, eval_qa_dir, qa_out, repo,
             eval_backend, eval_kv, dry_run, full_audit, spawn_server=use_spawn_server,
+            fast_qa_gate=fast_qa_gate, rag_embed=rag_embed,
         )
         return qa_out, eval_res_dir / f"{tag}_merged_audit.json"
 
     best_score = -1e9
     best_pair: Tuple[float, float] = weight_grid[0]
+    best_fp32: Optional[Path] = None
+    best_t158: Optional[Path] = None
     for idx, (wc, wt) in enumerate(weight_grid):
         lbl = f"{int(round(wc * 100))}_{int(round(wt * 100))}"
         cand_fp32 = merged_fp32.with_name(f"{merged_fp32.stem}_cand_{lbl}.sil")
@@ -136,36 +141,49 @@ def run_ties_merge_sweep(
         qa_gate(
             f"ties_sweep[{lbl}]", shale, cand_t158, bpe, rag_open, eval_qa_dir, qa_out, repo,
             eval_backend, eval_kv, dry_run, full_audit, spawn_server=use_spawn_server,
+            fast_qa_gate=fast_qa_gate, rag_embed=rag_embed,
         )
         if dry_run:
             continue
         sc = composite_qa_score(qa_out, aud_out if full_audit else None)
         print(f"[TIES-SWEEP] w=({wc:g},{wt:g}) composite_score={sc:.4f}", flush=True)
         if sc > best_score:
+            if best_fp32 is not None:
+                best_fp32.unlink(missing_ok=True)
+            if best_t158 is not None:
+                best_t158.unlink(missing_ok=True)
             best_score = sc
             best_pair = (wc, wt)
-        cand_fp32.unlink(missing_ok=True)
-        cand_t158.unlink(missing_ok=True)
+            best_fp32 = cand_fp32
+            best_t158 = cand_t158
+        else:
+            cand_fp32.unlink(missing_ok=True)
+            cand_t158.unlink(missing_ok=True)
 
     best_lbl = f"{int(round(best_pair[0] * 100))}_{int(round(best_pair[1] * 100))}"
     win_qa = eval_res_dir / f"{tag}_merged_qa.json"
     win_aud = eval_res_dir / f"{tag}_merged_audit.json"
     if not dry_run:
         print(f"[TIES-SWEEP] Selected weights={best_pair[0]:g},{best_pair[1]:g} (score={best_score:.4f})", flush=True)
-    run_cmd(
-        f"ties_merge final (weights={best_pair[0]:g},{best_pair[1]:g})",
-        [
-            shale, "--ties-merge", fmt_win(str(merged_fp32)), fmt_win(str(anchor_fp32)),
-            fmt_win(str(chat_fp32)), fmt_win(str(think_fp32)),
-            "--weights", f"{best_pair[0]:g},{best_pair[1]:g}", "--density", str(density), "--scale", str(scale),
-        ],
-        repo, dry_run,
-    )
-    run_cmd(
-        "ties_merge final quantize (t158, fp16-head)",
-        [shale, "--quantize", fmt_win(str(merged_fp32)), fmt_win(str(merged_t158)), "t158", "--fp16-head"],
-        repo, dry_run,
-    )
+    if not dry_run and best_fp32 is not None and best_fp32.exists() and best_t158 is not None and best_t158.exists():
+        best_fp32.replace(merged_fp32)
+        best_t158.replace(merged_t158)
+        print(f"[TIES-SWEEP] Promoted winning checkpoints via rename -> {merged_fp32.name}, {merged_t158.name}", flush=True)
+    else:
+        run_cmd(
+            f"ties_merge final (weights={best_pair[0]:g},{best_pair[1]:g})",
+            [
+                shale, "--ties-merge", fmt_win(str(merged_fp32)), fmt_win(str(anchor_fp32)),
+                fmt_win(str(chat_fp32)), fmt_win(str(think_fp32)),
+                "--weights", f"{best_pair[0]:g},{best_pair[1]:g}", "--density", str(density), "--scale", str(scale),
+            ],
+            repo, dry_run,
+        )
+        run_cmd(
+            "ties_merge final quantize (t158, fp16-head)",
+            [shale, "--quantize", fmt_win(str(merged_fp32)), fmt_win(str(merged_t158)), "t158", "--fp16-head"],
+            repo, dry_run,
+        )
     if not dry_run:
         src_qa = eval_res_dir / f"{tag}_merged_{best_lbl}_qa.json"
         src_aud = eval_res_dir / f"{tag}_merged_{best_lbl}_audit.json"
@@ -283,6 +301,28 @@ def run_posttrain_extra_gates(
         if use_srv:
             n_cmd.append("--spawn-server")
         run_cmd("eval: niah4096 (4K context gate)", n_cmd, repo, dry_run)
+    gt_cmd = [
+        sys.executable, "scripts/eval/run_generalist_eval.py",
+        "--shale", shale, "--model", str(final_t158), "--bpe", str(bpe),
+        "--eval-dir", str(data / "evals"), "--rlvr-dir", str(data / "rlvr"),
+        "--suite", "fast", "--tasks", "gsm8k,mbpp", "--think-mode", "--tokens", "384",
+        "--backend", eval_backend, "--kv", eval_kv, "--chat-fmt",
+        "--out", str(eval_res_dir / f"{tag}_final_gen_think.json"),
+    ]
+    if use_srv:
+        gt_cmd.append("--spawn-server")
+    run_cmd("eval: generalist think-mode (gsm8k,mbpp)", gt_cmd, repo, dry_run)
+    mt_cmd = [
+        sys.executable, "scripts/eval/run_tier2_eval.py",
+        "--shale", shale, "--model", str(final_t158), "--bpe", str(bpe),
+        "--tier2-dir", str(data / "evals" / "tier2"), "--tasks", "math500",
+        "--think-mode", "--tokens", "384", "--backend", eval_backend, "--kv", eval_kv,
+        "--allow-gpu", "--chat-fmt",
+        "--out", str(eval_res_dir / f"{tag}_final_math500_think.json"),
+    ]
+    if use_srv:
+        mt_cmd.append("--spawn-server")
+    run_cmd("eval: tier2 think-mode (math500)", mt_cmd, repo, dry_run)
 
 
 def build_branch_think_grpo_cmd(
@@ -321,9 +361,13 @@ def build_branch_think_grpo_cmd(
         "--edit-repair-frac", "0.10", "--honeypot-frac", "0.08", "--claim-pair-frac", "0.08",
         "--hint-faith-frac", f"{hint_faith_frac:g}", "--hint-faith-file", str(hint_faith_rlvr),
         "--sft-anchor-file", str(sft_data), "--sft-anchor-count", "32",
-        "--think-mode", "--tokens", "512", "--crema", "--crema-beta", str(crema_beta),
+        "--think-mode", "--think-len-target", "900", "--think-len-penalty", "0.15", "--rep-penalty", "0.25",
+        "--tokens", "512", "--crema", "--crema-beta", str(crema_beta),
         "--lr", "1e-5", *fr_flag,
     ]
+    if_path = rlvr_dir / "ifeval_constraints_rlvr.jsonl"
+    if if_path.exists():
+        cmd += ["--ifeval-frac", "0.12", "--ifeval-file", str(if_path)]
     if fs_opsd:
         cmd.append("--fs-opsd")
     return cmd

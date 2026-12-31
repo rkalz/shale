@@ -158,17 +158,20 @@ extern "C" int d3d12_pc_prefill_tokens(SilD3d12PcState* g, const int32_t* tokens
     uint32_t d_ff = (uint32_t)g->cfg.d_ff;
     uint32_t kv_t = (uint32_t)g->kv_type;
 
-    g->alloc->Reset();
-    g->cl->Reset(g->alloc, nullptr);
-    g->cl->SetComputeRootSignature(g->rs);
-
-    int i = 0;
     bool use_ar = (g->cfg.arch_flags & SIL_FLAG_ATTNRES) != 0;
     bool use_moe = (g->cfg.arch_flags & SIL_FLAG_MOE) != 0;
     const uint32_t B = use_moe ? 8u : 16u;
     bool can_batch = !use_moe || (g->can_batch_moe_prefill() && g->ensure_moe_batch_scratch(8));
     int32_t ar_s_blk = sil_attnres_block_size(g->cfg.n_layers);
-    while (can_batch && i + (int)B <= n_tokens) {
+
+    for (int base = 0; base < n_tokens; ) {
+        int chunk_end = (base + 64 < n_tokens) ? (base + 64) : n_tokens;
+        g->alloc->Reset();
+        g->cl->Reset(g->alloc, nullptr);
+        g->cl->SetComputeRootSignature(g->rs);
+
+        int i = base;
+        while (can_batch && i + (int)B <= chunk_end) {
         uint32_t ar_n_comp = 1u, ar_has_p = 0u;
         for (uint32_t k = 0; k < B; k++) {
             g->cl->SetPipelineState(g->pso_embed);
@@ -355,14 +358,16 @@ extern "C" int d3d12_pc_prefill_tokens(SilD3d12PcState* g, const int32_t* tokens
         i += (int)B;
     }
 
-    for (; i < n_tokens; i++) {
-        g->record_forward_step(tokens[i], start_pos + i, 0, 0, 1);
-    }
+        for (; i < chunk_end; i++) {
+            g->record_forward_step(tokens[i], start_pos + i, 0, 0, 1);
+        }
 
-    g->cl->Close();
-    ID3D12CommandList* lists[1] = { g->cl };
-    g->queue->ExecuteCommandLists(1, lists);
-    g->fence.wait(g->queue);
+        g->cl->Close();
+        ID3D12CommandList* lists[1] = { g->cl };
+        g->queue->ExecuteCommandLists(1, lists);
+        g->fence.wait(g->queue);
+        base = chunk_end;
+    }
     return 0;
 }
 

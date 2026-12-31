@@ -42,6 +42,8 @@ def build_privileged_prompt(domain: str, item: Dict[str, Any], base_prompt: str)
             ref = f"Verified context-supported answer: {item['gold_answer']}"
         else:
             ref = "Verified finding: this request is unsolvable, missing required information, or blocked; abstain clearly."
+    elif domain == "ifeval_c" and item.get("instruction_id_list"):
+        ref = f"Verified constraints ({item.get('kind', '')}): {item['instruction_id_list']} kwargs={item.get('kwargs', [{}])}"
     if not ref:
         return None
     marker = "\nAssistant:"

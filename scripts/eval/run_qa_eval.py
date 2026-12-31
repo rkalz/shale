@@ -28,7 +28,9 @@ GPU_BACKENDS = {"rdna3", "rdna3_burst", "vulkan", "d3d12", "gpu", "gt740m", "meg
 THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", re.IGNORECASE | re.DOTALL)
 REFUSAL_RE = re.compile(
     r"(provided context does not|not enough information|cannot answer|"
-    r"does not mention|not mentioned in the|context doesn'?t contain)",
+    r"does not mention|not mentioned in the|context doesn'?t contain|"
+    r"not in the provided context|cannot determine|not stated there|"
+    r"no information in the)",
     re.IGNORECASE,
 )
 ARTICLES_RE = re.compile(r"\b(a|an|the)\b")
@@ -194,6 +196,8 @@ def invoke_generate(
     ]
     if use_rag and args.rag:
         cmd += ["--rag", to_bin_path(args.rag, is_win_exe), "--rag-k", str(args.rag_k)]
+        if args.rag_embed:
+            cmd += ["--rag-embed", to_bin_path(args.rag_embed, is_win_exe)]
         if rag_query:
             cmd += ["--rag-query", rag_query]
     cmd += ["--prompt", prompt]
@@ -377,7 +381,8 @@ def main() -> int:
     ap.add_argument("--model", default="")
     ap.add_argument("--bpe", default="")
     ap.add_argument("--rag", default="")
-    ap.add_argument("--rag-k", type=int, default=2)
+    ap.add_argument("--rag-embed", default="")
+    ap.add_argument("--rag-k", type=int, default=3)
     ap.add_argument("--backend", default="avx2_vnni")
     ap.add_argument("--no-burst", action="store_true")
     ap.add_argument("--allow-gpu", action="store_true")
@@ -413,7 +418,7 @@ def main() -> int:
     use_srv = bool(args.spawn_server or args.server_url)
     srv_ctx = ShaleServeClient(
         server_url=args.server_url, spawn_server=args.spawn_server,
-        shale=args.shale, model=args.model, bpe=args.bpe, rag=args.rag, rag_k=args.rag_k,
+        shale=args.shale, model=args.model, bpe=args.bpe, rag=args.rag, rag_embed=args.rag_embed, rag_k=args.rag_k,
         backend=args.backend, threads=args.threads, kv=args.kv, port=args.port, to_bin_path=to_bin_path,
     ) if use_srv else None
     def _run_all(srv: Optional[ShaleServeClient]) -> None:
