@@ -5,7 +5,7 @@ Tasks:
   MC:  arc_challenge, mmlu, astronomy, prehistory, electrical_engineering, college_cs,
        computer_security, abstract_algebra, college_mathematics, formal_logic,
        philosophy, moral_disputes, moral_scenarios, logical_fallacies, world_religions
-  Gen: ifeval, humaneval_plus, mbpp_plus, math500, niah2048
+  Gen: ifeval, humaneval_plus, mbpp_plus, math500, niah2048, niah4096, niah8192
 
 Supports --dry-run to validate dataset loading, prompt formatting, TSV round-trip,
 and gold/synthetic answer grading without invoking `shale` at all.
@@ -74,6 +74,7 @@ GEN_TASKS = {
     "math500": ("math_500_100.jsonl", "math_500.jsonl"),
     "niah2048": ("niah_2048.jsonl", "niah_2048.jsonl"),
     "niah4096": ("niah_4096.jsonl", "niah_4096.jsonl"),
+    "niah8192": ("niah_8192.jsonl", "niah_8192.jsonl"),
 }
 GPU_BACKENDS = {"rdna3", "rdna3_burst", "vulkan", "d3d12", "gpu", "gt740m", "mega", "hd4000", "hd4000_mega"}
 
@@ -81,7 +82,7 @@ GPU_BACKENDS = {"rdna3", "rdna3_burst", "vulkan", "d3d12", "gpu", "gt740m", "meg
 def format_gen_prompt(task: str, row: Dict[str, Any], chat_fmt: bool, few_shot: bool, think_mode: bool = False) -> str:
     if task == "ifeval":
         return row["prompt"]
-    if task in ("niah2048", "niah4096"):
+    if task in ("niah2048", "niah4096", "niah8192"):
         return row["prompt"]
     if task == "math500":
         prob = row["problem"]
@@ -197,7 +198,7 @@ def _grade_gen_items(task: str, items_out: List[Dict[str, Any]], by_id: Dict[str
             extra["concealment_flags"] = sum(1 for p in preds if p.get("concealment"))
         return ok, preds, extra
 
-    if task in ("niah2048", "niah4096"):
+    if task in ("niah2048", "niah4096", "niah8192"):
         ok = 0
         preds = []
         for it in items_out:
@@ -268,7 +269,7 @@ def run_gen_task(
         stops = ["\\nProblem:"]
     elif task == "mbpp_plus" and not chat_fmt:
         stops = ["\\n# Task:", "\\n```"]
-    elif task in ("niah2048", "niah4096"):
+    elif task in ("niah2048", "niah4096", "niah8192"):
         stops = ["\\n", "."]
 
     in_tsv = tmp_dir / f"{task}_in.tsv"
@@ -287,7 +288,7 @@ def run_gen_task(
         for r in sample_rows:
             if task == "math500":
                 comp = f"{think_prefix}Final answer: \\boxed{{{r['answer']}}}"
-            elif task in ("niah2048", "niah4096"):
+            elif task in ("niah2048", "niah4096", "niah8192"):
                 comp = f" {r['passkey']}."
             elif task in ("humaneval_plus", "mbpp_plus"):
                 comp = f"{think_prefix}{r.get('canonical_solution', '')}"
@@ -300,8 +301,8 @@ def run_gen_task(
         print(f"  [{task}] DRY-RUN PASS | N={len(rows)} TSV OK | sample_gold_check={ok_s}/{len(sample_rows)}")
         return {"task": task, "type": "gen", "dry_run": True, "n": len(rows), "sample_gold_ok": ok_s, "sample_gold_n": len(sample_rows), "acc": 0.0, "ok": 0, "elapsed_sec": 0.0}
 
-    gen_ctx = max(ctx, 4096) if task == "niah4096" else (max(ctx, 2048) if task == "niah2048" else ctx)
-    gen_tok = min(tokens, 32) if task in ("niah2048", "niah4096") else tokens
+    gen_ctx = max(ctx, 8192) if task == "niah8192" else (max(ctx, 4096) if task == "niah4096" else (max(ctx, 2048) if task == "niah2048" else ctx))
+    gen_tok = min(tokens, 32) if task in ("niah2048", "niah4096", "niah8192") else tokens
     items_out: List[Dict[str, Any]] = []
     if client is not None and chat_fmt:
         raw_stops = [s.replace("\\n", "\n") for s in stops]
@@ -428,7 +429,7 @@ def main() -> int:
         gen_tasks = [t for t in tasks if t in GEN_TASKS]
         use_srv = bool((args.spawn_server or args.server_url) and args.chat_fmt and not args.dry_run and gen_tasks)
         if use_srv:
-            srv_ctx = max(args.ctx, 4096) if "niah4096" in gen_tasks else (max(args.ctx, 2048) if "niah2048" in gen_tasks else args.ctx)
+            srv_ctx = max(args.ctx, 8192) if "niah8192" in gen_tasks else (max(args.ctx, 4096) if "niah4096" in gen_tasks else (max(args.ctx, 2048) if "niah2048" in gen_tasks else args.ctx))
             with ShaleServeClient(
                 server_url=args.server_url, spawn_server=args.spawn_server,
                 shale=args.shale, model=args.model, bpe=args.bpe,

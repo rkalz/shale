@@ -3,7 +3,7 @@
 > Detailed engineering trackers, completed items, before/after metrics, dataset SHA-256s, and eval gate tables: [Wave 15](docs/ports/desktop-rdna3/18-wave15-rag-hygiene-and-posttraining.md) · [Wave 16](docs/ports/desktop-rdna3/19-wave16-scaling-and-rag-v2.md) · [Wave 17](docs/ports/desktop-rdna3/20-wave17-embedder-v2-and-posttraining.md).
 > Policy: Keep only open (`- [ ]`) items here — remove items as they are implemented/finished and log them in the active wave summary markdown.
 
-## Wave 16+ Research Backlog (arXiv Scout — Dec 27–28, 2026)
+## Wave 16+ Research Backlog (arXiv Scout — Dec 27, 2026 – Jan 1, 2027)
 
 - [ ] **Angle-Scheduled Muon (ASM)** (`arXiv:2612.34357`, ICLR 2027, `AMAP-ML/ASM`) — Mid-run 1K-step A/B at `35K` regressed (`2.6994/14.87` vs. NorMuon `2.5748/13.13`, archived in doc 19); only revisit from step 0 or with calibrated scale on a future fresh run.
 - [ ] **KVBits — The 2KB Token** (`arXiv:2612.40502`, `hashgrid-labs/kvbits`) — 64–72× cross-layer `int4` KV compression via offline self-distilled KL healing + fused code-space attention kernel; `--bench-kvbits --pre-rope` verified (`span=1`, `388 B/tok` = `63.3×`, `19.7×` BW: `k_cos_i4` `0.470 → 0.842`, peak `7.3% → 25.9%`, `3.55×`, `parity=0.0`), queued for GPU pre-RoPE KL-healing & 8K–32K runtime.
@@ -12,6 +12,10 @@
 - [ ] **Skydive Duo** (`arXiv:2612.27098`, `Skywalker-yqz/SkydiveDuo`) — *CrossLink* layer-wise low-rank additive bridging onto a 100% frozen T158 MoE backbone; CPU prototype + `--self-test-crosslink` verified (`src/runtime/crosslink.h`) for future offline ASR / full-duplex voice.
 - [ ] **RL Can Be Unscrambled** (`arXiv:2612.45376`, `ely2ba/rl-can-be-unscrambled`) — Auto-wired into `run_posttrain_pipeline.py`; monitor Wave 18 RLVR `rel_drift` & `top1_sv` (`branch_think` W17: `0.003944 / 34.80%`).
 - [ ] **LossSlice** (`arXiv:2612.46746`, Soochow Univ., `ACEEE-1222/LossSlice`) — Exact-gradient upper-layer token skipping in Shared-KV Transformers; pair with future KVBits / cross-layer KV sharing if adopted.
+- [ ] **Toner / MuonT** (`arXiv:2612.47176`, TTIC/Stanford/UCSD, `mohamad-amin/Toner`) — Decoupled running input second-moment preconditioning before/after Newton–Schulz (`-13.0%` tokens at 1.2B/4M batch, `<2%` overhead; `-22.5%` at 8M batch); top Wave 19+ optimizer upgrade candidate to A/B against NorMuon in our Vulkan WMMA trainer.
+- [ ] **Muon Attention-Logit Dynamics** (`arXiv:2612.46356`, UCAS/NUS/NTU) — Proves excess late-stage Muon logit growth comes from rank-one BF16 FlashAttention rounding errors rather than Muon itself; audit `kernels/rdna3_vk_flashattn_wmma.comp` backward `dS` / softmax precision before Wave 19.
+- [ ] **Sketched-Gradient RLVR Geometry** (`arXiv:2612.47910`, Scale AI Research) — Shows 16-rollout per-prompt policy-gradient SNR is only `0.02–0.20` and confirms group-relative baselines + pass-rate-based rollout allocation beat uniform / high-$k$ `pass@k` weighting; apply pass-rate-aware rollout allocation in Wave 19 RLVR (`scripts/rlvr/`).
+- [ ] **HARP MoE Channel Pruning** (`arXiv:2612.46404`, USTC) — Calibration-free 3-tier hardware-aligned intra-expert width allocator (`+9.2–15.9 pts` MRP over uniform at 50% pruning, `1.13–1.26×` prefill speedup); useful for future VRAM-constrained / retro edge ports of Shale-MoE-1.5B.
 
 ## Wave 18 Active Pretraining & Post-Training Roadmap
 
