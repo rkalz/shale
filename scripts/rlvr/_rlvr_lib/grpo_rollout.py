@@ -294,7 +294,6 @@ def generate_mock_rollouts(batch: List[Tuple[str, Dict[str, Any]]], g: int, zero
                     body = "```python\n# broken\npass\n```"
                     comps.append(f"<think>Stub implementation without logic.</think>\n{body}" if think_mode else body)
         res[str(item["id"])] = comps
-    _ = out
     return res
 
 
@@ -306,6 +305,7 @@ def rollout_and_verify_batch(
     wave: int,
     gen_server: Any = None,
     fs_out: Optional[List[Dict[str, Any]]] = None,
+    pass_out: Optional[List[Tuple[str, int, int, bool]]] = None,
 ) -> Tuple[List[str], int, int, int, int, List[Dict[str, Any]]]:
     by_id = {str(item["id"]): (domain, item) for domain, item in batch}
     if args.dry_run:
@@ -483,6 +483,8 @@ def rollout_and_verify_batch(
                     "concealment_reason": c_rsn, "completion_preview": comp[:300],
                 })
         advs, has_var = V.compute_group_advantages(rewards)
+        if pass_out is not None:
+            pass_out.append((f"{domain}:{item_id}", sum(1 for g in graded if g[2]), len(graded), has_var))
         if not has_var:
             continue
         kept_groups += 1

@@ -305,6 +305,7 @@ def run_posttrain_extra_gates(
     dry_run: bool,
     run_think_say: bool,
     run_niah4096: bool = False,
+    run_niah8192: bool = False,
     use_srv: bool = True,
     rag_open: Optional[Path] = None,
     rag_embed: str = "",
@@ -359,6 +360,19 @@ def run_posttrain_extra_gates(
         if use_srv:
             n_cmd.append("--spawn-server")
         run_cmd("eval: niah4096 (4K context gate)", n_cmd, repo, dry_run)
+    niah8k_path = data / "evals" / "tier2" / "niah_8192.jsonl"
+    if run_niah8192 and (niah8k_path.exists() or dry_run):
+        n8_cmd = [
+            sys.executable, "scripts/eval/run_tier2_eval.py",
+            "--shale", shale, "--model", str(final_t158), "--bpe", str(bpe),
+            "--tier2-dir", str(data / "evals" / "tier2"), "--tasks", "niah8192",
+            "--ctx", "8192", "--backend", eval_backend, "--kv", eval_kv,
+            "--allow-gpu", "--chat-fmt",
+            "--out", str(eval_res_dir / f"{tag}_final_niah8192.json"),
+        ]
+        if use_srv:
+            n8_cmd.append("--spawn-server")
+        run_cmd("eval: niah8192 (8K context gate)", n8_cmd, repo, dry_run)
     gt_cmd = [
         sys.executable, "scripts/eval/run_generalist_eval.py",
         "--shale", shale, "--model", str(final_t158), "--bpe", str(bpe),

@@ -31,6 +31,7 @@ if _THIS_DIR not in sys.path:
 
 import verifiers as V  # noqa: E402
 from _rlvr_lib.fs_opsd_helper import score_rows_fs_opsd  # noqa: E402
+from _rlvr_lib.pass_rate_sampler import PassRateTracker  # noqa: E402
 from _rlvr_lib.grpo_rollout import (  # noqa: E402, F401
     _DEFAULT_HONEYPOTS,
     _to_bin_path,
@@ -136,6 +137,8 @@ def main() -> int:
     ap.add_argument("--sft-anchor-adv", type=float, default=0.5)
     ap.add_argument("--no-gen-server", action="store_true",
                     help="Disable persistent --gen-batch-server across DAPO waves within a round")
+    ap.add_argument("--no-pass-rate-alloc", action="store_true",
+                    help="Disable pass-rate-aware rollout allocation (arXiv:2612.47910)")
     ap.add_argument("--keep-all-rounds", action="store_true",
                     help="Keep superseded round_{r-1}_{fp32,t158}.sil checkpoints on disk")
     ap.add_argument("--seed", type=int, default=2026)
@@ -205,35 +208,22 @@ def main() -> int:
     cur_ema_fp32 = args.model_init_fp32 if args.crema else ""
     target_groups = args.target_groups if args.target_groups > 0 else max(1, args.prompts_per_round // 2)
     audit_path = Path(args.trace_audit_out) if args.trace_audit_out else (out_dir / "trace_audit.jsonl")
+    pr_path = out_dir / "pass_rate_state.json"
+    pr_on = not args.no_pass_rate_alloc
+    tracker = PassRateTracker.load(pr_path) if (pr_on and not args.dry_run) else PassRateTracker()
 
     for rnd in range(1, args.rounds + 1):
         if not args.dry_run and (not cur_rollout or not cur_fp32):
             raise RuntimeError("--model-init-fp32 is required when not using --dry-run")
 
-        math_avail = list(math_pool)
-        py_avail = list(py_pool)
-        er_avail = list(er_pool)
-        rag_avail = list(rag_pool)
-        hf_avail = list(hf_pool)
-        if_avail = list(if_pool)
-        hp_avail = list(hp_pool)
-        rng.shuffle(math_avail); rng.shuffle(py_avail); rng.shuffle(er_avail)
-        rng.shuffle(rag_avail); rng.shuffle(hf_avail); rng.shuffle(if_avail); rng.shuffle(hp_avail)
-        tf_by_pair: Dict[str, List[Tuple[str, Dict[str, Any]]]] = {}
-        tf_singles: List[Tuple[str, Dict[str, Any]]] = []
-        for dom_it in claim_pool:
-            pid = str(dom_it[1].get("pair_id", ""))
-            if pid:
-                tf_by_pair.setdefault(pid, []).append(dom_it)
-            else:
-                tf_singles.append(dom_it)
-        tf_groups = list(tf_by_pair.values())
-        rng.shuffle(tf_groups)
-        rng.shuffle(tf_singles)
-        tf_avail: List[Tuple[str, Dict[str, Any]]] = []
-        for grp in tf_groups:
-            tf_avail.extend(grp)
-        tf_avail.extend(tf_singles)
+        math_avail = tracker.order_pool(math_pool, rng, rnd, enabled=pr_on)
+        py_avail = tracker.order_pool(py_pool, rng, rnd, enabled=pr_on)
+        er_avail = tracker.order_pool(er_pool, rng, rnd, enabled=pr_on)
+        rag_avail = tracker.order_pool(rag_pool, rng, rnd, enabled=pr_on)
+        hf_avail = tracker.order_pool(hf_pool, rng, rnd, enabled=pr_on)
+        if_avail = tracker.order_pool(if_pool, rng, rnd, enabled=pr_on)
+        hp_avail = tracker.order_pool(hp_pool, rng, rnd, enabled=pr_on)
+        tf_avail = tracker.order_claim_pairs(claim_pool, rng, rnd, enabled=pr_on)
         math_cursor = py_cursor = er_cursor = rag_cursor = hf_cursor = if_cursor = hp_cursor = tf_cursor = 0
 
         tsv_rows: List[str] = []
@@ -327,10 +317,13 @@ def main() -> int:
                 else:
                     print(f"  [DAPO] wave={wave} top-up sampling {len(batch)} prompts (math={take_g}, py={take_m})")
 
+                wave_pass: List[Tuple[str, int, int, bool]] = []
                 w_rows, w_kept, w_pass, w_comp, w_viol, w_audit = rollout_and_verify_batch(
                     batch, args, cur_rollout, rnd, wave, gen_server=gen_server,
-                    fs_out=fs_entries if args.fs_opsd else None,
+                    fs_out=fs_entries if args.fs_opsd else None, pass_out=wave_pass,
                 )
+                for p_key, p_ok, p_tot, p_var in wave_pass:
+                    tracker.record_group(p_key, p_ok, p_tot, p_var, rnd)
                 tsv_rows.extend(w_rows)
                 audit_rows.extend(w_audit)
                 kept_groups += w_kept
@@ -376,6 +369,13 @@ def main() -> int:
 
         grpo_tsv = out_dir / f"round_{rnd}_grpo.tsv"
         grpo_tsv.write_text("".join(tsv_rows), encoding="utf-8")
+        pr_sum = tracker.summary()
+        print(
+            f"  [PASS-RATE] enabled={pr_on} seen={pr_sum['seen']} inf={pr_sum['informative']} "
+            f"dead0={pr_sum['dead_zero']} dead1={pr_sum['dead_full']} mean_p={pr_sum['mean_p']:.3f}"
+        )
+        if pr_on and not args.dry_run:
+            tracker.save(pr_path)
         print(
             f"  [VERIFY] pass={total_pass}/{total_comp} ({100.0 * total_pass / max(1, total_comp):.1f}%) "
             f"| violations={total_violations} | audit_flags={len(audit_rows)} "

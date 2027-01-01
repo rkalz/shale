@@ -1,4 +1,5 @@
 #include "bench/bench_internal.h"
+#include "train/muon_toner.h"
 #include "runtime/crosslink.h"
 
 void st_test_moe_and_features(int* failures_out) {
@@ -268,6 +269,9 @@ void st_test_moe_and_features(int* failures_out) {
         int cl_ok = (sil_crosslink_run_ablation_test(0) == 0);
         printf("  [%s] %-34s\n", cl_ok ? "PASS" : "FAIL", "CrossLink frozen-backbone bridge");
         if (!cl_ok) failures++;
+        int tn_ok = (sil_muon_toner_run_ablation_test(0) == 0);
+        printf("  [%s] %-34s\n", tn_ok ? "PASS" : "FAIL", "Toner / MuonT (arXiv:2612.47176)");
+        if (!tn_ok) failures++;
     }
     *failures_out = failures;
 }

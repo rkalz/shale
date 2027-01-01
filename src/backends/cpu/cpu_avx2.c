@@ -92,17 +92,17 @@ static int32_t avx2_forward_token_internal(SilAvx2State* st, int32_t token, int3
             if (L->w1.rows > 0) {
                 int32_t ff = L->w1.rows;
                 if (c->arch_flags & SIL_FLAG_SILU) {
-                    avx2_prepare_input_scratch(st, &L->w1, st->xb);
-                    st->task_w = &L->w1; st->task_pw = P ? &P->w1 : NULL; st->task_x = st->xb; st->task_y = st->hb;
+                    if (L->w1.quant_type == SIL_QUANT_T158) avx2_build_t158_lut_f32(st->xb, d, st->t158_lut);
+                    else if (L->w1.quant_type == SIL_QUANT_Q4_0 && st->fast_vnni) avx2_quantize_x_i8_blocks(st->xb, d, L->w1.padded_cols, st->xq_i8, st->xq_scales, st->xq_sums);
+                    st->task_w = &L->w1; st->task_pw = NULL; st->task_x = st->xb; st->task_y = st->hb;
                     avx2_dispatch_parallel(st, TASK_GEMV);
-                    st->task_w = &L->w3; st->task_pw = P ? &P->w3 : NULL; st->task_y = st->hb2;
+                    st->task_w = &L->w3; st->task_pw = NULL; st->task_y = st->hb2;
                     avx2_dispatch_parallel(st, TASK_GEMV);
                     sil_layer_silu_mul_inplace(st->hb, st->hb2, ff);
                 } else {
-                    avx2_run_gemv(st, &L->w1, P ? &P->w1 : NULL, st->xb, st->hb);
-                    if (L->w3.quant_type == SIL_QUANT_T158 && !st->fast_vnni) avx2_build_t158_lut_f32(st->xb, d, st->t158_lut);
+                    avx2_run_gemv(st, &L->w1, NULL, st->xb, st->hb);
                     for (int i = 0; i < st->num_threads; i++) st->worker_zeros[i] = 0;
-                    st->task_layer = l; st->task_w = &L->w3; st->task_pw = P ? &P->w3 : NULL;
+                    st->task_layer = l; st->task_w = &L->w3; st->task_pw = NULL;
                     avx2_dispatch_parallel(st, TASK_FFN_RELU2_W3);
                     uint64_t zeros = 0;
                     for (int i = 0; i < st->num_threads; i++) zeros += st->worker_zeros[i];
@@ -110,7 +110,7 @@ static int32_t avx2_forward_token_internal(SilAvx2State* st, int32_t token, int3
                     st->ffn_total_count += (uint64_t)ff;
                 }
                 if (c->use_subln && L->rms_sub_ffn) avx2_rmsnorm(st->hb, st->hb, L->rms_sub_ffn, ff, c->rms_eps);
-                avx2_run_gemv(st, &L->w2, P ? &P->w2 : NULL, st->hb, st->moe_tmp);
+                avx2_run_gemv(st, &L->w2, NULL, st->hb, st->moe_tmp);
                 avx2_residual_add(dst, st->moe_tmp, d);
             }
             const SilMoeObserver* obs = st->moe_obs;
@@ -140,29 +140,26 @@ static int32_t avx2_forward_token_internal(SilAvx2State* st, int32_t token, int3
                 const SilMatrix* ew1 = &L->exp_w1[e];
                 const SilMatrix* ew3 = &L->exp_w3[e];
                 const SilMatrix* ew2 = &L->exp_w2[e];
-                const T158Packed32* pw1 = (P && P->ew1) ? &P->ew1[e] : NULL;
-                const T158Packed32* pw3 = (P && P->ew3) ? &P->ew3[e] : NULL;
-                const T158Packed32* pw2 = (P && P->ew2) ? &P->ew2[e] : NULL;
                 int32_t ff = ew1->rows;
                 uint64_t zeros = 0;
                 if (c->arch_flags & SIL_FLAG_SILU) {
-                    avx2_prepare_input_scratch(st, ew1, st->xb);
-                    st->task_w = ew1; st->task_pw = pw1; st->task_x = st->xb; st->task_y = st->hb;
+                    if (ew1->quant_type == SIL_QUANT_T158) avx2_build_t158_lut_f32(st->xb, d, st->t158_lut);
+                    else if (ew1->quant_type == SIL_QUANT_Q4_0 && st->fast_vnni) avx2_quantize_x_i8_blocks(st->xb, d, ew1->padded_cols, st->xq_i8, st->xq_scales, st->xq_sums);
+                    st->task_w = ew1; st->task_pw = NULL; st->task_x = st->xb; st->task_y = st->hb;
                     avx2_dispatch_parallel(st, TASK_GEMV);
-                    st->task_w = ew3; st->task_pw = pw3; st->task_y = st->hb2;
+                    st->task_w = ew3; st->task_pw = NULL; st->task_y = st->hb2;
                     avx2_dispatch_parallel(st, TASK_GEMV);
                     sil_layer_silu_mul_inplace(st->hb, st->hb2, ff);
                 } else {
-                    avx2_run_gemv(st, ew1, pw1, st->xb, st->hb);
-                    if (ew3->quant_type == SIL_QUANT_T158 && !st->fast_vnni) avx2_build_t158_lut_f32(st->xb, d, st->t158_lut);
+                    avx2_run_gemv(st, ew1, NULL, st->xb, st->hb);
                     for (int i = 0; i < st->num_threads; i++) st->worker_zeros[i] = 0;
-                    st->task_layer = l; st->task_w = ew3; st->task_pw = pw3;
+                    st->task_layer = l; st->task_w = ew3; st->task_pw = NULL;
                     avx2_dispatch_parallel(st, TASK_FFN_RELU2_W3);
                     for (int i = 0; i < st->num_threads; i++) zeros += st->worker_zeros[i];
                     st->ffn_zero_count += zeros;
                     st->ffn_total_count += (uint64_t)ff;
                 }
-                avx2_run_gemv(st, ew2, pw2, st->hb, st->moe_tmp);
+                avx2_run_gemv(st, ew2, NULL, st->hb, st->moe_tmp);
                 for (int32_t i = 0; i < d; i++) dst[i] += w * st->moe_tmp[i];
                 if (obs && obs->on_route) {
                     double nsq = 0.0;

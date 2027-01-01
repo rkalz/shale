@@ -117,23 +117,10 @@ SilAvx2State* avx2_state_create_opts(const SilModel* m, int num_threads, int fas
                 avx2_pack_t158_32(&L->wk, &P->wk);
                 avx2_pack_t158_32(&L->wv, &P->wv);
                 avx2_pack_t158_32(&L->wo, &P->wo);
-                if (L->w1.rows > 0) {
+                if (!L->is_moe && L->w1.rows > 0) {
                     avx2_pack_t158_32(&L->w1, &P->w1);
                     avx2_pack_t158_32(&L->w3, &P->w3);
                     avx2_pack_t158_32(&L->w2, &P->w2);
-                }
-                if (L->is_moe) {
-                    int32_t E = m->moe.n_experts;
-                    P->ew1 = (T158Packed32*)calloc((size_t)E, sizeof(T158Packed32));
-                    P->ew3 = (T158Packed32*)calloc((size_t)E, sizeof(T158Packed32));
-                    P->ew2 = (T158Packed32*)calloc((size_t)E, sizeof(T158Packed32));
-                    if (P->ew1 && P->ew3 && P->ew2) {
-                        for (int32_t e = 0; e < E; e++) {
-                            avx2_pack_t158_32(&L->exp_w1[e], &P->ew1[e]);
-                            avx2_pack_t158_32(&L->exp_w3[e], &P->ew3[e]);
-                            avx2_pack_t158_32(&L->exp_w2[e], &P->ew2[e]);
-                        }
-                    }
                 }
             }
             if (!L->is_moe && !(c->arch_flags & SIL_FLAG_SILU) && L->w2.rows > 0 && (size_t)d * (size_t)L->w2.cols <= (64u * 1024u * 1024u)) {

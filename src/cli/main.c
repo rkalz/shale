@@ -1,6 +1,7 @@
 #include "cli/cli_internal.h"
 #include "runtime/rag_embed.h"
 #include "train/train_rag_gate.h"
+#include "train/muon_toner.h"
 #if SIL_HAVE_VULKAN_WMMA && defined(_WIN32)
 #include "backends/vulkan_wmma/vk_emb_train.h"
 #endif
@@ -31,6 +32,7 @@ int main(int argc, char** argv) {
     if (strcmp(argv[1], "--self-test-asm") == 0) {
         return cli_cmd_self_test_asm();
     }
+    if (strcmp(argv[1], "--self-test-toner") == 0) return sil_muon_toner_run_ablation_test(1);
 
     if (strcmp(argv[1], "--self-test-sieve") == 0) {
         return cli_cmd_self_test_sieve();

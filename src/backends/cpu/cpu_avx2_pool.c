@@ -383,7 +383,11 @@ void avx2_prepare_input_scratch(SilAvx2State* st, const SilMatrix* w, const floa
 }
 
 void avx2_run_gemv(SilAvx2State* st, const SilMatrix* w, const T158Packed32* pw, const float* x, float* y) {
-    avx2_prepare_input_scratch(st, w, x);
+    if (w->quant_type == SIL_QUANT_T158 && !(st->fast_vnni && pw && pw->data)) {
+        avx2_build_t158_lut_f32(x, w->cols, st->t158_lut);
+    } else {
+        avx2_prepare_input_scratch(st, w, x);
+    }
     st->task_w = w;
     st->task_pw = pw;
     st->task_x = x;

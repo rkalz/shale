@@ -483,7 +483,7 @@ def main() -> int:
             shale=shale, final_t158=final_t158, bpe=bpe, data=data, eval_res_dir=eval_res_dir,
             tag=tag, eval_backend=args.eval_backend, eval_kv=args.eval_kv, repo=repo,
             dry_run=args.dry_run, run_think_say=not args.no_think_say_gate,
-            run_niah4096=(args.cooldown_seq_len >= 4096), use_srv=use_srv,
+            run_niah4096=(args.cooldown_seq_len >= 4096), run_niah8192=(args.cooldown_seq_len >= 8192), use_srv=use_srv,
             rag_open=rag_open, rag_embed=args.rag_embed, rag_k=3, run_cmd=_run_cmd,
             sft_fp32=sft_fp32, chat_fp32=chat_fp32, think_sft_fp32=Path(f"{think_sft_pfx}_fp32.sil"),
             think_fp32=think_fp32, orpo_data=orpo_data,
