@@ -32,7 +32,7 @@ void cli_print_usage(void) {
            "                 [--tokens 896] [--fit-tokens 512] [--ctx-tokens 256] [--code-dim 768] [--sectors 8] [--span 3] [--ridge 1e-2] [--pre-rope]\n"
            "  --train-bpe <corpus> <out_bpe> [vocab=4096] [max_mb=4]\n"
            "  --build-rag-index <in.txt[,...]> <out.silrag>\n"
-           "  --build-rag-v2 <in.txt[,...]> <embed.silemb> <bpe.silbpe> <out.silrag> [--threads N] [--dim D] [--binary-only] [--ivf]\n"
+           "  --build-rag-v2 <in.txt[,...]> <embed.silemb> <bpe.silbpe> <out.silrag> [--threads N] [--dim D] [--binary-only] [--ivf] [--gpu]\n"
            "  --tokenize-pairs <in.jsonl> <bpe.silbpe> <train.bin> <val.bin> [--max-seq 128] [--val-count 1000]\n"
            "  --train-embedder <train.bin> <val.bin> <out.silemb> [--layers 4] [--d-model 256] [--heads 4] [--iters 2000] [--gpu]\n"
            "  --quantize-embedder <in.silemb> <out_q8.silemb>\n"
@@ -318,19 +318,21 @@ int cli_cmd_score_fs_opsd(int argc, char** argv) {
 
 int cli_cmd_self_test_rag_embed(void) {
     int rc = sil_emb_run_self_test();
-    if (sil_emb_train_self_test() != 0) rc = 1;
-    return rc;
+    return (sil_emb_train_self_test() != 0) ? 1 : rc;
 }
 
 int cli_cmd_build_rag_v2(int argc, char** argv) {
-    int threads = 8, out_dim = 0, store_int8 = 1, build_ivf = 0;
+    int threads = 8, out_dim = 0, store_int8 = 1, build_ivf = 0, use_gpu = 0;
     for (int i = 6; i < argc; i++) {
         if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) threads = atoi(argv[++i]);
         else if (strcmp(argv[i], "--dim") == 0 && i + 1 < argc) out_dim = atoi(argv[++i]);
         else if (strcmp(argv[i], "--binary-only") == 0) store_int8 = 0;
         else if (strcmp(argv[i], "--ivf") == 0) build_ivf = 1;
+        else if (strcmp(argv[i], "--gpu") == 0) use_gpu = 1;
     }
-    return sil_rag_build_v2_mt_ex(argv[2], argv[3], argv[4], argv[5], threads, out_dim, store_int8, build_ivf);
+    return use_gpu
+        ? vk_emb_build_rag_v2(argv[2], argv[3], argv[4], argv[5], threads, out_dim, store_int8, build_ivf, "build/spv")
+        : sil_rag_build_v2_mt_ex(argv[2], argv[3], argv[4], argv[5], threads, out_dim, store_int8, build_ivf);
 }
 
 int cli_cmd_quantize_embedder(const char* in_path, const char* out_path) {
@@ -345,8 +347,7 @@ int cli_cmd_quantize_embedder(const char* in_path, const char* out_path) {
 
 int cli_cmd_rag_query_tsv(int argc, char** argv) {
     int rag_k = 3;
-    const char* emb = NULL;
-    const char* bpe = NULL;
+    const char *emb = NULL, *bpe = NULL;
     for (int i = 5; i < argc; i++) {
         if (strcmp(argv[i], "--rag-k") == 0 && i + 1 < argc) { rag_k = atoi(argv[++i]); if (rag_k < 1) rag_k = 1; }
         else if (strcmp(argv[i], "--rag-embed") == 0 && i + 1 < argc) emb = argv[++i];

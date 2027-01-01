@@ -43,14 +43,20 @@ struct VkEmbCtx {
 
     /* Weights, grads, AdamW moments (FP32) */
     VkEmbBuf w_tok, g_tok, m_tok, v_tok, w_lnf, g_lnf, m_lnf, v_lnf;
-    VkEmbBuf *w_ln1, *w_wq, *w_wk, *w_wv, *w_wo, *w_ln2, *w_w1, *w_w3, *w_w2;
-    VkEmbBuf *g_ln1, *g_wq, *g_wk, *g_wv, *g_wo, *g_ln2, *g_w1, *g_w3, *g_w2;
-    VkEmbBuf *m_ln1, *m_wq, *m_wk, *m_wv, *m_wo, *m_ln2, *m_w1, *m_w3, *m_w2;
-    VkEmbBuf *v_ln1, *v_wq, *v_wk, *v_wv, *v_wo, *v_ln2, *v_w1, *v_w3, *v_w2;
+    VkEmbBuf *w_ln1 = nullptr, *w_wq = nullptr, *w_wk = nullptr, *w_wv = nullptr, *w_wo = nullptr;
+    VkEmbBuf *w_ln2 = nullptr, *w_w1 = nullptr, *w_w3 = nullptr, *w_w2 = nullptr;
+    VkEmbBuf *g_ln1 = nullptr, *g_wq = nullptr, *g_wk = nullptr, *g_wv = nullptr, *g_wo = nullptr;
+    VkEmbBuf *g_ln2 = nullptr, *g_w1 = nullptr, *g_w3 = nullptr, *g_w2 = nullptr;
+    VkEmbBuf *m_ln1 = nullptr, *m_wq = nullptr, *m_wk = nullptr, *m_wv = nullptr, *m_wo = nullptr;
+    VkEmbBuf *m_ln2 = nullptr, *m_w1 = nullptr, *m_w3 = nullptr, *m_w2 = nullptr;
+    VkEmbBuf *v_ln1 = nullptr, *v_wq = nullptr, *v_wk = nullptr, *v_wv = nullptr, *v_wo = nullptr;
+    VkEmbBuf *v_ln2 = nullptr, *v_w1 = nullptr, *v_w3 = nullptr, *v_w2 = nullptr;
 
     /* Per-layer forward activation caches */
-    VkEmbBuf *a_xin, *a_nx1, *a_inv1, *a_qr, *a_kr, *a_qinv, *a_kinv, *a_q, *a_k, *a_v;
-    VkEmbBuf *a_p, *a_ao, *a_xmid, *a_nx2, *a_inv2, *a_g1, *a_g3, *a_glu;
+    VkEmbBuf *a_xin = nullptr, *a_nx1 = nullptr, *a_inv1 = nullptr, *a_qr = nullptr, *a_kr = nullptr;
+    VkEmbBuf *a_qinv = nullptr, *a_kinv = nullptr, *a_q = nullptr, *a_k = nullptr, *a_v = nullptr;
+    VkEmbBuf *a_p = nullptr, *a_ao = nullptr, *a_xmid = nullptr, *a_nx2 = nullptr, *a_inv2 = nullptr;
+    VkEmbBuf *a_g1 = nullptr, *a_g3 = nullptr, *a_glu = nullptr;
     VkEmbBuf a_xout, a_xfin, a_finv, a_vec, a_nrm, a_dvec, a_tok_ids, a_seq_lens;
 
     /* Scratch & WMMA FP16 staging */
@@ -60,13 +66,13 @@ struct VkEmbCtx {
     bool init_device(const char* spv_dir);
     bool alloc_buf(VkEmbBuf& b, VkDeviceSize sz, bool host_visible = false);
     void free_buf(VkEmbBuf& b);
-    bool alloc_model(const SilEmbHeader& h, int max_seq_cnt);
+    bool alloc_model(const SilEmbHeader& h, int max_seq_cnt, bool infer_only = false);
     void free_model();
 
     bool upload_f32(VkEmbBuf& dst, const float* src, size_t n);
     bool download_f32(const VkEmbBuf& src, float* dst, size_t n);
     bool upload_u32(VkEmbBuf& dst, const uint32_t* src, size_t n);
-    bool sync_model_to_gpu(const SilEmbModel* m);
+    bool sync_model_to_gpu(const SilEmbModel* m, bool infer_only = false);
     bool sync_model_from_gpu(SilEmbModel* m);
 
     void begin_cmd();

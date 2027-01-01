@@ -189,6 +189,9 @@ int32_t  rag_find_term(const SilRagIndex* idx, const char* tok, size_t len, uint
 int32_t  rag_find_term_flat(const SilRagIndex* idx, const char* tok, size_t len);
 int      rag_append_file(const char* path, char** buf_io, size_t* len_io, size_t* cap_io, int add_sep);
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 /* rag_io.c */
 size_t       uleb128_encode(uint32_t v, uint8_t* out);
 uint32_t     uleb128_decode(const uint8_t* buf, size_t buf_len, size_t* pos_io);
@@ -201,6 +204,9 @@ int          rag_write_v1_or_v2_ex(const SilRagIndex* idx, const char* path,
 int          sil_rag_upgrade_v1_to_v2_ivf(const char* src_path, const char* dst_path,
                                           const uint64_t* bin_vecs, const int8_t* int8_vecs,
                                           const float* int8_scales, int dim, uint32_t rrf_k, int build_ivf);
+#ifdef __cplusplus
+}
+#endif
 
 /* rag_stream.c */
 int      rag_fseek64(FILE* f, uint64_t off);

@@ -10,6 +10,7 @@
 #include "core/platform.h"
 #include "runtime/rag_internal.h"
 #include "runtime/rag_embed.h"
+#include "runtime/rag_embed_q8.h"
 #include "runtime/rag_hybrid.h"
 
 #include <stdint.h>
@@ -339,11 +340,13 @@ static inline int sil_rag_query_tsv_hybrid(const char* index_path, const char* i
     if (!emb_path || !emb_path[0]) return sil_rag_query_tsv(index_path, in_tsv, out_tsv, top_k);
     SilRagIndex* idx = sil_rag_load(index_path);
     SilEmbModel* emb = sil_emb_load(emb_path);
+    SilEmbQ8Stream* emb_q8 = emb ? NULL : sil_emb_q8_open_stream(emb_path);
     SilBpe* bpe = bpe_path ? bpe_load(bpe_path) : NULL;
-    if (!idx || !emb || !bpe) {
+    if (!idx || (!emb && !emb_q8) || !bpe) {
         fprintf(stderr, "[RAG-HYBRID-TSV] Failed to load index, embedder, or BPE.\n");
         if (bpe) bpe_free(bpe);
         if (emb) sil_emb_free(emb);
+        if (emb_q8) sil_emb_q8_free(emb_q8);
         if (idx) sil_rag_free(idx);
         return -1;
     }
@@ -352,10 +355,11 @@ static inline int sil_rag_query_tsv_hybrid(const char* index_path, const char* i
     if (!fin || !fout) {
         if (fin) fclose(fin);
         if (fout) fclose(fout);
-        bpe_free(bpe); sil_emb_free(emb); sil_rag_free(idx);
+        bpe_free(bpe); sil_emb_free(emb); sil_emb_q8_free(emb_q8); sil_rag_free(idx);
         return -1;
     }
     char line[16384], ctx[4096];
+    float qv[2048];
     int rows = 0;
     while (fgets(line, (int)sizeof(line), fin)) {
         size_t len = strlen(line);
@@ -366,7 +370,14 @@ static inline int sil_rag_query_tsv_hybrid(const char* index_path, const char* i
         int hits = 0;
         ctx[0] = '\0';
         if (!sil_rag_should_skip_query(tab + 1)) {
-            hits = sil_rag_query_auto(idx, emb, bpe, tab + 1, top_k, ctx, sizeof(ctx));
+            if (emb) {
+                hits = sil_rag_query_auto(idx, emb, bpe, tab + 1, top_k, ctx, sizeof(ctx));
+            } else if (emb_q8 && emb_q8->hdr.d_model > 0 && emb_q8->hdr.d_model <= 2048 &&
+                       sil_emb_q8_encode_text(emb_q8, bpe, tab + 1, qv) == 0) {
+                hits = sil_rag_query_hybrid(idx, tab + 1, qv, emb_q8->hdr.d_model, top_k, ctx, sizeof(ctx));
+            } else {
+                hits = sil_rag_query(idx, tab + 1, top_k, ctx, sizeof(ctx));
+            }
         }
         fprintf(fout, "%s\t%d\t", line, hits);
         for (const char* p = ctx; *p; p++) {
@@ -382,7 +393,7 @@ static inline int sil_rag_query_tsv_hybrid(const char* index_path, const char* i
     int ferr = ferror(fout);
     fclose(fin);
     if (fclose(fout) != 0) ferr = 1;
-    bpe_free(bpe); sil_emb_free(emb); sil_rag_free(idx);
+    bpe_free(bpe); sil_emb_free(emb); sil_emb_q8_free(emb_q8); sil_rag_free(idx);
     printf("[RAG-HYBRID] Queried %d rows from %s -> %s (top-k=%d)\n", rows, in_tsv, out_tsv, top_k);
     return ferr ? -1 : 0;
 }

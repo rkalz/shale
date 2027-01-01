@@ -65,6 +65,7 @@ int cli_cmd_train(int argc, char** argv) {
         int32_t moe_pe_steps = 0;
         float custom_lr = -1.0f;
         float custom_min_lr = -1.0f;
+        float custom_wd = -1.0f;
         for (int i = 5; i < argc; i++) {
             if (strcmp(argv[i], "--size") == 0 && i + 1 < argc) {
                 const char* sz = argv[++i];
@@ -86,7 +87,7 @@ int cli_cmd_train(int argc, char** argv) {
             else if (strcmp(argv[i], "--seq-len") == 0 && i + 1 < argc) {
                 seq_len = atoi(argv[++i]);
                 if (seq_len < 16) seq_len = 16;
-                if (seq_len > 4096) seq_len = 4096;
+                if (seq_len > 16384) seq_len = 16384;
             }
             else if (strcmp(argv[i], "--grad-accum") == 0 && i + 1 < argc) {
                 grad_accum = atoi(argv[++i]);
@@ -135,11 +136,12 @@ int cli_cmd_train(int argc, char** argv) {
             else if (strcmp(argv[i], "--eval-corpus") == 0 && i + 1 < argc) { eval_corpus = argv[++i]; }
             else if (strcmp(argv[i], "--lr") == 0 && i + 1 < argc) { custom_lr = (float)atof(argv[++i]); }
             else if (strcmp(argv[i], "--min-lr") == 0 && i + 1 < argc) { custom_min_lr = (float)atof(argv[++i]); }
+            else if (strcmp(argv[i], "--wd") == 0 && i + 1 < argc) { custom_wd = (float)atof(argv[++i]); }
             else if (strcmp(argv[i], "--max-train-mb") == 0 && i + 1 < argc) { max_train_mb = atoi(argv[++i]); }
             else if (strcmp(argv[i], "--max-seq") == 0 && i + 1 < argc) {
                 max_seq = atoi(argv[++i]);
                 if (max_seq < 128) max_seq = 128;
-                if (max_seq > 4096) max_seq = 4096;
+                if (max_seq > 16384) max_seq = 16384;
             }
             else if (strcmp(argv[i], "--resume") == 0 && i + 1 < argc) { resume_path = argv[++i]; }
             else if (strcmp(argv[i], "--init-from") == 0 && i + 1 < argc) { init_path = argv[++i]; }
@@ -286,7 +288,7 @@ int cli_cmd_train(int argc, char** argv) {
         opts.steps        = steps;
         opts.lr           = (custom_lr > 0.0f) ? custom_lr : def_lr;
         opts.min_lr       = (custom_min_lr > 0.0f) ? custom_min_lr : (opts.lr * 0.1f);
-        opts.weight_decay = 0.01f;
+        opts.weight_decay = (custom_wd >= 0.0f) ? custom_wd : 0.01f;
         opts.grad_clip    = 1.0f;
         opts.qat_t158     = qat;
         opts.qat_after    = qat_after;

@@ -186,6 +186,7 @@ static inline SilEmbModel* sil_emb_load(const char* path) {
     SilEmbHeader h;
     if (fread(&h, 1, sizeof(h), f) != sizeof(h) ||
         h.magic != SIL_EMB_MAGIC || h.version != SIL_EMB_VERSION ||
+        (h.flags & SIL_EMB_FLAG_INT8) ||
         h.n_layers <= 0 || h.d_model <= 0 || h.n_heads <= 0 ||
         h.head_dim <= 0 || h.n_heads * h.head_dim != h.d_model ||
         h.d_ff <= 0 || h.vocab_size <= 0 || h.max_seq <= 0) {

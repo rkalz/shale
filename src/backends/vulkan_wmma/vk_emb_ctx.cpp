@@ -122,7 +122,7 @@ static void emb_del_arr(VkEmbCtx* c, VkEmbBuf*& p, int L) {
     delete[] p; p = nullptr;
 }
 
-bool VkEmbCtx::alloc_model(const SilEmbHeader& h, int max_sc) {
+bool VkEmbCtx::alloc_model(const SilEmbHeader& h, int max_sc, bool infer_only) {
     L = h.n_layers; d = h.d_model; ff = h.d_ff; nh = h.n_heads; hd = h.head_dim;
     V = h.vocab_size; S = h.max_seq; max_seq_cnt = max_sc;
     eps = h.rms_eps; rope_theta = (h.rope_theta > 0.0f) ? h.rope_theta : 10000.0f;
@@ -145,31 +145,43 @@ bool VkEmbCtx::alloc_model(const SilEmbHeader& h, int max_sc) {
     if (sz_fd > max_h) max_h = sz_fd;
     if (sz_dd > max_h) max_h = sz_dd;
 
-    alloc_buf(w_tok, sz_tok, true); alloc_buf(g_tok, sz_tok); alloc_buf(m_tok, sz_tok); alloc_buf(v_tok, sz_tok);
-    alloc_buf(w_lnf, sz_d, true); alloc_buf(g_lnf, sz_d); alloc_buf(m_lnf, sz_d); alloc_buf(v_lnf, sz_d);
+    alloc_buf(w_tok, sz_tok, true);
+    alloc_buf(w_lnf, sz_d, true);
+    if (!infer_only) {
+        alloc_buf(g_tok, sz_tok); alloc_buf(m_tok, sz_tok); alloc_buf(v_tok, sz_tok);
+        alloc_buf(g_lnf, sz_d); alloc_buf(m_lnf, sz_d); alloc_buf(v_lnf, sz_d);
+    }
     w_ln1 = emb_new_arr(L); w_wq = emb_new_arr(L); w_wk = emb_new_arr(L); w_wv = emb_new_arr(L); w_wo = emb_new_arr(L);
     w_ln2 = emb_new_arr(L); w_w1 = emb_new_arr(L); w_w3 = emb_new_arr(L); w_w2 = emb_new_arr(L);
-    g_ln1 = emb_new_arr(L); g_wq = emb_new_arr(L); g_wk = emb_new_arr(L); g_wv = emb_new_arr(L); g_wo = emb_new_arr(L);
-    g_ln2 = emb_new_arr(L); g_w1 = emb_new_arr(L); g_w3 = emb_new_arr(L); g_w2 = emb_new_arr(L);
-    m_ln1 = emb_new_arr(L); m_wq = emb_new_arr(L); m_wk = emb_new_arr(L); m_wv = emb_new_arr(L); m_wo = emb_new_arr(L);
-    m_ln2 = emb_new_arr(L); m_w1 = emb_new_arr(L); m_w3 = emb_new_arr(L); m_w2 = emb_new_arr(L);
-    v_ln1 = emb_new_arr(L); v_wq = emb_new_arr(L); v_wk = emb_new_arr(L); v_wv = emb_new_arr(L); v_wo = emb_new_arr(L);
-    v_ln2 = emb_new_arr(L); v_w1 = emb_new_arr(L); v_w3 = emb_new_arr(L); v_w2 = emb_new_arr(L);
+    if (!infer_only) {
+        g_ln1 = emb_new_arr(L); g_wq = emb_new_arr(L); g_wk = emb_new_arr(L); g_wv = emb_new_arr(L); g_wo = emb_new_arr(L);
+        g_ln2 = emb_new_arr(L); g_w1 = emb_new_arr(L); g_w3 = emb_new_arr(L); g_w2 = emb_new_arr(L);
+        m_ln1 = emb_new_arr(L); m_wq = emb_new_arr(L); m_wk = emb_new_arr(L); m_wv = emb_new_arr(L); m_wo = emb_new_arr(L);
+        m_ln2 = emb_new_arr(L); m_w1 = emb_new_arr(L); m_w3 = emb_new_arr(L); m_w2 = emb_new_arr(L);
+        v_ln1 = emb_new_arr(L); v_wq = emb_new_arr(L); v_wk = emb_new_arr(L); v_wv = emb_new_arr(L); v_wo = emb_new_arr(L);
+        v_ln2 = emb_new_arr(L); v_w1 = emb_new_arr(L); v_w3 = emb_new_arr(L); v_w2 = emb_new_arr(L);
+    }
     a_xin = emb_new_arr(L); a_nx1 = emb_new_arr(L); a_inv1 = emb_new_arr(L);
     a_qr = emb_new_arr(L); a_kr = emb_new_arr(L); a_qinv = emb_new_arr(L); a_kinv = emb_new_arr(L);
     a_q = emb_new_arr(L); a_k = emb_new_arr(L); a_v = emb_new_arr(L);
     a_p = emb_new_arr(L); a_ao = emb_new_arr(L); a_xmid = emb_new_arr(L);
     a_nx2 = emb_new_arr(L); a_inv2 = emb_new_arr(L); a_g1 = emb_new_arr(L); a_g3 = emb_new_arr(L); a_glu = emb_new_arr(L);
     for (int l = 0; l < L && !alloc_failed; l++) {
-        alloc_buf(w_ln1[l], sz_d, true); alloc_buf(g_ln1[l], sz_d); alloc_buf(m_ln1[l], sz_d); alloc_buf(v_ln1[l], sz_d);
-        alloc_buf(w_wq[l], sz_dd, true); alloc_buf(g_wq[l], sz_dd); alloc_buf(m_wq[l], sz_dd); alloc_buf(v_wq[l], sz_dd);
-        alloc_buf(w_wk[l], sz_dd, true); alloc_buf(g_wk[l], sz_dd); alloc_buf(m_wk[l], sz_dd); alloc_buf(v_wk[l], sz_dd);
-        alloc_buf(w_wv[l], sz_dd, true); alloc_buf(g_wv[l], sz_dd); alloc_buf(m_wv[l], sz_dd); alloc_buf(v_wv[l], sz_dd);
-        alloc_buf(w_wo[l], sz_dd, true); alloc_buf(g_wo[l], sz_dd); alloc_buf(m_wo[l], sz_dd); alloc_buf(v_wo[l], sz_dd);
-        alloc_buf(w_ln2[l], sz_d, true); alloc_buf(g_ln2[l], sz_d); alloc_buf(m_ln2[l], sz_d); alloc_buf(v_ln2[l], sz_d);
-        alloc_buf(w_w1[l], sz_fd, true); alloc_buf(g_w1[l], sz_fd); alloc_buf(m_w1[l], sz_fd); alloc_buf(v_w1[l], sz_fd);
-        alloc_buf(w_w3[l], sz_fd, true); alloc_buf(g_w3[l], sz_fd); alloc_buf(m_w3[l], sz_fd); alloc_buf(v_w3[l], sz_fd);
-        alloc_buf(w_w2[l], sz_fd, true); alloc_buf(g_w2[l], sz_fd); alloc_buf(m_w2[l], sz_fd); alloc_buf(v_w2[l], sz_fd);
+        alloc_buf(w_ln1[l], sz_d, true); alloc_buf(w_wq[l], sz_dd, true);
+        alloc_buf(w_wk[l], sz_dd, true); alloc_buf(w_wv[l], sz_dd, true); alloc_buf(w_wo[l], sz_dd, true);
+        alloc_buf(w_ln2[l], sz_d, true); alloc_buf(w_w1[l], sz_fd, true);
+        alloc_buf(w_w3[l], sz_fd, true); alloc_buf(w_w2[l], sz_fd, true);
+        if (!infer_only) {
+            alloc_buf(g_ln1[l], sz_d); alloc_buf(m_ln1[l], sz_d); alloc_buf(v_ln1[l], sz_d);
+            alloc_buf(g_wq[l], sz_dd); alloc_buf(m_wq[l], sz_dd); alloc_buf(v_wq[l], sz_dd);
+            alloc_buf(g_wk[l], sz_dd); alloc_buf(m_wk[l], sz_dd); alloc_buf(v_wk[l], sz_dd);
+            alloc_buf(g_wv[l], sz_dd); alloc_buf(m_wv[l], sz_dd); alloc_buf(v_wv[l], sz_dd);
+            alloc_buf(g_wo[l], sz_dd); alloc_buf(m_wo[l], sz_dd); alloc_buf(v_wo[l], sz_dd);
+            alloc_buf(g_ln2[l], sz_d); alloc_buf(m_ln2[l], sz_d); alloc_buf(v_ln2[l], sz_d);
+            alloc_buf(g_w1[l], sz_fd); alloc_buf(m_w1[l], sz_fd); alloc_buf(v_w1[l], sz_fd);
+            alloc_buf(g_w3[l], sz_fd); alloc_buf(m_w3[l], sz_fd); alloc_buf(v_w3[l], sz_fd);
+            alloc_buf(g_w2[l], sz_fd); alloc_buf(m_w2[l], sz_fd); alloc_buf(v_w2[l], sz_fd);
+        }
         alloc_buf(a_xin[l], sz_bsd); alloc_buf(a_nx1[l], sz_bsd); alloc_buf(a_inv1[l], sz_bs);
         alloc_buf(a_qr[l], sz_bsd); alloc_buf(a_kr[l], sz_bsd); alloc_buf(a_qinv[l], sz_bsh); alloc_buf(a_kinv[l], sz_bsh);
         alloc_buf(a_q[l], sz_bsd); alloc_buf(a_k[l], sz_bsd); alloc_buf(a_v[l], sz_bsd);
@@ -180,17 +192,19 @@ bool VkEmbCtx::alloc_model(const SilEmbHeader& h, int max_sc) {
     alloc_buf(a_xout, sz_bsd); alloc_buf(a_xfin, sz_bsd); alloc_buf(a_finv, sz_bs);
     alloc_buf(a_vec, (VkDeviceSize)max_sc * d * 4, true);
     alloc_buf(a_nrm, (VkDeviceSize)max_sc * 4);
-    alloc_buf(a_dvec, (VkDeviceSize)max_sc * d * 4, true);
     alloc_buf(a_tok_ids, (VkDeviceSize)bs_pad * 4, true);
     alloc_buf(a_seq_lens, (VkDeviceSize)max_sc * 4, true);
-    alloc_buf(t_dx, sz_bsd); alloc_buf(t_dxp, sz_bsd); alloc_buf(t_drow, sz_bsh);
-    alloc_buf(t_dq, sz_bsd); alloc_buf(t_dk, sz_bsd); alloc_buf(t_dv, sz_bsd);
-    alloc_buf(t_dqr, sz_bsd); alloc_buf(t_dkr, sz_bsd);
-    alloc_buf(t_dnx, sz_bsd); alloc_buf(t_dao, sz_bsd);
-    alloc_buf(t_dglu, sz_bsff); alloc_buf(t_dg1, sz_bsff); alloc_buf(t_dg3, sz_bsff);
+    if (!infer_only) {
+        alloc_buf(a_dvec, (VkDeviceSize)max_sc * d * 4, true);
+        alloc_buf(t_dx, sz_bsd); alloc_buf(t_dxp, sz_bsd); alloc_buf(t_drow, sz_bsh);
+        alloc_buf(t_dq, sz_bsd); alloc_buf(t_dk, sz_bsd); alloc_buf(t_dv, sz_bsd);
+        alloc_buf(t_dqr, sz_bsd); alloc_buf(t_dkr, sz_bsd);
+        alloc_buf(t_dnx, sz_bsd); alloc_buf(t_dao, sz_bsd);
+        alloc_buf(t_dglu, sz_bsff); alloc_buf(t_dg1, sz_bsff); alloc_buf(t_dg3, sz_bsff);
+        alloc_buf(s_partials, 256u * 256u * 4u);
+        alloc_buf(s_gsum, 256u * 4u, true);
+    }
     alloc_buf(h_a, max_h); alloc_buf(h_b, max_h);
-    alloc_buf(s_partials, 256u * 256u * 4u);
-    alloc_buf(s_gsum, 256u * 4u, true);
     alloc_buf(s_dummy, 256u);
     return !alloc_failed;
 }
@@ -234,7 +248,7 @@ bool VkEmbCtx::upload_u32(VkEmbBuf& dst, const uint32_t* src, size_t n) {
     memcpy(dst.mapped, src, n * 4u); return true;
 }
 
-bool VkEmbCtx::sync_model_to_gpu(const SilEmbModel* m) {
+bool VkEmbCtx::sync_model_to_gpu(const SilEmbModel* m, bool infer_only) {
     size_t dd = (size_t)d * d, fd = (size_t)ff * d;
     bool ok = upload_f32(w_tok, m->tok_emb, (size_t)V * d) && upload_f32(w_lnf, m->ln_f, (size_t)d);
     for (int l = 0; l < L && ok; l++) {
@@ -249,6 +263,7 @@ bool VkEmbCtx::sync_model_to_gpu(const SilEmbModel* m) {
         ok &= upload_f32(w_w2[l], m->w2 + (size_t)l * fd, fd);
     }
     if (!ok) return false;
+    if (infer_only) return true;
     uint32_t du = (uint32_t)d, fu = (uint32_t)ff, ddu = du * du, fdu = fu * du;
     begin_cmd();
     d_zero(m_tok.buf, (uint32_t)V * du); d_zero(v_tok.buf, (uint32_t)V * du);
