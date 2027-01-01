@@ -1,5 +1,6 @@
 #include "cli/cli_internal.h"
 #include "runtime/rag_embed.h"
+#include "train/train_rag_gate.h"
 #if SIL_HAVE_VULKAN_WMMA && defined(_WIN32)
 #include "backends/vulkan_wmma/vk_emb_train.h"
 #endif
@@ -78,6 +79,7 @@ int main(int argc, char** argv) {
     if (strcmp(argv[1], "--build-rag-v2") == 0 && argc >= 6) return cli_cmd_build_rag_v2(argc, argv);
     if (strcmp(argv[1], "--tokenize-pairs") == 0 && argc >= 6) return cli_cmd_tokenize_pairs(argc, argv);
     if (strcmp(argv[1], "--train-embedder") == 0 && argc >= 5) return cli_cmd_train_embedder(argc, argv);
+    if (strcmp(argv[1], "--train-rag-gate") == 0 && argc >= 6) return sil_rag_gate_train_cli(argc, argv);
     if (strcmp(argv[1], "--quantize-embedder") == 0 && argc >= 4) return cli_cmd_quantize_embedder(argv[2], argv[3]);
     if (strcmp(argv[1], "--rag-query-tsv") == 0 && argc >= 5) return cli_cmd_rag_query_tsv(argc, argv);
 
@@ -275,6 +277,7 @@ int main(int argc, char** argv) {
             else if (strcmp(argv[i], "--ctx") == 0 && i + 1 < argc) scfg.ctx_override = atoi(argv[++i]);
             else if (strcmp(argv[i], "--rag") == 0 && i + 1 < argc) scfg.rag_path = argv[++i];
             else if (strcmp(argv[i], "--rag-embed") == 0 && i + 1 < argc) scfg.rag_embed_path = argv[++i];
+            else if (strcmp(argv[i], "--rag-gate") == 0 && i + 1 < argc) scfg.rag_gate_path = argv[++i];
             else if (strcmp(argv[i], "--rag-k") == 0 && i + 1 < argc) { scfg.rag_k = atoi(argv[++i]); if (scfg.rag_k < 1) scfg.rag_k = 1; }
             else if (strcmp(argv[i], "--fast-int8") == 0) scfg.fast_int8 = 1;
             else if (strcmp(argv[i], "--model-id") == 0 && i + 1 < argc) scfg.model_id = argv[++i];

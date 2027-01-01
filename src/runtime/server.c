@@ -276,13 +276,16 @@ int sil_serve_run(const SilServeConfig* cfg) {
         }
     }
 
+    SilRagGate* rag_gate = rag_emb ? sil_rag_gate_load_for_embedder(cfg->rag_gate_path, cfg->rag_embed_path) : NULL;
+
     SrvState st;
     memset(&st, 0, sizeof(st));
-    st.m       = m;
-    st.bpe     = bpe;
-    st.eng     = eng;
-    st.rag     = rag;
-    st.rag_emb = rag_emb;
+    st.m        = m;
+    st.bpe      = bpe;
+    st.eng      = eng;
+    st.rag      = rag;
+    st.rag_emb  = rag_emb;
+    st.rag_gate = rag_gate;
     st.kv_name = srv_kv_name(cfg->kv_type);
     st.V       = m->cfg.vocab_size;
     st.max_seq = m->cfg.max_seq_len;
@@ -303,6 +306,7 @@ int sil_serve_run(const SilServeConfig* cfg) {
         free(st.kv_toks); free(st.ptoks); free(st.history);
         free(st.logits); free(st.first_logits); free(st.work_logits);
         free(st.probs); free(st.cands);
+        if (rag_gate) sil_rag_gate_free(rag_gate);
         if (rag_emb) sil_emb_free(rag_emb);
         if (rag) sil_rag_free(rag);
         sil_engine_free(eng);
@@ -363,9 +367,10 @@ int sil_serve_run(const SilServeConfig* cfg) {
         return 1;
     }
 
-    printf("[SHALE-SERVE] Listening on http://%s:%d | model=%s | backend=%s | kv=%s | ctx=%d | rag=%d | emb=%d\n",
+    printf("[SHALE-SERVE] Listening on http://%s:%d | model=%s | backend=%s | kv=%s | ctx=%d | rag=%d | emb=%d | gate=%s\n",
            host, port, st.model_id, sil_engine_name(eng), st.kv_name, st.max_seq,
-           rag ? sil_rag_doc_count(rag) : 0, rag_emb ? rag_emb->hdr.d_model : 0);
+           rag ? sil_rag_doc_count(rag) : 0, rag_emb ? rag_emb->hdr.d_model : 0,
+           rag_gate ? "on" : "off");
     fflush(stdout);
 
     SrvBuf body;
@@ -430,6 +435,7 @@ int sil_serve_run(const SilServeConfig* cfg) {
     free(st.kv_toks); free(st.ptoks); free(st.history);
     free(st.logits); free(st.first_logits); free(st.work_logits);
     free(st.probs); free(st.cands);
+    if (rag_gate) sil_rag_gate_free(rag_gate);
     if (rag_emb) sil_emb_free(rag_emb);
     if (rag) sil_rag_free(rag);
     sil_engine_free(eng);

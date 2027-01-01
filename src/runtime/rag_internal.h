@@ -213,17 +213,19 @@ int      rag_fseek64(FILE* f, uint64_t off);
 int      sil_rag_stream_hybrid_fuse(const SilRagIndex* idx, const float* q_vec,
                                     const int32_t* bm_ids, const float* bm_sc, int nb,
                                     float bm25_w, float alpha, float tau_rescue, float rescue_w,
+                                    float bm25_cos_floor, float dense_cos_floor,
                                     uint32_t rrf_k, int use_rrf,
                                     int out_k, int32_t* out_ids, float* out_scores);
 
 /* rag_rerank.c */
 int      rag_elev_cmp(const void* a, const void* b);
 int      rag_hit_cmp_desc(const void* a, const void* b);
+int      rag_is_def_query(const char* query);
 float    rag_title_boost(const RagTokList* raw_q,
                          const char* hdr_buf, size_t hdr_len,
                          const RagTokList* qtoks, const float* qidf2,
                          float tot_idf2, float doc_cov, int n_q_terms,
-                         float* out_title_prec);
+                         int is_def_q, float* out_title_prec);
 int      rag_contains_doc(const int32_t* ids, int n, int32_t d);
 int      rag_doc_matches_any(const SilRagIndex* idx, int32_t doc_id, const RagTokList* req);
 void     rag_select_diverse(const SilRagIndex* idx, const RagHit* pool, int np,

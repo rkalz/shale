@@ -76,6 +76,10 @@ class TestFuzzConversations(unittest.TestCase):
         self.assertIn("math_marker_bleed", FC.detect_bugs("Pick teal.\n#### teal", "Pick a random color", [], 0, {}))
         self.assertNotIn("math_marker_bleed", FC.detect_bugs("6 * 7 = 42.\n#### 42", "Calculate 6 * 7", [], 0, {}))
 
+    def test_mojibake_allows_valid_latin_diacritics(self) -> None:
+        self.assertNotIn("non_ascii_mojibake", FC.detect_bugs("Battle of Mission Santa Inés and Rémy.", "Tell me more", [], 0, {}))
+        self.assertIn("non_ascii_mojibake", FC.detect_bugs("Mission Santa InÃ©s", "Tell me more", [], 0, {}))
+
     def test_all_six_organic_tracks_present(self) -> None:
         org = build_organic_conversations()
         tracks = {c["track"] for c in org}

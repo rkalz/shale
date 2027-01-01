@@ -11,6 +11,7 @@
 #include "runtime/rag_internal.h"
 #include "runtime/rag_embed.h"
 #include "runtime/rag_embed_q8.h"
+#include "runtime/rag_gate.h"
 #include "runtime/rag_hybrid.h"
 
 #include <stdint.h>
@@ -342,8 +343,10 @@ static inline int sil_rag_query_tsv_hybrid(const char* index_path, const char* i
     SilEmbModel* emb = sil_emb_load(emb_path);
     SilEmbQ8Stream* emb_q8 = emb ? NULL : sil_emb_q8_open_stream(emb_path);
     SilBpe* bpe = bpe_path ? bpe_load(bpe_path) : NULL;
+    SilRagGate* gate = (emb || emb_q8) ? sil_rag_gate_load_for_embedder(NULL, emb_path) : NULL;
     if (!idx || (!emb && !emb_q8) || !bpe) {
         fprintf(stderr, "[RAG-HYBRID-TSV] Failed to load index, embedder, or BPE.\n");
+        if (gate) sil_rag_gate_free(gate);
         if (bpe) bpe_free(bpe);
         if (emb) sil_emb_free(emb);
         if (emb_q8) sil_emb_q8_free(emb_q8);
@@ -355,11 +358,12 @@ static inline int sil_rag_query_tsv_hybrid(const char* index_path, const char* i
     if (!fin || !fout) {
         if (fin) fclose(fin);
         if (fout) fclose(fout);
+        if (gate) sil_rag_gate_free(gate);
         bpe_free(bpe); sil_emb_free(emb); sil_emb_q8_free(emb_q8); sil_rag_free(idx);
         return -1;
     }
     char line[16384], ctx[4096];
-    float qv[2048];
+    float qv[2048], gp[2];
     int rows = 0;
     while (fgets(line, (int)sizeof(line), fin)) {
         size_t len = strlen(line);
@@ -369,15 +373,23 @@ static inline int sil_rag_query_tsv_hybrid(const char* index_path, const char* i
         *tab = '\0';
         int hits = 0;
         ctx[0] = '\0';
-        if (!sil_rag_should_skip_query(tab + 1)) {
-            if (emb) {
-                hits = sil_rag_query_auto(idx, emb, bpe, tab + 1, top_k, ctx, sizeof(ctx));
-            } else if (emb_q8 && emb_q8->hdr.d_model > 0 && emb_q8->hdr.d_model <= 2048 &&
-                       sil_emb_q8_encode_text(emb_q8, bpe, tab + 1, qv) == 0) {
-                hits = sil_rag_query_hybrid(idx, tab + 1, qv, emb_q8->hdr.d_model, top_k, ctx, sizeof(ctx));
-            } else {
-                hits = sil_rag_query(idx, tab + 1, top_k, ctx, sizeof(ctx));
-            }
+        const char* q = tab + 1;
+        if (gate && emb && emb->hdr.d_model > 0 && emb->hdr.d_model <= 2048 &&
+            sil_emb_encode_text(emb, bpe, q, qv) == 0) {
+            sil_rag_gate_predict(gate, qv, emb->hdr.d_model, q, gp);
+            if (gp[0] >= gate->hdr.thresh[0])
+                hits = sil_rag_query_hybrid(idx, q, qv, emb->hdr.d_model, top_k, ctx, sizeof(ctx));
+        } else if (gate && emb_q8 && emb_q8->hdr.d_model > 0 && emb_q8->hdr.d_model <= 2048 &&
+                   sil_emb_q8_encode_text(emb_q8, bpe, q, qv) == 0) {
+            sil_rag_gate_predict(gate, qv, emb_q8->hdr.d_model, q, gp);
+            if (gp[0] >= gate->hdr.thresh[0])
+                hits = sil_rag_query_hybrid(idx, q, qv, emb_q8->hdr.d_model, top_k, ctx, sizeof(ctx));
+        } else if (!sil_rag_should_skip_query(q)) {
+            if (emb) hits = sil_rag_query_auto(idx, emb, bpe, q, top_k, ctx, sizeof(ctx));
+            else if (emb_q8 && emb_q8->hdr.d_model > 0 && emb_q8->hdr.d_model <= 2048 &&
+                     sil_emb_q8_encode_text(emb_q8, bpe, q, qv) == 0)
+                hits = sil_rag_query_hybrid(idx, q, qv, emb_q8->hdr.d_model, top_k, ctx, sizeof(ctx));
+            else hits = sil_rag_query(idx, q, top_k, ctx, sizeof(ctx));
         }
         fprintf(fout, "%s\t%d\t", line, hits);
         for (const char* p = ctx; *p; p++) {
@@ -393,6 +405,7 @@ static inline int sil_rag_query_tsv_hybrid(const char* index_path, const char* i
     int ferr = ferror(fout);
     fclose(fin);
     if (fclose(fout) != 0) ferr = 1;
+    if (gate) sil_rag_gate_free(gate);
     bpe_free(bpe); sil_emb_free(emb); sil_emb_q8_free(emb_q8); sil_rag_free(idx);
     printf("[RAG-HYBRID] Queried %d rows from %s -> %s (top-k=%d)\n", rows, in_tsv, out_tsv, top_k);
     return ferr ? -1 : 0;
@@ -458,6 +471,7 @@ static inline int sil_emb_run_self_test(void) {
     sil_rag_free(mem);
     printf("  [%s] end-to-end .silemb -> SILRAG v2 hybrid rank #1\n", ok_hy ? "PASS" : "FAIL");
     if (!ok_hy) fail = 1;
+    if (sil_rag_gate_self_test() != 0) fail = 1;
     sil_emb_free(m); sil_emb_free(m2);
     remove(pe); remove(pr);
     printf("[SELF-TEST-RAG-EMBED] %s\n", fail == 0 ? "ALL CHECKS PASSED" : "FAILED");

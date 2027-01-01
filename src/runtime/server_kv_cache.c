@@ -2,112 +2,52 @@
 
 #ifdef SIL_HAVE_SERVER
 
-static int srv_ci_has(const char* low, const char* needle) {
-    return strstr(low, needle) != NULL;
-}
-
-static int srv_count_words_and_cap(const char* s, int* out_has_cap_ent) {
-    int words = 0, in_w = 0, has_cap = 0;
-    for (size_t i = 0; s[i]; i++) {
-        unsigned char c = (unsigned char)s[i];
-        int sp = (c == ' ' || c == '\t' || c == '\r' || c == '\n');
-        if (!sp && !in_w) {
-            if (words > 0 && c >= 'A' && c <= 'Z') has_cap = 1;
-            words++;
-            in_w = 1;
-        } else if (sp) {
-            in_w = 0;
-        }
-    }
-    if (out_has_cap_ent) *out_has_cap_ent = has_cap;
-    return words;
-}
-
-static void srv_to_lower_trim(const char* src, char* dst, size_t cap) {
-    size_t len = 0;
-    while (*src == ' ' || *src == '\t' || *src == '\r' || *src == '\n') src++;
-    while (src[len] && len + 1u < cap) {
-        unsigned char c = (unsigned char)src[len];
-        dst[len++] = (char)((c >= 'A' && c <= 'Z') ? (c + ('a' - 'A')) : c);
-    }
-    while (len > 0u && (dst[len - 1u] == ' ' || dst[len - 1u] == '\t' ||
-                        dst[len - 1u] == '\r' || dst[len - 1u] == '\n' ||
-                        dst[len - 1u] == '?' || dst[len - 1u] == '!' ||
-                        dst[len - 1u] == '.' || dst[len - 1u] == ',')) {
-        len--;
-    }
-    dst[len] = '\0';
-}
-
-static int srv_is_short_banter(const char* s) {
-    if (!s) return 1;
-    char low[256];
-    srv_to_lower_trim(s, low, sizeof(low));
-    if (!low[0]) return 1;
-    static const char* const BANTER[] = {
-        "i just lost it", "what do you mean", "u sure", "are you sure",
-        "know what", "cmon guess", "thats wild", "that's wild", "why tho",
-        "really", "seriously", "wait what", "just kidding", "never mind",
-        "nevermind", "lol", "haha", "hahaha", "hmm", "wait", "nah",
-        "no way", "for real", "oh really", "fair enough", "good point",
-        "makes sense", "got it", "i see", "nice one", "sounds good",
-        "nothing much", "not much", "same here", "me too", "why not"
-    };
-    for (size_t i = 0; i < sizeof(BANTER) / sizeof(BANTER[0]); i++) {
-        if (strcmp(low, BANTER[i]) == 0) return 1;
-    }
-    int has_cap = 0;
-    int words = srv_count_words_and_cap(s, &has_cap);
-    if (words <= 2 && !has_cap) {
-        for (size_t i = 0; s[i]; i++) {
-            if (s[i] >= '0' && s[i] <= '9') return 0;
-        }
-        return 1;
-    }
-    return 0;
-}
-
-static int srv_needs_context_expand(const char* s) {
-    char low[512];
-    srv_to_lower_trim(s, low, sizeof(low));
-    if (!low[0]) return 0;
-    static const char* const ANAPHORA[] = {
-        "that year", "that game", "that console", "that movie", "that book",
-        "that one", "that mission", "the series", "the franchise", "the sequel",
-        "who made it", "who created it", "what else came out", "when was it",
-        "tell me about it", "tell me more", "what about it", "how about it"
-    };
-    for (size_t i = 0; i < sizeof(ANAPHORA) / sizeof(ANAPHORA[0]); i++) {
-        if (srv_ci_has(low, ANAPHORA[i])) return 1;
-    }
-    if (srv_ci_has(low, " it ") || srv_ci_has(low, " they ") || srv_ci_has(low, " them ") ||
-        srv_ci_has(low, " that ") || srv_ci_has(low, " its ") || srv_ci_has(low, " their ") ||
-        (strlen(low) >= 3u && strcmp(low + strlen(low) - 3u, " it") == 0) ||
-        (strlen(low) >= 5u && strcmp(low + strlen(low) - 5u, " that") == 0)) {
-        return 1;
-    }
-    int has_cap = 0;
-    int words = srv_count_words_and_cap(s, &has_cap);
-    return (words < 4 && !has_cap) ? 1 : 0;
-}
-
-static void srv_build_contextual_rag_query(const SrvReq* req, int last_user, char* out, size_t cap) {
+/* Learned 2-head .silgate RAG routing & topic-anchor contextualization (zero phrase lists).
+ * Falls back to sil_rag_should_skip_query() only when no embedder/gate is loaded. */
+static int srv_run_rag_lookup(const SilBpe* bpe, SilRagIndex* rag, const SilEmbModel* rag_emb,
+                              const SilRagGate* rag_gate, const SrvReq* req, int last_user,
+                              char* rdoc, size_t rdoc_cap) {
     const char* cur = req->msgs[last_user].content;
-    if (last_user > 0 && srv_needs_context_expand(cur)) {
-        for (int i = last_user - 1; i >= 0; i--) {
-            if (strcmp(req->msgs[i].role, "user") != 0) continue;
-            const char* prev = req->msgs[i].content;
-            if (!prev || !prev[0] || srv_is_short_banter(prev)) continue;
-            size_t plen = strlen(prev);
-            if (plen > 180u) plen = 180u;
-            snprintf(out, cap, "%.*s %s", (int)plen, prev, cur);
-            return;
+    if (!cur || !cur[0]) return 0;
+    if (rag_emb && rag_gate && bpe && rag_emb->hdr.d_model > 0 && rag_emb->hdr.d_model <= 2048) {
+        int dim = rag_emb->hdr.d_model;
+        float qv[2048];
+        if (sil_emb_encode_text(rag_emb, bpe, cur, qv) == 0) {
+            float probs[2] = { 1.0f, 0.0f };
+            sil_rag_gate_predict(rag_gate, qv, dim, cur, probs);
+            if (probs[0] < rag_gate->hdr.thresh[0]) return 0;
+            if (last_user > 0 && probs[1] >= rag_gate->hdr.thresh[1]) {
+                const char* anchor = NULL;
+                const char* fallback = NULL;
+                float pv[2048];
+                for (int i = last_user - 1; i >= 0; i--) {
+                    if (strcmp(req->msgs[i].role, "user") != 0) continue;
+                    const char* prev = req->msgs[i].content;
+                    if (!prev || !prev[0]) continue;
+                    if (sil_emb_encode_text(rag_emb, bpe, prev, pv) != 0) continue;
+                    float pp[2] = { 1.0f, 0.0f };
+                    sil_rag_gate_predict(rag_gate, pv, dim, prev, pp);
+                    if (pp[0] < rag_gate->hdr.thresh[0]) continue;
+                    if (!fallback) fallback = prev;
+                    if (pp[1] < rag_gate->hdr.thresh[1]) { anchor = prev; break; }
+                }
+                const char* pick = anchor ? anchor : fallback;
+                if (!pick) return 0;
+                char qbuf[512];
+                size_t plen = strlen(pick);
+                if (plen > 180u) plen = 180u;
+                snprintf(qbuf, sizeof(qbuf), "%.*s %s", (int)plen, pick, cur);
+                return sil_rag_query_auto(rag, rag_emb, bpe, qbuf, req->rag_k, rdoc, rdoc_cap);
+            }
+            return sil_rag_query_hybrid(rag, cur, qv, dim, req->rag_k, rdoc, rdoc_cap);
         }
     }
-    snprintf(out, cap, "%s", cur);
+    if (sil_rag_should_skip_query(cur)) return 0;
+    return sil_rag_query_auto(rag, rag_emb, bpe, cur, req->rag_k, rdoc, rdoc_cap);
 }
 
-int srv_format_chat_prompt(const SilBpe* bpe, SilRagIndex* rag, const SilEmbModel* rag_emb, SrvReq* req, SrvBuf* out, SrvBuf* rag_ctx_out) {
+int srv_format_chat_prompt(const SilBpe* bpe, SilRagIndex* rag, const SilEmbModel* rag_emb,
+                           const SilRagGate* rag_gate, SrvReq* req, SrvBuf* out, SrvBuf* rag_ctx_out) {
     sbuf_clear(out);
     if (rag_ctx_out) sbuf_clear(rag_ctx_out);
     int last_user = -1;
@@ -124,14 +64,10 @@ int srv_format_chat_prompt(const SilBpe* bpe, SilRagIndex* rag, const SilEmbMode
         }
     }
 
-    int use_rag_now = (req->use_rag && rag && last_user >= 0 &&
-                       !sil_rag_should_skip_query(req->msgs[last_user].content) &&
-                       !srv_is_short_banter(req->msgs[last_user].content));
+    int use_rag_now = (req->use_rag && rag && last_user >= 0);
     if (use_rag_now) {
-        char qbuf[512];
         char rdoc[4096];
-        srv_build_contextual_rag_query(req, last_user, qbuf, sizeof(qbuf));
-        int nr = sil_rag_query_auto(rag, rag_emb, bpe, qbuf, req->rag_k, rdoc, sizeof(rdoc));
+        int nr = srv_run_rag_lookup(bpe, rag, rag_emb, rag_gate, req, last_user, rdoc, sizeof(rdoc));
         if (nr > 0) {
             if (rag_ctx_out) sbuf_puts(rag_ctx_out, rdoc);
             sbuf_puts(&rag_user, "Context: ");
@@ -209,7 +145,6 @@ int32_t srv_common_prefix(const int32_t* a, int32_t na, const int32_t* b, int32_
     while (i < lim && a[i] == b[i]) i++;
     return i;
 }
-
 
 int32_t srv_kv_prefill_with_cache(SrvState* st, int32_t n_pre, double* out_prefill_ms) {
     double t_pf0 = sil_now_sec();

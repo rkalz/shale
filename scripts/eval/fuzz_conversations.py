@@ -43,7 +43,7 @@ PERSONA_RE = re.compile(
     r"my day job)\b",
     re.IGNORECASE,
 )
-MOJIBAKE_RE = re.compile(r"[A-Za-z][^\x00-\x7F\u2013\u2014\u2018\u2019\u201c\u201d\u00b0][A-Za-z]")
+MOJIBAKE_RE = re.compile(r"(?:\ufffd|\u00c3[\x80-\xbf]|\u00e2[\x80-\x9f]|\u00c2[\x80-\xbf]|[\x80-\x9f])")
 OPEN_Q_RE = re.compile(
     r"(?:tell me more|tell me about|what does .* mean|how does |what is a |"
     r"explain|more detail|anything else|summarize|in one sentence)",

@@ -132,6 +132,7 @@ static int rag_score_candidates(const SilRagIndex* idx, const char* query,
 
     /* Apply title/subject/proximity boost re-ranking on top candidates */
     int n_q = n_in_vocab + n_oov;
+    int is_def_q = rag_is_def_query(query);
     if (idx->fmt == RAG_FMT_STREAM) {
         FILE* f = idx->fp;
         const SilRagHeader* h = &idx->shdr;
@@ -161,7 +162,7 @@ static int rag_score_candidates(const SilRagIndex* idx, const char* query,
                     float tp = 0.0f;
                     int rk = elev[i].rank;
                     float mult = rag_title_boost(&raw_q, hbuf, (size_t)take, &qtoks, qidf2, tot_idf2,
-                                                 cands[rk].cov, n_q, &tp);
+                                                 cands[rk].cov, n_q, is_def_q, &tp);
                     cands[rk].title_prec = tp;
                     cands[rk].score = cands[rk].raw_bm25 * mult;
                 }
@@ -176,7 +177,7 @@ static int rag_score_candidates(const SilRagIndex* idx, const char* query,
             size_t take = (dlen < 240u) ? dlen : 240u;
             float tp = 0.0f;
             float mult = rag_title_boost(&raw_q, doc, take, &qtoks, qidf2, tot_idf2,
-                                         cands[i].cov, n_q, &tp);
+                                         cands[i].cov, n_q, is_def_q, &tp);
             cands[i].title_prec = tp;
             cands[i].score = cands[i].raw_bm25 * mult;
         }
@@ -334,6 +335,8 @@ int sil_rag_query_hybrid(const SilRagIndex* idx, const char* query,
     }
 
     float alpha = 0.5f, bm25_w = 1.0f, tau = 0.55f, rescue_w = 0.6f;
+    float bm25_cos_floor = (idx->n_docs >= 64) ? 0.08f : 0.0f;
+    float dense_cos_floor = (idx->n_docs >= 64) ? 0.30f : 0.0f;
     uint32_t rrf_k = idx->rrf_k;
     int use_rrf = 0;
 #if !defined(SIL_XBOX_UWP) && (!defined(WINAPI_FAMILY) || WINAPI_FAMILY == WINAPI_FAMILY_DESKTOP_APP)
@@ -343,12 +346,16 @@ int sil_rag_query_hybrid(const SilRagIndex* idx, const char* query,
     const char* et = getenv("SIL_RAG_TAU");
     const char* er = getenv("SIL_RAG_RESCUE_W");
     const char* ef = getenv("SIL_RAG_FUSION");
+    const char* ec = getenv("SIL_RAG_COS_FLOOR");
+    const char* ed = getenv("SIL_RAG_DENSE_FLOOR");
     if (ea && ea[0]) alpha = (float)atof(ea);
     if (eb && eb[0]) bm25_w = (float)atof(eb);
     if (ek && ek[0]) { int v = atoi(ek); if (v > 0) rrf_k = (uint32_t)v; }
     if (et && et[0]) tau = (float)atof(et);
     if (er && er[0]) rescue_w = (float)atof(er);
     if (ef && strcmp(ef, "rrf") == 0) use_rrf = 1;
+    if (ec && ec[0]) bm25_cos_floor = (float)atof(ec);
+    if (ed && ed[0]) dense_cos_floor = (float)atof(ed);
 #endif
     RagHit hb[64];
     int nb = 0;
@@ -361,9 +368,9 @@ int sil_rag_query_hybrid(const SilRagIndex* idx, const char* query,
     int32_t fused_ids[32];
     float fused_sc[32];
     int nf = (idx->fmt == RAG_FMT_STREAM)
-        ? sil_rag_stream_hybrid_fuse(idx, qv, bm_ids, bm_sc, nb, bm25_w, alpha, tau, rescue_w, rrf_k, use_rrf, 32, fused_ids, fused_sc)
+        ? sil_rag_stream_hybrid_fuse(idx, qv, bm_ids, bm_sc, nb, bm25_w, alpha, tau, rescue_w, bm25_cos_floor, dense_cos_floor, rrf_k, use_rrf, 32, fused_ids, fused_sc)
         : sil_rag_hybrid_fuse_vecs(idx->n_docs, (int)idx->vec_dim, idx->bin_vecs, idx->int8_vecs, idx->int8_scales,
-                                   qv, bm_ids, bm_sc, nb, bm25_w, alpha, tau, rescue_w, rrf_k, use_rrf, 32, fused_ids, fused_sc);
+                                   qv, bm_ids, bm_sc, nb, bm25_w, alpha, tau, rescue_w, bm25_cos_floor, dense_cos_floor, rrf_k, use_rrf, 32, fused_ids, fused_sc);
     RagHit pool[32];
     memset(pool, 0, sizeof(pool));
     for (int i = 0; i < nf; i++) { pool[i].doc_id = fused_ids[i]; pool[i].score = fused_sc[i]; }

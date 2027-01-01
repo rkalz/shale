@@ -329,6 +329,7 @@ static inline int sil_rag_score_fuse(
     const int32_t* bm25_ids, const float* bm25_scores, const float* bm25_cos, int n_bm25,
     const int32_t* dense_ids, const float* dense_cos, int n_dense,
     float bm25_w, float dense_w, float tau_rescue, float rescue_w,
+    float bm25_cos_floor, float dense_cos_floor,
     int out_k, int32_t* out_ids, float* out_scores
 ) {
     if (out_k <= 0 || !out_ids) return 0;
@@ -340,7 +341,9 @@ static inline int sil_rag_score_fuse(
     float bm_max = (bm25_w > 0.0f && n_bm25 > 0 && bm25_scores && bm25_scores[0] > 1e-6f) ? bm25_scores[0] : 1.0f;
     if (bm25_w > 0.0f) {
         for (int i = 0; i < n_bm25; i++) {
-            float c = (bm25_cos && bm25_cos[i] > 0.0f) ? bm25_cos[i] : 0.0f;
+            float raw_c = bm25_cos ? bm25_cos[i] : 0.0f;
+            if (bm25_cos_floor > 0.0f && bm25_cos && raw_c < bm25_cos_floor) continue;
+            float c = (raw_c > 0.0f) ? raw_c : 0.0f;
             float bm_n = bm25_scores ? (bm25_scores[i] / bm_max) : 0.0f;
             fused[n_u].doc_id = bm25_ids[i];
             fused[n_u].score = bm25_w * bm_n + dense_w * c;
@@ -356,8 +359,9 @@ static inline int sil_rag_score_fuse(
             for (int i = 0; i < n_u; i++) { if (fused[i].doc_id == d) { dup = 1; break; } }
             if (dup) continue;
             if (bm_empty) {
+                if (c <= 0.0f || c < dense_cos_floor) continue;
                 fused[n_u].doc_id = d;
-                fused[n_u].score = (c > 0.0f) ? c : 0.0f;
+                fused[n_u].score = c;
                 n_u++;
             } else if (c >= tau_rescue && rescue_w > 0.0f) {
                 fused[n_u].doc_id = d;
@@ -382,6 +386,7 @@ static inline int sil_rag_hybrid_fuse_vecs(
     const float* q_vec,
     const int32_t* bm_ids, const float* bm_scores, int nb,
     float bm25_w, float alpha, float tau_rescue, float rescue_w,
+    float bm25_cos_floor, float dense_cos_floor,
     uint32_t rrf_k, int use_rrf,
     int out_k, int32_t* out_ids, float* out_scores
 ) {
@@ -426,7 +431,8 @@ static inline int sil_rag_hybrid_fuse_vecs(
         free(q_bin);
     }
     return sil_rag_score_fuse(bm_ids, bm_scores, bm_cos, nb, dn_ids, dn_cos, nd,
-                              bm25_w, alpha, tau_rescue, rescue_w, out_k, out_ids, out_scores);
+                              bm25_w, alpha, tau_rescue, rescue_w,
+                              bm25_cos_floor, dense_cos_floor, out_k, out_ids, out_scores);
 }
 
 #endif

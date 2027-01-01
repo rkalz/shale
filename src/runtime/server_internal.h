@@ -10,6 +10,7 @@
 #include "core/platform.h"
 #include "runtime/rag.h"
 #include "runtime/rag_embed.h"
+#include "runtime/rag_gate.h"
 #include "runtime/grammar.h"
 
 #ifdef _WIN32
@@ -95,6 +96,7 @@ typedef struct {
     SilEngine*         eng;
     SilRagIndex*       rag;
     SilEmbModel*       rag_emb;
+    SilRagGate*        rag_gate;
     char               model_id[256];
     const char*        kv_name;
     int32_t            V;
@@ -129,7 +131,7 @@ void srv_add_stop(SrvReq* r, const char* s, size_t n);
 int  json_parse_request(const char* body, SrvReq* r);
 
 /* server_kv_cache.c */
-int     srv_format_chat_prompt(const SilBpe* bpe, SilRagIndex* rag, const SilEmbModel* rag_emb, SrvReq* req, SrvBuf* out, SrvBuf* rag_ctx_out);
+int     srv_format_chat_prompt(const SilBpe* bpe, SilRagIndex* rag, const SilEmbModel* rag_emb, const SilRagGate* rag_gate, SrvReq* req, SrvBuf* out, SrvBuf* rag_ctx_out);
 int32_t srv_common_prefix(const int32_t* a, int32_t na, const int32_t* b, int32_t nb);
 int32_t srv_kv_prefill_with_cache(SrvState* st, int32_t n_pre, double* out_prefill_ms);
 

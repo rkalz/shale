@@ -20,6 +20,7 @@ typedef struct {
     int         fast_int8;     /* default 0 */
     const char* rag_path;      /* optional .silrag / .txt kept resident in memory */
     const char* rag_embed_path;/* optional .silemb v1 encoder for hybrid BM25F+Dense */
+    const char* rag_gate_path; /* optional .silgate router ("none" disables auto-load) */
     int         rag_k;         /* default 1 */
 } SilServeConfig;
 

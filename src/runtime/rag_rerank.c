@@ -50,11 +50,29 @@ static int rag_is_disambig_header(const char* hdr_buf, size_t hdr_len) {
     return 0;
 }
 
+int rag_is_def_query(const char* query) {
+    if (!query || !query[0]) return 0;
+    static const char* const MARKS[] = {
+        "what does ", " mean", "meaning of", "why do people say",
+        "define ", "definition of", "phrase", "idiom", "proverb", "saying"
+    };
+    size_t qlen = strlen(query);
+    for (size_t i = 0u; i < sizeof(MARKS) / sizeof(MARKS[0]); i++) {
+        if (rag_has_ci_sub(query, qlen, MARKS[i])) return 1;
+    }
+    return 0;
+}
+
+static int rag_is_dict_header(const char* hdr_buf, size_t hdr_len) {
+    return (hdr_len >= 13u && rag_has_ci_sub(hdr_buf, 14u < hdr_len ? 14u : hdr_len, "[wiktionary |")) ||
+           (hdr_len >= 13u && rag_has_ci_sub(hdr_buf, 14u < hdr_len ? 14u : hdr_len, "[dictionary |"));
+}
+
 float rag_title_boost(const RagTokList* raw_q,
                              const char* hdr_buf, size_t hdr_len,
                              const RagTokList* qtoks, const float* qidf2,
                              float tot_idf2, float doc_cov, int n_q_terms,
-                             float* out_title_prec) {
+                             int is_def_q, float* out_title_prec) {
     *out_title_prec = 0.0f;
     if (!hdr_buf || hdr_len == 0u) return 1.0f;
 
@@ -191,6 +209,7 @@ float rag_title_boost(const RagTokList* raw_q,
                  + 0.85f * t_bg_frac + 0.35f * b_bg_frac;
     if (digit_mismatch) mult *= 0.45f;
     if (rag_is_disambig_header(hdr_buf, hdr_len)) mult *= 0.15f;
+    if (is_def_q && rag_is_dict_header(hdr_buf, hdr_len)) mult *= 1.55f;
     return mult;
 }
 
