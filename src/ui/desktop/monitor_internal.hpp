@@ -265,7 +265,8 @@ bool try_chat_via_resident_server(
     const std::vector<std::pair<std::string, std::string>>& history,
     int tokens, double temp, double top_p, double min_p, int no_rep,
     bool use_rag, const std::string& rpath, int rag_k, bool chat_fmt,
-    std::string& out_json, const std::string& epath = "");
+    std::string& out_json, const std::string& epath = "",
+    const std::string& sys_prompt = "");
 void shutdown_chat_server();
 
 #endif /* SHALE_MONITOR_INTERNAL_HPP */

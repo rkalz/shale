@@ -188,6 +188,16 @@ std::string run_chat_generate(const std::string& req_body) {
     std::string rag_pack = json_get_str(req_body, "rag_pack", "");
     bool use_rag = json_get_bool(req_body, "use_rag", false);
     bool chat_fmt = json_get_bool(req_body, "chat_fmt", true);
+    bool inject_date = json_get_bool(req_body, "inject_date", false);
+    std::string sys_prompt;
+    if (inject_date) {
+        SYSTEMTIME lt = {};
+        GetLocalTime(&lt);
+        char dbuf[64];
+        snprintf(dbuf, sizeof(dbuf), "Current date: %04u-%02u-%02u",
+                 (unsigned)lt.wYear, (unsigned)lt.wMonth, (unsigned)lt.wDay);
+        sys_prompt = dbuf;
+    }
 
     if (!is_safe_filename(model, ".sil")) return "{\"ok\":false,\"error\":\"Invalid model filename\"}";
     if (!is_safe_filename(bpe, ".silbpe")) return "{\"ok\":false,\"error\":\"Invalid BPE filename\"}";
@@ -226,6 +236,9 @@ std::string run_chat_generate(const std::string& req_body) {
             eff_prompt.push_back('\n');
             eff_prompt += prompt;
         }
+    }
+    if (!sys_prompt.empty() && eff_prompt.rfind(sys_prompt, 0) != 0) {
+        eff_prompt = sys_prompt + "\n" + eff_prompt;
     }
     if (eff_prompt.size() > 8192) eff_prompt.resize(8192);
 
@@ -343,7 +356,7 @@ std::string run_chat_generate(const std::string& req_body) {
                                      prompt, eff_prompt, history,
                                      tokens, temp, top_p, min_p, no_rep,
                                      use_rag && rag_ok, rpath, rag_k, chat_fmt,
-                                     resident_json, epath)) {
+                                     resident_json, epath, sys_prompt)) {
         return resident_json;
     }
 

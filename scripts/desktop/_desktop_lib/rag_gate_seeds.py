@@ -14,6 +14,11 @@ BANTER_BASE = [
     "give me a hint", "surprise me", "flip a coin", "take a guess", "your call",
     "you decide", "be decisive", "im confused", "hang on", "say that again",
     "wait what happened", "i lost track", "my mistake", "all good", "sounds fun",
+    "for sure", "ya think", "no kidding", "take a wild guess", "are you kidding",
+    "what gives", "beats me", "who knows", "say what", "thats crazy",
+    "my bad", "you bet", "wait really", "go figure", "you serious",
+    "guess what", "come on", "tell me", "not really", "kind of",
+    "sort of", "fair play", "good call", "wild stuff", "true that",
 ]
 
 MEMORY_META_BASE = [

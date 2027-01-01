@@ -15,7 +15,7 @@ from _desktop_lib import rag_wiktionary as RW  # noqa: E402
 
 
 class TestRagWiktionary(unittest.TestCase):
-    def test_idiom_prioritized_as_tier1(self) -> None:
+    def test_idiom_prioritized_as_tier0(self) -> None:
         entry = {
             "lang_code": "en",
             "word": "break a leg",
@@ -27,7 +27,7 @@ class TestRagWiktionary(unittest.TestCase):
         res = RW.classify_and_format_entry(entry)
         self.assertIsNotNone(res)
         tier, key, txt = res  # type: ignore[misc]
-        self.assertEqual(tier, 1)
+        self.assertEqual(tier, 0)
         self.assertEqual(key, "break a leg|phrase")
         self.assertTrue(txt.startswith("[Wiktionary | break a leg]"))
         self.assertIn("Good luck", txt)

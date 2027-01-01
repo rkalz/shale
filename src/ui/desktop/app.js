@@ -186,6 +186,7 @@ async function sendChat() {
         prompt: sendPrompt, tokens: Number($('chTok').value) || 160,
         temp: Number($('chTemp').value), top_p: 0.9, min_p: 0.08,
         no_repeat_ngram: 4, use_rag: $('chRag').checked,
+        inject_date: $('chDate') ? $('chDate').checked : false,
         rag_pack: $('chRagPack') ? $('chRagPack').value : 'all_v7',
         rag_k: Number($('chRagK') ? $('chRagK').value : 3) || 3,
         chat_fmt: $('chChatFmt') ? $('chChatFmt').checked : true,

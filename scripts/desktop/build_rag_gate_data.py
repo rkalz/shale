@@ -32,6 +32,7 @@ from _desktop_lib.rag_gate_seeds import (  # noqa: E402
 )
 
 WORD_RE = re.compile(r"[a-z0-9']+")
+PRONOUN_IN_Q_RE = re.compile(r"\b(?:i|me|my|you|your|we|our)\b", re.IGNORECASE)
 Q_EXTRACT_RE = re.compile(r"(?:^|\n)Question:\s*([^\n]+)", re.IGNORECASE)
 USER_TURN_RE = re.compile(r"(?:^|\n)User:\s*([^\n]+)")
 HDR_RE = re.compile(r"^\[[^|\]]+\|\s*([^\]—]+?)(?:\s*—[^\]]*)?\]")
@@ -209,7 +210,7 @@ def main() -> int:
 
     rows: List[Tuple[int, int, str]] = []
     seen: Set[str] = set()
-    counts = {"rag_pairs": 0, "rag_sft_qa": 0, "rag_idiom": 0, "rag_entity": 0,
+    counts = {"rag_pairs": 0, "rag_pronoun_title": 0, "rag_sft_qa": 0, "rag_idiom": 0, "rag_entity": 0,
               "ctx_coqa": 0, "ctx_templates": 0, "skip_identity": 0, "skip_creative": 0,
               "skip_casual": 0, "skip_meta": 0, "skip_math_code": 0}
     dropped_leaks = 0
@@ -228,28 +229,38 @@ def main() -> int:
         counts[bucket] += 1
         return True
 
-    # 1a. Standalone factual queries from pairs_v2.jsonl
+    # 1a. Standalone factual queries (+ pronoun-in-title slice) from pairs_v2.jsonl
     pairs_cand: List[str] = []
+    pron_cand: List[str] = []
     pairs_path = root / "embedder" / "pairs_v2.jsonl"
     if pairs_path.exists():
         with pairs_path.open("r", encoding="utf-8", errors="ignore") as f:
             for i, ln in enumerate(f):
-                if i % 7 != 0:
+                if i % 7 != 0 and len(pron_cand) >= 4000:
                     continue
                 try:
                     d = json.loads(ln)
                 except json.JSONDecodeError:
                     continue
                 q = d.get("query") or d.get("q") or ""
-                if isinstance(q, str) and 4 <= len(q) <= 180:
+                if not isinstance(q, str) or not (4 <= len(q) <= 180):
+                    continue
+                if i % 7 == 0 and len(pairs_cand) < 12000:
                     pairs_cand.append(q)
-                if len(pairs_cand) >= 12000:
+                if len(pron_cand) < 4000 and PRONOUN_IN_Q_RE.search(q):
+                    pron_cand.append(q)
+                if len(pairs_cand) >= 12000 and len(pron_cand) >= 4000:
                     break
     rng.shuffle(pairs_cand)
+    rng.shuffle(pron_cand)
     for q in pairs_cand:
         if counts["rag_pairs"] >= 2600:
             break
         try_add(1, 0, q, "rag_pairs")
+    for q in pron_cand:
+        if counts["rag_pronoun_title"] >= 350:
+            break
+        try_add(1, 0, q, "rag_pronoun_title")
 
     # 1b. Read SFT pools once for factual QA, CoQA follow-ups, identity, creative, math/code
     sft_qa, coqa_fu, sft_id, sft_cre, sft_cas, sft_mc = [], [], [], [], [], []

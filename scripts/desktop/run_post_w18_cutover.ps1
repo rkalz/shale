@@ -15,6 +15,8 @@ $MonitorExe = Join-Path $RepoRoot "build\win\shale_monitor.exe"
 $OpenIdx = Join-Path $DataDir "rag_open_v7.silrag"
 $NextIdx = Join-Path $DataDir "rag_open_v7_next.silrag"
 $EmbV2 = Join-Path $DataDir "embedder\shale_emb_v2_6l384.silemb"
+$GateV2 = Join-Path $DataDir "embedder\shale_emb_v2_6l384.silgate"
+$GateTsv = Join-Path $DataDir "embedder\rag_gate_train_v1.tsv"
 $Bpe = Join-Path $DataDir "v7\shale_32k_v7.silbpe"
 $HybridV2 = Join-Path $DataDir "rag_open_v7_hybrid_v2.silrag"
 $PtLog = Join-Path $DataDir "logs\v7_moe15b_${RunTag}_posttrain.log"
@@ -49,6 +51,19 @@ Invoke-Step "Stop shale_monitor.exe" {
 Invoke-Step "Build desktop binaries" {
     powershell -ExecutionPolicy Bypass -File scripts\desktop\build_desktop.ps1
 } "powershell -ExecutionPolicy Bypass -File scripts\desktop\build_desktop.ps1"
+
+# 2b. Ensure pure-C .silgate router exists beside .silemb
+Invoke-Step "Ensure shale_emb_v2_6l384.silgate router" {
+    if (-not (Test-Path $GateV2)) {
+        if (-not (Test-Path $GateTsv)) {
+            wsl python3 scripts/desktop/build_rag_gate_data.py
+            if ($LASTEXITCODE -ne 0) { throw "build_rag_gate_data.py failed" }
+        }
+        & $ShaleExe --train-rag-gate $GateTsv $EmbV2 $Bpe $GateV2 --hidden 32 --epochs 60 --lr 0.004 --wd 0.002 --threads 12
+    } else {
+        Write-Host "  Found $GateV2"
+    }
+} "Verify $GateV2 (or train via shale.exe --train-rag-gate $GateTsv $EmbV2 $Bpe $GateV2)"
 
 # 3. Promote staged BM25 index (or rebuild) + GPU-encode Hybrid v2 with Wiktionary + #9 + #10
 Invoke-Step "Promote rag_open_v7_next.silrag & GPU-encode rag_open_v7_hybrid_v2.silrag" {
