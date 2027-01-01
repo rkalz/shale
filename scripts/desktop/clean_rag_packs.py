@@ -57,6 +57,7 @@ PACK_LABELS: Dict[str, str] = {
     "rag_us_law.txt": "US Law",
     "rag_weather_meteorology.txt": "Weather",
     "rag_wiki_2026.txt": "Wiki",
+    "rag_wiktionary_idioms.txt": "Wiktionary",
     "rag_world_religions.txt": "WorldReligions",
     "rag_zoning_construction.txt": "Zoning",
 }

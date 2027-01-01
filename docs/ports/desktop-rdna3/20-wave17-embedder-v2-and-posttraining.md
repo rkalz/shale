@@ -127,3 +127,29 @@
   - `scripts/harness/lint_post_data.py`: **#13** broadened `PERSONA_LEAK_RE`, **#17** `html_bleed` & `bad_think`, fixed `orphan_ctx` false positive on `hint_faith` MC prompts.
 - **Upgraded Organic Chat Eval Suite (`scripts/eval/fuzz_conversations.py` + `_eval_lib/fuzz_organic_tracks.py` + `audit_chat_behavior.py`):**
   - Production sampling (`temp=0.7, top_p=0.9, min_p=0.08, tokens=128, --rag-embed, rag_k=3`), 6 organic tracks (incl. 18-item idioms, playful/advice, correction pushback, numbered-entity+anaphora, informal banter, identity+memory), `[ORGANIC-HEALTH]` scorecard line, plus detectors `repeat_any_prev_turn`, `partial_repeat_prev_turn` (**#14**), `user_echo`, `over_refusal`, broadened `OPEN_Q_RE`, `rag_disambig_hijack`, `spurious_rag_inject`, `prompt_template_bleed` (**#15**), `html_tag_bleed` / `malformed_think_tag` / `unrequested_url` (**#17**), `math_marker_bleed` (**#18**), and broadened `persona_drift` (**#13**).
+
+---
+
+## 6. Idle-CPU Validation: Disambig Scrub, Live-Chat RAG A/B, RLVR Leak Scrub & W17 Organic Baseline
+
+- **Disambiguation Scrub (`scripts/desktop/scrub_rag_disambig.py`):** Removed **`888`** lingering disambiguation stubs from `F:\shale-data\rag_wiki_2026.txt` (`2,346,369` kept, `1297.63 MB → 1297.21 MB`, `93.38s`).
+- **Staged BM25 Index (`F:\shale-data\rag_open_v7_next.silrag`):** Built cleanly on CPU (`2,555,778` docs, `1,760.40 MB`, `215.4s`, `27` open packs incl. `rag_wiktionary_idioms.txt` + `#9` digit/bigram tokens + `#10` disambig scrub).
+- **50-Item Live-Chat RAG Probe A/B (`scripts/eval/audit_rag_live_probes.py`, `F:\shale-data\evals\tier2\rag_live_probes.jsonl`):**
+
+| Metric | `old_bm25` (`rag_open_v7.silrag`) | `new_staged` (`rag_open_v7_next.silrag`) | Δ |
+| :--- | :---: | :---: | :---: |
+| **`R@1`** | `64.0%` (`32/50`) | **`86.0%` (`43/50`)** | **`+22.0 pp`** |
+| **`R@3`** | `74.0%` (`37/50`) | **`90.0%` (`45/50`)** | **`+16.0 pp`** |
+| **`disambig_doc1`** | `5` | **`0`** | **`5 → 0`** |
+| **`idiom_phrase` (`R@1`/`R@3`)** | `5/18` / `6/18` | **`13/18` / `14/18`** | **`+44.4 pp`** |
+| **`sequel_numbered` (`R@1`/`R@3`)** | `12/16` / `15/16` | **`15/16` / `15/16`** | **`+18.8 pp` `R@1`** |
+| **`disambig_trap` (`R@1`/`R@3`)** | `15/16` / `16/16` | **`15/16` / `16/16`** | `0` hijacks |
+
+- **NQ-Open BM25 Regression Check (`nq_open_val_200.jsonl`):** `old` `R@2=34.5% / R@3=37.5% / R@8=39.5%` (`t3=7.91s`) vs. `new_staged` **`R@2=34.5% / R@3=37.0% / R@8=39.5%`** (`t3=8.21s`) — virtually unchanged (`-0.5 pp R@3`).
+- **RLVR Prompt Pool Audit & Leak Scrub (`scripts/rlvr/audit_rlvr_pools.py --scrub-leaks`):** Found & atomically removed **`55`** exact/16-word-shingle eval overlaps (`47` `math_rlvr_expanded.jsonl` incl. `37` `MATH-500` & `10` `MMLU`, `3` `gsm8k_train.jsonl`, `2` `mbpp_train.jsonl`, `2` `python_rlvr_expanded.jsonl`, `1` `edit_repair_train.jsonl`). Re-audit confirmed **`leaks=0, bad=0, empty=0, eot=0, py_bad=0, miss_ans=0`** across all 10 RLVR pools (`w18_rlvr_pool_audit.json`).
+- **Wave 17 Organic Chat Baseline (CPU `avx2_vnni`, 6 thr, `shale_srv_linux` with `#6`/`#9`/`#10`/Matryoshka fix + current `rag_open_v7_hybrid_v2.silrag` pre-Wiktionary):**
+  - `73` convs / `218` turns / `0` errors (`833.4s`):
+    **`[ORGANIC-HEALTH] over_refusal=7 user_echo=6 repeat_any=11 partial_rep=6 short_span=16 rag_disambig=0 spurious_rag=1 html=0 bad_think=0 math_bleed=0 url=0 idiom_acc=16.7%`**
+  - Top bugs confirmed: `short_span_on_open=16 (7.34%)`, `idiom_miss=15 (6.88%)`, `repeat_any_prev_turn=11 (5.05% — >2× old repeat_prev_turn=5)`, `over_refusal=7 (3.21%)`, `partial_repeat_prev_turn=6 (2.75%)`, `user_echo=6 (2.75%)`, `unanswerable_hallucination=5 (2.29%)`, `anaphora_topic_drop=4 (1.83%)`, `memory_miss=3 (1.38%)`. `rag_disambig_hijack=0` even on the old unscrubbed index!
+  - `audit_chat_behavior.py` (`192.5s`): `NQ rag_recall=40.0% / contains=20.0% / FR_hit=12.5% / abstain_miss=8.3% / dirty_ctx=5% / header_echo=0 / empty=0`, `Hotpot contains=30.0% / F1=27.9% / FR=0%`, `CoQA contains=50.0% / F1=47.7-48.6% / FR=0% / repeat=6.25%`, probes `premise_not_corrected=2, unanswerable_hallucination=1, unanswerable_noisy_ctx=2`.
+- **Turnkey Post-Wave-18 Cutover Script:** [`scripts/desktop/run_post_w18_cutover.ps1`](../../../scripts/desktop/run_post_w18_cutover.ps1) (safe `-DryRun` default, refuses `-Execute` if `shale.exe --train` is running; automates monitor stop → `build_desktop.ps1` → promote `rag_open_v7_next.silrag` + GPU-encode `rag_open_v7_hybrid_v2.silrag` → restart monitor → `bench_sieve_gpu.py` → `run_posttrain_pipeline.py`).
