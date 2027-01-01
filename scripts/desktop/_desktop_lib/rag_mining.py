@@ -38,6 +38,7 @@ CODE_ONLY_PACKS: Set[str] = {
 
 PACK_LICENSES: Dict[str, Tuple[str, str]] = {
     "rag_wiki_2026.txt": ("CC-BY-SA 4.0", "Wikipedia 2026 encyclopedia excerpts"),
+    "rag_wiktionary_idioms.txt": ("CC-BY-SA 4.0", "English Wiktionary idioms, proverbs, phrases, and concise definitions (via Kaikki/wiktextract)"),
     "rag_cli_dev.txt": ("Permissive OSS / PSF / Linux man-pages", "CLI cheatsheets, Python stdlib/PEPs, Linux man pages"),
     "rag_reference_almanac.txt": ("Public Domain / CC0 1.0 / MIT", "NIST constants, SI units, periodic table, math/electronics/almanac cards"),
     "rag_everyday_extended.txt": ("CC-BY-SA 4.0 / CC-BY 3.0 / Public Domain", "Foodista, StackExchange practical Q&A, OER health/home"),

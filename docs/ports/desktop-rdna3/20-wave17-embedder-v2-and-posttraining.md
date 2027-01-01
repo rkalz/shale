@@ -72,20 +72,25 @@
   - **`2.51M` docs encoded in `977.17s` (`16m 17s`) at `2,564 docs/s`** (~`26×` faster than 8-thread CPU's `100 docs/s`, cutting a ~7-hour build to 16 min!).
 - **Verification:** `build_desktop.ps1` `0` warnings; `--self-test-rag-embed` ALL PASS; `--wmma-check` ALL PASS (`infer_only_diff=0.00e+00`).
 
-### `nq_open_val_200.jsonl` Recall — v1 vs. v2
+### `nq_open_val_200.jsonl` Recall — v1 vs. Real Matryoshka v2
+
+> **Critical bugfix discovered during audit:** Early v2 sweeps returned identical numbers across `(tau, alpha)` because `src/runtime/rag_query.c` checked `q_dim != idx->vec_dim` (`384 != 256` / `384 != 128`) and silently fell back to pure BM25F. Fixing `rag_query.c` to truncate & L2-renormalize `q_vec` into `idx->vec_dim` activated true Matryoshka hybrid fusion (`gated_empty=0` across every config; existing `.silrag` v2 files on disk needed zero rebuild).
 
 | Index | Docs | Embedder | `R@2` | `R@3` | `R@8` | Gated | Warm `k=3` |
 | :--- | ---: | :--- | :---: | :---: | :---: | :---: | :---: |
-| `tiny_v2` (`d128+bin+ivf`) | `100.8K` | `v2_6l384` FP32 | `15.5%` | **`16.5%`** *(v1 `16.0%`)* | `24.0%` | 15 | `2.12s` |
-| `compact_v2` (`d128+bin+ivf`) | `280.9K` | `v2_6l384` FP32 | **`21.5%`** *(v1 `19.0%`)* | **`24.5%`** *(v1 `21.0%`)* | `28.5%` | 6 | `2.82s` |
-| `cd_v2` (`d128+bin+ivf`) | `842.9K` | `v2_6l384` FP32 | `27.5%` | **`32.5%`** *(v1 `29.5%`)* | `34.5%` | 3 | `4.10s` |
-| `cd_v2` (`d128+bin+ivf`, Q8) | `842.9K` | `v2_6l384_q8` | **`27.5%`** | **`32.5%`** | **`34.5%`** | 3 | **`3.72s`** |
-| `rag_open_v7_hybrid.silrag` (v1) | `2.51M` | `shale_emb_v1` FP32 | `33.5%` | `37.0%` | `39.0%` | 0 | `8.18s` |
-| **`rag_open_v7_hybrid_v2.silrag` (v2)** | **`2.51M`** | **`v2_6l384` FP32** | **`34.5%`** | **`37.5%`** | **`39.5%`** | 2 | **`8.08s`** |
+| `tiny_v2` (`d128+bin+ivf`) | `100.8K` | `v2_6l384` FP32 | `14.5%` | `17.0%` | `24.0%` | `0` | `2.80s` |
+| `compact_v2` (`d128+bin+ivf`) | `280.9K` | `v2_6l384` FP32 | `22.5%` | `25.0%` | `28.5%` | `0` | `3.86s` |
+| `cd_v2` (`d128+bin+ivf`, `tau=0.55`) | `842.9K` | `v2_6l384` FP32 | `28.5%` | `31.5%` | `35.0%` | `0` | `5.17s` |
+| `cd_v2` (`d128+bin+ivf`, Q8, `tau=0.55`) | `842.9K` | `v2_6l384_q8` | `28.5%` | `31.5%` | `35.0%` | `0` | **`4.31s`** |
+| `cd_v2` (`d128+bin+ivf`, `tau=0.65`) | `842.9K` | `v2_6l384` FP32 | `28.5%` | `31.5%` | `35.5%` | `0` | `5.18s` |
+| `rag_open_v7_hybrid.silrag` (v1) | `2.51M` | `shale_emb_v1` FP32 | `33.5%` | `37.0%` | `39.0%` | `0` | `8.18s` |
+| **`rag_open_v7_hybrid_v2.silrag` (v2, `tau=0.55`)** | **`2.51M`** | **`v2_6l384` FP32** | **`34.0%`** | **`37.5%`** | **`40.0%`** | **`0`** | `10.74s` |
+| **`rag_open_v7_hybrid_v2.silrag` (v2, Q8, `tau=0.55`)** | **`2.51M`** | **`v2_6l384_q8`** | **`34.0%`** | **`37.5%`** | **`40.0%`** | **`0`** | **`9.51s`** |
+| `rag_open_v7_hybrid_v2.silrag` (v2, `tau=0.45`) | `2.51M` | `v2_6l384` FP32 | `34.0%` | `37.5%` | `39.5%` | `0` | `10.04s` |
+| `rag_open_v7_hybrid_v2.silrag` (v2, `tau=0.65`) | `2.51M` | `v2_6l384` FP32 | `34.0%` | `37.5%` | `40.0%` | `0` | `10.74s` |
 
-- **`cd_v2` Q8 parity:** exact **`0.0 pp`** delta vs. FP32 across `R@2`, `R@3`, `R@8`, and `gated_empty` (`22.4 MB` embedder file).
-- **`cd_v2` vs. pure BM25F (`28.0% R@3`):** **`+4.5 pp` `R@3`**.
-- **Desktop `rag_open_v7_hybrid_v2.silrag` (`--dim 256`):** **`+1.0 pp` `R@2`, `+0.5 pp` `R@3`, `+0.5 pp` `R@8`** over v1 (`rag_open_v7_hybrid.silrag` kept untouched).
+- **Exact Q8 parity:** **`0.0 pp`** delta vs. FP32 on both `cd_v2` (`28.5/31.5/35.0`) and `rag_open_v7_hybrid_v2.silrag` (`34.0/37.5/40.0`), with faster warm queries (`4.31s` / `9.51s`).
+- **Desktop `rag_open_v7_hybrid_v2.silrag` (`--dim 256`):** **`+0.5 pp R@2`, `+0.5 pp R@3`, `+1.0 pp R@8`** over v1 hybrid (`33.5/37.0/39.0`).
 
 ---
 
@@ -98,3 +103,27 @@
   - **`--sac-full 0` PASSED (`exit 0`):** `step 1/3` **`10,517.7 tok/s`** (`loss=2.0618, moe_load=1.0..14.9%`), `val_loss=2.5060 / val_ppl=12.26` (`8` batches), async `.silckpt` saves at steps 2 & 3 + final `{fp32,q4,t158}` export all succeeded cleanly.
 - **Launch command:**
   `shale.exe --train F:\shale-data\v7\pretrain_v7_wave18_8k_32k.siltok F:\shale-data\v7\shale_32k_v7.silbpe F:\shale-data\models\shale_moe15b_v7_w18_8k --tok-cache F:\shale-data\v7\pretrain_v7_wave18_8k_32k.siltok --init-from F:\shale-data\models\shale_moe15b_v7_w16_wsm_fp32.sil --size moe1.5b --batch 1 --seq-len 8192 --max-seq 8192 --grad-accum 8 --rope-theta 300000 --steps 15000 --eval-every 250 --ckpt-every 1000 --ckpt-keep 2 --eval-corpus F:\shale-data\v7\val_v7_balanced.txt --grad-ckpt --sac-full 0 --opt normuon --moe-pe-steps 3 --moe-bias-lr 0.001 --qknorm --vres --softcap --attnres --qat --rho-keep 0.85 --rho-drop-top 0.05 --mtp --mtp-weight 0.30 --lr 1.37e-4 --wd 0.0913 --lr-sched constant`
+
+---
+
+## 5. Wave 18 CPU Prep (Completed While Pretraining Runs — `build\` Untouched)
+
+- **Wave 18 Cooldown Shard:** `F:\shale-data\v7\pretrain_v7_wave18_anneal_32k.siltok` (`833.16M` tokens = `790M` unseen tail of `w18_8k` + `43.16M` SFT/`<think>`, `val_overlap=0/500`).
+- **Wave 18 Post-Training Datasets (ALL 4 `PASS` in `lint_post_data.py` with `0` defects / `0` leaks):**
+  - `orpo_v7_v9.jsonl` (`24,497` rows, dropped `1` trunc_opener + `14` persona_leaks + `7` html/bad_think, added `1,170` balanced pairs: `250 rag_unans`, `100 math_impossible`, `100 code_blocked`, `160 creative_no_refuse`, `160 casual_anti_echo`, `40 identity_followup`, `200 open_ctx_summary`, `81 anti_double_think`, `53 think_html_clean`, `26 think_math_bleed`).
+  - `sft_v7_balanced_v12.jsonl` (`88,262` rows, scrubbed `52` defects, added `700`: `160 casual_multiturn`, `60 identity_followup`, `100 creative_casual`, `200 open_ctx_summary`, `180 general_think`).
+  - `sft_think_v6.jsonl` (`11,446` rows, `+250 general_think` incl. offline live-clock abstention & clean prose without `####`).
+  - `sft_hybrid_think_v5.jsonl` (`9,868` rows, scrubbed `6`, `+180 general_think`).
+- **Open Wiktionary Idioms & Definitions Pack (`CC-BY-SA 4.0`):**
+  - `F:\shale-data\rag_wiktionary_idioms.txt` (`45,864` passages, `7.06 MB`, built via `scripts/desktop/_desktop_lib/rag_wiktionary.py` merging A–Z MediaWiki API idioms + gzip-streamed Kaikki English Wiktionary JSONL).
+  - Verified CPU retrieval with `scratch\shale_rag_check.exe` (`10.44 MB` `.silrag`, `0.689s` build): `"what does the phrase 'break a leg' mean?"`, `"bite the bullet"`, `"once in a blue moon"`, `"spill the beans"` all hit rank **#1**.
+- **Live-Chat Source Fixes (#1–#18, offline-compiled cleanly with `0` warnings; `build\*` rebuild queued after Wave 18 finishes):**
+  - `src/runtime/rag_tokenize.c`: **#9** single digits (`0–9`) + `<alpha><1..2 digit>` bigrams (`halo3`, `playstation2`); meta-lexical phrase/idiom query stopwords (`phrase`, `idiom`, `proverb`, `saying`, `expression`, `slang`, `definition`, `term`, `word`).
+  - `src/runtime/rag_rerank.c` + `rag_wiki_sections.py`: **#10** `0.15f` penalty & builder filter for Wikipedia disambiguation pages.
+  - `src/runtime/server_kv_cache.c`: **#6** `srv_is_short_banter()` + `srv_build_contextual_rag_query()` for multi-turn anaphora.
+  - `src/ui/desktop/{monitor_internal.hpp,monitor_chat.cpp,monitor_serve_proxy.cpp,monitor_models.cpp,index.html,app.js}`: **#5** Hybrid v2 + `--rag-embed` + `rag_k=3`, **#7** wave+tier model sort (`_merged_t158` > `_hybrid_t158`), **#16a** live multi-block `<think>` parser preserving text before unclosed `<think>` & stripping stray `</?think>`/`</?thought>`.
+  - `scripts/desktop/_desktop_lib/pipeline_helpers.py` + `run_posttrain_pipeline.py`: **#4** `compute_coqa_repeat_rate()` + `tie_eps=0.02` tiebreak, defaults updated to `sft_v7_balanced_v12.jsonl`, `sft_think_v6.jsonl`, `sft_hybrid_think_v5.jsonl`, `orpo_v7_v9.jsonl`, Hybrid v2 + `--rag-embed`, final `audit_chat_behavior.py` + `fuzz_conversations.py` wired by default.
+  - `scripts/desktop/_desktop_lib/post_eval_sources.py`: **#15** varied code-SFT prompt templates.
+  - `scripts/harness/lint_post_data.py`: **#13** broadened `PERSONA_LEAK_RE`, **#17** `html_bleed` & `bad_think`, fixed `orphan_ctx` false positive on `hint_faith` MC prompts.
+- **Upgraded Organic Chat Eval Suite (`scripts/eval/fuzz_conversations.py` + `_eval_lib/fuzz_organic_tracks.py` + `audit_chat_behavior.py`):**
+  - Production sampling (`temp=0.7, top_p=0.9, min_p=0.08, tokens=128, --rag-embed, rag_k=3`), 6 organic tracks (incl. 18-item idioms, playful/advice, correction pushback, numbered-entity+anaphora, informal banter, identity+memory), `[ORGANIC-HEALTH]` scorecard line, plus detectors `repeat_any_prev_turn`, `partial_repeat_prev_turn` (**#14**), `user_echo`, `over_refusal`, broadened `OPEN_Q_RE`, `rag_disambig_hijack`, `spurious_rag_inject`, `prompt_template_bleed` (**#15**), `html_tag_bleed` / `malformed_think_tag` / `unrequested_url` (**#17**), `math_marker_bleed` (**#18**), and broadened `persona_drift` (**#13**).

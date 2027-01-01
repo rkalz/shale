@@ -446,7 +446,13 @@ static inline int sil_emb_run_self_test(void) {
         float qv[64]; char buf[512];
         sil_emb_encode_tokens(m2, qt, 4, qv);
         int hits = r2 ? sil_rag_query_hybrid(r2, "unrelated lunar phrase", qv, 64, 1, buf, sizeof(buf)) : 0;
-        ok_hy = (hits >= 1 && strstr(buf, "Target Alpha") != NULL);
+        float qv96[96];
+        memcpy(qv96, qv, 64u * sizeof(float));
+        for (int i = 64; i < 96; i++) qv96[i] = 0.25f * (float)((i & 1) ? 1 : -1);
+        char buf96[512];
+        int hits96 = r2 ? sil_rag_query_hybrid(r2, "unrelated lunar phrase", qv96, 96, 1, buf96, sizeof(buf96)) : 0;
+        ok_hy = (hits >= 1 && strstr(buf, "Target Alpha") != NULL &&
+                 hits96 >= 1 && strstr(buf96, "Target Alpha") != NULL);
         sil_rag_free(r2);
     }
     sil_rag_free(mem);

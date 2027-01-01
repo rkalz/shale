@@ -4,10 +4,39 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
+
+_NORM_RE = re.compile(r"[^a-z0-9]+")
+
+
+def compute_coqa_repeat_rate(qa_json: Path) -> float:
+    """Return fraction of CoQA follow-up turns whose normalized reply repeats any earlier turn."""
+    if not qa_json.exists():
+        return 0.0
+    data = json.loads(qa_json.read_text(encoding="utf-8"))
+    recs = ((data.get("tasks") or {}).get("coqa_multiturn") or {}).get("records") or []
+    by_id: Dict[str, List[Dict[str, Any]]] = {}
+    for r in recs:
+        if isinstance(r, dict) and r.get("id") is not None:
+            by_id.setdefault(str(r["id"]), []).append(r)
+    repeats = 0
+    followups = 0
+    for turns in by_id.values():
+        turns_sorted = sorted(turns, key=lambda x: int(x.get("turn", 0)))
+        seen: set[str] = set()
+        for idx, t in enumerate(turns_sorted):
+            pred = _NORM_RE.sub(" ", str(t.get("pred", "")).lower()).strip()
+            if idx > 0:
+                followups += 1
+                if pred and pred in seen:
+                    repeats += 1
+            if pred:
+                seen.add(pred)
+    return round(repeats / max(1, followups), 6) if followups > 0 else 0.0
 
 
 def composite_qa_score(qa_json: Path, audit_json: Optional[Path] = None) -> float:
@@ -48,6 +77,8 @@ def composite_qa_score(qa_json: Path, audit_json: Optional[Path] = None) -> floa
         score -= 0.05 * float(pflags.get("unanswerable_hallucination", 0))
         score -= 0.05 * float(pflags.get("empty_reply", 0))
         score -= 0.03 * float(pflags.get("leading_punct", 0))
+    else:
+        score -= 1.0 * compute_coqa_repeat_rate(qa_json)
     return round(score, 6)
 
 
@@ -114,10 +145,7 @@ def run_ties_merge_sweep(
         )
         return qa_out, eval_res_dir / f"{tag}_merged_audit.json"
 
-    best_score = -1e9
-    best_pair: Tuple[float, float] = weight_grid[0]
-    best_fp32: Optional[Path] = None
-    best_t158: Optional[Path] = None
+    cands: List[Tuple[float, float, float, float, Path, Path, str]] = []
     for idx, (wc, wt) in enumerate(weight_grid):
         lbl = f"{int(round(wc * 100))}_{int(round(wt * 100))}"
         cand_fp32 = merged_fp32.with_name(f"{merged_fp32.stem}_cand_{lbl}.sil")
@@ -146,21 +174,34 @@ def run_ties_merge_sweep(
         if dry_run:
             continue
         sc = composite_qa_score(qa_out, aud_out if full_audit else None)
-        print(f"[TIES-SWEEP] w=({wc:g},{wt:g}) composite_score={sc:.4f}", flush=True)
-        if sc > best_score:
-            if best_fp32 is not None:
-                best_fp32.unlink(missing_ok=True)
-            if best_t158 is not None:
-                best_t158.unlink(missing_ok=True)
-            best_score = sc
-            best_pair = (wc, wt)
-            best_fp32 = cand_fp32
-            best_t158 = cand_t158
-        else:
-            cand_fp32.unlink(missing_ok=True)
-            cand_t158.unlink(missing_ok=True)
+        rep = compute_coqa_repeat_rate(qa_out)
+        print(f"[TIES-SWEEP] w=({wc:g},{wt:g}) composite_score={sc:.4f} coqa_repeat_any={rep:.4f}", flush=True)
+        cands.append((sc, rep, wc, wt, cand_fp32, cand_t158, lbl))
 
+    best_score = -1e9
+    best_pair: Tuple[float, float] = weight_grid[0]
+    best_fp32: Optional[Path] = None
+    best_t158: Optional[Path] = None
     best_lbl = f"{int(round(best_pair[0] * 100))}_{int(round(best_pair[1] * 100))}"
+    if cands:
+        tie_eps = 0.02
+        max_sc = max(c[0] for c in cands)
+        in_band = [c for c in cands if (max_sc - c[0]) <= tie_eps]
+        winner = min(in_band, key=lambda c: (c[1], -c[2], -c[0]))
+        best_score, win_rep, wc_w, wt_w, best_fp32, best_t158, best_lbl = winner
+        best_pair = (wc_w, wt_w)
+        if len(in_band) > 1:
+            print(
+                f"[TIES-SWEEP] Tiebreak band (eps={tie_eps:.2f}, max={max_sc:.4f}): "
+                f"{len(in_band)} candidates; picked w=({wc_w:g},{wt_w:g}) "
+                f"(rep={win_rep:.4f}, score={best_score:.4f})",
+                flush=True,
+            )
+        for c in cands:
+            if c[6] != best_lbl:
+                c[4].unlink(missing_ok=True)
+                c[5].unlink(missing_ok=True)
+
     win_qa = eval_res_dir / f"{tag}_merged_qa.json"
     win_aud = eval_res_dir / f"{tag}_merged_audit.json"
     if not dry_run:
@@ -265,6 +306,9 @@ def run_posttrain_extra_gates(
     run_think_say: bool,
     run_niah4096: bool = False,
     use_srv: bool = True,
+    rag_open: Optional[Path] = None,
+    rag_embed: str = "",
+    rag_k: int = 3,
     sft_fp32: Optional[Path] = None,
     chat_fp32: Optional[Path] = None,
     think_sft_fp32: Optional[Path] = None,
@@ -272,7 +316,21 @@ def run_posttrain_extra_gates(
     orpo_data: Optional[Path] = None,
     run_cmd: Callable[[str, List[str], Path, bool], None],
 ) -> None:
-    """Run optional post-training honesty/faithfulness, RL-diff, and long-context gates."""
+    """Run post-training behavior audit, honesty/faithfulness, RL-diff, and long-context gates."""
+    if rag_open is not None:
+        aud_cmd = [
+            sys.executable, "scripts/eval/audit_chat_behavior.py",
+            "--shale", shale, "--model", str(final_t158), "--bpe", str(bpe),
+            "--rag", str(rag_open), "--rag-k", str(rag_k),
+            "--eval-dir", str(data / "evals" / "qa"),
+            "--backend", eval_backend, "--kv", eval_kv, "--allow-gpu",
+            "--out", str(eval_res_dir / f"{tag}_final_audit.json"),
+        ]
+        if rag_embed:
+            aud_cmd += ["--rag-embed", rag_embed]
+        if use_srv:
+            aud_cmd.append("--spawn-server")
+        run_cmd("eval: final chat behavior audit", aud_cmd, repo, dry_run)
     run_rl_diff_audit(
         bpe=bpe, eval_res_dir=eval_res_dir, tag=tag, repo=repo, dry_run=dry_run, run_cmd=run_cmd,
         sft_fp32=sft_fp32, chat_fp32=chat_fp32, think_sft_fp32=think_sft_fp32,
@@ -305,7 +363,7 @@ def run_posttrain_extra_gates(
         sys.executable, "scripts/eval/run_generalist_eval.py",
         "--shale", shale, "--model", str(final_t158), "--bpe", str(bpe),
         "--eval-dir", str(data / "evals"), "--rlvr-dir", str(data / "rlvr"),
-        "--suite", "fast", "--tasks", "gsm8k,mbpp", "--think-mode", "--tokens", "384",
+        "--suite", "fast", "--tasks", "gsm8k,mbpp", "--think-mode", "--tokens", "640",
         "--backend", eval_backend, "--kv", eval_kv, "--chat-fmt",
         "--out", str(eval_res_dir / f"{tag}_final_gen_think.json"),
     ]
@@ -316,7 +374,7 @@ def run_posttrain_extra_gates(
         sys.executable, "scripts/eval/run_tier2_eval.py",
         "--shale", shale, "--model", str(final_t158), "--bpe", str(bpe),
         "--tier2-dir", str(data / "evals" / "tier2"), "--tasks", "math500",
-        "--think-mode", "--tokens", "384", "--backend", eval_backend, "--kv", eval_kv,
+        "--think-mode", "--tokens", "640", "--backend", eval_backend, "--kv", eval_kv,
         "--allow-gpu", "--chat-fmt",
         "--out", str(eval_res_dir / f"{tag}_final_math500_think.json"),
     ]
@@ -353,12 +411,12 @@ def build_branch_think_grpo_cmd(
         "--rlvr-dir", str(rlvr_dir),
         "--out-dir", str(grpo_dir),
         "--rounds", str(grpo_rounds),
-        "--prompts-per-round", "48", "--group-size", "8",
+        "--prompts-per-round", "64", "--group-size", "8",
         "--steps-per-round", str(grpo_steps_per_round),
         "--batch", "2", "--seq-len", "2048", "--grad-accum", "8", "--rope-theta", pt_theta,
         "--rollout-backend", "rdna3_burst", "--include-expanded",
-        "--rag-frac", "0.20", "--rag-rlvr-file", str(abstain_rlvr),
-        "--edit-repair-frac", "0.10", "--honeypot-frac", "0.08", "--claim-pair-frac", "0.08",
+        "--rag-frac", "0.16", "--rag-rlvr-file", str(abstain_rlvr),
+        "--edit-repair-frac", "0.08", "--honeypot-frac", "0.10", "--claim-pair-frac", "0.06",
         "--hint-faith-frac", f"{hint_faith_frac:g}", "--hint-faith-file", str(hint_faith_rlvr),
         "--sft-anchor-file", str(sft_data), "--sft-anchor-count", "32",
         "--think-mode", "--think-len-target", "900", "--think-len-penalty", "0.15", "--rep-penalty", "0.25",
@@ -367,7 +425,7 @@ def build_branch_think_grpo_cmd(
     ]
     if_path = rlvr_dir / "ifeval_constraints_rlvr.jsonl"
     if if_path.exists():
-        cmd += ["--ifeval-frac", "0.12", "--ifeval-file", str(if_path)]
+        cmd += ["--ifeval-frac", "0.10", "--ifeval-file", str(if_path)]
     if fs_opsd:
         cmd.append("--fs-opsd")
     return cmd

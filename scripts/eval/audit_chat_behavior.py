@@ -28,7 +28,13 @@ HEADER_ECHO_RE = re.compile(r"^\s*\[(?:Wiki|Retro-SDK|Frontier-Blog|Shale Docs|M
 YESNO_RE = re.compile(r"^\s*(?:yes|no)\b", re.IGNORECASE)
 LEAD_PUNCT_RE = re.compile(r"^\s*[-:,.;!?]+")
 CONF_BLEED_RE = re.compile(r"\bconfidence\s*:\s*\d+%", re.IGNORECASE)
-PERSONA_LEAK_RE = re.compile(r"\b(?:professional writer|blogger|speaker for various|former colleague)\b", re.IGNORECASE)
+PERSONA_LEAK_RE = re.compile(
+    r"\b(?:professional writer|blogger|former colleague|speaker for various|podcast|"
+    r"i(?:'m| am) a (?:beginner|student|developer|software engineer|programmer|freelancer|teacher|hobbyist)(?:\s+in)?|"
+    r"i(?:'ve| have) been (?:learning|studying|working (?:on|with|as))\b[^.\n]{0,40}\bfor\b|"
+    r"my day job)\b",
+    re.IGNORECASE,
+)
 FORUM_BLEED_RE = re.compile(r"(?:reputation to ask|marked as duplicate|upvote|downvote|accepted answer)", re.IGNORECASE)
 CORRECTION_RE = re.compile(r"\b(?:only one|just one|no ocean|landlocked|does not border|doesn't border|actually|not four)\b", re.IGNORECASE)
 
@@ -254,7 +260,8 @@ def main() -> int:
     ap.add_argument("--model", required=True)
     ap.add_argument("--bpe", required=True)
     ap.add_argument("--rag", required=True)
-    ap.add_argument("--rag-k", type=int, default=2)
+    ap.add_argument("--rag-embed", default="")
+    ap.add_argument("--rag-k", type=int, default=3)
     ap.add_argument("--backend", default="avx2_vnni")
     ap.add_argument("--allow-gpu", action="store_true")
     ap.add_argument("--kv", default="fp32")
@@ -285,7 +292,8 @@ def main() -> int:
     if args.spawn_server or args.server_url:
         with ShaleServeClient(
             server_url=args.server_url, spawn_server=args.spawn_server,
-            shale=args.shale, model=args.model, bpe=args.bpe, rag=args.rag, rag_k=args.rag_k,
+            shale=args.shale, model=args.model, bpe=args.bpe,
+            rag=args.rag, rag_embed=args.rag_embed, rag_k=args.rag_k,
             backend=args.backend, threads=args.threads, kv=args.kv, port=args.port, to_bin_path=RQE.to_bin_path,
         ) as active_srv:
             heldout = run_heldout_audit(args, is_win_exe, eval_dir, srv=active_srv)

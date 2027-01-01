@@ -251,7 +251,14 @@ def extract_python_docstring_pairs(
                 continue
             args = [a.arg for a in node.args.args]
             sig = f"{node.name}({', '.join(args)})"
-            prompt = f"Write a Python function `{sig}` that does the following: {doc_clean}\nReturn only valid Python code."
+            py_templates = (
+                f"Write a Python function `{sig}` that does the following: {doc_clean}\nReturn only valid Python code.",
+                f"Implement `{sig}` in Python to handle this: {doc_clean}",
+                f"Show a clean Python implementation of `{sig}`: {doc_clean}",
+                f"Can you write Python code for `{sig}`? Spec: {doc_clean}",
+                f"Define the Python function `{sig}` so that it satisfies: {doc_clean}",
+            )
+            prompt = py_templates[len(pairs) % len(py_templates)]
             pairs.append(f"User: {prompt}\nAssistant: ```python\n{code}\n```")
             if len(orpo_src) < 1800:
                 bad_code = "\n".join(def_lines) + "\n    pass  # missing implementation"
@@ -319,8 +326,18 @@ def extract_multilang_doc_pairs(max_pairs: int, rng: random.Random) -> List[str]
                     doc = re.sub(r"\s+", " ", doc).strip()
                     body = m.group(2).strip()
                     if 24 <= len(doc) <= 260 and 45 <= len(body) <= 1100:
+                        ml_templates = (
+                            f"Implement this in {lang}: {doc}",
+                            f"How would you write {lang} code for this? {doc}",
+                            f"Show a clean {lang} implementation for the following: {doc}",
+                            f"Can you write a {lang} function that handles: {doc}",
+                            f"In {lang}, write code matching this description: {doc}",
+                            f"Give me a concise {lang} example to accomplish: {doc}",
+                            f"Write {lang} code to accomplish this task: {doc}",
+                        )
+                        u_prompt = ml_templates[len(pairs) % len(ml_templates)]
                         pairs.append(
-                            f"User: Write a {lang} snippet for the following task: {doc}\n"
+                            f"User: {u_prompt}\n"
                             f"Assistant: ```{lang.lower()}\n{body}\n```"
                         )
                         got += 1

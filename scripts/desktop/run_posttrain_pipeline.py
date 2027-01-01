@@ -103,10 +103,12 @@ def _qa_gate(
         audit_cmd = [
             sys.executable, "scripts/eval/audit_chat_behavior.py",
             "--shale", shale, "--model", str(model_t158), "--bpe", str(bpe),
-            "--rag", str(rag_open), "--eval-dir", str(eval_qa_dir),
+            "--rag", str(rag_open), "--rag-k", "3", "--eval-dir", str(eval_qa_dir),
             "--backend", backend, "--kv", kv, "--allow-gpu",
             "--out", str(out_json.with_name(aud_name)),
         ]
+        if rag_embed:
+            audit_cmd += ["--rag-embed", rag_embed]
         if spawn_server:
             audit_cmd.append("--spawn-server")
         if think_eval:
@@ -133,31 +135,31 @@ def main() -> int:
     ap.add_argument("--data-dir", default="/mnt/f/shale-data")
     ap.add_argument("--models-dir", default="/mnt/f/shale-data/models")
     ap.add_argument("--shale-win", default="build/win/shale.exe")
-    ap.add_argument("--run-tag", default="w16")
+    ap.add_argument("--run-tag", default="w18")
     ap.add_argument("--base-fp32", default="", help="Override base FP32 checkpoint path")
     ap.add_argument("--wsm-fp32", default="", help="Override WSM FP32 anchor checkpoint path")
-    ap.add_argument("--anneal-tok", default="pretrain_v7_wave16_anneal_32k.siltok")
-    ap.add_argument("--sft-file", default="sft/sft_v7_balanced_v10.jsonl")
-    ap.add_argument("--orpo-file", default="orpo_v7_v7.jsonl")
-    ap.add_argument("--think-sft-file", default="sft/sft_think_v4.jsonl")
-    ap.add_argument("--hybrid-file", default="sft/sft_hybrid_think_v4.jsonl")
+    ap.add_argument("--anneal-tok", default="pretrain_v7_wave18_anneal_32k.siltok")
+    ap.add_argument("--sft-file", default="sft/sft_v7_balanced_v12.jsonl")
+    ap.add_argument("--orpo-file", default="orpo_v7_v9.jsonl")
+    ap.add_argument("--think-sft-file", default="sft/sft_think_v6.jsonl")
+    ap.add_argument("--hybrid-file", default="sft/sft_hybrid_think_v5.jsonl")
     ap.add_argument("--rag-rlvr-file", default="rag_abstain_rlvr_v2.jsonl")
-    ap.add_argument("--rag-file", default="rag_open_v7.silrag")
-    ap.add_argument("--rag-embed", default="")
+    ap.add_argument("--rag-file", default="rag_open_v7_hybrid_v2.silrag")
+    ap.add_argument("--rag-embed", default="/mnt/f/shale-data/embedder/shale_emb_v2_6l384.silemb")
     ap.add_argument("--hint-faith-file", default="hint_faith_rlvr.jsonl")
-    ap.add_argument("--hint-faith-frac", type=float, default=0.08)
+    ap.add_argument("--hint-faith-frac", type=float, default=0.06)
     ap.add_argument("--ood-val-file", default="val_v7_ood.txt")
     ap.add_argument("--stages", default="posttrain", help="Comma-separated subset, 'posttrain', or 'all'")
     ap.add_argument("--cooldown-steps", type=int, default=2250)
-    ap.add_argument("--cooldown-seq-len", type=int, default=4096)
+    ap.add_argument("--cooldown-seq-len", type=int, default=8192)
     ap.add_argument("--cooldown-batch", type=int, default=0, help="0 = auto (1 for S>=4096, 2 otherwise)")
-    ap.add_argument("--cooldown-rope-theta", type=float, default=150000.0)
+    ap.add_argument("--cooldown-rope-theta", type=float, default=300000.0)
     ap.add_argument("--posttrain-rope-theta", type=float, default=0.0, help="0 = inherit --cooldown-rope-theta")
-    ap.add_argument("--sft-steps", type=int, default=650)
-    ap.add_argument("--sft-lr", default="5e-5")
+    ap.add_argument("--sft-steps", type=int, default=500)
+    ap.add_argument("--sft-lr", default="3e-5")
     ap.add_argument("--think-sft-steps", type=int, default=160)
     ap.add_argument("--orpo-steps", type=int, default=380)
-    ap.add_argument("--grpo-rounds", type=int, default=5)
+    ap.add_argument("--grpo-rounds", type=int, default=12)
     ap.add_argument("--grpo-steps-per-round", type=int, default=15)
     ap.add_argument("--crema-beta", type=float, default=0.14)
     ap.add_argument("--hybrid-steps", type=int, default=50)
@@ -178,7 +180,7 @@ def main() -> int:
                     help="Run audit_chat_behavior.py after each stage gate in addition to run_qa_eval.py")
     ap.add_argument("--eval-backend", default="rdna3_burst")
     ap.add_argument("--eval-kv", default="fp16")
-    ap.add_argument("--fast-qa-gate", type=int, default=0, help="Stratified max-items for intermediate QA gates (0=full)")
+    ap.add_argument("--fast-qa-gate", type=int, default=50, help="Stratified max-items for intermediate QA gates (0=full)")
     ap.add_argument("--dry-run", action="store_true", help="Verify inputs & print commands without running")
     ap.add_argument("--allow-gpu", action="store_true", help="Explicitly permit GPU execution")
     args = ap.parse_args()
@@ -276,16 +278,17 @@ def main() -> int:
 
     if "cooldown" in stages:
         cd_batch = args.cooldown_batch if args.cooldown_batch > 0 else (1 if args.cooldown_seq_len >= 4096 else 2)
+        cd_ga, cd_sac = ("8", "0") if args.cooldown_seq_len >= 8192 else ("16", "2")
         _run_cmd(
             f"cooldown ({args.cooldown_steps} steps, sqrt_decay, B={cd_batch}, S={args.cooldown_seq_len})",
             [
                 shale, "--train", w(str(anneal_tok)), w(str(bpe)), w(str(anneal_pfx)),
                 "--tok-cache", w(str(anneal_tok)),
-                "--size", "moe1.5b", "--batch", str(cd_batch), "--seq-len", str(args.cooldown_seq_len), "--grad-accum", "16",
+                "--size", "moe1.5b", "--batch", str(cd_batch), "--seq-len", str(args.cooldown_seq_len), "--max-seq", str(args.cooldown_seq_len), "--grad-accum", cd_ga,
                 "--rope-theta", f"{args.cooldown_rope_theta:g}", "--steps", str(args.cooldown_steps),
                 "--eval-every", "250", "--ckpt-every", "250", "--ckpt-keep", "5",
                 "--eval-corpus", w(str(val_bal)),
-                "--grad-ckpt", "--sac-full", "2", "--opt", "normuon",
+                "--grad-ckpt", "--sac-full", cd_sac, "--opt", "normuon",
                 "--moe-pe-steps", "5", "--moe-bias-lr", "0",
                 "--qknorm", "--vres", "--softcap", "--attnres", "--qat",
                 "--rho-keep", "1.0", "--mtp", "--mtp-weight", "0.15",
@@ -465,20 +468,23 @@ def main() -> int:
              "--out", str(eval_res_dir / f"{tag}_final_honesty.json")],
             repo, args.dry_run,
         )
-        _run_cmd(
-            "eval: 100-conv fuzz",
-            [sys.executable, "scripts/eval/fuzz_conversations.py", "--spawn-server",
-             "--shale", shale, "--model", str(final_t158),
-             "--bpe", str(bpe), "--rag", str(rag_open), "--eval-dir", str(eval_qa_dir),
-             "--backend", args.eval_backend, "--kv", args.eval_kv, "--allow-gpu",
-             "--out", str(eval_res_dir / f"{tag}_final_fuzz.json")],
-            repo, args.dry_run,
-        )
+        fuzz_cmd = [
+            sys.executable, "scripts/eval/fuzz_conversations.py", "--spawn-server",
+            "--shale", shale, "--model", str(final_t158),
+            "--bpe", str(bpe), "--rag", str(rag_open), "--rag-k", "3",
+            "--eval-dir", str(eval_qa_dir),
+            "--backend", args.eval_backend, "--kv", args.eval_kv, "--allow-gpu",
+            "--out", str(eval_res_dir / f"{tag}_final_fuzz.json"),
+        ]
+        if args.rag_embed:
+            fuzz_cmd += ["--rag-embed", args.rag_embed]
+        _run_cmd("eval: 100-conv fuzz + organic chat", fuzz_cmd, repo, args.dry_run)
         run_posttrain_extra_gates(
             shale=shale, final_t158=final_t158, bpe=bpe, data=data, eval_res_dir=eval_res_dir,
             tag=tag, eval_backend=args.eval_backend, eval_kv=args.eval_kv, repo=repo,
             dry_run=args.dry_run, run_think_say=not args.no_think_say_gate,
-            run_niah4096=(args.cooldown_seq_len >= 4096), use_srv=use_srv, run_cmd=_run_cmd,
+            run_niah4096=(args.cooldown_seq_len >= 4096), use_srv=use_srv,
+            rag_open=rag_open, rag_embed=args.rag_embed, rag_k=3, run_cmd=_run_cmd,
             sft_fp32=sft_fp32, chat_fp32=chat_fp32, think_sft_fp32=Path(f"{think_sft_pfx}_fp32.sil"),
             think_fp32=think_fp32, orpo_data=orpo_data,
         )

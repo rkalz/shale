@@ -20,7 +20,10 @@ SKIP_SECTION_EXACT = frozenset({
     "selected works", "selected publications", "citations", "works cited",
     "explanatory notes", "literature", "trivia", "links", "navigation",
 })
-_DISAMBIG_RE = re.compile(r"\b(may refer to|can refer to|commonly refers to):\s*$", re.IGNORECASE)
+_DISAMBIG_RE = re.compile(
+    r"\b(may refer to|usually refer to|may also refer to|can refer to|most commonly refers to):\s*$",
+    re.IGNORECASE,
+)
 _EMPTY_PAREN_RE = re.compile(r"\(\s*[,;]?\s*\)")
 _URI_PREFIXES = ("http://", "https://", "www.", "file:", "image:")
 _IMG_EXTS = (".svg", ".png", ".jpg", ".jpeg", ".webp", ".gif")
@@ -75,7 +78,8 @@ def split_wiki_lead_chunks(
         return []
     if GEO_STUB_RE.search(lead[:320]) or _DISAMBIG_RE.search(lead[:240]):
         return []
-    if "may refer to:" in lead[:260].lower() or "can refer to:" in lead[:260].lower():
+    lead_low = lead[:280].lower()
+    if any(m in lead_low for m in ("may refer to:", "usually refer to:", "may also refer to:", "can refer to:", "most commonly refers to:")):
         return []
 
     hdr0 = f"[Wiki | {t}] "

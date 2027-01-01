@@ -11,6 +11,18 @@ function isSupersededModel(name) {
          n.includes('300m') || n.includes('_v6_') || n.includes('_v5_') || n.includes('_v4_') ||
          n.includes('_v3_') || n.includes('_v2_') || n.includes('_v1_');
 }
+function parseWaveNum(name) {
+  const m = (name || '').match(/_w(\d+)(?:_|\.)/i);
+  return m ? parseInt(m[1], 10) : -1;
+}
+function modelTierRank(name) {
+  const n = (name || '').toLowerCase();
+  if (n.includes('_merged_t158.sil')) return 4;
+  if (n.includes('_hybrid_t158.sil')) return 3;
+  if (n.includes('_branch_chat_t158.sil')) return 2;
+  if (n.includes('_t158.sil')) return 1;
+  return 0;
+}
 let chatBusy = false, chatInitDone = false;
 let chatHistory = [];
 function syncChatDropdowns(d, force = false) {
@@ -18,7 +30,13 @@ function syncChatDropdowns(d, force = false) {
   const allMs = (d.models || [])
     .filter(m => m.name && m.name.endsWith('.sil') && !m.name.includes('_fp32.sil') && !m.name.includes('_ckpt_'))
     .slice()
-    .sort((a, b) => ((b.mtime || 0) - (a.mtime || 0)) || a.name.localeCompare(b.name));
+    .sort((a, b) => {
+      const wd = parseWaveNum(b.name) - parseWaveNum(a.name);
+      if (wd !== 0) return wd;
+      const td = modelTierRank(b.name) - modelTierRank(a.name);
+      if (td !== 0) return td;
+      return ((b.mtime || 0) - (a.mtime || 0)) || a.name.localeCompare(b.name);
+    });
   let ms = showAll ? allMs : allMs.filter(m => !isSupersededModel(m.name));
   if (!showAll && ms.length < 2 && allMs.length > 0) ms = allMs.slice(0, Math.min(3, allMs.length));
   const bs = d.bpes || [];
@@ -51,7 +69,7 @@ function syncChatDropdowns(d, force = false) {
   if (rpSel && rpSel.dataset.k !== rpKey) {
     const prev = rpSel.value;
     rpSel.dataset.k = rpKey;
-    const opts = ['<option value="all_v7">All Packs (Multi)</option>']
+    const opts = ['<option value="all_v7">Hybrid v2 (Auto)</option>']
       .concat(rPacks.map(n => `<option value="${esc(n)}">${esc(n)}</option>`));
     rpSel.innerHTML = opts.join('');
     if (prev === 'all_v7' || rPacks.includes(prev)) rpSel.value = prev;
@@ -75,15 +93,27 @@ function addChatMsg(cls, text, st) {
   const el = document.createElement('div');
   el.className = 'msg ' + cls;
   if (cls === 'a' && typeof text === 'string') {
-    const m = text.match(/<think>([\s\S]*?)<\/think>/i);
-    const mOpen = !m ? text.match(/<think>([\s\S]*)$/i) : null;
-    if (m || mOpen) {
-      const thinkBody = (m ? m[1] : mOpen[1]).trim();
-      const visible = m ? (text.slice(0, m.index) + text.slice(m.index + m[0].length)).trim() : '';
+    const thinkParts = [];
+    let hasUnclosed = false;
+    let rem = text.replace(/<think>([\s\S]*?)<\/(?:think|thought)>/gi, (_, body) => {
+      const tb = (body || '').trim();
+      if (tb) thinkParts.push(tb);
+      return '';
+    });
+    const mOpen = rem.match(/<think>([\s\S]*)$/i);
+    if (mOpen) {
+      hasUnclosed = true;
+      const tb = (mOpen[1] || '').replace(/<\/?(?:think|thought)>/gi, '').trim();
+      if (tb) thinkParts.push(tb);
+      rem = rem.slice(0, mOpen.index);
+    }
+    const visible = rem.replace(/<\/?(?:think|thought)>/gi, '').trim();
+    if (thinkParts.length > 0 || hasUnclosed) {
+      const thinkBody = thinkParts.join('\n\n');
       const det = document.createElement('details');
       det.className = 'think-box';
       const sum = document.createElement('summary');
-      sum.textContent = m ? `Reasoning (${thinkBody.length} chars)` : `Reasoning (unclosed, ${thinkBody.length} chars)`;
+      sum.textContent = hasUnclosed ? `Reasoning (unclosed, ${thinkBody.length} chars)` : `Reasoning (${thinkBody.length} chars)`;
       const pre = document.createElement('pre');
       pre.className = 'think-pre';
       pre.textContent = thinkBody;
@@ -91,10 +121,10 @@ function addChatMsg(cls, text, st) {
       det.appendChild(pre);
       el.appendChild(det);
       const ans = document.createElement('div');
-      ans.textContent = visible || (m ? '(no final answer)' : '');
+      ans.textContent = visible || (hasUnclosed ? '' : '(no final answer)');
       el.appendChild(ans);
     } else {
-      el.textContent = text;
+      el.textContent = visible || text;
     }
   } else {
     el.textContent = text;
@@ -157,7 +187,7 @@ async function sendChat() {
         temp: Number($('chTemp').value), top_p: 0.9, min_p: 0.08,
         no_repeat_ngram: 4, use_rag: $('chRag').checked,
         rag_pack: $('chRagPack') ? $('chRagPack').value : 'all_v7',
-        rag_k: Number($('chRagK') ? $('chRagK').value : 1) || 1,
+        rag_k: Number($('chRagK') ? $('chRagK').value : 3) || 3,
         chat_fmt: $('chChatFmt') ? $('chChatFmt').checked : true,
         history: buildHistoryPayload()
       })

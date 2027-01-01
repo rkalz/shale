@@ -139,6 +139,8 @@ class ShaleServeClient:
         *,
         max_tokens: int = 48,
         temperature: float = 0.0,
+        top_p: Optional[float] = None,
+        min_p: Optional[float] = None,
         no_repeat_ngram: int = 4,
         stop: Optional[List[str]] = None,
         use_rag: bool = False,
@@ -153,6 +155,10 @@ class ShaleServeClient:
             "use_rag": bool(use_rag and self.rag),
             "rag_k": rag_k if rag_k is not None else self.rag_k,
         }
+        if top_p is not None:
+            payload["top_p"] = top_p
+        if min_p is not None:
+            payload["min_p"] = min_p
         if stop:
             payload["stop"] = stop
         resp = http_json(f"{self.base_url}/v1/chat/completions", payload=payload, timeout=timeout)
@@ -168,6 +174,8 @@ class ShaleServeClient:
         *,
         max_tokens: int = 48,
         temperature: float = 0.0,
+        top_p: Optional[float] = None,
+        min_p: Optional[float] = None,
         no_repeat_ngram: int = 4,
         use_rag: bool = False,
         rag_k: Optional[int] = None,
@@ -177,6 +185,8 @@ class ShaleServeClient:
             messages,
             max_tokens=max_tokens,
             temperature=temperature,
+            top_p=top_p,
+            min_p=min_p,
             no_repeat_ngram=no_repeat_ngram,
             use_rag=use_rag,
             rag_k=rag_k,

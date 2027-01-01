@@ -320,8 +320,17 @@ int sil_rag_query_hybrid(const SilRagIndex* idx, const char* query,
     if (!idx || !query || idx->n_docs <= 0 || top_k <= 0) return 0;
     if (top_k > 8) top_k = 8;
     int has_vec = (idx->bin_vecs || idx->int8_vecs || (idx->fmt == RAG_FMT_STREAM && idx->off_bin_vecs > 0ULL));
-    if (!q_vec || idx->vec_dim == 0u || (uint32_t)q_dim != idx->vec_dim || !has_vec) {
+    if (!q_vec || idx->vec_dim == 0u || (uint32_t)q_dim < idx->vec_dim || idx->vec_dim > 2048u || !has_vec) {
         return sil_rag_query(idx, query, top_k, out_buf, out_cap);
+    }
+    float q_trunc[2048];
+    const float* qv = q_vec;
+    if ((uint32_t)q_dim > idx->vec_dim) {
+        float ns = 0.0f;
+        for (uint32_t i = 0u; i < idx->vec_dim; i++) ns += q_vec[i] * q_vec[i];
+        float inv = (ns > 1e-12f) ? (1.0f / sqrtf(ns)) : 0.0f;
+        for (uint32_t i = 0u; i < idx->vec_dim; i++) q_trunc[i] = q_vec[i] * inv;
+        qv = q_trunc;
     }
 
     float alpha = 0.5f, bm25_w = 1.0f, tau = 0.55f, rescue_w = 0.6f;
@@ -352,9 +361,9 @@ int sil_rag_query_hybrid(const SilRagIndex* idx, const char* query,
     int32_t fused_ids[32];
     float fused_sc[32];
     int nf = (idx->fmt == RAG_FMT_STREAM)
-        ? sil_rag_stream_hybrid_fuse(idx, q_vec, bm_ids, bm_sc, nb, bm25_w, alpha, tau, rescue_w, rrf_k, use_rrf, 32, fused_ids, fused_sc)
+        ? sil_rag_stream_hybrid_fuse(idx, qv, bm_ids, bm_sc, nb, bm25_w, alpha, tau, rescue_w, rrf_k, use_rrf, 32, fused_ids, fused_sc)
         : sil_rag_hybrid_fuse_vecs(idx->n_docs, (int)idx->vec_dim, idx->bin_vecs, idx->int8_vecs, idx->int8_scales,
-                                   q_vec, bm_ids, bm_sc, nb, bm25_w, alpha, tau, rescue_w, rrf_k, use_rrf, 32, fused_ids, fused_sc);
+                                   qv, bm_ids, bm_sc, nb, bm25_w, alpha, tau, rescue_w, rrf_k, use_rrf, 32, fused_ids, fused_sc);
     RagHit pool[32];
     memset(pool, 0, sizeof(pool));
     for (int i = 0; i < nf; i++) { pool[i].doc_id = fused_ids[i]; pool[i].score = fused_sc[i]; }

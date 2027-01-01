@@ -24,7 +24,7 @@ static int rag_is_stopword(const char* s, size_t len) {
         "sentence", "sentences", "plain", "language", "words", "three", "two", "one",
         "briefly", "summary", "summarize", "meaning", "mean", "means"
     };
-    if (len < 2) return 1;
+    if (len < 2) return !(len == 1u && s[0] >= '0' && s[0] <= '9');
     if (len > 10) return 0;
     for (size_t i = 0; i < sizeof(SW) / sizeof(SW[0]); i++) {
         if (strlen(SW[i]) == len && memcmp(s, SW[i], len) == 0) return 1;
@@ -42,7 +42,10 @@ static int rag_is_query_stopword(const char* s, size_t len) {
         "like", "just", "know", "need", "want", "question", "answer",
         "context", "based", "according", "regarding", "following", "provide",
         "brief", "quickly",
-        "nice", "cool", "recommend", "recommended", "favorite"
+        "nice", "cool", "recommend", "recommended", "favorite",
+        "phrase", "phrases", "idiom", "idioms", "proverb", "proverbs",
+        "saying", "sayings", "expression", "expressions", "slang",
+        "definition", "definitions", "term", "word"
     };
     if (rag_is_stopword(s, len)) return 1;
     if (len > 12) return 0;
@@ -122,9 +125,26 @@ static size_t rag_stem_token(char* tok, size_t len) {
     return len;
 }
 
+static int rag_is_all_alpha(const char* s, size_t len) {
+    if (len < 2u) return 0;
+    for (size_t i = 0u; i < len; i++) {
+        if (!(s[i] >= 'a' && s[i] <= 'z')) return 0;
+    }
+    return 1;
+}
+
+static int rag_is_short_digits(const char* s, size_t len) {
+    if (len < 1u || len > 2u) return 0;
+    for (size_t i = 0u; i < len; i++) {
+        if (!(s[i] >= '0' && s[i] <= '9')) return 0;
+    }
+    return 1;
+}
+
 void rag_tokenize(const char* text, size_t len, RagTokCb cb, void* user) {
     char tok[48];
-    size_t tlen = 0;
+    char prev_tok[48];
+    size_t tlen = 0, prev_len = 0;
     for (size_t i = 0; i <= len; i++) {
         unsigned char c = (i < len) ? (unsigned char)text[i] : 0u;
         int is_alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
@@ -135,7 +155,21 @@ void rag_tokenize(const char* text, size_t len, RagTokCb cb, void* user) {
             tok[tlen] = '\0';
             if (!rag_is_stopword(tok, tlen)) {
                 tlen = rag_stem_token(tok, tlen);
-                if (!rag_is_stopword(tok, tlen)) cb(tok, tlen, user);
+                if (!rag_is_stopword(tok, tlen)) {
+                    cb(tok, tlen, user);
+                    if (prev_len > 0u && rag_is_short_digits(tok, tlen) && prev_len + tlen < sizeof(tok)) {
+                        char bg[48];
+                        memcpy(bg, prev_tok, prev_len);
+                        memcpy(bg + prev_len, tok, tlen + 1u);
+                        cb(bg, prev_len + tlen, user);
+                    }
+                    if (rag_is_all_alpha(tok, tlen)) {
+                        memcpy(prev_tok, tok, tlen + 1u);
+                        prev_len = tlen;
+                    } else {
+                        prev_len = 0;
+                    }
+                }
             }
             tlen = 0;
         }
@@ -144,7 +178,8 @@ void rag_tokenize(const char* text, size_t len, RagTokCb cb, void* user) {
 
 static void rag_tokenize_query_raw(const char* text, size_t len, RagTokCb cb, void* user) {
     char tok[48];
-    size_t tlen = 0;
+    char prev_tok[48];
+    size_t tlen = 0, prev_len = 0;
     for (size_t i = 0; i <= len; i++) {
         unsigned char c = (i < len) ? (unsigned char)text[i] : 0u;
         int is_alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
@@ -155,7 +190,21 @@ static void rag_tokenize_query_raw(const char* text, size_t len, RagTokCb cb, vo
             tok[tlen] = '\0';
             if (!rag_is_query_stopword(tok, tlen)) {
                 tlen = rag_stem_token(tok, tlen);
-                if (!rag_is_query_stopword(tok, tlen)) cb(tok, tlen, user);
+                if (!rag_is_query_stopword(tok, tlen)) {
+                    cb(tok, tlen, user);
+                    if (prev_len > 0u && rag_is_short_digits(tok, tlen) && prev_len + tlen < sizeof(tok)) {
+                        char bg[48];
+                        memcpy(bg, prev_tok, prev_len);
+                        memcpy(bg + prev_len, tok, tlen + 1u);
+                        cb(bg, prev_len + tlen, user);
+                    }
+                    if (rag_is_all_alpha(tok, tlen)) {
+                        memcpy(prev_tok, tok, tlen + 1u);
+                        prev_len = tlen;
+                    } else {
+                        prev_len = 0;
+                    }
+                }
             }
             tlen = 0;
         }

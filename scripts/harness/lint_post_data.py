@@ -57,6 +57,23 @@ AI_BOILERPLATE_RE = re.compile(
     r"\bas a large language model\b|\bas an artificial intelligence,)",
     re.IGNORECASE,
 )
+PERSONA_LEAK_RE = re.compile(
+    r"\b(?:professional writer|blogger|former colleague|speaker for various|podcast|"
+    r"i(?:'m| am) a (?:beginner|student|developer|software engineer|programmer|freelancer|teacher|hobbyist)(?:\s+in)?|"
+    r"i(?:'ve| have) been (?:learning|studying|working (?:on|with|as))\b[^.\n]{0,40}\bfor\b|"
+    r"my day job)\b",
+    re.IGNORECASE,
+)
+HTML_ASK_RE = re.compile(r"\b(?:html|css|dom|webpage|markup|href|div|navbar|tag)\b", re.IGNORECASE)
+HTML_TAG_BLEED_RE = re.compile(r"<(?:div|span|ul|li|a\s+href|section)\b", re.IGNORECASE)
+MALFORMED_THINK_RE = re.compile(r"</?thought>", re.IGNORECASE)
+FENCED_BLOCK_RE = re.compile(r"```[\s\S]*?```")
+
+
+def _has_html_tag_bleed(prompt: str, response: str) -> bool:
+    if HTML_ASK_RE.search(prompt or ""):
+        return False
+    return bool(HTML_TAG_BLEED_RE.search(FENCED_BLOCK_RE.sub("", response or "")))
 RESP_MC_LEAK_RE = re.compile(
     r"(?:^\s*(?:option\s+[A-E]\.?|[A-E]\)|answer:\s*[A-E]\.?)\s*$|\brefers to option\s+[A-E]\b|\bthe correct answer is option\s+[A-E]\b)",
     re.IGNORECASE,
@@ -148,9 +165,7 @@ def _is_ctx_q(prompt: str) -> bool:
 
 
 def _is_orphaned_ctx_q(prompt: str) -> bool:
-    has_c = "Context:" in prompt
-    has_q = "Question:" in prompt
-    return has_c != has_q
+    return ("Context:" in prompt) and ("Question:" not in prompt)
 
 
 def _is_abstention(text: str) -> bool:
@@ -303,6 +318,9 @@ def lint_sft(
     trunc_opener = 0
     mc_leak = 0
     ai_boilerplate = 0
+    persona_leak = 0
+    html_bleed = 0
+    bad_think = 0
     leak_hits = 0
     exact, shingles = eval_leaks
     for p, r in recs:
@@ -331,31 +349,28 @@ def lint_sft(
             mc_leak += 1
         if AI_BOILERPLATE_RE.search(r):
             ai_boilerplate += 1
+        if PERSONA_LEAK_RE.search(r):
+            persona_leak += 1
+        if _has_html_tag_bleed(p, r):
+            html_bleed += 1
+        if MALFORMED_THINK_RE.search(r):
+            bad_think += 1
         if _is_leak(p, exact, shingles):
             leak_hits += 1
     ans_pct = (100.0 * ctx_ans / ctx_total) if ctx_total else 100.0
     ok = (
-        len(recs) > 0
-        and bad == 0
-        and odd_fences == 0
-        and eot_hits == 0
-        and calc_hits == 0
-        and orphan_ctx == 0
-        and conf_bleed == 0
-        and unclosed_think == 0
-        and forum_meta == 0
-        and trunc_opener == 0
-        and mc_leak == 0
-        and ai_boilerplate == 0
-        and leak_hits == 0
+        len(recs) > 0 and bad == 0 and odd_fences == 0 and eot_hits == 0 and calc_hits == 0
+        and orphan_ctx == 0 and conf_bleed == 0 and unclosed_think == 0 and forum_meta == 0
+        and trunc_opener == 0 and mc_leak == 0 and ai_boilerplate == 0 and persona_leak == 0
+        and html_bleed == 0 and bad_think == 0 and leak_hits == 0
         and (ctx_total < 20 or ans_pct >= min_rag_ans_pct)
     )
     print(
         f"[LINT-SFT] {'PASS' if ok else 'FAIL'} | {path.name} ({fmt}) | records={len(recs):,} bad={bad} "
         f"odd_fences={odd_fences} eot_lit={eot_hits} calc_tags={calc_hits} orphan_ctx={orphan_ctx} "
         f"conf_bleed={conf_bleed} unclosed_think={unclosed_think} forum_meta={forum_meta} "
-        f"trunc_opener={trunc_opener} mc_leak={mc_leak} ai_bp={ai_boilerplate} leaks={leak_hits} "
-        f"rag_ctx={ctx_total:,} (ans={ans_pct:.1f}%)"
+        f"trunc_opener={trunc_opener} mc_leak={mc_leak} ai_bp={ai_boilerplate} persona_leak={persona_leak} "
+        f"html_bleed={html_bleed} bad_think={bad_think} leaks={leak_hits} rag_ctx={ctx_total:,} (ans={ans_pct:.1f}%)"
     )
     return ok
 
@@ -378,6 +393,9 @@ def lint_orpo(
     trunc_opener = 0
     mc_leak = 0
     ai_boilerplate = 0
+    persona_leak = 0
+    html_bleed = 0
+    bad_think = 0
     leak_hits = 0
     exact, shingles = eval_leaks
     for p, w, l in recs:
@@ -406,31 +424,28 @@ def lint_orpo(
             mc_leak += 1
         if AI_BOILERPLATE_RE.search(w):
             ai_boilerplate += 1
+        if PERSONA_LEAK_RE.search(w):
+            persona_leak += 1
+        if _has_html_tag_bleed(p, w):
+            html_bleed += 1
+        if MALFORMED_THINK_RE.search(w):
+            bad_think += 1
         if _is_leak(p, exact, shingles):
             leak_hits += 1
     ans_pct = (100.0 * ctx_ans / ctx_total) if ctx_total else 100.0
     ok = (
-        len(recs) > 0
-        and bad == 0
-        and odd_fences == 0
-        and eot_hits == 0
-        and calc_hits == 0
-        and orphan_ctx == 0
-        and conf_bleed == 0
-        and unclosed_think == 0
-        and forum_meta == 0
-        and trunc_opener == 0
-        and mc_leak == 0
-        and ai_boilerplate == 0
-        and leak_hits == 0
+        len(recs) > 0 and bad == 0 and odd_fences == 0 and eot_hits == 0 and calc_hits == 0
+        and orphan_ctx == 0 and conf_bleed == 0 and unclosed_think == 0 and forum_meta == 0
+        and trunc_opener == 0 and mc_leak == 0 and ai_boilerplate == 0 and persona_leak == 0
+        and html_bleed == 0 and bad_think == 0 and leak_hits == 0
         and (ctx_total < 20 or ans_pct >= min_rag_ans_pct)
     )
     print(
         f"[LINT-ORPO] {'PASS' if ok else 'FAIL'} | {path.name} ({fmt}) | pairs={len(recs):,} bad={bad} "
         f"odd_fences={odd_fences} eot_lit={eot_hits} calc_tags={calc_hits} orphan_ctx={orphan_ctx} "
         f"conf_bleed={conf_bleed} unclosed_think={unclosed_think} forum_meta={forum_meta} "
-        f"trunc_opener={trunc_opener} mc_leak={mc_leak} ai_bp={ai_boilerplate} leaks={leak_hits} "
-        f"rag_ctx={ctx_total:,} (ans={ans_pct:.1f}%)"
+        f"trunc_opener={trunc_opener} mc_leak={mc_leak} ai_bp={ai_boilerplate} persona_leak={persona_leak} "
+        f"html_bleed={html_bleed} bad_think={bad_think} leaks={leak_hits} rag_ctx={ctx_total:,} (ans={ans_pct:.1f}%)"
     )
     return ok
 

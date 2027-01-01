@@ -118,7 +118,31 @@ std::vector<ModelFile> scan_models_dir(const std::string& dir) {
         out.push_back({ name, (double)sz.QuadPart / (1024.0 * 1024.0), tbuf, mtime_unix });
     } while (FindNextFileW(h, &fd));
     FindClose(h);
-    std::sort(out.begin(), out.end(), [](const ModelFile& a, const ModelFile& b) {
+    auto parse_wave_num = [](const std::string& name) -> int {
+        size_t p = name.find("_w");
+        while (p != std::string::npos) {
+            if (p + 2 < name.size() && name[p + 2] >= '0' && name[p + 2] <= '9') {
+                int v = 0;
+                size_t j = p + 2;
+                while (j < name.size() && name[j] >= '0' && name[j] <= '9') { v = v * 10 + (name[j] - '0'); j++; }
+                if (j == name.size() || name[j] == '_' || name[j] == '.') return v;
+            }
+            p = name.find("_w", p + 2);
+        }
+        return -1;
+    };
+    auto model_tier_rank = [](const std::string& name) -> int {
+        if (name.find("_merged_t158.sil") != std::string::npos) return 4;
+        if (name.find("_hybrid_t158.sil") != std::string::npos) return 3;
+        if (name.find("_branch_chat_t158.sil") != std::string::npos) return 2;
+        if (name.find("_t158.sil") != std::string::npos) return 1;
+        return 0;
+    };
+    std::sort(out.begin(), out.end(), [&](const ModelFile& a, const ModelFile& b) {
+        int wa = parse_wave_num(a.name), wb = parse_wave_num(b.name);
+        if (wa != wb) return wa > wb;
+        int ta = model_tier_rank(a.name), tb = model_tier_rank(b.name);
+        if (ta != tb) return ta > tb;
         if (a.mtime_unix != b.mtime_unix) return a.mtime_unix > b.mtime_unix;
         return a.name < b.name;
     });

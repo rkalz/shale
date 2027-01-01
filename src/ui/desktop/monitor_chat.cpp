@@ -184,7 +184,7 @@ std::string run_chat_generate(const std::string& req_body) {
     double top_p = std::max(0.1, std::min(1.0, json_get_num(req_body, "top_p", 0.9)));
     double min_p = std::max(0.0, std::min(0.5, json_get_num(req_body, "min_p", 0.08)));
     int no_rep = (int)std::max(0.0, std::min(8.0, json_get_num(req_body, "no_repeat_ngram", 4.0)));
-    int rag_k = (int)std::max(1.0, std::min(8.0, json_get_num(req_body, "rag_k", 1.0)));
+    int rag_k = (int)std::max(1.0, std::min(8.0, json_get_num(req_body, "rag_k", 3.0)));
     std::string rag_pack = json_get_str(req_body, "rag_pack", "");
     bool use_rag = json_get_bool(req_body, "use_rag", false);
     bool chat_fmt = json_get_bool(req_body, "chat_fmt", true);
@@ -246,7 +246,18 @@ std::string run_chat_generate(const std::string& req_body) {
     std::string mpath = g_cfg.models_dir + "\\" + model;
     std::string bpath = g_cfg.data_dir + "\\" + bpe;
     std::string rpath;
-    if (rag_pack == "all_v7") {
+    std::string epath;
+    if (rag_pack == "all_v7" || rag_pack == "hybrid_v2") {
+        std::string hv2 = g_cfg.data_dir + "\\rag_open_v7_hybrid_v2.silrag";
+        std::string emb2 = g_cfg.data_dir + "\\embedder\\shale_emb_v2_6l384.silemb";
+        bool has_hv2 = (GetFileAttributesA(hv2.c_str()) != INVALID_FILE_ATTRIBUTES);
+        bool has_emb2 = (GetFileAttributesA(emb2.c_str()) != INVALID_FILE_ATTRIBUTES);
+        if (has_hv2 && has_emb2) {
+            rpath = hv2;
+            epath = emb2;
+        }
+    }
+    if (rpath.empty() && rag_pack == "all_v7") {
         std::vector<std::string> packs;
         bool has_w26 = (GetFileAttributesA((g_cfg.data_dir + "\\rag_wiki_2026.txt").c_str()) != INVALID_FILE_ATTRIBUTES);
         FILETIME newest_txt = {0, 0};
@@ -307,9 +318,8 @@ std::string run_chat_generate(const std::string& req_body) {
     if (use_rag && rag_ok) {
         snprintf(num, sizeof(num), " --rag-k %d", rag_k);
         cmd += " --rag " + win_quote_arg(rpath) + num;
-        if (!history.empty()) {
-            cmd += " --rag-query " + win_quote_arg(build_rag_query(prompt, history));
-        }
+        if (!epath.empty()) cmd += " --rag-embed " + win_quote_arg(epath);
+        if (!history.empty()) cmd += " --rag-query " + win_quote_arg(build_rag_query(prompt, history));
     }
     cmd += " --prompt " + win_quote_arg(eff_prompt);
 
@@ -333,7 +343,7 @@ std::string run_chat_generate(const std::string& req_body) {
                                      prompt, eff_prompt, history,
                                      tokens, temp, top_p, min_p, no_rep,
                                      use_rag && rag_ok, rpath, rag_k, chat_fmt,
-                                     resident_json)) {
+                                     resident_json, epath)) {
         return resident_json;
     }
 

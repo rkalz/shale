@@ -68,6 +68,9 @@ from _desktop_lib.rag_mining import (  # noqa: E402, F401
 from _desktop_lib.rag_wiki import (  # noqa: E402, F401
     build_rag_wiki_2026_v2,
 )
+from _desktop_lib.rag_wiktionary import (  # noqa: E402, F401
+    build_rag_wiktionary_idioms,
+)
 
 
 def build_silrag_index(shale_bin: str, in_paths: List[Path], out_path: Path) -> Dict[str, object]:
@@ -155,6 +158,7 @@ def write_open_rag_attribution(
         "## Standard Attributions & Notices",
         "",
         "- **Wikipedia (`rag_wiki_2026.txt` & domain articles):** Licensed under **Creative Commons Attribution-ShareAlike 4.0 (CC-BY-SA 4.0)** — <https://creativecommons.org/licenses/by-sa/4.0/>.",
+        "- **Wiktionary (`rag_wiktionary_idioms.txt`):** English idioms, proverbs, phrases, and concise dictionary definitions extracted from Wiktionary via Kaikki/wiktextract, licensed under **CC-BY-SA 4.0** — <https://creativecommons.org/licenses/by-sa/4.0/>.",
         "- **StackExchange (`rag_code_se.txt`, `rag_everyday_extended.txt`):** User contributions licensed under **CC-BY-SA 4.0** (older revisions **CC-BY-SA 3.0**).",
         "- **OpenStax / OER (`rag_stem_oer.txt`, `rag_astronomy.txt`, `rag_medicine_biomed.txt`, `rag_econ_finance.txt`):** Licensed under **Creative Commons Attribution 4.0 (CC-BY 4.0)** — <https://openstax.org/>.",
         "- **arXiv API Metadata & Abstracts:** Thank you to arXiv for use of its open access interoperability. arXiv descriptive metadata and abstracts are dedicated to the public domain under **CC0 1.0 Universal**.",
@@ -276,6 +280,8 @@ def main() -> int:
     ap.add_argument("--preset-dir", default="",
                     help="Non-destructive output dir for --preset (writes only rag_wiki_<preset>.txt)")
     ap.add_argument("--wiki-only", action="store_true", help="Only rebuild rag_wiki_2026.txt (keep other packs intact)")
+    ap.add_argument("--wiktionary-only", action="store_true", help="Only rebuild rag_wiktionary_idioms.txt (keep other packs intact)")
+    ap.add_argument("--wiktionary-mb", type=float, default=10.5, help="Target size in MB for rag_wiktionary_idioms.txt")
     ap.add_argument("--cli-dev-only", action="store_true", help="Only rebuild rag_cli_dev.txt (keep other packs intact)")
     ap.add_argument("--shale-repo-only", action="store_true", help="Only rebuild rag_shale_docs.txt + rag_shale_codebase.txt from git ls-files")
     ap.add_argument("--repo-dir", default="/mnt/c/Users/aleez/.gemini/antigravity/scratch/shale", help="Shale git repo path")
@@ -305,7 +311,7 @@ def main() -> int:
 
     t0 = time.time()
     packs: Dict[str, Dict[str, object]] = {}
-    partial = args.wiki_only or args.cli_dev_only or args.index_only or args.shale_repo_only
+    partial = args.wiki_only or args.wiktionary_only or args.cli_dev_only or args.index_only or args.shale_repo_only
     if MANIFEST_PATH.exists() and partial:
         try:
             old = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
@@ -324,12 +330,14 @@ def main() -> int:
         packs["rag_wiki_2026.txt"] = build_rag_wiki_2026_v2(
             args.wiki_mb, t2_cap=args.t2_cap, t2c_cap=args.t2c_cap, t3_cap=args.t3_cap, sec_article_cap=args.sec_cap,
         )
+    if args.wiktionary_only or not partial:
+        packs["rag_wiktionary_idioms.txt"] = build_rag_wiktionary_idioms(target_mb=args.wiktionary_mb)
     if args.shale_repo_only or not partial:
         d_info, c_info = build_rag_shale_repo(Path(args.repo_dir))
         packs["rag_shale_docs.txt"] = d_info
         packs["rag_shale_codebase.txt"] = c_info
 
-    for fn in ("rag_wiki_2026.txt", "rag_cli_dev.txt", "rag_reference_almanac.txt", "rag_everyday_extended.txt",
+    for fn in ("rag_wiki_2026.txt", "rag_wiktionary_idioms.txt", "rag_cli_dev.txt", "rag_reference_almanac.txt", "rag_everyday_extended.txt",
                "rag_code_se.txt", "rag_stem_oer.txt", "rag_howto.txt", "rag_shale_docs.txt",
                "rag_shale_codebase.txt", "rag_local_custom.txt", "rag_llm_research.txt", "rag_astronomy.txt",
                "rag_ancient_linguistics.txt", "rag_systems_hw_fpga.txt",

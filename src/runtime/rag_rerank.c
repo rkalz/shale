@@ -18,6 +18,38 @@ int rag_hit_cmp_desc(const void* a, const void* b) {
 }
 
 
+static int rag_has_ci_sub(const char* hay, size_t hlen, const char* needle) {
+    size_t nlen = strlen(needle);
+    if (nlen == 0u || hlen < nlen) return 0;
+    for (size_t i = 0u; i + nlen <= hlen; i++) {
+        size_t j = 0u;
+        for (; j < nlen; j++) {
+            unsigned char a = (unsigned char)hay[i + j];
+            unsigned char b = (unsigned char)needle[j];
+            if (a >= 'A' && a <= 'Z') a = (unsigned char)(a + ('a' - 'A'));
+            if (b >= 'A' && b <= 'Z') b = (unsigned char)(b + ('a' - 'A'));
+            if (a != b) break;
+        }
+        if (j == nlen) return 1;
+    }
+    return 0;
+}
+
+static int rag_is_disambig_header(const char* hdr_buf, size_t hdr_len) {
+    static const char* const MARKS[] = {
+        "(disambiguation)",
+        "may refer to:",
+        "usually refer to:",
+        "may also refer to:",
+        "can refer to:",
+        "most commonly refers to:",
+    };
+    for (size_t i = 0u; i < sizeof(MARKS) / sizeof(MARKS[0]); i++) {
+        if (rag_has_ci_sub(hdr_buf, hdr_len, MARKS[i])) return 1;
+    }
+    return 0;
+}
+
 float rag_title_boost(const RagTokList* raw_q,
                              const char* hdr_buf, size_t hdr_len,
                              const RagTokList* qtoks, const float* qidf2,
@@ -158,6 +190,7 @@ float rag_title_boost(const RagTokList* raw_q,
                  + 0.5f * subj_cov + sec_boost
                  + 0.85f * t_bg_frac + 0.35f * b_bg_frac;
     if (digit_mismatch) mult *= 0.45f;
+    if (rag_is_disambig_header(hdr_buf, hdr_len)) mult *= 0.15f;
     return mult;
 }
 

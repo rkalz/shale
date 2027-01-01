@@ -189,9 +189,10 @@ void shutdown_chat_server() {
 static bool ensure_resident_server_locked(const std::string& exe, const std::string& cwd,
                                           const std::string& mpath, const std::string& bpath,
                                           const std::string& backend, const std::string& kv,
-                                          bool use_rag, const std::string& rpath, int rag_k) {
+                                          bool use_rag, const std::string& rpath, int rag_k,
+                                          const std::string& epath) {
     int port = g_cfg.port + 1;
-    std::string rag_key = use_rag ? (rpath + "#" + std::to_string(rag_k)) : "";
+    std::string rag_key = use_rag ? (rpath + "#" + epath + "#" + std::to_string(rag_k)) : "";
     std::string want_key = exe + "|" + mpath + "|" + bpath + "|" + backend + "|" + kv + "|" + rag_key;
 
     if (is_server_alive() && g_srv.key == want_key && g_srv.port == port) {
@@ -214,6 +215,7 @@ static bool ensure_resident_server_locked(const std::string& exe, const std::str
         char rk_buf[32];
         snprintf(rk_buf, sizeof(rk_buf), " --rag-k %d", rag_k);
         cmd += " --rag " + proxy_quote_arg(rpath) + rk_buf;
+        if (!epath.empty()) cmd += " --rag-embed " + proxy_quote_arg(epath);
     }
 
     STARTUPINFOA si = {};
@@ -258,12 +260,12 @@ bool try_chat_via_resident_server(
     const std::vector<std::pair<std::string, std::string>>& history,
     int tokens, double temp, double top_p, double min_p, int no_rep,
     bool use_rag, const std::string& rpath, int rag_k, bool chat_fmt,
-    std::string& out_json) {
+    std::string& out_json, const std::string& epath) {
     out_json.clear();
     EnterCriticalSection(&g_chat_cs);
     ULONGLONG t0 = GetTickCount64();
 
-    if (!ensure_resident_server_locked(exe, cwd, mpath, bpath, backend, kv, use_rag, rpath, rag_k)) {
+    if (!ensure_resident_server_locked(exe, cwd, mpath, bpath, backend, kv, use_rag, rpath, rag_k, epath)) {
         LeaveCriticalSection(&g_chat_cs);
         return false;
     }
