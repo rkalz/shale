@@ -100,6 +100,17 @@ class TestPipelineHelpers(unittest.TestCase):
             win_data = json.loads(win_qa.read_text(encoding="utf-8"))
             self.assertAlmostEqual(win_data["tasks"]["hotpot_distractor"]["summary"]["f1"], 0.500, places=4)
 
+    def test_expand_stages_inline_posttrain(self) -> None:
+        import run_posttrain_pipeline as RP
+        self.assertEqual(
+            RP._expand_stages("cooldown,wsm,posttrain"),
+            ["cooldown", "wsm", "sft", "branch_chat", "branch_think", "ties_merge", "hybrid_tune", "eval"],
+        )
+        self.assertEqual(
+            RP._expand_stages("cooldown,sft,posttrain"),
+            ["cooldown", "sft", "branch_chat", "branch_think", "ties_merge", "hybrid_tune", "eval"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

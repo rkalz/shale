@@ -118,14 +118,13 @@ def _qa_gate(
 
 def _expand_stages(raw: str) -> List[str]:
     key = raw.strip().lower()
-    if key == "all":
-        return list(ALL_STAGES)
-    if key == "posttrain":
-        return list(POSTTRAIN_STAGES)
-    out = [s.strip() for s in raw.split(",") if s.strip()]
-    unknown = [s for s in out if s not in ALL_STAGES]
-    if unknown:
-        raise SystemExit(f"Unknown stage(s): {unknown}; valid={ALL_STAGES + ['posttrain']}")
+    if key == "all": return list(ALL_STAGES)
+    out: List[str] = []
+    for s in (x.strip() for x in raw.split(",") if x.strip()):
+        for item in (POSTTRAIN_STAGES if s == "posttrain" else [s]):
+            if item not in ALL_STAGES:
+                raise SystemExit(f"Unknown stage(s): {[item]}; valid={ALL_STAGES + ['posttrain']}")
+            if item not in out: out.append(item)
     return out
 
 
@@ -213,7 +212,8 @@ def main() -> int:
     claim12 = data / "evals" / "tier2" / "shale_claim_pairs_12.jsonl"
     eval_res_dir = data / "evals" / "results"
 
-    base_fp32 = Path(args.base_fp32) if args.base_fp32 else (models / f"shale_moe15b_v7_{tag}_p2_fp32.sil")
+    def_base = models / f"shale_moe15b_v7_{tag}_{'8k' if args.cooldown_seq_len >= 8192 else 'p2'}_fp32.sil"
+    base_fp32 = Path(args.base_fp32) if args.base_fp32 else def_base
     anneal_pfx = models / f"shale_moe15b_v7_{tag}_anneal"
     wsm_fp32 = Path(args.wsm_fp32) if args.wsm_fp32 else (models / f"shale_moe15b_v7_{tag}_wsm_fp32.sil")
     sft_pfx = models / f"shale_moe15b_v7_{tag}_sft"

@@ -91,9 +91,10 @@ if (-not $SkipSieveBench) {
 
 # 6. Launch Wave 18 cooldown + WSM + post-training pipeline
 if (-not $SkipPostTrain) {
+    $BaseFp32Wsl = "/mnt/f/shale-data/models/shale_moe15b_v7_${RunTag}_8k_fp32.sil"
     Invoke-Step "Launch Wave 18 post-training pipeline" {
-        wsl python3 scripts/desktop/run_posttrain_pipeline.py --run-tag $RunTag --stages cooldown,wsm,posttrain --fs-opsd --allow-gpu
-    } "wsl python3 scripts/desktop/run_posttrain_pipeline.py --run-tag $RunTag --stages cooldown,wsm,posttrain --fs-opsd --allow-gpu"
+        wsl python3 scripts/desktop/run_posttrain_pipeline.py --run-tag $RunTag --base-fp32 $BaseFp32Wsl --stages cooldown,wsm,posttrain --fs-opsd --allow-gpu
+    } "wsl python3 scripts/desktop/run_posttrain_pipeline.py --run-tag $RunTag --base-fp32 $BaseFp32Wsl --stages cooldown,wsm,posttrain --fs-opsd --allow-gpu"
 }
 
 Write-Host "`n[CUTOVER] DONE ($(if ($DryRun) { 'dry-run' } else { 'live' }))." -ForegroundColor Green
