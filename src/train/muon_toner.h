@@ -150,9 +150,41 @@ static inline int sil_toner_mat_pow(const float* S, float* out, uint32_t N, floa
     return 0;
 }
 
-static inline void sil_muon_toner_update_cpu(float* W, float* M_buf, const float* G, const float* S_in,
-                                             uint32_t M, uint32_t N, float lr, float wd,
-                                             float beta1, float alpha_in, float alpha_out, float eps) {
+/* Block-diagonal / diagonal / full fractional matrix power:
+ *   blk <= 1: diagonal O(N)   1 < blk < N: block-diagonal   blk >= N: full N x N */
+static inline int sil_toner_mat_pow_blocked(const float* S, float* out, uint32_t N,
+                                            uint32_t blk, float power, float eps) {
+    if (blk >= N) return sil_toner_mat_pow(S, out, N, power, eps);
+    memset(out, 0, (size_t)N * (size_t)N * sizeof(float));
+    if (fabsf(power) < 1e-9f) {
+        for (uint32_t i = 0u; i < N; i++) out[i * N + i] = 1.0f;
+        return 0;
+    }
+    if (blk <= 1u) {
+        for (uint32_t i = 0u; i < N; i++) {
+            double d = (double)S[i * N + i] + (double)eps;
+            out[i * N + i] = (float)pow(d < (double)eps ? (double)eps : d, (double)power);
+        }
+        return 0;
+    }
+    float* sb = (float*)malloc((size_t)blk * (size_t)blk * sizeof(float));
+    float* ob = (float*)malloc((size_t)blk * (size_t)blk * sizeof(float));
+    if (!sb || !ob) { free(sb); free(ob); return -1; }
+    for (uint32_t b0 = 0u; b0 < N; b0 += blk) {
+        uint32_t bs = (b0 + blk <= N) ? blk : (N - b0);
+        for (uint32_t r = 0u; r < bs; r++)
+            for (uint32_t c = 0u; c < bs; c++) sb[r * bs + c] = S[(b0 + r) * N + (b0 + c)];
+        if (sil_toner_mat_pow(sb, ob, bs, power, eps) != 0) { free(sb); free(ob); return -1; }
+        for (uint32_t r = 0u; r < bs; r++)
+            for (uint32_t c = 0u; c < bs; c++) out[(b0 + r) * N + (b0 + c)] = ob[r * bs + c];
+    }
+    free(sb); free(ob);
+    return 0;
+}
+
+static inline void sil_muon_toner_update_ex(float* W, float* M_buf, const float* G, const float* S_in,
+                                            uint32_t M, uint32_t N, float lr, float wd, float beta1,
+                                            float alpha_in, float alpha_out, float eps, uint32_t blk) {
     uint32_t n = M * N;
     uint32_t n2 = N * N;
     float* U     = (float*)malloc((size_t)n * sizeof(float));
@@ -185,9 +217,9 @@ static inline void sil_muon_toner_update_cpu(float* W, float* M_buf, const float
         float mean_ev = (float)(tr / (double)N);
         float inv_ev = (mean_ev > 1e-12f) ? (1.0f / mean_ev) : 1.0f;
         for (uint32_t i = 0u; i < n2; i++) Shat[i] = S_in[i] * inv_ev;
-        sil_toner_mat_pow(Shat, Pin,  N, -alpha_in,  eps);
-        sil_toner_mat_pow(Shat, Pout, N, -alpha_out, eps);
-        sil_toner_mat_pow(Shat, Swd,  N,  alpha_out, eps);
+        sil_toner_mat_pow_blocked(Shat, Pin,  N, blk, -alpha_in,  eps);
+        sil_toner_mat_pow_blocked(Shat, Pout, N, blk, -alpha_out, eps);
+        sil_toner_mat_pow_blocked(Shat, Swd,  N, blk,  alpha_out, eps);
         free(Shat);
         sil_muon_asm_matmul(U, 0u, Pin, 0u, Upre, M, N, N);
     } else {
@@ -223,6 +255,12 @@ static inline void sil_muon_toner_update_cpu(float* W, float* M_buf, const float
     free(U); free(Upre); free(Delta); free(Pin); free(Pout); free(Swd); free(Wwd);
 }
 
+static inline void sil_muon_toner_update_cpu(float* W, float* M_buf, const float* G, const float* S_in,
+                                             uint32_t M, uint32_t N, float lr, float wd,
+                                             float beta1, float alpha_in, float alpha_out, float eps) {
+    sil_muon_toner_update_ex(W, M_buf, G, S_in, M, N, lr, wd, beta1, alpha_in, alpha_out, eps, N);
+}
+
 static inline uint32_t sil_toner_lcg(uint32_t* s) {
     *s = (*s) * 1664525u + 1013904223u;
     return (*s);
@@ -232,49 +270,25 @@ static inline float sil_toner_rand_sym(uint32_t* s) {
     return ((float)(sil_toner_lcg(s) & 0xFFFFu) / 32767.5f) - 1.0f;
 }
 
-static inline float sil_toner_run_reg(const float* W_star, const float* Q_basis, const float* eig_sqrt,
+static inline float sil_toner_run_pop(const float* W_star, const float* S_true,
+                                      const float* Q_basis, const float* eig_sqrt,
                                       uint32_t M, uint32_t N, float alpha_in, float alpha_out,
-                                      int steps, float lr, float* out_werr) {
-    uint32_t B = 32u, n = M * N, n2 = N * N;
-    float* W = (float*)calloc((size_t)n, sizeof(float));
+                                      int steps, float lr, uint32_t blk, float* out_werr) {
+    uint32_t n = M * N;
+    float* W  = (float*)calloc((size_t)n, sizeof(float));
     float* Mb = (float*)calloc((size_t)n, sizeof(float));
-    float* S = (float*)calloc((size_t)n2, sizeof(float));
-    float* X = (float*)malloc((size_t)B * (size_t)N * sizeof(float));
-    float* E = (float*)malloc((size_t)B * (size_t)M * sizeof(float));
-    float* G = (float*)malloc((size_t)n * sizeof(float));
-    float* Z = (float*)malloc((size_t)N * sizeof(float));
-    float loss = 0.0f;
-    uint32_t rng = 0x51A170E1u;
+    float* D  = (float*)malloc((size_t)n * sizeof(float));
+    float* G  = (float*)malloc((size_t)n * sizeof(float));
+    if (!W || !Mb || !D || !G) {
+        free(W); free(Mb); free(D); free(G);
+        return -1.0f;
+    }
     for (int st = 1; st <= steps; st++) {
-        for (uint32_t b = 0u; b < B; b++) {
-            for (uint32_t k = 0u; k < N; k++) Z[k] = sil_toner_rand_sym(&rng) * 1.7320508f * eig_sqrt[k];
-            for (uint32_t c = 0u; c < N; c++) {
-                double acc = 0.0;
-                for (uint32_t k = 0u; k < N; k++) acc += (double)Q_basis[c * N + k] * (double)Z[k];
-                X[b * N + c] = (float)acc;
-            }
-        }
-        sil_toner_update_cov(S, X, B, N, 0.90f, st);
-        double lsum = 0.0;
-        for (uint32_t b = 0u; b < B; b++) {
-            for (uint32_t r = 0u; r < M; r++) {
-                double acc = 0.0;
-                for (uint32_t c = 0u; c < N; c++) acc += (double)(W[r * N + c] - W_star[r * N + c]) * (double)X[b * N + c];
-                E[b * M + r] = (float)acc;
-                lsum += acc * acc;
-            }
-        }
-        loss = (float)(lsum / (double)(B * M));
-        float inv_b = 1.0f / (float)B;
-        for (uint32_t r = 0u; r < M; r++) {
-            for (uint32_t c = 0u; c < N; c++) {
-                double acc = 0.0;
-                for (uint32_t b = 0u; b < B; b++) acc += (double)E[b * M + r] * (double)X[b * N + c];
-                G[r * N + c] = (float)(acc * (double)inv_b);
-            }
-        }
+        for (uint32_t i = 0u; i < n; i++) D[i] = W[i] - W_star[i];
+        sil_muon_asm_matmul(D, 0u, S_true, 0u, G, M, N, N);
         float lr_t = lr * 0.5f * (1.0f + cosf(3.14159265f * (float)(st - 1) / (float)steps));
-        sil_muon_toner_update_cpu(W, Mb, G, S, M, N, lr_t, 0.0f, 0.85f, alpha_in, alpha_out, 1e-3f);
+        sil_muon_toner_update_ex(W, Mb, G, S_true, M, N, lr_t, 0.0f, 0.85f,
+                                 alpha_in, alpha_out, 1e-3f, blk);
     }
     double pop = 0.0, werr = 0.0;
     for (uint32_t r = 0u; r < M; r++) {
@@ -284,15 +298,16 @@ static inline float sil_toner_run_reg(const float* W_star, const float* Q_basis,
         }
         for (uint32_t k = 0u; k < N; k++) {
             double acc = 0.0;
-            for (uint32_t c = 0u; c < N; c++) acc += (double)(W[r * N + c] - W_star[r * N + c]) * (double)Q_basis[c * N + k];
+            for (uint32_t c = 0u; c < N; c++) {
+                acc += (double)(W[r * N + c] - W_star[r * N + c]) * (double)Q_basis[c * N + k];
+            }
             double wv = acc * (double)eig_sqrt[k];
             pop += wv * wv;
         }
     }
     if (out_werr) *out_werr = (float)(werr / (double)n);
-    loss = (float)(pop / (double)M);
-    free(W); free(Mb); free(S); free(X); free(E); free(G); free(Z);
-    return loss;
+    free(W); free(Mb); free(D); free(G);
+    return (float)(pop / (double)M);
 }
 
 static inline int sil_muon_toner_run_ablation_test(int verbose) {
@@ -301,7 +316,7 @@ static inline int sil_muon_toner_run_ablation_test(int verbose) {
     int fail = 0;
 
     /* Build random orthonormal basis Q via Gram-Schmidt */
-    float Q[256], S_aniso[256], Pneg[256], Ppos[256], Prod[256], eig_sq[16];
+    float Q[256], S_aniso[256], S_axis[256], Pneg[256], Ppos[256], Prod[256], eig_sq[16];
     for (uint32_t i = 0u; i < N * N; i++) Q[i] = sil_toner_rand_sym(&rng);
     for (uint32_t k = 0u; k < N; k++) {
         for (uint32_t j = 0u; j < k; j++) {
@@ -316,6 +331,8 @@ static inline int sil_muon_toner_run_ablation_test(int verbose) {
         /* Realistic Transformer outlier-channel anisotropy: 2 outliers (25.0) + 14 bulk (0.05), cond=500:1 */
         eig_sq[k] = (k < 2u) ? 5.0f : 0.2236068f;
     }
+    memset(S_axis, 0, sizeof(S_axis));
+    for (uint32_t k = 0u; k < N; k++) S_axis[k * N + k] = eig_sq[k] * eig_sq[k];
     for (uint32_t r = 0u; r < N; r++) {
         for (uint32_t c = 0u; c < N; c++) {
             double acc = 0.0;
@@ -361,17 +378,50 @@ static inline int sil_muon_toner_run_ablation_test(int verbose) {
     if (!ok2) fail = 1;
     if (verbose) printf("  [%s] isotropic parity (S=I -> Muon)      | max_err=%.2e\n", ok2 ? "PASS" : "FAIL", max_iso_err);
 
-    /* 3. Compute-matched anisotropic regression ablation (50 steps, 500:1 outlier anisotropy, cosine LR) */
-    float W_star[256], w_base = 0.0f, w_coup = 0.0f, w_deco = 0.0f;
+    /* 3A. Axis-aligned 500:1 outlier anisotropy (Q=I: diag == full, 40 deterministic steps) */
+    float W_star[256], wb = 0.0f, wf = 0.0f, wk = 0.0f, wd = 0.0f;
     for (uint32_t i = 0u; i < N * N; i++) W_star[i] = sil_toner_rand_sym(&rng) * 0.25f;
-    float l_base = sil_toner_run_reg(W_star, Q, eig_sq, M, N, 0.00f, 0.000f, 50, 0.10f, &w_base);
-    float l_coup = sil_toner_run_reg(W_star, Q, eig_sq, M, N, 0.25f, 0.250f, 50, 0.10f, &w_coup);
-    float l_deco = sil_toner_run_reg(W_star, Q, eig_sq, M, N, 0.50f, 0.125f, 50, 0.10f, &w_deco);
-    int ok3 = (l_deco < l_base * 0.85f && w_deco < w_base * 0.85f);
-    if (!ok3) fail = 1;
+    float ab = sil_toner_run_pop(W_star, S_axis, I16, eig_sq, M, N, 0.00f, 0.000f, 40, 0.08f, N,  &wb);
+    float af = sil_toner_run_pop(W_star, S_axis, I16, eig_sq, M, N, 0.50f, 0.125f, 40, 0.08f, N,  &wf);
+    float ak = sil_toner_run_pop(W_star, S_axis, I16, eig_sq, M, N, 0.50f, 0.125f, 40, 0.08f, 4u, &wk);
+    float ad = sil_toner_run_pop(W_star, S_axis, I16, eig_sq, M, N, 0.50f, 0.125f, 40, 0.08f, 1u, &wd);
+    int ok3a = (fabsf(ad - af) < 1e-5f && ad < ab * 0.55f);
+    if (!ok3a) fail = 1;
+    if (verbose)
+        printf("  [%s] axis-aligned 500:1 det pop-MSE    | base=%.2e full=%.2e blk4=%.2e diag=%.2e (|d-f|=%.2e, full %.2fx, blk4 %.2fx, diag %.2fx)\n",
+               ok3a ? "PASS" : "FAIL", ab, af, ak, ad, fabsf(ad - af),
+               ab / (af + 1e-12f), ab / (ak + 1e-12f), ab / (ad + 1e-12f));
+
+    /* 3B. Rotated 500:1 outlier anisotropy (dense Q: full vs blk4 vs diag, 40 deterministic steps) */
+    float lb = sil_toner_run_pop(W_star, S_aniso, Q, eig_sq, M, N, 0.00f, 0.000f, 40, 0.08f, N,  &wb);
+    float lf = sil_toner_run_pop(W_star, S_aniso, Q, eig_sq, M, N, 0.50f, 0.125f, 40, 0.08f, N,  &wf);
+    float lk = sil_toner_run_pop(W_star, S_aniso, Q, eig_sq, M, N, 0.50f, 0.125f, 40, 0.08f, 4u, &wk);
+    float ld = sil_toner_run_pop(W_star, S_aniso, Q, eig_sq, M, N, 0.50f, 0.125f, 40, 0.08f, 1u, &wd);
+    int ok3b = (lf < lb * 0.5f);
+    if (!ok3b) fail = 1;
+    if (verbose)
+        printf("  [%s] rotated 500:1 det pop-MSE         | base=%.2e full=%.2e blk4=%.2e diag=%.2e (full %.2fx, blk4 %.2fx, diag %.2fx)\n",
+               ok3b ? "PASS" : "FAIL", lb, lf, lk, ld,
+               lb / (lf + 1e-12f), lb / (lk + 1e-12f), lb / (ld + 1e-12f));
+
+    /* 3C. Running EMA covariance check (30 batches x B=32, Q=I) */
+    float S_ema[256], Xb[32 * 16];
+    memset(S_ema, 0, sizeof(S_ema));
+    uint32_t erng = 0x51A170E1u;
+    for (int st = 1; st <= 30; st++) {
+        for (uint32_t b = 0u; b < 32u; b++) {
+            for (uint32_t k = 0u; k < N; k++) {
+                Xb[b * N + k] = sil_toner_rand_sym(&erng) * 1.7320508f * eig_sq[k];
+            }
+        }
+        sil_toner_update_cov(S_ema, Xb, 32u, N, 0.90f, st);
+    }
+    float ema_ratio = S_ema[0] / (S_ema[N * N - 1u] + 1e-12f);
+    int ok3c = (ema_ratio > 100.0f);
+    if (!ok3c) fail = 1;
     if (verbose) {
-        printf("  [%s] outlier 50-step pop-MSE (1/2,1/8)  | base=%.2e coupled=%.2e decoupled=%.2e (%.2fx) | werr=%.2e/%.2e/%.2e\n",
-               ok3 ? "PASS" : "FAIL", l_base, l_coup, l_deco, l_base / (l_deco + 1e-12f), w_base, w_coup, w_deco);
+        printf("  [%s] running EMA cov anisotropy        | S[0,0]=%.2f S[15,15]=%.4f ratio=%.1f\n",
+               ok3c ? "PASS" : "FAIL", S_ema[0], S_ema[N * N - 1u], ema_ratio);
         printf("[SELF-TEST-TONER] %s\n", fail == 0 ? "ALL CHECKS PASSED" : "FAILED");
     }
     return fail;
